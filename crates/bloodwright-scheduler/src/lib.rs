@@ -5,6 +5,7 @@
 //! Microsoft Playwright v1.62.1 (`26a9e470a7b3c7822084b09fb7f13902c5f37b51`).
 
 pub mod aimd;
+pub mod work_steal;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 

@@ -273,6 +273,21 @@ try {
 if (!artifactsOk)
   failed = true;
 
+// Verify Rust dynamic cross-runner work-stealing (3 concurrent runners, Bearer auth, LPT history, exactly-once)
+console.log('\n=== Bloodwright Rust Dynamic Cross-Runner Work-Stealing Witness ===');
+const wsWitness = spawnSync(
+  process.execPath,
+  [path.join(__dirname, 'work-steal-witness.mjs')],
+  {
+    cwd: repoRoot,
+    env: { ...process.env, ...(chromeBin ? { CHROME_BIN: chromeBin } : {}) },
+    stdio: 'inherit',
+    timeout: 60000,
+  },
+);
+if (wsWitness.status !== 0)
+  failed = true;
+
 if (failed) {
   console.error('\nCONFORMANCE FAILED');
   process.exitCode = 1;

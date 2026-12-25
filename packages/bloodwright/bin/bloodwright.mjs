@@ -22,6 +22,11 @@ function parseArgs(argv) {
   let assetCache = process.env.BLOODWRIGHT_ASSET_CACHE === '1';
   let warmContexts = process.env.BLOODWRIGHT_WARM_CONTEXTS !== '0';
   let fastHeadless = process.env.BLOODWRIGHT_FAST_HEADLESS === '1';
+  let coordinatorUrl = process.env.BLOODWRIGHT_COORDINATOR_URL || '';
+  let runId = process.env.BLOODWRIGHT_RUN_ID || '';
+  let runnerId = process.env.BLOODWRIGHT_RUNNER_ID || '';
+  let authToken = process.env.BLOODWRIGHT_COORD_TOKEN || '';
+  let waitForReclaim = process.env.BLOODWRIGHT_WAIT_FOR_RECLAIM === '1';
   let printBudget = false;
   const passthrough = [];
 
@@ -46,6 +51,24 @@ function parseArgs(argv) {
       warmContexts = false;
     } else if (arg === '--fast-headless') {
       fastHeadless = true;
+    } else if (arg === '--wait-for-reclaim') {
+      waitForReclaim = true;
+    } else if (arg.startsWith('--coordinator-url=')) {
+      coordinatorUrl = arg.split('=').slice(1).join('=');
+    } else if (arg === '--coordinator-url' && argv[i + 1]) {
+      coordinatorUrl = argv[++i];
+    } else if (arg.startsWith('--run-id=')) {
+      runId = arg.split('=').slice(1).join('=');
+    } else if (arg === '--run-id' && argv[i + 1]) {
+      runId = argv[++i];
+    } else if (arg.startsWith('--runner-id=')) {
+      runnerId = arg.split('=').slice(1).join('=');
+    } else if (arg === '--runner-id' && argv[i + 1]) {
+      runnerId = argv[++i];
+    } else if (arg.startsWith('--auth-token=')) {
+      authToken = arg.split('=').slice(1).join('=');
+    } else if (arg === '--auth-token' && argv[i + 1]) {
+      authToken = argv[++i];
     } else if (arg.startsWith('--worker-isolation=')) {
       workerIsolation = arg.split('=')[1];
     } else if (arg === '--worker-isolation' && argv[i + 1]) {
@@ -63,11 +86,65 @@ function parseArgs(argv) {
     throw new Error(`Invalid --worker-isolation="${workerIsolation}" (expected "virtual", "thread", or "process")`);
   }
 
-  return { workerIsolation, browserRootsArg, strictIsolation, adaptive, schedVerify, assetCache, warmContexts, fastHeadless, printBudget, passthrough };
+  return {
+    workerIsolation,
+    browserRootsArg,
+    strictIsolation,
+    adaptive,
+    schedVerify,
+    assetCache,
+    warmContexts,
+    fastHeadless,
+    coordinatorUrl,
+    runId,
+    runnerId,
+    authToken,
+    waitForReclaim,
+    printBudget,
+    passthrough,
+  };
 }
 
 async function main() {
-  const { workerIsolation, browserRootsArg, strictIsolation, adaptive, schedVerify, assetCache, warmContexts, fastHeadless, printBudget, passthrough } = parseArgs(process.argv.slice(2));
+  // Subcommand: `bloodwright coord [args...]` launches the Rust work-stealing HTTP coordinator
+  if (process.argv[2] === 'coord') {
+    const { resolveSchedBinary } = require(path.join(__dirname, '../src/schedulerBridge.cjs'));
+    const bin = resolveSchedBinary();
+    if (!bin) {
+      throw new Error('[bloodwright] bloodwright-sched binary not found; build with `cargo build --release --bin bloodwright-sched` or install platform package');
+    }
+    const child = spawn(bin, ['serve', ...process.argv.slice(3)], { stdio: 'inherit', env: process.env });
+    const forwardSig = (sig) => {
+      try { child.kill(sig); } catch {}
+    };
+    process.on('SIGINT', forwardSig);
+    process.on('SIGTERM', forwardSig);
+    process.exitCode = await new Promise((resolve, reject) => {
+      child.on('exit', (code, sig) => resolve(code ?? (sig ? 0 : 1)));
+      child.on('error', reject);
+    });
+    process.off('SIGINT', forwardSig);
+    process.off('SIGTERM', forwardSig);
+    return;
+  }
+
+  const {
+    workerIsolation,
+    browserRootsArg,
+    strictIsolation,
+    adaptive,
+    schedVerify,
+    assetCache,
+    warmContexts,
+    fastHeadless,
+    coordinatorUrl,
+    runId,
+    runnerId,
+    authToken,
+    waitForReclaim,
+    printBudget,
+    passthrough,
+  } = parseArgs(process.argv.slice(2));
   const budget = detectResourceBudget();
 
   if (printBudget) {
@@ -107,6 +184,16 @@ async function main() {
       process.env.BLOODWRIGHT_ADAPTIVE = '1';
     if (schedVerify)
       process.env.BLOODWRIGHT_SCHED_VERIFY = '1';
+    if (coordinatorUrl)
+      process.env.BLOODWRIGHT_COORDINATOR_URL = coordinatorUrl;
+    if (runId)
+      process.env.BLOODWRIGHT_RUN_ID = runId;
+    if (runnerId)
+      process.env.BLOODWRIGHT_RUNNER_ID = runnerId;
+    if (authToken)
+      process.env.BLOODWRIGHT_COORD_TOKEN = authToken;
+    if (waitForReclaim)
+      process.env.BLOODWRIGHT_WAIT_FOR_RECLAIM = '1';
     if (chromeBin && !process.env.CHROME_BIN)
       process.env.CHROME_BIN = chromeBin;
 
@@ -139,6 +226,11 @@ async function main() {
     BLOODWRIGHT_WORKER_ISOLATION: workerIsolation,
     BLOODWRIGHT_BROWSER_ENDPOINTS: JSON.stringify(endpoints),
     BLOODWRIGHT_STRICT_ISOLATION: strictIsolation ? '1' : '0',
+    ...(coordinatorUrl ? { BLOODWRIGHT_COORDINATOR_URL: coordinatorUrl } : {}),
+    ...(runId ? { BLOODWRIGHT_RUN_ID: runId } : {}),
+    ...(runnerId ? { BLOODWRIGHT_RUNNER_ID: runnerId } : {}),
+    ...(authToken ? { BLOODWRIGHT_COORD_TOKEN: authToken } : {}),
+    ...(waitForReclaim ? { BLOODWRIGHT_WAIT_FOR_RECLAIM: '1' } : {}),
     ...(chromeBin && !process.env.CHROME_BIN ? { CHROME_BIN: chromeBin } : {}),
   };
 

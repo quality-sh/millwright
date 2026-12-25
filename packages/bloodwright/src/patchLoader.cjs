@@ -14,6 +14,7 @@ const path = require('node:path');
 const asyncContextPath = path.join(__dirname, 'asyncContext.cjs');
 const schedulerBridgePath = path.join(__dirname, 'schedulerBridge.cjs');
 const warmPoolPath = path.join(__dirname, 'warmPool.cjs');
+const workStealClientPath = path.join(__dirname, 'workStealClient.cjs');
 
 if (!globalThis.__BLOODWRIGHT_PATCH_LOADER_INSTALLED__) {
   globalThis.__BLOODWRIGHT_PATCH_LOADER_INSTALLED__ = true;
@@ -672,13 +673,21 @@ if (!globalThis.__BLOODWRIGHT_PATCH_LOADER_INSTALLED__) {
       `const { schedulerBridge: __bwSched } = require(${JSON.stringify(schedulerBridgePath)});`,
       `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});`,
       `const { warmContextPool: __bwWarmPool } = require(${JSON.stringify(warmPoolPath)});`,
+      `const { workStealClient: __bwWs } = require(${JSON.stringify(workStealClientPath)});`,
     ].join('\n') + '\n';
 
-    // Hook Dispatcher.run to initialize Rust AIMD + shadow invariant monitor and cleanly close pooled browsers on finish
+    // Hook Dispatcher.run to initialize Rust AIMD + optional cross-runner work-stealing + clean pool shutdown
     source = replaceExact(
       source,
       'sched-dispatcher-run-init',
       [
+        '    this._queue = testGroups;',
+        '    for (const group of testGroups)',
+        '      this._updateCounterForWorkerHash(group.workerHash, 1);',
+        '    this._isStopped = false;',
+        '    this._workerSlots = [];',
+        '    if (!this._ignoreMaxFailures && this._testRun.hasReachedMaxFailures())',
+        '      void this.stop();',
         '    for (let i = 0; i < this._testRun.config.config.workers; i++)',
         '      this._workerSlots.push({});',
         '    for (let i = 0; i < this._workerSlots.length; i++)',
@@ -688,6 +697,19 @@ if (!globalThis.__BLOODWRIGHT_PATCH_LOADER_INSTALLED__) {
       ].join('\n'),
       [
         '    __bwSched.init(this._testRun.config.config.workers, () => this._scheduleJob());',
+        '    if (__bwWs.isEnabled()) {',
+        '      await __bwWs.register(testGroups, this._testRun.config.config.rootDir, this._ignoreMaxFailures ? 0 : this._testRun.config.config.maxFailures);',
+        '      __bwWs.startHeartbeat(() => { void this.stop().catch(() => {}); });',
+        '      this._queue = [];',
+        '    } else {',
+        '      this._queue = testGroups;',
+        '      for (const group of testGroups)',
+        '        this._updateCounterForWorkerHash(group.workerHash, 1);',
+        '    }',
+        '    this._isStopped = false;',
+        '    this._workerSlots = [];',
+        '    if (!this._ignoreMaxFailures && this._testRun.hasReachedMaxFailures())',
+        '      void this.stop();',
         '    for (let i = 0; i < this._testRun.config.config.workers; i++)',
         '      this._workerSlots.push({});',
         '    for (let i = 0; i < this._workerSlots.length; i++)',
@@ -696,13 +718,91 @@ if (!globalThis.__BLOODWRIGHT_PATCH_LOADER_INSTALLED__) {
         '    try {',
         '      await this._finished;',
         '    } finally {',
+        '      if (__bwWs.isEnabled()) __bwWs.stopHeartbeat();',
         '      await __bwWarmPool.drainAll().catch(() => {});',
         '      await __bwAsyncCtx.sharedBrowserPool.closeAll().catch(() => {});',
         '    }',
       ].join('\n'),
     );
 
-    // Hook Dispatcher._scheduleJob to consult Rust AIMD admission ceiling & record dispatch/completion
+    // Keep retries/remaining jobs bound to their work-stealing lease until all local attempts complete
+    source = replaceExact(
+      source,
+      'worksteal-preserve-lease-on-retries',
+      [
+        '    if (!this._isStopped) {',
+        '      if (result.remainingJob) {',
+        '        this._queue.unshift(result.remainingJob);',
+        '        this._updateCounterForWorkerHash(result.remainingJob.workerHash, 1);',
+        '      }',
+        '      if (result.isolatedRetriesJob) {',
+        '        this._isolatedJobs.add(result.isolatedRetriesJob);',
+        '        this._queue.push(result.isolatedRetriesJob);',
+        '        this._updateCounterForWorkerHash(result.isolatedRetriesJob.workerHash, 1);',
+        '      }',
+        '    }',
+      ].join('\n'),
+      [
+        '    if (job.__bwLease && result.didFail) {',
+        '      job.__bwLease.failedCount = (job.__bwLease.failedCount || 0) + 1;',
+        '    }',
+        '    if (!this._isStopped) {',
+        '      if (result.remainingJob) {',
+        '        if (job.__bwLease) { result.remainingJob.__bwLease = job.__bwLease; job.__bwLease.pendingLocalJobs++; }',
+        '        this._queue.unshift(result.remainingJob);',
+        '        this._updateCounterForWorkerHash(result.remainingJob.workerHash, 1);',
+        '      }',
+        '      if (result.isolatedRetriesJob) {',
+        '        if (job.__bwLease) { result.isolatedRetriesJob.__bwLease = job.__bwLease; job.__bwLease.pendingLocalJobs++; }',
+        '        this._isolatedJobs.add(result.isolatedRetriesJob);',
+        '        this._queue.push(result.isolatedRetriesJob);',
+        '        this._updateCounterForWorkerHash(result.isolatedRetriesJob.workerHash, 1);',
+        '      }',
+        '    }',
+        '    if (job.__bwLease) {',
+        '      job.__bwLease.pendingLocalJobs--;',
+        '      if (job.__bwLease.pendingLocalJobs <= 0) {',
+        '        const __wsRes = await __bwWs.finishLease(job.__bwLease);',
+        '        if (__wsRes && __wsRes.stop) void this.stop().catch(() => {});',
+        '      }',
+        '    }',
+      ].join('\n'),
+    );
+
+    // Keep Dispatcher open while cross-runner work-stealing claims or wait-retries are in-flight
+    source = replaceExact(
+      source,
+      'worksteal-check-finished-and-redundancy',
+      [
+        '  _checkFinished() {',
+        '    if (this._finished.isDone())',
+        '      return;',
+        '    if (this._queue.length && !this._isStopped)',
+        '      return;',
+        '    if (this._workerSlots.some((w) => !!w.jobDispatcher))',
+        '      return;',
+        '    this._finished.resolve();',
+        '  }',
+        '  _isWorkerRedundant(worker) {',
+      ].join('\n'),
+      [
+        '  _checkFinished() {',
+        '    if (this._finished.isDone())',
+        '      return;',
+        '    if (this._queue.length && !this._isStopped)',
+        '      return;',
+        '    if (this._workerSlots.some((w) => !!w.jobDispatcher))',
+        '      return;',
+        '    if (__bwWs.isEnabled() && !this._isStopped && (!__bwWs.isDrained() || __bwWs.hasInFlightClaims()))',
+        '      return;',
+        '    this._finished.resolve();',
+        '  }',
+        '  _isWorkerRedundant(worker) {',
+        '    if (__bwWs.isEnabled() && !__bwWs.isDrained()) return false;',
+      ].join('\n'),
+    );
+
+    // Hook Dispatcher._scheduleJob to consult Rust AIMD admission ceiling & pull from Rust work-stealing coordinator
     source = replaceExact(
       source,
       'sched-dispatcher-schedule-job',
@@ -739,8 +839,32 @@ if (!globalThis.__BLOODWRIGHT_PATCH_LOADER_INSTALLED__) {
         '    if (__bwSched.shouldThrottle(__bwActive))',
         '      return;',
         '    const jobIndex = this._findFirstJobToRun();',
-        '    if (jobIndex === -1)',
+        '    if (jobIndex === -1) {',
+        '      if (__bwWs.isEnabled() && !__bwWs.isDrained()) {',
+        '        const __freeSlot = this._workerSlots.findIndex((w) => !w.jobDispatcher);',
+        '        if (__freeSlot !== -1) {',
+        '          const __pref = this._workerSlots.filter((w) => !w.jobDispatcher && w.worker && !w.worker.didSendStop()).map((w) => w.worker.hash());',
+        '          void __bwWs.claimNext(__pref).then((res) => {',
+        '            if (this._isStopped) { this._checkFinished(); return; }',
+        '            if (res.action === "run" && res.group) {',
+        '              this._queue.push(res.group);',
+        '              this._updateCounterForWorkerHash(res.group.workerHash, 1);',
+        '              this._scheduleJob();',
+        '            } else if (res.action === "stop") {',
+        '              void this.stop().catch(() => {});',
+        '            } else if (res.action === "wait") {',
+        '              __bwWs.scheduleWaitRetry(res.retry_after_ms, () => this._scheduleJob());',
+        '            } else {',
+        '              this._checkFinished();',
+        '            }',
+        '          }).catch((err) => {',
+        '            console.error("[bloodwright-coord] claim failed:", err?.message || err);',
+        '            void this.stop().catch(() => {});',
+        '          });',
+        '        }',
+        '      }',
         '      return;',
+        '    }',
         '    const job = this._queue[jobIndex];',
         '    let workerIndex = this._workerSlots.findIndex((w) => !w.jobDispatcher && w.worker && w.worker.hash() === job.workerHash && !w.worker.didSendStop());',
         '    if (workerIndex === -1)',
