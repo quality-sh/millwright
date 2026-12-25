@@ -113,6 +113,18 @@ if (!globalThis.__MILLWRIGHT_COORDINATOR_INSTALLED__) {
       });
     }
 
+    // @provenance rule: rule_mw_virtual_produced_env
+    _emitProducedEnv(store) {
+      const producedEnv = [];
+      for (const key of Object.keys(store.envOverlay)) {
+        if (this._startingEnv[key] !== store.envOverlay[key])
+          producedEnv.push([key, store.envOverlay[key] ?? null]);
+      }
+      if (!store.exited && this.exitCode === null) {
+        this.emit('message', { method: '__env_produced__', params: producedEnv });
+      }
+    }
+
     send(message) {
       if (this.killed || this.exitCode !== null)
         return false;
@@ -174,14 +186,7 @@ if (!globalThis.__MILLWRIGHT_COORDINATOR_INSTALLED__) {
         workerStorage.run(store, async () => {
           try {
             await store.workerMain?.gracefullyClose().catch(() => {});
-            const producedEnv = [];
-            for (const key of Object.keys(store.envOverlay)) {
-              if (this._startingEnv[key] !== store.envOverlay[key])
-                producedEnv.push([key, store.envOverlay[key] ?? null]);
-            }
-            if (!store.exited && this.exitCode === null) {
-              this.emit('message', { method: '__env_produced__', params: producedEnv });
-            }
+            this._emitProducedEnv(store);
           } catch (err) {
             if (!(err instanceof VirtualWorkerExitError)) {
               // Ignore teardown noise on exit

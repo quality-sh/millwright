@@ -30,6 +30,10 @@ function spawnRunner(args, env) {
   });
 }
 
+// @provenance verification: conformance
+// @provenance rule: rule_mw_ws_blob_prune
+// @provenance rule: rule_mw_ws_bearer_auth
+// @provenance rule: rule_mw_ws_lpt_claim
 async function runWorkStealWitness() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bw-ws-witness-'));
   const historyFile = path.join(tmpDir, 'history.json');

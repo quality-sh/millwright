@@ -3,6 +3,10 @@
     {
       "id": "playwright",
       "path_prefix": "."
+    },
+    {
+      "id": "millwright",
+      "path_prefix": "."
     }
   ],
   "disposition_actor_ids": [

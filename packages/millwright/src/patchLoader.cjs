@@ -219,6 +219,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
     return prelude + source;
   }
 
+  // @provenance rule: rule_mw_virtual_page_closure
   function patchWorkerProcessEntryJs(source) {
     const prelude = `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});\n`;
 
@@ -299,6 +300,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
     return prelude + source;
   }
 
+  // @provenance rule: rule_mw_virtual_artifact_scoping
   function patchPlaywrightIndexJs(source) {
     const prelude = [
       `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});`,
@@ -668,6 +670,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
     return source;
   }
 
+  // @provenance rule: rule_mw_ws_blob_prune
   function patchRunnerIndexJs(source) {
     const prelude = [
       `const { schedulerBridge: __bwSched } = require(${JSON.stringify(schedulerBridgePath)});`,

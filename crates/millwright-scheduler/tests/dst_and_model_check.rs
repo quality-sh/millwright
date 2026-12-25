@@ -193,6 +193,8 @@ fn two_test_model(strategy: RetryStrategy, max_failures: Option<u32>, proj_limit
     )
 }
 
+// @provenance verification: exhaustion
+// @provenance rule: rule_mw_sched_safety_invariants
 #[test]
 fn exhaustive_bfs_clean_model_and_all_8_mutants_caught() {
     // Clean model: immediate retries, 2 workers, 2 tests, 1 retry each.
@@ -364,6 +366,8 @@ fn max_failures_exempts_teardown_phase_and_rewrites_inflight_to_interrupted() {
     st.check_invariants().unwrap();
 }
 
+// @provenance verification: property
+// @provenance rule: rule_mw_sched_safety_invariants
 #[test]
 fn dst_fault_injection_2000_seeds() {
     let mut total_steps = 0usize;

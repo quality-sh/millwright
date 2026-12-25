@@ -96,6 +96,7 @@ function isEligibleRequest(method, url, headers) {
 }
 
 // Returns null if NOT cacheable, else { ttlSeconds, publicOrImmutable, varyAcceptEncoding }.
+// @provenance rule: rule_mw_proxy_rfc9111_cacheability
 function evaluateCacheableResponse(status, resHeaders, reqHeaders = {}) {
   if (status !== 200)
     return null;
@@ -337,6 +338,7 @@ class SharedAssetProxy {
     return this._port ? `http://127.0.0.1:${this._port}` : null;
   }
 
+  // @provenance rule: rule_mw_proxy_loopback_bind
   async ensureStarted() {
     if (this._port)
       return this.url();
@@ -397,6 +399,7 @@ class SharedAssetProxy {
     return port === this._port && (h === '127.0.0.1' || h === 'localhost' || h === '::1');
   }
 
+  // @provenance rule: rule_mw_proxy_https_passthrough
   _handleConnect(req, clientSocket, head) {
     this.tunnels++;
     const target = parseConnectTarget(req.url);

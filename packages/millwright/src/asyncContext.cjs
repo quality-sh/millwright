@@ -40,6 +40,7 @@ function stableNormalize(value) {
   return out;
 }
 
+// @provenance rule: rule_mw_pool_launch_key
 function launchOptionsSignature(launchOptions) {
   const clean = {};
   if (launchOptions && typeof launchOptions === 'object') {
@@ -68,6 +69,7 @@ class SharedBrowserPool {
     this._onDisconnectCallbacks.add(cb);
   }
 
+  // @provenance rule: rule_mw_pool_crash_respawn
   async acquire(playwright, browserName, rootIdx, launchOptions) {
     const sig = launchOptionsSignature(launchOptions);
     const key = `${browserName}:${rootIdx}:${sig}`;
@@ -192,13 +194,8 @@ function isolatePlaywrightSingleton(playwright) {
   return playwright;
 }
 
-let hooksInstalled = false;
-function installProcessHooks() {
-  if (hooksInstalled)
-    return;
-  hooksInstalled = true;
-
-  // 1. AsyncLocalStorage-isolated process.env overlay for virtual workers
+// @provenance rule: rule_mw_virtual_env_overlay
+function installEnvOverlayProxy() {
   const realEnv = process.env;
   const envProxy = new Proxy(realEnv, {
     get(target, prop) {
@@ -251,8 +248,10 @@ function installProcessHooks() {
     writable: true,
     enumerable: true,
   });
+}
 
-  // 2. Contain process.exit(code) inside virtual workers without killing coordinator or sibling slots
+// @provenance rule: rule_mw_virtual_exit_containment
+function installVirtualExitHook() {
   const origProcessExit = process.exit.bind(process);
   process.exit = function millwrightProcessExit(code = 0) {
     const store = workerStorage.getStore();
@@ -262,8 +261,10 @@ function installProcessHooks() {
     }
     return origProcessExit(code);
   };
+}
 
-  // 3. Guard process.chdir() inside virtual workers so one test never mutates CWD for sibling slots
+// @provenance rule: rule_mw_virtual_chdir_guard
+function installVirtualChdirGuard() {
   const origChdir = process.chdir.bind(process);
   process.chdir = function millwrightProcessChdir(directory) {
     if (workerStorage.getStore()) {
@@ -273,6 +274,17 @@ function installProcessHooks() {
     }
     return origChdir(directory);
   };
+}
+
+let hooksInstalled = false;
+function installProcessHooks() {
+  if (hooksInstalled)
+    return;
+  hooksInstalled = true;
+
+  installEnvOverlayProxy();
+  installVirtualExitHook();
+  installVirtualChdirGuard();
 
   // 4. Route unhandled rejections / uncaught exceptions to the owning virtual worker
   process.on('unhandledRejection', (reason) => {

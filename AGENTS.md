@@ -20,7 +20,7 @@ it in the same change.
   TypeScript project, update the `@quality-sh/provenance` development dependency
   with the package manager.
 - Plan: `provenance prime --quiet`
-- New obligation: `provenance rule_<slug> create --type rule --scope playwright --requirement-id <req> --statement "<testable clause>"`
+- New obligation: `provenance rule_<slug> create --type rule --scope millwright --requirement-id <req> --statement "<testable clause>"`
 - Annotate implementation with `rule`, tests with `verifies`. Annotations move
   with code.
 - Change a Requirement, Rule, or Resolution with a guarded record update.
@@ -29,30 +29,30 @@ it in the same change.
   Git supplies record history and change evidence. Proposal, Disposition, Withdrawal,
   and Discussion records hold review state.
 - When a session starts to write records, start or reuse the review host:
-  `provenance review --repo . --repository-id local --scope playwright --detach --no-open`.
+  `provenance review --repo . --repository-id local --scope millwright --detach --no-open`.
   One host serves the repository and scope for all sessions. It keeps running after
   the command returns, and later sessions reuse it, so leave it running. Give the
   person the `review_url` it prints, as plain text in chat. The page follows records
   as they land. A link works once and expires after 24 hours. Run the command
   again for a new link.
 - After you create or change a record, run
-  `provenance <record-id> --scope playwright --review-link --format json` and give the
+  `provenance <record-id> --scope millwright --review-link --format json` and give the
   person `review_url` as plain text in chat, whether or not `opened` is true. In an app
   that shows web pages, such as Claude Desktop or the Codex app, you can also run
-  `provenance <record-id> --scope playwright --review-link --no-open --format json` and
+  `provenance <record-id> --scope millwright --review-link --no-open --format json` and
   open `review_url` in the app. Opening the page is extra. Always give the link in chat
   too. Never give the person a record ID.
 - The page is served on the machine that runs the host. If that is not the person's
   machine, say so, and give the person this command to run on their own machine:
-  `provenance review --repo . --repository-id local --scope playwright --detach`.
+  `provenance review --repo . --repository-id local --scope millwright --detach`.
   It opens the page in their browser.
 - Before you hand off, read a Requirement and every record under it in order, as a
-  builder would: `provenance api requirements/<requirement-id>/document --scope playwright --format json`.
-- Read the decision and review feedback with `provenance <record-id> --scope playwright --view review`.
+  builder would: `provenance api requirements/<requirement-id>/document --scope millwright --format json`.
+- Read the decision and review feedback with `provenance <record-id> --scope millwright --view review`.
   Copy `review.edit.etag` unchanged to `--if-match` on the next guarded update.
   If feedback is truncated, use the continuation commands in the review view.
 - Receive saved changes while you work with
-  `provenance <requirement-id> --scope playwright --view review --follow --format json`.
+  `provenance <requirement-id> --scope millwright --view review --follow --format json`.
   The command needs a running review host. It returns current state, not a delivery journal.
   A reset or disconnect means notification continuity is unknown.
 - In Claude Code, run the follow command with the Monitor tool and `timeout_ms`
@@ -60,7 +60,7 @@ it in the same change.
   deadline notice, after a `disconnected` line, and when the session resumes.
   The first line of each start is the full document.
 - In Codex, register the thread with
-  `provenance <requirement-id> --scope playwright --view review --notify codex --format json`.
+  `provenance <requirement-id> --scope millwright --view review --notify codex --format json`.
   The host must run outside the sandbox. It queues the full document into the
   thread, then each saved change. Codex accepted a message when it is in the
   thread queue. An idle session reads it at its next turn. To stop, run the same
@@ -69,13 +69,13 @@ it in the same change.
   accepted that content. Revise or withdraw a rejected candidate that no later
   submission replaced. To end a pending review without a replacement, withdraw it.
 - A Question or Topic update needs the current etag. Read it with
-  `provenance <question_id> --scope playwright --view review --format json` or
-  `provenance <topic_id> --scope playwright --view review --format json` and pass
+  `provenance <question_id> --scope millwright --view review --format json` or
+  `provenance <topic_id> --scope millwright --view review --format json` and pass
   `review.edit.etag` unchanged as `--if-match`.
 - To drop a Question or Topic, archive it with its commit evidence. Archiving a
   Topic also archives its Questions. Discussion history stays readable:
-  `printf '%s' '{"status":"archived","archived_in_commit":{"commit":"<full_commit_sha>"}}' | provenance api questions/<question_id> --method patch --header "If-Match: <etag>" --input - --scope playwright --format json`
-  `printf '%s' '{"status":"archived","archived_in_commit":{"commit":"<full_commit_sha>"}}' | provenance api topics/<topic_id> --method patch --header "If-Match: <etag>" --input - --scope playwright --format json`
+  `printf '%s' '{"status":"archived","archived_in_commit":{"commit":"<full_commit_sha>"}}' | provenance api questions/<question_id> --method patch --header "If-Match: <etag>" --input - --scope millwright --format json`
+  `printf '%s' '{"status":"archived","archived_in_commit":{"commit":"<full_commit_sha>"}}' | provenance api topics/<topic_id> --method patch --header "If-Match: <etag>" --input - --scope millwright --format json`
 - Merge a pull request that archives records with a merge commit. A squash or
   rebase merge drops the commit that the archive names.
 - Write graph state only through the Provenance CLI or SDK. Do not edit

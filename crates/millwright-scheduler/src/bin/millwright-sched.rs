@@ -381,6 +381,7 @@ fn write_http_response(stream: &mut TcpStream, status: u16, reason: &str, body: 
     let _ = stream.flush();
 }
 
+// @provenance rule: rule_mw_ws_bearer_auth
 fn handle_http_connection(mut stream: TcpStream, state: Arc<ServerState>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));

@@ -135,6 +135,7 @@ impl AimdController {
         }
     }
 
+    // @provenance rule: rule_mw_aimd_three_gate
     pub fn step(&mut self, sample: ResourceSample) -> AimdDecision {
         let lat_ratio = self.latency_ratio();
         let must_shed = sample.mem_ratio >= self.cfg.mem_shed
@@ -213,6 +214,8 @@ pub fn read_linux_memory_ratio() -> f64 {
 mod tests {
     use super::*;
 
+    // @provenance verification: examples
+    // @provenance rule: rule_mw_aimd_three_gate
     #[test]
     fn aimd_sheds_holds_and_recovers_cleanly() {
         let mut ctrl = AimdController::new(AimdConfig {
@@ -258,6 +261,8 @@ mod tests {
         assert_eq!(d4.target_workers, 9);
     }
 
+    // @provenance verification: examples
+    // @provenance rule: rule_mw_aimd_three_gate
     #[test]
     fn aimd_latency_spike_triggers_shed_without_below_min() {
         let mut ctrl = AimdController::new(AimdConfig {

@@ -122,6 +122,15 @@ impl RunState {
             runners: BTreeMap::new(),
         }
     }
+
+    // @provenance rule: rule_mw_ws_global_max_failures
+    fn record_failures_and_check_stop(&mut self, failed_count: u64) {
+        self.total_failures = self.total_failures.saturating_add(failed_count);
+        if self.max_failures > 0 && self.total_failures >= self.max_failures {
+            self.stopped = true;
+            self.stop_reason = Some("max_failures".to_string());
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -203,6 +212,7 @@ impl WorkStealCoordinator {
     }
 
     /// Claims the highest-priority pending test group for `runner_id`.
+    // @provenance rule: rule_mw_ws_lpt_claim
     pub fn claim(
         &mut self,
         run_id: &str,
@@ -350,6 +360,7 @@ impl WorkStealCoordinator {
     }
 
     /// Completes a leased group if and only if `(runner_id, lease_id)` matches the live lease.
+    // @provenance rule: rule_mw_ws_lease_fencing
     pub fn complete(
         &mut self,
         run_id: &str,
@@ -399,16 +410,11 @@ impl WorkStealCoordinator {
                 };
                 self.history_ms.insert(group_key.to_string(), updated_hist);
 
-                run.total_failures = run.total_failures.saturating_add(failed_count);
+                run.record_failures_and_check_stop(failed_count);
                 let stats = run.runners.entry(runner_id.to_string()).or_default();
                 stats.completed += 1;
                 stats.failed_tests = stats.failed_tests.saturating_add(failed_count);
                 stats.total_duration_ms = stats.total_duration_ms.saturating_add(dur);
-
-                if run.max_failures > 0 && run.total_failures >= run.max_failures {
-                    run.stopped = true;
-                    run.stop_reason = Some("max_failures".to_string());
-                }
 
                 CompleteResult {
                     accepted: true,
@@ -522,6 +528,8 @@ mod tests {
         }
     }
 
+    // @provenance verification: examples
+    // @provenance rule: rule_mw_ws_lpt_claim
     #[test]
     fn lpt_ordering_and_affinity_and_idempotent_register() {
         let mut coord = WorkStealCoordinator::new(5_000);
@@ -555,6 +563,8 @@ mod tests {
         coord.check_invariants().unwrap();
     }
 
+    // @provenance verification: examples
+    // @provenance rule: rule_mw_ws_lease_fencing
     #[test]
     fn lease_expiry_reclaim_and_stale_completion_fencing() {
         let mut coord = WorkStealCoordinator::new(1_000);
@@ -599,6 +609,10 @@ mod tests {
         coord.check_invariants().unwrap();
     }
 
+    // @provenance verification: property
+    // @provenance rule: rule_mw_ws_lpt_claim
+    // @provenance rule: rule_mw_ws_lease_fencing
+    // @provenance rule: rule_mw_ws_global_max_failures
     #[test]
     fn dst_500_seeds_work_steal_crashes_reclaims_and_max_failures() {
         let mut total_reclaimed = 0u64;

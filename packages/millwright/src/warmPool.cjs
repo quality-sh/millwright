@@ -125,6 +125,7 @@ class WarmContextPool {
     return await browser.newContext(options);
   }
 
+  // @provenance rule: rule_mw_warm_context_purity
   _scheduleRefill(browser, bucketKey, options, withBlankPage) {
     const browserBuckets = this._getBrowserMap(browser, this._buckets);
     const inFlightMap = this._getBrowserMap(browser, this._inFlight);

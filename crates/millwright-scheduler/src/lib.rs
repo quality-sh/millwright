@@ -679,6 +679,7 @@ impl SchedulerState {
     }
 
     /// Verify all 12 formal safety invariants on the current state.
+    // @provenance rule: rule_mw_sched_safety_invariants
     pub fn check_invariants(&self) -> Result<(), String> {
         let mut active_tests = BTreeSet::new();
         let mut active_keys = BTreeSet::new();

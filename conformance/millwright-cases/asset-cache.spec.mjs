@@ -1,4 +1,5 @@
 import http from 'node:http';
+import net from 'node:net';
 import { test, expect } from '@playwright/test';
 
 // Verifies Millwright's Strict RFC-9111 Loopback HTTP Asset Proxy (--asset-cache):
@@ -131,7 +132,9 @@ test('asset-cache: strict RFC-9111 loopback HTTP proxy deduplicates immutable as
   }
 });
 
-test('asset-cache: RFC-9111 policy evaluator rejects unsafe cache combinations', async () => {
+// @provenance verification: examples
+// @provenance rule: rule_mw_proxy_rfc9111_cacheability
+async function verifyRfc9111PolicyGuards() {
   const { isEligibleRequest, isCacheableResponse } = await import('../../packages/millwright/src/assetCache.cjs');
 
   // Request guards
@@ -160,4 +163,62 @@ test('asset-cache: RFC-9111 policy evaluator rejects unsafe cache combinations',
   expect(isCacheableResponse(200, { 'cache-control': 'public, max-age=3600', 'access-control-allow-origin': 'http://a.test' }, { origin: 'http://a.test' })).toBe(false);
   expect(isCacheableResponse(200, { 'cache-control': 'public, max-age=3600', 'access-control-allow-origin': '*' }, { origin: 'http://a.test' })).toBe(true);
   expect(isCacheableResponse(302, { 'cache-control': 'public, max-age=3600' }, {})).toBe(false);
-});
+}
+
+test('asset-cache: RFC-9111 policy evaluator rejects unsafe cache combinations', async () => verifyRfc9111PolicyGuards());
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_proxy_loopback_bind
+// @provenance rule: rule_mw_proxy_https_passthrough
+async function verifyProxyLoopbackBindAndConnectTunnel() {
+  const { SharedAssetProxy } = await import('../../packages/millwright/src/assetCache.cjs');
+  const proxy = new SharedAssetProxy();
+  const echoTcp = net.createServer((sock) => {
+    sock.once('data', (buf) => {
+      sock.end(Buffer.concat([Buffer.from('RAW-TLS-PASSTHROUGH:'), buf]));
+    });
+  });
+  await new Promise(resolve => echoTcp.listen(0, '127.0.0.1', resolve));
+  const echoPort = echoTcp.address().port;
+
+  try {
+    const proxyUrl = await proxy.ensureStarted();
+    const parsed = new URL(proxyUrl);
+    expect(parsed.hostname).toBe('127.0.0.1');
+
+    // 1. Self-loop request targeting proxy's own port MUST return HTTP 400
+    const selfRes = await fetch(proxyUrl);
+    expect(selfRes.status).toBe(400);
+
+    // 2. HTTPS CONNECT MUST tunnel raw bytes untouched over TCP
+    const tunneled = await new Promise((resolve, reject) => {
+      const sock = net.connect(Number(parsed.port), '127.0.0.1', () => {
+        sock.write(`CONNECT 127.0.0.1:${echoPort} HTTP/1.1\r\nHost: 127.0.0.1:${echoPort}\r\n\r\n`);
+      });
+      let acc = '';
+      let established = false;
+      sock.on('data', (chunk) => {
+        acc += chunk.toString('utf8');
+        if (!established && acc.includes('\r\n\r\n')) {
+          established = true;
+          const idx = acc.indexOf('\r\n\r\n');
+          const header = acc.slice(0, idx);
+          if (!header.includes('200 Connection Established')) {
+            reject(new Error(`Unexpected CONNECT response: ${header}`));
+            return;
+          }
+          acc = acc.slice(idx + 4);
+          sock.write('CLIENT_HELLO');
+        }
+      });
+      sock.on('end', () => resolve(acc));
+      sock.on('error', reject);
+    });
+    expect(tunneled).toBe('RAW-TLS-PASSTHROUGH:CLIENT_HELLO');
+  } finally {
+    await proxy.close();
+    await new Promise(resolve => echoTcp.close(resolve));
+  }
+}
+
+test('asset-cache: proxy binds strictly to 127.0.0.1, blocks self-loop, and tunnels CONNECT raw TCP', async () => verifyProxyLoopbackBindAndConnectTunnel());

@@ -4,6 +4,13 @@ import { test, expect } from '@playwright/test';
 // automatically evicts the dead browser + warm contexts and transparently respawns a
 // fresh pooled Chromium root for the next test without poisoning subsequent tests.
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_pool_crash_respawn
+async function verifyRespawnedBrowserStep(page) {
+  await page.setContent('<div id="s2">recovered cleanly</div>');
+  await expect(page.locator('#s2')).toHaveText('recovered cleanly');
+}
+
 test.describe.serial('pooled browser crash auto-respawn', () => {
   test('step 1: force-close pooled browser mid-run', async ({ browser, page }) => {
     await page.setContent('<div id="s1">before crash</div>');
@@ -13,8 +20,5 @@ test.describe.serial('pooled browser crash auto-respawn', () => {
     expect(browser.isConnected()).toBe(false);
   });
 
-  test('step 2: next test transparently acquires a freshly respawned pooled root', async ({ page }) => {
-    await page.setContent('<div id="s2">recovered cleanly</div>');
-    await expect(page.locator('#s2')).toHaveText('recovered cleanly');
-  });
+  test('step 2: next test transparently acquires a freshly respawned pooled root', async ({ page }) => verifyRespawnedBrowserStep(page));
 });

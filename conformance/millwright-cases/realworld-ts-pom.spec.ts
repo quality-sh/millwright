@@ -82,25 +82,37 @@ test.describe('tenant-beta (1024x768)', () => {
   });
 });
 
-test('context-only test never gets unexpected pre-warmed page even when body mentions page', async ({ context }) => {
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_page_closure
+async function verifyContextOnlyPageClosure(context: import('@playwright/test').BrowserContext) {
   // Body intentionally mentions `page` to ensure FixtureRunner dependency closure (not regex) is used
   expect(context.pages().length).toBe(0);
   const page = await context.newPage();
   await page.setContent('<h1>clean context</h1>');
   expect(context.pages().length).toBe(1);
-});
+}
 
-test('process.chdir() fails loudly in virtual isolation instead of corrupting sibling CWD', async () => {
+test('context-only test never gets unexpected pre-warmed page even when body mentions page', async ({ context }) => verifyContextOnlyPageClosure(context));
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_chdir_guard
+function verifyVirtualChdirGuard() {
   if (process.env.MILLWRIGHT_WORKER_ISOLATION === 'virtual') {
     expect(() => process.chdir('/tmp')).toThrow(/not supported in --worker-isolation=virtual/);
   }
-});
+}
 
-test('launchOptionsSignature distinguishes distinct launch options while ignoring per-worker dirs', async () => {
+test('process.chdir() fails loudly in virtual isolation instead of corrupting sibling CWD', async () => verifyVirtualChdirGuard());
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_pool_launch_key
+async function verifyLaunchOptionsSignature() {
   const { launchOptionsSignature } = await import('../../packages/millwright/src/asyncContext.cjs');
   const sigA = launchOptionsSignature({ headless: true, args: ['--foo'], tracesDir: '/tmp/w0', artifactsDir: '/tmp/a0' });
   const sigB = launchOptionsSignature({ headless: true, args: ['--foo'], tracesDir: '/tmp/w1', artifactsDir: '/tmp/a1' });
   const sigC = launchOptionsSignature({ headless: true, args: ['--bar'], tracesDir: '/tmp/w0', artifactsDir: '/tmp/a0' });
   expect(sigA).toBe(sigB);
   expect(sigA).not.toBe(sigC);
-});
+}
+
+test('launchOptionsSignature distinguishes distinct launch options while ignoring per-worker dirs', async () => verifyLaunchOptionsSignature());
