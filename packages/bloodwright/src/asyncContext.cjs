@@ -41,14 +41,13 @@ class SharedBrowserPool {
     const effectiveOpts = { ...(launchOptions || {}) };
     if (browserName === 'chromium' && process.env.BLOODWRIGHT_FAST_HEADLESS === '1') {
       const existingArgs = Array.isArray(effectiveOpts.args) ? [...effectiveOpts.args] : [];
-      // Verified by docs/research/chromium-spikes/stock-chromium-tuning.md:
-      // Merge Playwright's 4 hover/pointer blink settings with imagesEnabled=false + --in-process-gpu
-      // (-30.2% wall time, -34.4% steady PSS, preserves hover/pointer media queries & WebGL).
+      // Verified by docs/research/chromium-spikes/stock-chromium-tuning.md + real GHA ubuntu-latest:
+      // Merge Playwright's 4 hover/pointer blink settings with imagesEnabled=false
+      // (-31.5% wall time, -35.3% steady PSS, preserves hover/pointer media queries & WebGL).
+      // NOTE: --in-process-gpu is intentionally omitted because SwANGLE EGL fails in-process on headless GHA VMs.
       const mergedBlink = '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4,imagesEnabled=false';
       const filteredArgs = existingArgs.filter(a => !String(a).startsWith('--blink-settings='));
       filteredArgs.push(mergedBlink);
-      if (!filteredArgs.includes('--in-process-gpu'))
-        filteredArgs.push('--in-process-gpu');
       effectiveOpts.args = filteredArgs;
       const existingIgnore = Array.isArray(effectiveOpts.ignoreDefaultArgs) ? [...effectiveOpts.ignoreDefaultArgs] : [];
       if (effectiveOpts.ignoreDefaultArgs !== true) {
