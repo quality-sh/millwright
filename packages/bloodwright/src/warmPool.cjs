@@ -5,6 +5,8 @@
 // zero cookie/storage/visited-link leakage) — we only overlap the ~22ms Chromium context/page
 // creation latency asynchronously with the previous test's execution.
 
+const { workerStorage, sharedBrowserPool } = require('./asyncContext.cjs');
+
 const DISQUALIFYING_KEYS = new Set([
   'recordVideo',
   'recordHar',
@@ -52,6 +54,8 @@ class WarmContextPool {
     this._allWarm = new Set();
     this.hits = 0;
     this.misses = 0;
+
+    sharedBrowserPool.onDisconnect((browser) => this.purgeBrowser(browser));
   }
 
   _getBrowserMap(browser, map) {
@@ -63,12 +67,24 @@ class WarmContextPool {
     return m;
   }
 
+  purgeBrowser(browser) {
+    const browserBuckets = this._buckets.get(browser);
+    if (!browserBuckets)
+      return;
+    for (const q of browserBuckets.values()) {
+      for (const entry of q) {
+        this._allWarm.delete(entry);
+      }
+    }
+    this._buckets.delete(browser);
+    this._inFlight.delete(browser);
+  }
+
   async takeOrCreate(browser, options, withBlankPage = false) {
     const enabled = process.env.BLOODWRIGHT_WARM_CONTEXTS !== '0';
     if (!enabled || !browser || !browser.isConnected?.() || !canPrewarmOptions(options)) {
       this.misses++;
-      const context = await browser.newContext(options);
-      return context;
+      return await browser.newContext(options);
     }
 
     const sig = stableSignature(options);
@@ -79,7 +95,7 @@ class WarmContextPool {
 
     const bucketKey = `${withBlankPage ? 'p:' : 'c:'}${sig}`;
     const browserBuckets = this._getBrowserMap(browser, this._buckets);
-    let queue = browserBuckets.get(bucketKey);
+    const queue = browserBuckets.get(bucketKey);
 
     let taken = null;
     while (queue && queue.length > 0) {
@@ -91,7 +107,6 @@ class WarmContextPool {
           break;
         }
       }
-      // Stale/closed candidate: discard quietly
       candidate.context?.close?.().catch(() => {});
     }
 
@@ -123,37 +138,41 @@ class WarmContextPool {
 
     for (let i = 0; i < needed; i++) {
       inFlightMap.set(bucketKey, (inFlightMap.get(bucketKey) || 0) + 1);
-      setImmediate(async () => {
-        try {
-          if (!browser.isConnected?.())
-            return;
-          const context = await browser.newContext(optionsClone);
-          let page = null;
-          if (withBlankPage) {
-            page = await context.newPage();
+      // Exit AsyncLocalStorage before scheduling so background pre-warm NEVER fires
+      // any live test's csiListener (runBeforeCreateBrowserContext / artifactsRecorder).
+      workerStorage.exit(() => {
+        setImmediate(async () => {
+          try {
+            if (!browser.isConnected?.())
+              return;
+            const context = await browser.newContext(optionsClone);
+            let page = null;
+            if (withBlankPage) {
+              page = await context.newPage();
+            }
+            if (!browser.isConnected?.()) {
+              await context.close().catch(() => {});
+              return;
+            }
+            let q = browserBuckets.get(bucketKey);
+            if (!q) {
+              q = [];
+              browserBuckets.set(bucketKey, q);
+            }
+            if (q.length >= this._maxPerBucket) {
+              await context.close().catch(() => {});
+              return;
+            }
+            const entry = { context, page };
+            q.push(entry);
+            this._allWarm.add(entry);
+          } catch {
+            // Browser may have closed while pre-warming; ignore cleanly
+          } finally {
+            const cur = inFlightMap.get(bucketKey) || 1;
+            inFlightMap.set(bucketKey, Math.max(0, cur - 1));
           }
-          if (!browser.isConnected?.()) {
-            await context.close().catch(() => {});
-            return;
-          }
-          let q = browserBuckets.get(bucketKey);
-          if (!q) {
-            q = [];
-            browserBuckets.set(bucketKey, q);
-          }
-          if (q.length >= this._maxPerBucket) {
-            await context.close().catch(() => {});
-            return;
-          }
-          const entry = { context, page };
-          q.push(entry);
-          this._allWarm.add(entry);
-        } catch {
-          // Browser may have closed while pre-warming; ignore cleanly
-        } finally {
-          const cur = inFlightMap.get(bucketKey) || 1;
-          inFlightMap.set(bucketKey, Math.max(0, cur - 1));
-        }
+        });
       });
     }
   }

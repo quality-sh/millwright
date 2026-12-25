@@ -17,28 +17,73 @@ class VirtualWorkerExitError extends Error {
   }
 }
 
+const IGNORED_LAUNCH_SIG_KEYS = new Set([
+  'tracesDir',
+  'artifactsDir',
+  'handleSIGINT',
+  'handleSIGTERM',
+  'handleSIGHUP',
+]);
+
+function stableNormalize(value) {
+  if (value === null || value === undefined || typeof value !== 'object')
+    return value;
+  if (Array.isArray(value))
+    return value.map(stableNormalize);
+  const out = {};
+  for (const k of Object.keys(value).sort()) {
+    const v = value[k];
+    if (v === undefined || typeof v === 'function')
+      continue;
+    out[k] = stableNormalize(v);
+  }
+  return out;
+}
+
+function launchOptionsSignature(launchOptions) {
+  const clean = {};
+  if (launchOptions && typeof launchOptions === 'object') {
+    for (const k of Object.keys(launchOptions).sort()) {
+      if (IGNORED_LAUNCH_SIG_KEYS.has(k))
+        continue;
+      const v = launchOptions[k];
+      if (v === undefined || typeof v === 'function')
+        continue;
+      clean[k] = stableNormalize(v);
+    }
+  }
+  if (!('headless' in clean))
+    clean.headless = true;
+  return JSON.stringify(clean);
+}
+
 class SharedBrowserPool {
   constructor() {
     // key: `${browserName}:${rootIdx}:${launchSignature}` -> Promise<Browser>
     this._browsers = new Map();
+    this._onDisconnectCallbacks = new Set();
+  }
+
+  onDisconnect(cb) {
+    this._onDisconnectCallbacks.add(cb);
   }
 
   async acquire(playwright, browserName, rootIdx, launchOptions) {
-    // Key by browserName + rootIdx + executablePath/channel/headless so distinct project configs stay separate
-    const sig = JSON.stringify({
-      executablePath: launchOptions?.executablePath || '',
-      channel: launchOptions?.channel || '',
-      headless: launchOptions?.headless ?? true,
-    });
+    const sig = launchOptionsSignature(launchOptions);
     const key = `${browserName}:${rootIdx}:${sig}`;
     let entry = this._browsers.get(key);
     if (entry) {
-      const existing = await entry;
-      if (existing.isConnected())
-        return existing;
-      // Pooled browser crashed/disconnected — respawn cleanly
-      this._browsers.delete(key);
+      try {
+        const existing = await entry;
+        if (existing && existing.isConnected())
+          return existing;
+      } catch {
+        // Previous launch failed — fall through and launch fresh
+      }
+      if (this._browsers.get(key) === entry)
+        this._browsers.delete(key);
     }
+
     const effectiveOpts = { ...(launchOptions || {}) };
     if (browserName === 'chromium' && process.env.BLOODWRIGHT_ASSET_CACHE === '1' && !effectiveOpts.proxy) {
       const proxyUrl = await sharedAssetProxy.ensureStarted();
@@ -62,12 +107,24 @@ class SharedBrowserPool {
         effectiveOpts.ignoreDefaultArgs = existingIgnore;
       }
     }
-    const launchPromise = playwright[browserName].launch(effectiveOpts);
+
+    // Launch outside any single test's AsyncLocalStorage store so browser-level events
+    // never bind to an individual test's instrumentation.
+    const launchPromise = workerStorage.exit(() => playwright[browserName].launch(effectiveOpts));
     this._browsers.set(key, launchPromise);
     try {
-      return await launchPromise;
+      const browser = await launchPromise;
+      browser.once('disconnected', () => {
+        if (this._browsers.get(key) === launchPromise)
+          this._browsers.delete(key);
+        for (const cb of this._onDisconnectCallbacks) {
+          try { cb(browser); } catch {}
+        }
+      });
+      return browser;
     } catch (err) {
-      this._browsers.delete(key);
+      if (this._browsers.get(key) === launchPromise)
+        this._browsers.delete(key);
       throw err;
     }
   }
@@ -95,6 +152,45 @@ class SharedBrowserPool {
 }
 
 const sharedBrowserPool = new SharedBrowserPool();
+
+const ISOLATED_PW_PROPS = [
+  '_defaultLaunchOptions',
+  '_defaultContextTimeout',
+  '_defaultContextNavigationTimeout',
+];
+
+function isolatePlaywrightSingleton(playwright) {
+  if (!playwright || playwright.__bwSingletonIsolated)
+    return playwright;
+  playwright.__bwSingletonIsolated = true;
+
+  for (const prop of ISOLATED_PW_PROPS) {
+    let fallbackVal = playwright[prop];
+    Object.defineProperty(playwright, prop, {
+      configurable: true,
+      enumerable: true,
+      get() {
+        const store = workerStorage.getStore();
+        if (store) {
+          if (!store.pwProps) store.pwProps = Object.create(null);
+          if (prop in store.pwProps)
+            return store.pwProps[prop];
+        }
+        return fallbackVal;
+      },
+      set(val) {
+        const store = workerStorage.getStore();
+        if (store) {
+          if (!store.pwProps) store.pwProps = Object.create(null);
+          store.pwProps[prop] = val;
+          return;
+        }
+        fallbackVal = val;
+      },
+    });
+  }
+  return playwright;
+}
 
 let hooksInstalled = false;
 function installProcessHooks() {
@@ -167,7 +263,18 @@ function installProcessHooks() {
     return origProcessExit(code);
   };
 
-  // 3. Route unhandled rejections / uncaught exceptions to the owning virtual worker
+  // 3. Guard process.chdir() inside virtual workers so one test never mutates CWD for sibling slots
+  const origChdir = process.chdir.bind(process);
+  process.chdir = function bloodwrightProcessChdir(directory) {
+    if (workerStorage.getStore()) {
+      throw new Error(
+        `[bloodwright] process.chdir(${JSON.stringify(directory)}) is not supported in --worker-isolation=virtual mode because it mutates process-wide CWD across concurrent workers. Re-run with --worker-isolation=process for suites that require process.chdir().`,
+      );
+    }
+    return origChdir(directory);
+  };
+
+  // 4. Route unhandled rejections / uncaught exceptions to the owning virtual worker
   process.on('unhandledRejection', (reason) => {
     if (reason && reason.isBloodwrightVirtualExit)
       return;
@@ -192,5 +299,7 @@ module.exports = {
   workerStorage,
   VirtualWorkerExitError,
   sharedBrowserPool,
+  launchOptionsSignature,
+  isolatePlaywrightSingleton,
   installProcessHooks,
 };

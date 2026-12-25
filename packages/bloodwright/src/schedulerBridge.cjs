@@ -9,14 +9,58 @@ const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
 
+function detectLinuxMusl() {
+  if (process.platform !== 'linux')
+    return false;
+  try {
+    const report = process.report?.getReport?.();
+    if (report?.header && !report.header.glibcVersionRuntime)
+      return true;
+  } catch {}
+  return false;
+}
+
+function platformPackageName() {
+  const { platform, arch } = process;
+  if (platform === 'linux' && arch === 'x64')
+    return detectLinuxMusl() ? '@bloodwright/sched-linux-x64-musl' : '@bloodwright/sched-linux-x64';
+  if (platform === 'linux' && arch === 'arm64')
+    return detectLinuxMusl() ? '@bloodwright/sched-linux-arm64-musl' : '@bloodwright/sched-linux-arm64';
+  if (platform === 'darwin' && arch === 'arm64')
+    return '@bloodwright/sched-darwin-arm64';
+  if (platform === 'darwin' && arch === 'x64')
+    return '@bloodwright/sched-darwin-x64';
+  if (platform === 'win32' && arch === 'x64')
+    return '@bloodwright/sched-win32-x64';
+  return null;
+}
+
+function resolveOptionalDepBinary() {
+  const pkgName = platformPackageName();
+  if (!pkgName)
+    return null;
+  const binName = process.platform === 'win32' ? 'bloodwright-sched.exe' : 'bloodwright-sched';
+  try {
+    const pkgJsonPath = require.resolve(`${pkgName}/package.json`);
+    const candidate = path.join(path.dirname(pkgJsonPath), 'bin', binName);
+    if (fs.existsSync(candidate))
+      return candidate;
+  } catch {
+    // Optional dependency not installed for this platform
+  }
+  return null;
+}
+
 function resolveSchedBinary() {
   const repoRoot = path.resolve(__dirname, '../../..');
+  const binName = process.platform === 'win32' ? 'bloodwright-sched.exe' : 'bloodwright-sched';
   const candidates = [
     process.env.BLOODWRIGHT_SCHED_BIN,
-    path.join(__dirname, '../bin/bloodwright-sched'),
-    path.join(repoRoot, 'target/release/bloodwright-sched'),
-    process.env.CARGO_TARGET_DIR ? path.join(process.env.CARGO_TARGET_DIR, 'release/bloodwright-sched') : null,
-    path.join(os.homedir(), '.cache/cargo-target/release/bloodwright-sched'),
+    resolveOptionalDepBinary(),
+    path.join(__dirname, '../bin', binName),
+    path.join(repoRoot, 'target/release', binName),
+    process.env.CARGO_TARGET_DIR ? path.join(process.env.CARGO_TARGET_DIR, 'release', binName) : null,
+    path.join(os.homedir(), '.cache/cargo-target/release', binName),
   ].filter(Boolean);
   for (const c of candidates) {
     if (fs.existsSync(c))
@@ -158,4 +202,6 @@ const schedulerBridge = new SchedulerBridge();
 module.exports = {
   schedulerBridge,
   resolveSchedBinary,
+  platformPackageName,
+  resolveOptionalDepBinary,
 };

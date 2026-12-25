@@ -1,0 +1,33 @@
+{
+  "name": "bloodwright",
+  "version": "0.1.0",
+  "description": "High-density, drop-in Playwright v1.62.1 CI runner with virtual workers, pooled hardened Chromium roots, strict RFC-9111 asset caching, and a formally verified Rust scheduler",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "bloodwright": "./bin/bloodwright.mjs"
+  },
+  "files": [
+    "bin/bloodwright.mjs",
+    "src/"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "peerDependencies": {
+    "@playwright/test": ">=1.62.0 <1.63.0"
+  },
+  "optionalDependencies": {
+    "@bloodwright/sched-linux-x64": "0.1.0",
+    "@bloodwright/sched-linux-x64-musl": "0.1.0",
+    "@bloodwright/sched-linux-arm64": "0.1.0",
+    "@bloodwright/sched-linux-arm64-musl": "0.1.0",
+    "@bloodwright/sched-darwin-arm64": "0.1.0",
+    "@bloodwright/sched-darwin-x64": "0.1.0",
+    "@bloodwright/sched-win32-x64": "0.1.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/quality-sh/bloodwright.git"
+  }
+}

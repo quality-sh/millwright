@@ -229,13 +229,14 @@ if (!globalThis.__BLOODWRIGHT_PATCH_LOADER_INSTALLED__) {
       'testInfo.duration = testInfo._timeoutManager.defaultSlot().elapsed | 0;\n    testInfo._allowSkips = false;',
     );
 
-    // Track whether the current test function requests the { page } fixture so WarmContextPool
-    // only pre-warms a blank page when the test actually uses { page } (preserving context.pages().length === 0 otherwise)
+    // Exact testUsesPage detection via Playwright's resolved FixtureRunner dependency closure:
+    // handles custom Page Object fixtures (which transitively depend on `page`) and never
+    // false-positives on `{ context }` tests that mention `page` in their body.
     source = replaceExact(
       source,
       'virtual-track-test-uses-page',
-      'const params = await this._fixtureRunner.resolveParametersForFunction(test.fn, testInfo, "test", { type: "test" });',
-      'const __bwS = __bwAsyncCtx.workerStorage.getStore();\n        if (__bwS) __bwS.testUsesPage = /\\bpage\\b/.test(Function.prototype.toString.call(test.fn).slice(0, 200));\n        const params = await this._fixtureRunner.resolveParametersForFunction(test.fn, testInfo, "test", { type: "test" });',
+      '    for (const name of names)\n      this._collectFixturesInSetupOrder(this.pool.resolve(name), collector);\n    for (const registration of collector)\n      await this._setupFixtureForRegistration(registration, testInfo, runnable);',
+      '    for (const name of names)\n      this._collectFixturesInSetupOrder(this.pool.resolve(name), collector);\n    const __bwS = __bwAsyncCtx.workerStorage.getStore();\n    if (__bwS && autoFixtures === "test") {\n      __bwS.testUsesPage = Array.from(collector).some((r) => r && r.name === "page");\n    }\n    for (const registration of collector)\n      await this._setupFixtureForRegistration(registration, testInfo, runnable);',
     );
 
     // Single-isolate virtual worker: avoid clobbering coordinator stdout/stderr/global handlers per WorkerMain
@@ -301,9 +302,32 @@ if (!globalThis.__BLOODWRIGHT_PATCH_LOADER_INSTALLED__) {
     const prelude = [
       `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});`,
       `const { warmContextPool: __bwWarmPool } = require(${JSON.stringify(warmPoolPath)});`,
+      `function __bwIsOwnTest(testInfo) {`,
+      `  const s = __bwAsyncCtx.workerStorage.getStore();`,
+      `  if (!s) return true;`,
+      `  return globals.currentTestInfo() === testInfo;`,
+      `}`,
+      `function __bwIsOwnContext(context, testInfo) {`,
+      `  const s = __bwAsyncCtx.workerStorage.getStore();`,
+      `  if (!s) return true;`,
+      `  if (context && context.__bwOwnerTestInfo) return context.__bwOwnerTestInfo === testInfo;`,
+      `  return globals.currentTestInfo() === testInfo;`,
+      `}`,
+      `function __bwFilterOwnedContexts(list, testInfo) {`,
+      `  if (!__bwAsyncCtx.workerStorage.getStore()) return list;`,
+      `  return list.filter((c) => c && c.__bwOwnerTestInfo === testInfo);`,
+      `}`,
     ].join('\n') + '\n';
 
-    // 1. Scope _setupArtifacts csiListener strictly to its own concurrent testInfo
+    // 0. Isolate per-worker properties on the shared playwright-core singleton
+    source = replaceExact(
+      source,
+      'virtual-isolate-playwright-singleton',
+      '  playwright: [async ({}, use) => {\n    await use(require("playwright-core"));\n  }, { scope: "worker", box: true }],',
+      '  playwright: [async ({}, use) => {\n    const __bwPw = require("playwright-core");\n    if (__bwAsyncCtx.workerStorage.getStore()) __bwAsyncCtx.isolatePlaywrightSingleton(__bwPw);\n    await use(__bwPw);\n  }, { scope: "worker", box: true }],',
+    );
+
+    // 1. Scope ALL _setupArtifacts csiListener hooks strictly to their own concurrent testInfo
     source = replaceExact(
       source,
       'virtual-csiListener-scope',
@@ -330,9 +354,131 @@ if (!globalThis.__BLOODWRIGHT_PATCH_LOADER_INSTALLED__) {
       ].join('\n'),
       [
         '      onApiCallEnd: (data) => {',
-        '        if (globals.currentTestInfo() && globals.currentTestInfo() !== testInfo)',
+        '        if (!__bwIsOwnTest(testInfo))',
         '          return;',
         '        if (data.apiName === "tracing.group")',
+      ].join('\n'),
+    );
+
+    source = replaceExact(
+      source,
+      'virtual-csiListener-context-hooks-scope',
+      [
+        '      onWillPause: ({ keepTestTimeout }) => {',
+        '        if (!keepTestTimeout)',
+        '          globals.currentTestInfo()?._setIgnoreTimeouts(true);',
+        '      },',
+        '      runBeforeCreateBrowserContext: async (options) => {',
+        '        for (const [key, value] of Object.entries(_combinedContextOptions)) {',
+        '          if (!(key in options))',
+        '            options[key] = value;',
+        '        }',
+        '      },',
+        '      runBeforeCreateRequestContext: async (options) => {',
+        '        for (const [key, value] of Object.entries(_combinedContextOptions)) {',
+        '          if (!(key in options))',
+        '            options[key] = value;',
+        '        }',
+        '      },',
+        '      runAfterCreateBrowserContext: async (context) => {',
+        '        context.debugger.on("pausedstatechanged", () => {',
+      ].join('\n'),
+      [
+        '      onWillPause: ({ keepTestTimeout }) => {',
+        '        if (!__bwIsOwnTest(testInfo))',
+        '          return;',
+        '        if (!keepTestTimeout)',
+        '          globals.currentTestInfo()?._setIgnoreTimeouts(true);',
+        '      },',
+        '      runBeforeCreateBrowserContext: async (options) => {',
+        '        if (!__bwIsOwnTest(testInfo))',
+        '          return;',
+        '        for (const [key, value] of Object.entries(_combinedContextOptions)) {',
+        '          if (!(key in options))',
+        '            options[key] = value;',
+        '        }',
+        '      },',
+        '      runBeforeCreateRequestContext: async (options) => {',
+        '        if (!__bwIsOwnTest(testInfo))',
+        '          return;',
+        '        for (const [key, value] of Object.entries(_combinedContextOptions)) {',
+        '          if (!(key in options))',
+        '            options[key] = value;',
+        '        }',
+        '      },',
+        '      runAfterCreateBrowserContext: async (context) => {',
+        '        if (!__bwIsOwnTest(testInfo))',
+        '          return;',
+        '        context.__bwOwnerTestInfo = testInfo;',
+        '        context.debugger.on("pausedstatechanged", () => {',
+      ].join('\n'),
+    );
+
+    source = replaceExact(
+      source,
+      'virtual-csiListener-close-hooks-scope',
+      [
+        '      runAfterCreateRequestContext: async (context) => {',
+        '        await artifactsRecorder.didCreateRequestContext(context);',
+        '      },',
+        '      runBeforeCloseBrowserContext: async (context) => {',
+        '        await artifactsRecorder.willCloseBrowserContext(context);',
+        '      },',
+        '      runBeforeCloseRequestContext: async (context) => {',
+        '        await artifactsRecorder.willCloseRequestContext(context);',
+        '      }',
+      ].join('\n'),
+      [
+        '      runAfterCreateRequestContext: async (context) => {',
+        '        if (!__bwIsOwnTest(testInfo))',
+        '          return;',
+        '        context.__bwOwnerTestInfo = testInfo;',
+        '        await artifactsRecorder.didCreateRequestContext(context);',
+        '      },',
+        '      runBeforeCloseBrowserContext: async (context) => {',
+        '        if (!__bwIsOwnContext(context, testInfo))',
+        '          return;',
+        '        await artifactsRecorder.willCloseBrowserContext(context);',
+        '      },',
+        '      runBeforeCloseRequestContext: async (context) => {',
+        '        if (!__bwIsOwnContext(context, testInfo))',
+        '          return;',
+        '        await artifactsRecorder.willCloseRequestContext(context);',
+        '      }',
+      ].join('\n'),
+    );
+
+    // 1b. Scope SnapshotRecorder & ArtifactsRecorder to only contexts owned by this virtual worker's testInfo
+    source = replaceExact(
+      source,
+      'virtual-snapshot-recorder-scope',
+      '    await Promise.all(this._artifactsRecorder._playwright._allPages().map((page) => this._snapshotPage(page, false)));',
+      '    const __bwPages = __bwAsyncCtx.workerStorage.getStore()\n      ? __bwFilterOwnedContexts(this._artifactsRecorder._playwright._allContexts(), this.testInfo).flatMap((c) => c.pages())\n      : this._artifactsRecorder._playwright._allPages();\n    await Promise.all(__bwPages.map((page) => this._snapshotPage(page, false)));',
+    );
+
+    source = replaceExact(
+      source,
+      'virtual-artifacts-recorder-start-scope',
+      [
+        '    await Promise.all(this._playwright._allContexts().map((context) => this.didCreateBrowserContext(context)));',
+        '    const existingApiRequests = Array.from(this._playwright.request._contexts);',
+      ].join('\n'),
+      [
+        '    await Promise.all(__bwFilterOwnedContexts(this._playwright._allContexts(), testInfo).map((context) => this.didCreateBrowserContext(context)));',
+        '    const existingApiRequests = __bwFilterOwnedContexts(Array.from(this._playwright.request._contexts), testInfo);',
+      ].join('\n'),
+    );
+
+    source = replaceExact(
+      source,
+      'virtual-artifacts-recorder-finish-scope',
+      [
+        '    const leftoverContexts = this._playwright._allContexts();',
+        '    const leftoverApiRequests = Array.from(this._playwright.request._contexts);',
+      ].join('\n'),
+      [
+        '    const leftoverContexts = __bwFilterOwnedContexts(this._playwright._allContexts(), this._testInfo);',
+        '    const leftoverApiRequests = __bwFilterOwnedContexts(Array.from(this._playwright.request._contexts), this._testInfo);',
       ].join('\n'),
     );
 
@@ -351,6 +497,7 @@ if (!globalThis.__BLOODWRIGHT_PATCH_LOADER_INSTALLED__) {
         '    const __bwStore = __bwAsyncCtx.workerStorage.getStore();',
         '    if (__bwStore && __bwStore.sharedBrowserRootCount > 0) {',
         '      const __bwRootIdx = workerInfo.parallelIndex % __bwStore.sharedBrowserRootCount;',
+        '      __bwStore.browserAcquireArgs = { playwright, browserName, rootIdx: __bwRootIdx, launchOptions: _browserOptions };',
         '      const __bwBrowser = await __bwAsyncCtx.sharedBrowserPool.acquire(playwright, browserName, __bwRootIdx, _browserOptions);',
         '      await use(__bwBrowser);',
         '      return;',
@@ -363,18 +510,26 @@ if (!globalThis.__BLOODWRIGHT_PATCH_LOADER_INSTALLED__) {
       ].join('\n'),
     );
 
-    // 3. Pre-warmed ephemeral BrowserContext pool (shared HTTP asset cache runs in loopback proxy at browser launch)
+    // 3. Pre-warmed ephemeral BrowserContext pool with full _combinedContextOptions key,
+    // trace bypass, owner tagging, and transparent pooled browser crash recovery.
     source = replaceExact(
       source,
       'virtual-warm-context-and-asset-cache',
       '      const context = await browser.newContext({ ...videoOptions, ...options });',
       [
-        '      const __bwFullOpts = { ...videoOptions, ...options };',
         '      const __bwStoreCtx = __bwAsyncCtx.workerStorage.getStore();',
-        '      const __bwWantsWarmPage = !captureVideo && !!__bwStoreCtx?.testUsesPage && !options;',
-        '      const context = (__bwStoreCtx && !captureVideo)',
-        '        ? await __bwWarmPool.takeOrCreate(browser, __bwFullOpts, __bwWantsWarmPage)',
-        '        : await browser.newContext(__bwFullOpts);',
+        '      let __bwLiveBrowser = browser;',
+        '      if (__bwStoreCtx && __bwStoreCtx.sharedBrowserRootCount > 0 && !__bwLiveBrowser.isConnected() && __bwStoreCtx.browserAcquireArgs) {',
+        '        const __a = __bwStoreCtx.browserAcquireArgs;',
+        '        __bwLiveBrowser = await __bwAsyncCtx.sharedBrowserPool.acquire(__a.playwright, __a.browserName, __a.rootIdx, __a.launchOptions);',
+        '      }',
+        '      const __bwFullOpts = { ..._combinedContextOptions, ...videoOptions, ...options };',
+        '      const __bwTraceActive = !!testInfo._tracing.traceOptions();',
+        '      const __bwWantsWarmPage = !captureVideo && !__bwTraceActive && !!__bwStoreCtx?.testUsesPage && !options;',
+        '      const context = (__bwStoreCtx && !captureVideo && !__bwTraceActive)',
+        '        ? await __bwWarmPool.takeOrCreate(__bwLiveBrowser, __bwFullOpts, __bwWantsWarmPage)',
+        '        : await __bwLiveBrowser.newContext({ ...videoOptions, ...options });',
+        '      if (__bwStoreCtx && !context.__bwOwnerTestInfo) context.__bwOwnerTestInfo = testInfo;',
       ].join('\n'),
     );
 
@@ -513,9 +668,13 @@ if (!globalThis.__BLOODWRIGHT_PATCH_LOADER_INSTALLED__) {
   }
 
   function patchRunnerIndexJs(source) {
-    const prelude = `const { schedulerBridge: __bwSched } = require(${JSON.stringify(schedulerBridgePath)});\n`;
+    const prelude = [
+      `const { schedulerBridge: __bwSched } = require(${JSON.stringify(schedulerBridgePath)});`,
+      `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});`,
+      `const { warmContextPool: __bwWarmPool } = require(${JSON.stringify(warmPoolPath)});`,
+    ].join('\n') + '\n';
 
-    // Hook Dispatcher.run to initialize Rust AIMD + shadow invariant monitor
+    // Hook Dispatcher.run to initialize Rust AIMD + shadow invariant monitor and cleanly close pooled browsers on finish
     source = replaceExact(
       source,
       'sched-dispatcher-run-init',
@@ -524,6 +683,8 @@ if (!globalThis.__BLOODWRIGHT_PATCH_LOADER_INSTALLED__) {
         '      this._workerSlots.push({});',
         '    for (let i = 0; i < this._workerSlots.length; i++)',
         '      this._scheduleJob();',
+        '    this._checkFinished();',
+        '    await this._finished;',
       ].join('\n'),
       [
         '    __bwSched.init(this._testRun.config.config.workers, () => this._scheduleJob());',
@@ -531,6 +692,13 @@ if (!globalThis.__BLOODWRIGHT_PATCH_LOADER_INSTALLED__) {
         '      this._workerSlots.push({});',
         '    for (let i = 0; i < this._workerSlots.length; i++)',
         '      this._scheduleJob();',
+        '    this._checkFinished();',
+        '    try {',
+        '      await this._finished;',
+        '    } finally {',
+        '      await __bwWarmPool.drainAll().catch(() => {});',
+        '      await __bwAsyncCtx.sharedBrowserPool.closeAll().catch(() => {});',
+        '    }',
       ].join('\n'),
     );
 

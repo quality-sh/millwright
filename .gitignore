@@ -3,6 +3,7 @@
 .provenance/cache/
 node_modules/
 target/
+dist/
 conformance/runs/
 bench/results/
 test-results/

@@ -123,6 +123,7 @@ const bwRun = spawnSync(
     'security.spec.mjs',
     'virtual-isolation.spec.mjs',
     'asset-cache.spec.mjs',
+    'realworld-ts-pom.spec.ts',
     '--output', path.join(__dirname, 'runs', 'bloodwright-improvements'),
   ],
   {
@@ -190,6 +191,86 @@ const fastHeadlessRun = spawnSync(
   },
 );
 if (fastHeadlessRun.status !== 0)
+  failed = true;
+
+// Verify pooled browser crash auto-respawn in an isolated 1-root run
+console.log('\n=== Bloodwright Pooled Browser Crash Auto-Respawn Witness ===');
+const crashRecoveryRun = spawnSync(
+  process.execPath,
+  [
+    bloodwrightBin,
+    '--worker-isolation=virtual',
+    '--browser-roots=1',
+    'test',
+    '-c', path.join(__dirname, 'bloodwright.config.mjs'),
+    'browser-crash-recovery.spec.mjs',
+    '--workers=1',
+    '--output', path.join(__dirname, 'runs', 'bloodwright-crash-recovery'),
+  ],
+  {
+    cwd: __dirname,
+    env: { ...process.env, ...(chromeBin ? { CHROME_BIN: chromeBin } : {}) },
+    stdio: 'inherit',
+    timeout: 30000,
+  },
+);
+if (crashRecoveryRun.status !== 0)
+  failed = true;
+
+// Verify parallel trace + screenshot-on-failure + error-context isolation across concurrent virtual workers
+console.log('\n=== Bloodwright Parallel Artifacts (Trace / Screenshot / Error-Context) Isolation Witness ===');
+const artifactsRun = spawnSync(
+  process.execPath,
+  [
+    bloodwrightBin,
+    '--worker-isolation=virtual',
+    '--browser-roots=1',
+    'test',
+    '-c', path.join(__dirname, 'bloodwright.config.mjs'),
+    'artifacts-isolation.spec.mjs',
+    '--workers=2',
+    '--reporter=json',
+    '--output', path.join(__dirname, 'runs', 'bloodwright-artifacts'),
+  ],
+  {
+    cwd: __dirname,
+    env: { ...process.env, ...(chromeBin ? { CHROME_BIN: chromeBin } : {}) },
+    encoding: 'utf8',
+    timeout: 45000,
+  },
+);
+let artifactsOk = false;
+try {
+  const parsed = JSON.parse(artifactsRun.stdout);
+  const specs = parsed.suites?.[0]?.specs || [];
+  const passSpec = specs.find(s => s.title.startsWith('artifact-pass'));
+  const failSpec = specs.find(s => s.title.startsWith('artifact-fail'));
+  const passRes = passSpec?.tests?.[0]?.results?.[0];
+  const failRes = failSpec?.tests?.[0]?.results?.[0];
+  const passAtt = (passRes?.attachments || []).map(a => a.name);
+  const failAtt = (failRes?.attachments || []).map(a => a.name);
+  const passScreenshots = passAtt.filter(n => n === 'screenshot').length;
+  const failScreenshots = failAtt.filter(n => n === 'screenshot').length;
+  artifactsOk =
+    artifactsRun.status === 1 &&
+    passRes?.status === 'passed' &&
+    failRes?.status === 'failed' &&
+    passAtt.includes('trace') &&
+    passScreenshots === 0 &&
+    !passAtt.includes('error-context') &&
+    failAtt.includes('trace') &&
+    failAtt.includes('error-context') &&
+    failScreenshots === 1;
+  console.log(
+    `  artifacts-isolation: pass=[${passAtt.join(',')}] fail=[${failAtt.join(',')}] -> ${artifactsOk ? 'PASS' : 'FAIL'}`,
+  );
+  if (!artifactsOk) {
+    console.error('  passRes:', JSON.stringify(passRes?.attachments), 'failRes:', JSON.stringify(failRes?.attachments));
+  }
+} catch (err) {
+  console.error('  artifacts-isolation parse error:', err.message, artifactsRun.stdout?.slice(-1000), artifactsRun.stderr?.slice(-1000));
+}
+if (!artifactsOk)
   failed = true;
 
 if (failed) {
