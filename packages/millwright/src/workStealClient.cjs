@@ -78,7 +78,9 @@ function requestJson(baseUrl, method, routePath, bodyObj, authToken, timeoutMs =
 class WorkStealClient {
   constructor() {
     this._coordUrl = process.env.MILLWRIGHT_COORDINATOR_URL || '';
-    this._runId = process.env.MILLWRIGHT_RUN_ID || process.env.GITHUB_RUN_ID || 'default';
+    this._baseRunId = process.env.MILLWRIGHT_RUN_ID || process.env.GITHUB_RUN_ID || 'default';
+    this._runId = this._baseRunId;
+    this._phaseSeq = 0;
     this._runnerId = process.env.MILLWRIGHT_RUNNER_ID || `${os.hostname()}-${process.pid}`;
     this._authToken = process.env.MILLWRIGHT_COORD_TOKEN || '';
     this._waitForReclaim = process.env.MILLWRIGHT_WAIT_FOR_RECLAIM === '1';
@@ -107,6 +109,8 @@ class WorkStealClient {
   }
 
   async register(testGroups, rootDir, maxFailures) {
+    this._phaseSeq++;
+    this._runId = this._phaseSeq === 1 ? this._baseRunId : `${this._baseRunId}:p${this._phaseSeq}`;
     this._groupByKey.clear();
     this._activeLeases.clear();
     this._drained = false;

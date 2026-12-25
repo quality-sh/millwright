@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -8,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
+const require = createRequire(import.meta.url);
+const playwrightCli = path.join(path.dirname(require.resolve('@playwright/test/package.json')), 'cli.js');
 const millwrightBin = path.join(repoRoot, 'packages/millwright/bin/millwright.mjs');
 const cfgPath = path.join(__dirname, 'millwright.config.mjs');
 
@@ -117,8 +120,10 @@ async function runWorkStealWitness() {
       throw new Error(`Expected 9 entries in LPT history file, got ${Object.keys(history).length}`);
     }
 
-    // 5. Dynamic 3-runner work-stealing Run #2 (warm LPT history — heavy specs dispatched at t=0!)
+    // 5. Dynamic 3-runner work-stealing Run #2 (warm LPT history + --reporter=blob + playwright merge-reports!)
     const run2Log = path.join(tmpDir, 'ws-run2.jsonl');
+    const blobDir = path.join(tmpDir, 'blobs');
+    fs.mkdirSync(blobDir, { recursive: true });
     const tWs20 = Date.now();
     const run2Results = await Promise.all(['r1', 'r2', 'r3'].map((rid) =>
       spawnRunner(
@@ -127,9 +132,13 @@ async function runWorkStealWitness() {
           '--coordinator-url', coordUrl, '--run-id', 'witness-run-2', '--runner-id', rid, '--auth-token', authToken,
           'test', '-c', cfgPath, 'work-steal-skewed.spec.mjs',
           '--workers=1',
+          '--reporter=blob',
           '--output', path.join(tmpDir, `ws2-out-${rid}`),
         ],
-        { WS_EXEC_LOG: run2Log },
+        {
+          WS_EXEC_LOG: run2Log,
+          PLAYWRIGHT_BLOB_OUTPUT_FILE: path.join(blobDir, `report-${rid}.zip`),
+        },
       ),
     ));
     const ws2Ms = Date.now() - tWs20;
@@ -142,6 +151,23 @@ async function runWorkStealWitness() {
     const run2Names = new Set(run2Events.map(e => e.name));
     if (run2Events.length !== 9 || run2Names.size !== 9) {
       throw new Error(`Run 2 expected 9 unique test executions, got ${run2Events.length} (${run2Names.size} unique)`);
+    }
+
+    // 6. Merge all 3 blob reports with stock `playwright merge-reports --reporter=json`
+    const mergeProc = spawnSync(
+      process.execPath,
+      [playwrightCli, 'merge-reports', '--reporter=json', blobDir],
+      { cwd: repoRoot, encoding: 'utf8', timeout: 20000 },
+    );
+    if (mergeProc.status !== 0) {
+      throw new Error(`playwright merge-reports failed (exit ${mergeProc.status}): ${mergeProc.stderr}\n${mergeProc.stdout}`);
+    }
+    const merged = JSON.parse(mergeProc.stdout);
+    const expectedPassed = merged.stats?.expected ?? 0;
+    const unexpectedFailed = merged.stats?.unexpected ?? -1;
+    const skippedCount = merged.stats?.skipped ?? -1;
+    if (expectedPassed !== 9 || unexpectedFailed !== 0 || skippedCount !== 0) {
+      throw new Error(`Merged blob report mismatch: expected=9/0/0 got expected=${expectedPassed}, unexpected=${unexpectedFailed}, skipped=${skippedCount}`);
     }
 
     const statusResp = await fetch(`${coordUrl}/v1/runs/witness-run-2/status`, {
@@ -160,7 +186,7 @@ async function runWorkStealWitness() {
       .map(([rid, st]) => `${rid}=${st.completed}`)
       .join(', ');
     console.log(
-      `  work-steal 3-runner witness: 9/9 exactly-once (${distribution}), static-3shard=${staticMs}ms vs dynamic-LPT=${ws2Ms}ms -> PASS`,
+      `  work-steal 3-runner witness: 9/9 exactly-once (${distribution}), merged-blob=${expectedPassed}/9 passed, static-3shard=${staticMs}ms vs dynamic-LPT=${ws2Ms}ms -> PASS`,
     );
   } finally {
     coord.kill('SIGTERM');

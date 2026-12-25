@@ -888,6 +888,43 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       ].join('\n'),
     );
 
+    // Prune un-stolen tests from BlobReporter onProject payloads in work-stealing mode
+    // so `npx playwright merge-reports` merges dynamic-sharding blobs with zero phantom skips.
+    source = replaceExact(
+      source,
+      'worksteal-blob-reporter-prune',
+      '    const lines = this._messages.map((m) => JSON.stringify(m) + "\\n");',
+      [
+        '    if (__bwWs.isEnabled()) {',
+        '      const __execIds = new Set();',
+        '      for (const __m of this._messages) {',
+        '        if (__m.method === "onTestBegin" && __m.params?.testId) __execIds.add(__m.params.testId);',
+        '        else if (__m.method === "onTestEnd" && __m.params?.test?.testId) __execIds.add(__m.params.test.testId);',
+        '      }',
+        '      const __pruneEntries = (entries) => {',
+        '        const out = [];',
+        '        for (const e of entries || []) {',
+        '          if (typeof e.testId === "string") {',
+        '            if (__execIds.has(e.testId)) out.push(e);',
+        '          } else if (Array.isArray(e.entries)) {',
+        '            const kept = __pruneEntries(e.entries);',
+        '            if (kept.length > 0) out.push({ ...e, entries: kept });',
+        '          }',
+        '        }',
+        '        return out;',
+        '      };',
+        '      for (const __m of this._messages) {',
+        '        if (__m.method === "onProject" && __m.params?.project?.suites) {',
+        '          __m.params.project.suites = __m.params.project.suites',
+        '            .map((s) => ({ ...s, entries: __pruneEntries(s.entries) }))',
+        '            .filter((s) => s.entries.length > 0);',
+        '        }',
+        '      }',
+        '    }',
+        '    const lines = this._messages.map((m) => JSON.stringify(m) + "\\n");',
+      ].join('\n'),
+    );
+
     return prelude + source;
   }
 

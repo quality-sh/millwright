@@ -173,13 +173,15 @@ if (!globalThis.__MILLWRIGHT_COORDINATOR_INSTALLED__) {
       if (message.method === '__stop__') {
         workerStorage.run(store, async () => {
           try {
+            await store.workerMain?.gracefullyClose().catch(() => {});
             const producedEnv = [];
             for (const key of Object.keys(store.envOverlay)) {
               if (this._startingEnv[key] !== store.envOverlay[key])
                 producedEnv.push([key, store.envOverlay[key] ?? null]);
             }
-            store.sendToHost({ method: '__env_produced__', params: producedEnv });
-            await store.workerMain?.gracefullyClose().catch(() => {});
+            if (!store.exited && this.exitCode === null) {
+              this.emit('message', { method: '__env_produced__', params: producedEnv });
+            }
           } catch (err) {
             if (!(err instanceof VirtualWorkerExitError)) {
               // Ignore teardown noise on exit

@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -287,6 +287,47 @@ const wsWitness = spawnSync(
 );
 if (wsWitness.status !== 0)
   failed = true;
+
+// Verify Full-Stack Real-World Dogfood Suite (TS config, webServer, globalSetup/Teardown,
+// setup->chromium project dependencies, storageState auth, producedEnvByProjectId, RFC-9111 asset cache)
+console.log('\n=== Millwright Full-Stack Real-World Dogfood Witness ===');
+const dogfoodTmp = path.join(__dirname, 'runs', 'dogfood-tmp');
+rmSync(dogfoodTmp, { recursive: true, force: true });
+mkdirSync(dogfoodTmp, { recursive: true });
+const dogfoodRun = spawnSync(
+  process.execPath,
+  [
+    millwrightBin,
+    '--worker-isolation=virtual',
+    '--browser-roots=2',
+    '--adaptive',
+    '--asset-cache',
+    'test',
+    '-c', path.join(__dirname, 'dogfood', 'playwright.config.ts'),
+    '--output', path.join(__dirname, 'runs', 'millwright-dogfood'),
+  ],
+  {
+    cwd: repoRoot,
+    env: {
+      ...process.env,
+      DOGFOOD_TMP_DIR: dogfoodTmp,
+      DOGFOOD_PORT: String(41800 + Math.floor(Math.random() * 1000)),
+      ...(chromeBin ? { CHROME_BIN: chromeBin } : {}),
+    },
+    stdio: 'inherit',
+    timeout: 60000,
+  },
+);
+const dogfoodMarkersOk =
+  existsSync(path.join(dogfoodTmp, 'global-setup.marker')) &&
+  existsSync(path.join(dogfoodTmp, 'global-teardown.marker')) &&
+  existsSync(path.join(dogfoodTmp, 'auth.json'));
+if (dogfoodRun.status !== 0 || !dogfoodMarkersOk) {
+  console.error(`  dogfood witness FAILED (exit=${dogfoodRun.status}, markersOk=${dogfoodMarkersOk})`);
+  failed = true;
+} else {
+  console.log('  dogfood full-stack witness (TS config + webServer + globalSetup/Teardown + setup->chromium storageState + producedEnv + asset-cache): PASS');
+}
 
 if (failed) {
   console.error('\nCONFORMANCE FAILED');

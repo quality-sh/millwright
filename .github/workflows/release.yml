@@ -1,0 +1,102 @@
+name: Release Millwright & Prebuilt Rust Scheduler Binaries
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      publish_npm:
+        description: "Publish staged packages to npm (requires NPM_TOKEN secret)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-sched:
+    name: Build millwright-sched (${{ matrix.target_key }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target_key: linux-x64
+            os: ubuntu-latest
+            rust_target: x86_64-unknown-linux-gnu
+            bin_name: millwright-sched
+          - target_key: linux-arm64
+            os: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+            bin_name: millwright-sched
+          - target_key: darwin-arm64
+            os: macos-14
+            rust_target: aarch64-apple-darwin
+            bin_name: millwright-sched
+          - target_key: darwin-x64
+            os: macos-13
+            rust_target: x86_64-apple-darwin
+            bin_name: millwright-sched
+          - target_key: win32-x64
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            bin_name: millwright-sched.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run Rust verifier tests on host
+        run: cargo test --release
+      - name: Build release millwright-sched binary
+        run: cargo build --release --target ${{ matrix.rust_target }} --bin millwright-sched
+      - name: Stage npm optionalDependency package
+        run: |
+          node scripts/stage-npm-binary.mjs ${{ matrix.target_key }} target/${{ matrix.rust_target }}/release/${{ matrix.bin_name }}
+      - name: Pack platform npm tarball
+        shell: bash
+        run: |
+          mkdir -p dist/tarballs
+          PKG_DIR="dist/npm/@millwright/sched-${{ matrix.target_key }}"
+          (cd "$PKG_DIR" && npm pack --pack-destination "$GITHUB_WORKSPACE/dist/tarballs")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-pkg-${{ matrix.target_key }}
+          path: dist/tarballs/*.tgz
+
+  pack-main-and-publish:
+    name: Pack Main Millwright Package & Publish
+    needs: [build-sched]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: npm-pkg-*
+          path: dist/tarballs
+          merge-multiple: true
+      - name: Pack main millwright package
+        run: |
+          (cd packages/millwright && npm pack --pack-destination "$GITHUB_WORKSPACE/dist/tarballs")
+          ls -lh dist/tarballs/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: millwright-release-tarballs
+          path: dist/tarballs/*.tgz
+      - name: Publish to npm (tag release or manual publish)
+        if: (startsWith(github.ref, 'refs/tags/v') || inputs.publish_npm == true) && env.NODE_AUTH_TOKEN != ''
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          for tgz in dist/tarballs/millwright-sched-*.tgz; do
+            npm publish "$tgz" --access public
+          done
+          npm publish dist/tarballs/millwright-*.tgz --access public
