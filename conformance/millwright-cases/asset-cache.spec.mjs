@@ -10,6 +10,8 @@ import { test, expect } from '@playwright/test';
 // 4. Test-defined `page.route()` ALWAYS overrides the loopback proxy (CDP Fetch runs before proxy).
 // 5. `POST` API requests pass straight through with request body and cookies intact.
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_proxy_route_precedence
 test('asset-cache: strict RFC-9111 loopback HTTP proxy deduplicates immutable assets without breaking isolation', async ({ browser }) => {
   let publicHits = 0;
   let unmarkedHits = 0;
