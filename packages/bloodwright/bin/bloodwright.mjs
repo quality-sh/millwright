@@ -117,11 +117,20 @@ async function main() {
   }
 
   // 'thread' and 'process' modes: launch pooled loopback BrowserServer roots + spawn coordinator
+  const { sharedAssetProxy } = require(path.join(__dirname, '../src/assetCache.cjs'));
+  let proxyUrl = null;
+  if (assetCache && rootCount > 0) {
+    proxyUrl = await sharedAssetProxy.ensureStarted();
+  }
   let pool = null;
   let endpoints = [];
   if (rootCount > 0) {
     const { chromium } = require('playwright-core');
-    pool = new BrowserPool(chromium, { rootCount, executablePath: chromeBin });
+    pool = new BrowserPool(chromium, {
+      rootCount,
+      executablePath: chromeBin,
+      ...(proxyUrl ? { launchOptions: { proxy: { server: proxyUrl } } } : {}),
+    });
     endpoints = await pool.start();
   }
 
@@ -153,6 +162,8 @@ async function main() {
   } finally {
     if (pool)
       await pool.close();
+    if (proxyUrl)
+      await sharedAssetProxy.close();
   }
 }
 

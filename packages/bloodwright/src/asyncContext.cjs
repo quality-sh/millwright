@@ -4,6 +4,7 @@
 // Bloodwright's single-isolate virtual worker engine (--worker-isolation=virtual).
 
 const { AsyncLocalStorage } = require('node:async_hooks');
+const { sharedAssetProxy } = require('./assetCache.cjs');
 
 const workerStorage = new AsyncLocalStorage();
 
@@ -39,6 +40,10 @@ class SharedBrowserPool {
       this._browsers.delete(key);
     }
     const effectiveOpts = { ...(launchOptions || {}) };
+    if (browserName === 'chromium' && process.env.BLOODWRIGHT_ASSET_CACHE === '1' && !effectiveOpts.proxy) {
+      const proxyUrl = await sharedAssetProxy.ensureStarted();
+      effectiveOpts.proxy = { server: proxyUrl };
+    }
     if (browserName === 'chromium' && process.env.BLOODWRIGHT_FAST_HEADLESS === '1') {
       const existingArgs = Array.isArray(effectiveOpts.args) ? [...effectiveOpts.args] : [];
       // Verified by docs/research/chromium-spikes/stock-chromium-tuning.md + real GHA ubuntu-latest:
@@ -85,6 +90,7 @@ class SharedBrowserPool {
         }
       }),
     );
+    await sharedAssetProxy.close();
   }
 }
 

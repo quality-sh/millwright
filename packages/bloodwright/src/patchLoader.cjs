@@ -14,7 +14,6 @@ const path = require('node:path');
 const asyncContextPath = path.join(__dirname, 'asyncContext.cjs');
 const schedulerBridgePath = path.join(__dirname, 'schedulerBridge.cjs');
 const warmPoolPath = path.join(__dirname, 'warmPool.cjs');
-const assetCachePath = path.join(__dirname, 'assetCache.cjs');
 
 if (!globalThis.__BLOODWRIGHT_PATCH_LOADER_INSTALLED__) {
   globalThis.__BLOODWRIGHT_PATCH_LOADER_INSTALLED__ = true;
@@ -302,7 +301,6 @@ if (!globalThis.__BLOODWRIGHT_PATCH_LOADER_INSTALLED__) {
     const prelude = [
       `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});`,
       `const { warmContextPool: __bwWarmPool } = require(${JSON.stringify(warmPoolPath)});`,
-      `const { sharedAssetCache: __bwAssetCache } = require(${JSON.stringify(assetCachePath)});`,
     ].join('\n') + '\n';
 
     // 1. Scope _setupArtifacts csiListener strictly to its own concurrent testInfo
@@ -365,7 +363,7 @@ if (!globalThis.__BLOODWRIGHT_PATCH_LOADER_INSTALLED__) {
       ].join('\n'),
     );
 
-    // 3. Pre-warmed ephemeral BrowserContext pool + shared read-only static asset cache
+    // 3. Pre-warmed ephemeral BrowserContext pool (shared HTTP asset cache runs in loopback proxy at browser launch)
     source = replaceExact(
       source,
       'virtual-warm-context-and-asset-cache',
@@ -377,7 +375,6 @@ if (!globalThis.__BLOODWRIGHT_PATCH_LOADER_INSTALLED__) {
         '      const context = (__bwStoreCtx && !captureVideo)',
         '        ? await __bwWarmPool.takeOrCreate(browser, __bwFullOpts, __bwWantsWarmPage)',
         '        : await browser.newContext(__bwFullOpts);',
-        '      await __bwAssetCache.installOnContext(context);',
       ].join('\n'),
     );
 

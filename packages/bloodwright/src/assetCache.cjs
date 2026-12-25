@@ -1,75 +1,302 @@
 'use strict';
 
-// Shared Read-Only Immutable Static-Asset Cache across ephemeral BrowserContexts.
-// Strictly caches ONLY read-only static assets (JS/CSS/fonts/images/WASM) with no Set-Cookie,
-// no private/no-store Cache-Control, no Authorization header, and no Cookie/Authorization Vary.
-// Registered on context.route() BEFORE the test starts so user page.route() / context.route()
-// (evaluated LIFO by Playwright) always takes precedence.
+// Strict RFC-9111 Shared Read-Only Loopback HTTP Asset Cache Proxy (--asset-cache).
+//
+// Replaces CDP context.route() / route.fulfill() (which base64-encodes every response over
+// the single CDP pipe) with a zero-base64 native TCP loopback proxy bound strictly to
+// 127.0.0.1:0 (Tier-1 loopback security).
+//
+// Isolation & correctness guarantees:
+// 1. HTTPS CONNECT requests are tunneled untouched at TCP level (never MITMs TLS).
+// 2. Only HTTP GET 200 responses with EXPLICIT RFC-9111 shared-cache headers are cached:
+//    - Must contain Cache-Control with `immutable` OR positive `s-maxage`/`max-age`.
+//    - Unmarked responses (no Cache-Control) are NEVER cached.
+//    - `private`, `no-store`, `no-cache`, `must-revalidate`, `proxy-revalidate` are NEVER cached.
+//    - Responses with `Set-Cookie`, non-empty Vary other than `Accept-Encoding`, or origin-specific
+//      CORS (`Access-Control-Allow-Origin` != `*` on Origin requests) are NEVER cached.
+//    - Requests with `Authorization`, `Range`, conditional headers (`If-None-Match`,
+//      `If-Modified-Since`), or `Cache-Control: no-cache|no-store|max-age=0` bypass cache.
+//    - Requests carrying `Cookie` may only hit/store entries explicitly marked `public` or `immutable`.
+// 3. Test-defined page.route() / context.route() runs inside Chromium CDP BEFORE the proxy,
+//    so user route mocks ALWAYS take precedence with zero LIFO hacks.
 
-const STATIC_EXT_RE = /\.(?:m?js|css|woff2?|ttf|otf|svg|png|jpe?g|webp|gif|ico|wasm|map)(?:$|\?)/i;
+const http = require('node:http');
+const net = require('node:net');
+
 const MAX_ENTRY_BYTES = 10 * 1024 * 1024; // 10 MiB per asset
 const MAX_TOTAL_BYTES = 128 * 1024 * 1024; // 128 MiB bounded LRU
+const DEFAULT_IMMUTABLE_TTL_SEC = 3600;
 
-function isEligibleRequest(request) {
-  if (request.method() !== 'GET')
+const HOP_BY_HOP_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+]);
+
+function parseCacheControl(headerValue) {
+  const directives = new Map();
+  if (!headerValue || typeof headerValue !== 'string')
+    return directives;
+  for (const rawPart of headerValue.split(',')) {
+    const part = rawPart.trim();
+    if (!part)
+      continue;
+    const eq = part.indexOf('=');
+    if (eq === -1) {
+      directives.set(part.toLowerCase(), true);
+    } else {
+      const name = part.slice(0, eq).trim().toLowerCase();
+      let val = part.slice(eq + 1).trim();
+      if (val.startsWith('"') && val.endsWith('"') && val.length >= 2)
+        val = val.slice(1, -1);
+      directives.set(name, val);
+    }
+  }
+  return directives;
+}
+
+function parsePositiveInt(val) {
+  if (typeof val !== 'string' || !/^\d+$/.test(val))
+    return null;
+  const n = Number(val);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+function parseNonNegativeInt(val) {
+  if (typeof val !== 'string' || !/^\d+$/.test(val))
+    return null;
+  const n = Number(val);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+function isEligibleRequest(method, url, headers) {
+  if (method !== 'GET')
     return false;
-  const url = request.url();
-  if (!url.startsWith('http://') && !url.startsWith('https://'))
+  if (!url || !url.startsWith('http://'))
     return false;
-  if (!STATIC_EXT_RE.test(url))
+  if (!headers)
     return false;
-  const headers = request.headers();
-  if (headers.authorization)
+  if (headers.authorization || headers.range || headers['if-none-match'] || headers['if-modified-since'])
+    return false;
+  const reqCc = parseCacheControl(headers['cache-control']);
+  if (reqCc.has('no-store') || reqCc.has('no-cache'))
+    return false;
+  if (reqCc.has('max-age') && parseNonNegativeInt(reqCc.get('max-age')) === 0)
+    return false;
+  const pragma = String(headers.pragma || '').toLowerCase();
+  if (pragma.includes('no-cache'))
     return false;
   return true;
 }
 
-function isCacheableResponse(status, headers) {
+// Returns null if NOT cacheable, else { ttlSeconds, publicOrImmutable, varyAcceptEncoding }.
+function evaluateCacheableResponse(status, resHeaders, reqHeaders = {}) {
   if (status !== 200)
-    return false;
-  if (headers['set-cookie'])
-    return false;
-  const cc = (headers['cache-control'] || '').toLowerCase();
-  if (cc.includes('no-store') || cc.includes('private') || cc.includes('no-cache'))
-    return false;
-  const vary = (headers['vary'] || '').toLowerCase();
-  if (vary.includes('cookie') || vary.includes('authorization') || vary === '*')
-    return false;
-  return true;
+    return null;
+  if (!resHeaders)
+    return null;
+  if (resHeaders['set-cookie'])
+    return null;
+
+  const rawCc = resHeaders['cache-control'];
+  if (!rawCc || typeof rawCc !== 'string')
+    return null; // Strict RFC-9111: unmarked responses are NEVER cached
+
+  const cc = parseCacheControl(rawCc);
+  if (
+    cc.has('no-store') ||
+    cc.has('private') ||
+    cc.has('no-cache') ||
+    cc.has('must-revalidate') ||
+    cc.has('proxy-revalidate')
+  ) {
+    return null;
+  }
+
+  const sMaxAge = cc.has('s-maxage') ? parseNonNegativeInt(cc.get('s-maxage')) : null;
+  const maxAge = cc.has('max-age') ? parseNonNegativeInt(cc.get('max-age')) : null;
+  const isImmutable = cc.has('immutable');
+  const isPublic = cc.has('public');
+
+  // If s-maxage is explicitly 0, shared caches must not reuse without revalidation
+  if (cc.has('s-maxage') && (sMaxAge === null || sMaxAge === 0))
+    return null;
+  // If max-age is explicitly 0 and there is no positive s-maxage, reject
+  if (sMaxAge === null && cc.has('max-age') && (maxAge === null || maxAge === 0))
+    return null;
+
+  let ttlSeconds = null;
+  if (sMaxAge !== null && sMaxAge > 0) {
+    ttlSeconds = sMaxAge;
+  } else if (maxAge !== null && maxAge > 0) {
+    ttlSeconds = maxAge;
+  } else if (isImmutable) {
+    ttlSeconds = DEFAULT_IMMUTABLE_TTL_SEC;
+  } else {
+    return null;
+  }
+
+  const publicOrImmutable = isPublic || isImmutable;
+  // If request carried Cookie, require explicit `public` or `immutable` to store in shared cache
+  if (reqHeaders.cookie && !publicOrImmutable)
+    return null;
+
+  // Check Vary header: allow only empty or Accept-Encoding
+  let varyAcceptEncoding = false;
+  const rawVary = resHeaders.vary;
+  if (rawVary) {
+    const varyTokens = String(rawVary)
+      .split(',')
+      .map(s => s.trim().toLowerCase())
+      .filter(Boolean);
+    for (const token of varyTokens) {
+      if (token === 'accept-encoding') {
+        varyAcceptEncoding = true;
+      } else {
+        // Reject `*`, `cookie`, `authorization`, `origin`, or any other request-varying header
+        return null;
+      }
+    }
+  }
+
+  // Extra CORS guard: if request sent Origin and response reflects a specific origin (not `*`), do not cache
+  if (reqHeaders.origin) {
+    const acao = resHeaders['access-control-allow-origin'];
+    if (acao && String(acao).trim() !== '*')
+      return null;
+  }
+
+  return { ttlSeconds, publicOrImmutable, varyAcceptEncoding };
 }
 
-class SharedAssetCache {
+function isCacheableResponse(status, resHeaders, reqHeaders = {}) {
+  return evaluateCacheableResponse(status, resHeaders, reqHeaders) !== null;
+}
+
+function stripHopByHopHeaders(headers, extraDrop = []) {
+  const drop = new Set(HOP_BY_HOP_HEADERS);
+  for (const h of extraDrop)
+    drop.add(h.toLowerCase());
+  const conn = headers.connection;
+  if (typeof conn === 'string') {
+    for (const token of conn.split(',')) {
+      const t = token.trim().toLowerCase();
+      if (t) drop.add(t);
+    }
+  }
+  const clean = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (v === undefined)
+      continue;
+    if (drop.has(k.toLowerCase()))
+      continue;
+    clean[k] = v;
+  }
+  return clean;
+}
+
+function buildCacheKey(url, acceptEncoding, varyAcceptEncoding) {
+  if (!varyAcceptEncoding)
+    return url;
+  return `${url}\0ae=${String(acceptEncoding || '').toLowerCase()}`;
+}
+
+function parseConnectTarget(authority) {
+  if (!authority || typeof authority !== 'string')
+    return null;
+  let host;
+  let portStr;
+  if (authority.startsWith('[')) {
+    const idx = authority.lastIndexOf(']:');
+    if (idx === -1)
+      return null;
+    host = authority.slice(1, idx);
+    portStr = authority.slice(idx + 2);
+  } else {
+    const idx = authority.lastIndexOf(':');
+    if (idx === -1)
+      return null;
+    host = authority.slice(0, idx);
+    portStr = authority.slice(idx + 1);
+  }
+  const port = parsePositiveInt(portStr);
+  if (!host || !port || port > 65535)
+    return null;
+  return { host, port };
+}
+
+class SharedAssetProxy {
   constructor(maxBytes = MAX_TOTAL_BYTES) {
     this._maxBytes = maxBytes;
     this._totalBytes = 0;
-    // Map preserves insertion order for O(1) LRU eviction: url -> { status, headers, body, size }
+    // Map preserves insertion order for O(1) LRU eviction:
+    // key -> { status, headers, body, size, expiresAt, publicOrImmutable }
     this._entries = new Map();
+    // Deduplicate concurrent unauthenticated cold fetches: url -> Promise<entry | null>
     this._inflight = new Map();
+    this._server = null;
+    this._port = 0;
+    this._startPromise = null;
+    this._agent = new http.Agent({
+      keepAlive: true,
+      maxSockets: 128,
+      maxFreeSockets: 32,
+      keepAliveMsecs: 15000,
+    });
+    this._activeSockets = new Set();
+
     this.hits = 0;
     this.misses = 0;
     this.bypassed = 0;
+    this.tunnels = 0;
     this.bytesSaved = 0;
   }
 
-  get(url) {
-    const entry = this._entries.get(url);
-    if (!entry)
-      return null;
-    // Refresh LRU recency
-    this._entries.delete(url);
-    this._entries.set(url, entry);
-    this.hits++;
-    this.bytesSaved += entry.size;
-    return entry;
+  _lookup(url, reqHeaders) {
+    const now = Date.now();
+    const ae = reqHeaders['accept-encoding'];
+    const hasCookie = Boolean(reqHeaders.cookie);
+
+    // Check plain key first, then Vary: Accept-Encoding key
+    const candidates = [
+      buildCacheKey(url, ae, false),
+      buildCacheKey(url, ae, true),
+    ];
+    for (const key of candidates) {
+      const entry = this._entries.get(key);
+      if (!entry)
+        continue;
+      if (now >= entry.expiresAt) {
+        this._entries.delete(key);
+        this._totalBytes -= entry.size;
+        continue;
+      }
+      if (hasCookie && !entry.publicOrImmutable)
+        continue;
+      // Refresh LRU recency
+      this._entries.delete(key);
+      this._entries.set(key, entry);
+      this.hits++;
+      this.bytesSaved += entry.size;
+      return entry;
+    }
+    return null;
   }
 
-  set(url, status, headers, body) {
+  _store(url, reqHeaders, status, resHeaders, body, policy) {
     const size = body.length;
     if (size > MAX_ENTRY_BYTES)
-      return;
-    if (this._entries.has(url)) {
-      this._totalBytes -= this._entries.get(url).size;
-      this._entries.delete(url);
+      return null;
+    const key = buildCacheKey(url, reqHeaders['accept-encoding'], policy.varyAcceptEncoding);
+    if (this._entries.has(key)) {
+      this._totalBytes -= this._entries.get(key).size;
+      this._entries.delete(key);
     }
     while (this._totalBytes + size > this._maxBytes && this._entries.size > 0) {
       const oldestKey = this._entries.keys().next().value;
@@ -77,17 +304,20 @@ class SharedAssetCache {
       this._entries.delete(oldestKey);
       this._totalBytes -= oldest.size;
     }
-    // Strip hop-by-hop & encoding headers since Playwright's response.body() is already decoded
-    const cleanHeaders = {};
-    for (const [k, v] of Object.entries(headers)) {
-      const lower = k.toLowerCase();
-      if (lower === 'content-encoding' || lower === 'content-length' || lower === 'transfer-encoding' || lower === 'connection')
-        continue;
-      cleanHeaders[k] = v;
-    }
+    // Keep content-encoding intact because body is stored raw (zero decode/re-encode CPU)
+    const cleanHeaders = stripHopByHopHeaders(resHeaders, ['content-length', 'set-cookie']);
     cleanHeaders['content-length'] = String(size);
-    this._entries.set(url, { status, headers: cleanHeaders, body, size });
+    const entry = {
+      status,
+      headers: cleanHeaders,
+      body,
+      size,
+      expiresAt: Date.now() + policy.ttlSeconds * 1000,
+      publicOrImmutable: policy.publicOrImmutable,
+    };
+    this._entries.set(key, entry);
     this._totalBytes += size;
+    return entry;
   }
 
   stats() {
@@ -95,96 +325,324 @@ class SharedAssetCache {
       hits: this.hits,
       misses: this.misses,
       bypassed: this.bypassed,
+      tunnels: this.tunnels,
       entries: this._entries.size,
       cachedBytes: this._totalBytes,
       bytesSaved: this.bytesSaved,
+      port: this._port,
     };
   }
 
-  async installOnContext(context) {
-    if (process.env.BLOODWRIGHT_ASSET_CACHE !== '1')
-      return;
-    if (!context || context.__bwAssetCacheInstalled)
-      return;
-    context.__bwAssetCacheInstalled = true;
+  url() {
+    return this._port ? `http://127.0.0.1:${this._port}` : null;
+  }
 
-    await context.route(STATIC_EXT_RE, async (route) => {
-      const request = route.request();
-      if (!isEligibleRequest(request)) {
-        this.bypassed++;
-        await route.continue().catch(() => {});
+  async ensureStarted() {
+    if (this._port)
+      return this.url();
+    if (this._startPromise)
+      return this._startPromise;
+
+    this._startPromise = new Promise((resolve, reject) => {
+      const server = http.createServer((clientReq, clientRes) => {
+        this._handleHttpRequest(clientReq, clientRes);
+      });
+
+      server.on('connect', (req, clientSocket, head) => {
+        this._handleConnect(req, clientSocket, head);
+      });
+
+      server.on('connection', (socket) => {
+        this._activeSockets.add(socket);
+        socket.on('close', () => this._activeSockets.delete(socket));
+      });
+
+      server.on('error', (err) => {
+        if (!this._port) {
+          this._startPromise = null;
+          reject(err);
+        }
+      });
+
+      // Tier-1 Security: bind strictly to 127.0.0.1 on an ephemeral port
+      server.listen(0, '127.0.0.1', () => {
+        this._server = server;
+        this._port = server.address().port;
+        // Never keep the Node process alive solely for the proxy
+        server.unref();
+        resolve(this.url());
+      });
+    });
+
+    return this._startPromise;
+  }
+
+  async close() {
+    this._startPromise = null;
+    this._port = 0;
+    const server = this._server;
+    this._server = null;
+    this._agent.destroy();
+    for (const s of this._activeSockets) {
+      try { s.destroy(); } catch {}
+    }
+    this._activeSockets.clear();
+    if (server) {
+      await new Promise((resolve) => server.close(() => resolve()));
+    }
+  }
+
+  _isSelfLoop(host, port) {
+    const h = String(host || '').toLowerCase();
+    return port === this._port && (h === '127.0.0.1' || h === 'localhost' || h === '::1');
+  }
+
+  _handleConnect(req, clientSocket, head) {
+    this.tunnels++;
+    const target = parseConnectTarget(req.url);
+    if (!target || this._isSelfLoop(target.host, target.port)) {
+      clientSocket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+      return;
+    }
+
+    const upstream = net.connect({ host: target.host, port: target.port });
+    this._activeSockets.add(upstream);
+    upstream.on('close', () => this._activeSockets.delete(upstream));
+
+    const cleanup = () => {
+      if (!clientSocket.destroyed) clientSocket.destroy();
+      if (!upstream.destroyed) upstream.destroy();
+    };
+
+    upstream.on('connect', () => {
+      if (clientSocket.destroyed) {
+        upstream.destroy();
         return;
       }
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head && head.length > 0)
+        upstream.write(head);
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
 
-      const url = request.url();
-      const cached = this.get(url);
-      if (cached) {
-        await route.fulfill({
-          status: cached.status,
-          headers: cached.headers,
-          body: cached.body,
-        }).catch(() => {});
+    upstream.on('error', () => {
+      if (!clientSocket.destroyed) {
+        try { clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch {}
+      }
+      cleanup();
+    });
+    clientSocket.on('error', cleanup);
+    clientSocket.on('close', () => {
+      if (!upstream.destroyed) upstream.destroy();
+    });
+    upstream.on('close', () => {
+      if (!clientSocket.destroyed) clientSocket.destroy();
+    });
+  }
+
+  _handleHttpRequest(clientReq, clientRes) {
+    let parsed;
+    try {
+      const rawUrl = clientReq.url || '';
+      if (rawUrl.startsWith('http://') || rawUrl.startsWith('https://')) {
+        parsed = new URL(rawUrl);
+      } else if (clientReq.headers.host) {
+        parsed = new URL(rawUrl, `http://${clientReq.headers.host}`);
+      } else {
+        clientRes.writeHead(400);
+        clientRes.end('Bad proxy request');
         return;
       }
+    } catch {
+      clientRes.writeHead(400);
+      clientRes.end('Invalid proxy URL');
+      return;
+    }
 
-      // Deduplicate concurrent cold fetches of the exact same static asset across parallel workers
-      if (this._inflight.has(url)) {
-        try {
-          const entry = await this._inflight.get(url);
-          if (entry) {
-            this.hits++;
-            this.bytesSaved += entry.size;
-            await route.fulfill({
-              status: entry.status,
-              headers: entry.headers,
-              body: entry.body,
-            }).catch(() => {});
+    if (parsed.protocol !== 'http:') {
+      clientRes.writeHead(501);
+      clientRes.end('Unsupported proxy protocol');
+      return;
+    }
+
+    const targetHost = parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')
+      ? parsed.hostname.slice(1, -1)
+      : parsed.hostname;
+    const targetPort = parsed.port ? Number(parsed.port) : 80;
+    if (this._isSelfLoop(targetHost, targetPort)) {
+      clientRes.writeHead(400);
+      clientRes.end('Proxy loop rejected');
+      return;
+    }
+
+    const fullUrl = parsed.href;
+    const eligible = isEligibleRequest(clientReq.method, fullUrl, clientReq.headers);
+
+    if (!eligible) {
+      this.bypassed++;
+      this._streamForward(parsed, targetHost, targetPort, clientReq, clientRes, false, null);
+      return;
+    }
+
+    // 1. Fast path: zero-base64 in-memory cache hit
+    const cached = this._lookup(fullUrl, clientReq.headers);
+    if (cached) {
+      clientRes.writeHead(cached.status, cached.headers);
+      clientRes.end(cached.body);
+      return;
+    }
+
+    // 2. Coalesce concurrent unauthenticated cold fetches to prevent thundering herd
+    const canCoalesce = !clientReq.headers.cookie;
+    const inflightKey = `${fullUrl}\0ae=${String(clientReq.headers['accept-encoding'] || '').toLowerCase()}`;
+    if (canCoalesce && this._inflight.has(inflightKey)) {
+      this._inflight.get(inflightKey).then((entry) => {
+        if (clientRes.writableEnded || clientRes.destroyed)
+          return;
+        if (entry && Date.now() < entry.expiresAt) {
+          this.hits++;
+          this.bytesSaved += entry.size;
+          clientRes.writeHead(entry.status, entry.headers);
+          clientRes.end(entry.body);
+          return;
+        }
+        // In-flight request turned out non-cacheable (or failed): forward independently
+        this._streamForward(parsed, targetHost, targetPort, clientReq, clientRes, false, null);
+      });
+      return;
+    }
+
+    this.misses++;
+    let resolveInflight = null;
+    if (canCoalesce) {
+      const p = new Promise((resolve) => { resolveInflight = resolve; });
+      this._inflight.set(inflightKey, p);
+      // Guarantee cleanup when resolved
+      const origResolve = resolveInflight;
+      let settled = false;
+      resolveInflight = (val) => {
+        if (settled) return;
+        settled = true;
+        this._inflight.delete(inflightKey);
+        origResolve(val);
+      };
+    }
+
+    this._streamForward(parsed, targetHost, targetPort, clientReq, clientRes, true, resolveInflight);
+  }
+
+  _streamForward(parsed, targetHost, targetPort, clientReq, clientRes, tryCache, resolveInflight) {
+    const reqHeaders = stripHopByHopHeaders(clientReq.headers);
+    reqHeaders.host = parsed.host;
+
+    const upstreamReq = http.request(
+      {
+        hostname: targetHost,
+        port: targetPort,
+        method: clientReq.method,
+        path: parsed.pathname + parsed.search,
+        headers: reqHeaders,
+        agent: this._agent,
+      },
+      (upstreamRes) => {
+        const status = upstreamRes.statusCode || 502;
+        const policy = tryCache ? evaluateCacheableResponse(status, upstreamRes.headers, clientReq.headers) : null;
+        const contentLength = parseNonNegativeInt(String(upstreamRes.headers['content-length'] || ''));
+        const tooLarge = contentLength !== null && contentLength > MAX_ENTRY_BYTES;
+
+        if (!policy || tooLarge) {
+          // Immediately unblock any coalesced waiters so non-cacheable HTML/API never stalls
+          if (resolveInflight) resolveInflight(null);
+          if (tryCache) this.bypassed++;
+          const outHeaders = stripHopByHopHeaders(upstreamRes.headers);
+          if (!clientRes.headersSent)
+            clientRes.writeHead(status, outHeaders);
+          upstreamRes.pipe(clientRes);
+          return;
+        }
+
+        // Buffer cacheable response up to MAX_ENTRY_BYTES, falling back to streaming if exceeded
+        const chunks = [];
+        let total = 0;
+        let overflowed = false;
+
+        upstreamRes.on('data', (chunk) => {
+          if (overflowed) {
+            clientRes.write(chunk);
             return;
           }
-        } catch {
-          // Fall through to individual fetch
-        }
-      }
+          total += chunk.length;
+          if (total > MAX_ENTRY_BYTES) {
+            overflowed = true;
+            if (resolveInflight) resolveInflight(null);
+            const outHeaders = stripHopByHopHeaders(upstreamRes.headers);
+            if (!clientRes.headersSent)
+              clientRes.writeHead(status, outHeaders);
+            for (const c of chunks)
+              clientRes.write(c);
+            chunks.length = 0;
+            clientRes.write(chunk);
+            return;
+          }
+          chunks.push(chunk);
+        });
 
-      this.misses++;
-      let resolveInflight;
-      const inflightPromise = new Promise((r) => { resolveInflight = r; });
-      this._inflight.set(url, inflightPromise);
+        upstreamRes.on('end', () => {
+          if (overflowed) {
+            clientRes.end();
+            return;
+          }
+          const body = Buffer.concat(chunks, total);
+          const entry = this._store(parsed.href, clientReq.headers, status, upstreamRes.headers, body, policy);
+          if (resolveInflight) resolveInflight(entry);
+          if (!clientRes.writableEnded && !clientRes.destroyed) {
+            const outHeaders = entry ? entry.headers : stripHopByHopHeaders(upstreamRes.headers);
+            if (!clientRes.headersSent)
+              clientRes.writeHead(status, outHeaders);
+            clientRes.end(body);
+          }
+        });
 
-      try {
-        const response = await route.fetch();
-        const status = response.status();
-        const headers = response.headers();
-        const body = await response.body();
-        if (isCacheableResponse(status, headers)) {
-          this.set(url, status, headers, body);
-          resolveInflight(this._entries.get(url) || null);
-        } else {
-          this.bypassed++;
-          resolveInflight(null);
-        }
-        await route.fulfill({ response, body }).catch(() => {});
-      } catch {
-        resolveInflight(null);
-        await route.continue().catch(() => {});
-      } finally {
-        this._inflight.delete(url);
+        upstreamRes.on('error', () => {
+          if (resolveInflight) resolveInflight(null);
+          if (!clientRes.destroyed) clientRes.destroy();
+        });
+      },
+    );
+
+    upstreamReq.on('error', () => {
+      if (resolveInflight) resolveInflight(null);
+      if (!clientRes.headersSent && !clientRes.destroyed) {
+        clientRes.writeHead(502);
+        clientRes.end('Bad Gateway');
+      } else if (!clientRes.destroyed) {
+        clientRes.destroy();
       }
     });
+
+    clientReq.on('aborted', () => {
+      if (resolveInflight) resolveInflight(null);
+      upstreamReq.destroy();
+    });
+
+    clientReq.pipe(upstreamReq);
   }
 }
 
-const sharedAssetCache = new SharedAssetCache();
+const sharedAssetProxy = new SharedAssetProxy();
 
 if (process.env.BLOODWRIGHT_CACHE_STATS === '1') {
   process.once('exit', () => {
-    console.error('[bloodwright-asset-cache]', JSON.stringify(sharedAssetCache.stats()));
+    console.error('[bloodwright-asset-cache]', JSON.stringify(sharedAssetProxy.stats()));
   });
 }
 
 module.exports = {
-  SharedAssetCache,
-  sharedAssetCache,
+  SharedAssetProxy,
+  sharedAssetProxy,
+  parseCacheControl,
   isEligibleRequest,
+  evaluateCacheableResponse,
   isCacheableResponse,
 };
