@@ -1,0 +1,11 @@
+.provenance-swarm/
+.playwright-ref/
+.provenance/cache/
+node_modules/
+target/
+conformance/runs/
+bench/results/
+test-results/
+playwright-report/
+__pycache__/
+*.pyc

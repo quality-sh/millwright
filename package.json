@@ -1,0 +1,20 @@
+{
+  "name": "bloodwright",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "High-density, drop-in Playwright v1.62.1 runner with virtual workers, pooled hardened browser roots, and formal scheduler invariants",
+  "bin": {
+    "bloodwright": "./packages/bloodwright/bin/bloodwright.mjs"
+  },
+  "scripts": {
+    "build:rust": "cargo build --release --bin bloodwright-sched",
+    "test:rust": "cargo test --release",
+    "test:conformance": "node conformance/run-suite.mjs",
+    "bench:4arm": "python3 bench/run-4arm.py",
+    "bench:cuj": "python3 bench/cuj/run-cuj-bench.py"
+  },
+  "dependencies": {
+    "@playwright/test": "1.62.1"
+  }
+}

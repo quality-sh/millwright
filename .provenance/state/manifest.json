@@ -1,0 +1,11 @@
+{
+  "scopes": [
+    {
+      "id": "playwright",
+      "path_prefix": "."
+    }
+  ],
+  "disposition_actor_ids": [
+    "nasraouiprojects_gmail_com"
+  ]
+}

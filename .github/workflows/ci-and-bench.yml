@@ -1,0 +1,97 @@
+name: Bloodwright CI, Conformance & 4-Arm Benchmark
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_benchmarks:
+        description: "Run 4-arm synthetic + multi-page CUJ benchmarks"
+        type: boolean
+        default: true
+
+jobs:
+  rust-verify:
+    name: Rust Scheduler BFS, Mutation, DST & AIMD
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run exhaustive BFS, 8/8 mutants, 2000-seed DST, and AIMD unit tests
+        run: cargo test --release -- --nocapture
+      - name: Build bloodwright-sched coprocess binary
+        run: cargo build --release --bin bloodwright-sched
+
+  conformance:
+    name: Playwright v1.62.1 Conformance Parity & Security Witnesses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - name: Install dependencies & Chromium headless shell
+        run: |
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci
+          npx playwright install --with-deps chromium-headless-shell
+          cargo build --release --bin bloodwright-sched
+      - name: Run full 3-engine conformance matrix + defect/security witnesses
+        run: npm run test:conformance
+
+  benchmark-4arm:
+    name: 4-Arm CI Benchmark (2-vCPU & 4-vCPU)
+    needs: [rust-verify, conformance]
+    if: github.event_name != 'workflow_dispatch' || inputs.run_benchmarks == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - name: Install dependencies, Rust scheduler & Chromium headless shell
+        run: |
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci
+          npx playwright install --with-deps chromium-headless-shell
+          cargo build --release --bin bloodwright-sched
+      - name: Record runner resource budget
+        run: node packages/bloodwright/bin/bloodwright.mjs --print-budget
+      - name: Run 2-vCPU (taskset -c 0,1) synthetic light & CUJ benchmarks
+        run: |
+          WORKLOAD=light BENCH_CPUS=0,1 BENCH_REPS=2 BENCH_NS=4,8,16 python3 bench/run-4arm.py
+          cp bench/results/summary-light.md bench/results/summary-light-2vcpu.md
+          BENCH_CPUS=0,1 BENCH_REPS=2 BENCH_NS=4,8,16 python3 bench/cuj/run-cuj-bench.py
+          cp bench/results/summary-cuj.md bench/results/summary-cuj-2vcpu.md
+      - name: Run native 4-vCPU runner synthetic light & CUJ benchmarks
+        run: |
+          WORKLOAD=light BENCH_CPUS="" BENCH_REPS=2 BENCH_NS=4,8,16 python3 bench/run-4arm.py
+          cp bench/results/summary-light.md bench/results/summary-light-4vcpu.md
+          BENCH_CPUS="" BENCH_REPS=2 BENCH_NS=4,8,16 python3 bench/cuj/run-cuj-bench.py
+          cp bench/results/summary-cuj.md bench/results/summary-cuj-4vcpu.md
+      - name: Publish benchmark summary
+        run: |
+          {
+            echo "## Bloodwright Real GitHub Actions 4-Arm Benchmark Results"
+            echo ""
+            echo "Runner: \`ubuntu-latest\` ($(nproc) vCPU / $(free -h | awk '/Mem:/ {print $2}') RAM)"
+            echo ""
+            echo "### Synthetic Light Workload (2 vCPU via taskset -c 0,1)"
+            cat bench/results/summary-light-2vcpu.md
+            echo ""
+            echo "### Synthetic Light Workload (Native 4 vCPU)"
+            cat bench/results/summary-light-4vcpu.md
+            echo ""
+            echo "### Multi-Page SaaS CUJ Workload (2 vCPU via taskset -c 0,1)"
+            cat bench/results/summary-cuj-2vcpu.md
+            echo ""
+            echo "### Multi-Page SaaS CUJ Workload (Native 4 vCPU)"
+            cat bench/results/summary-cuj-4vcpu.md
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bloodwright-bench-results
+          path: bench/results/
