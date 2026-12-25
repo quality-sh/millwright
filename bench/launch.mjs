@@ -4,14 +4,14 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { resolveChromiumExecutable } from '../packages/bloodwright/src/browserPool.mjs';
+import { resolveChromiumExecutable } from '../packages/millwright/src/browserPool.mjs';
 import { scenario } from './scenario.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 const require = createRequire(import.meta.url);
 const playwrightCli = path.join(path.dirname(require.resolve('@playwright/test/package.json')), 'cli.js');
-const bloodwrightBin = path.join(repoRoot, 'packages/bloodwright/bin/bloodwright.mjs');
+const millwrightBin = path.join(repoRoot, 'packages/millwright/bin/millwright.mjs');
 const chromeBin = resolveChromiumExecutable();
 
 const [arm, parallelStr] = process.argv.slice(2);
@@ -79,12 +79,12 @@ if (arm === 'async') {
   } finally {
     await server.close();
   }
-} else if (arm === 'bloodwright-1root' || arm === 'bloodwright-2roots') {
-  const roots = arm === 'bloodwright-1root' ? '1' : '2';
+} else if (arm === 'millwright-1root' || arm === 'millwright-2roots') {
+  const roots = arm === 'millwright-1root' ? '1' : '2';
   process.exitCode = await spawnAndWait(
     process.execPath,
     [
-      bloodwrightBin,
+      millwrightBin,
       '--worker-isolation=virtual',
       `--browser-roots=${roots}`,
       'test',

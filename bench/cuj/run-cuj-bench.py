@@ -46,7 +46,7 @@ def tree_memory(root_pid: int):
 def run_case(arm: str, n: int, rep: int, cpus: str, base_url: str, chrome_bin: str):
     log_path = RESULTS_DIR / f"cuj-{arm}-n{n}-r{rep}.log"
     pw_cli = str(REPO_ROOT / "node_modules/@playwright/test/cli.js")
-    bw_bin = str(REPO_ROOT / "packages/bloodwright/bin/bloodwright.mjs")
+    bw_bin = str(REPO_ROOT / "packages/millwright/bin/millwright.mjs")
     cfg = str(CUJ_DIR / "playwright.config.mjs")
 
     env = {
@@ -74,9 +74,9 @@ def run_case(arm: str, n: int, rep: int, cpus: str, base_url: str, chrome_bin: s
             "})();"
         )
         cmd = ["node", "-e", wrapper, pw_cli, cfg, str(n)]
-    elif arm == "bloodwright-1root":
+    elif arm == "millwright-1root":
         cmd = ["node", bw_bin, "--worker-isolation=virtual", "--browser-roots=1", "--adaptive", "test", "-c", cfg, f"--workers={n}"]
-    elif arm == "bloodwright-2roots":
+    elif arm == "millwright-2roots":
         cmd = ["node", bw_bin, "--worker-isolation=virtual", "--browser-roots=2", "--adaptive", "test", "-c", cfg, f"--workers={n}"]
     else:
         raise ValueError(arm)
@@ -126,7 +126,7 @@ def run_case(arm: str, n: int, rep: int, cpus: str, base_url: str, chrome_bin: s
 def main():
     cpus = os.environ.get("BENCH_CPUS", "0,1")
     reps = int(os.environ.get("BENCH_REPS", "2"))
-    arms = os.environ.get("BENCH_ARMS", "stock,stock-pooled,bloodwright-1root,bloodwright-2roots").split(",")
+    arms = os.environ.get("BENCH_ARMS", "stock,stock-pooled,millwright-1root,millwright-2roots").split(",")
     ns = [int(x) for x in os.environ.get("BENCH_NS", "4,8,16").split(",")]
 
     chrome_bin = subprocess.check_output(
@@ -134,7 +134,7 @@ def main():
             "node",
             "--input-type=module",
             "-e",
-            "import { resolveChromiumExecutable } from './packages/bloodwright/src/browserPool.mjs'; console.log(resolveChromiumExecutable() || '');",
+            "import { resolveChromiumExecutable } from './packages/millwright/src/browserPool.mjs'; console.log(resolveChromiumExecutable() || '');",
         ],
         cwd=str(REPO_ROOT),
         text=True,

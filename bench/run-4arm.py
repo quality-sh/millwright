@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Controlled 4-arm (+ async ceiling) Bloodwright benchmark under 2-vCPU affinity (taskset -c 0,1)."""
+"""Controlled 4-arm (+ async ceiling) Millwright benchmark under 2-vCPU affinity (taskset -c 0,1)."""
 import json
 import os
 import random
@@ -121,7 +121,7 @@ def main():
     reps = int(os.environ.get("BENCH_REPS", "2"))
     arms = os.environ.get(
         "BENCH_ARMS",
-        "stock,stock-pooled,bloodwright-1root,bloodwright-2roots,async",
+        "stock,stock-pooled,millwright-1root,millwright-2roots,async",
     ).split(",")
     concurrencies = [int(x) for x in os.environ.get("BENCH_NS", "4,8,16").split(",")]
 

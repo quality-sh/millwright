@@ -1,4 +1,4 @@
-# Empirical Spike: Stock Chromium Tuning Levers for Bloodwright
+# Empirical Spike: Stock Chromium Tuning Levers for Millwright
 
 **Date:** 2026-12-25  
 **Target Binary:** `chrome-headless-shell` `156.0.8078.4` (`~/.cache/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell`)  
@@ -10,7 +10,7 @@
 
 ## Executive Summary
 
-We empirically benchmarked two classes of zero-recompile Chromium tuning levers for Bloodwright's pooled-root architecture:
+We empirically benchmarked two classes of zero-recompile Chromium tuning levers for Millwright's pooled-root architecture:
 
 1. **CDP V8 Bytecode Compilation Caching (`Page.produceCompilationCache` + `Page.addCompilationCache`)** on a realistic **2.03 MiB (2,128,259 B)** executable JS SPA bundle across 24 fresh ephemeral `BrowserContext`s on 1 warm Chromium root (sequential and 8-way concurrent under `taskset -c 0,1`), verified with Chromium V8 trace events (`V8.CompileDeserialize`, `v8.parseOnBackground`, `v8.compile`, `v8.run`).
 2. **Stock Chromium Launch Flags** across 16 concurrent ephemeral `BrowserContext`s on 1 warm Chromium root pinned to 2 vCPUs (`taskset -c 0,1`), measuring wall time, whole-tree PSS (`/proc/<pid>/smaps_rollup`), peak OS process count, and a full Playwright compatibility suite (`getBoundingClientRect()`, `isVisible()`, overlay hit-target occlusion, CSS flex/grid layout, `localStorage`/cookie isolation, cross-origin iframe, `page.screenshot()` pixel validation, CSS `@media (hover)/(pointer)`, Canvas 2D, and WebGL).
@@ -47,7 +47,7 @@ We empirically benchmarked two classes of zero-recompile Chromium tuning levers 
 | **Merged `--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4,imagesEnabled=false`** | **-31.5% wall time**, **-35.3% steady PSS (-295 MiB)**, **-33.6% peak PSS (-292 MiB)** on 16 concurrent contexts with 6× 640×480 PNGs | `--fast-headless` | (1) **Must merge** Playwright's 4 hover/pointer settings or `@media (hover: hover)` and `@media (pointer: fine)` break. (2) Images do not fetch or decode (`img.naturalWidth === 0`, `img.complete === false`). (3) Explicitly-sized `<img>` preserves exact geometry, but **un-sized `<img>` collapses** from intrinsic size (`640×480`) to alt-text box (`47×60`). Unsuitable for visual regression tests or image-load assertions. |
 | **`--in-process-gpu`** | **-6.7% wall time** (`4771 -> 4452 ms`) on 2 vCPUs, **-1 OS process** (`21 -> 20`), passes all compat including screenshots & WebGL | `--fast-headless` (optional pairing) | Adds `+15.6 MiB` steady PSS (`+2.0%`) by folding Viz into the browser process (`61.5 -> 143.2 MiB`), and **removes GPU-process crash isolation** (a Viz/SwiftShader crash terminates the entire Chromium root and all co-hosted virtual workers). |
 | **CDP V8 Bytecode Caching** (`--disable-features=<Playwright defaults>,ScriptStreaming` + route-hook `produceCompilationCache`/`addCompilationCache`, `eager: false`) | **-5.7% (seq) to -6.6% (2-vCPU c=8) wall time**, **-6.5% to -11.8% `goto` p50**, **4.9x–7.4x faster JS mount**, **12x–15x faster V8 compile** (`2.38 ms` deserialize vs `32–36 ms` parse) on a 2.03 MiB JS bundle | Narrow opt-in (`--v8-code-cache` for large ≥1.5 MiB SPA bundles only) | (1) **Must merge** `ScriptStreaming` into Playwright's full `--disable-features=...` list (passing a second `--disable-features` flag overwrites Playwright's defaults). (2) Disabling `ScriptStreaming` slightly hurts uncached scripts (`+4.6%` seq wall time in Arm A2 control). (3) Must be injected via route hook after navigation commits (not on `about:blank`). (4) Gains are capped by CDP base64 IPC (`~22.5 ms/MB` uncontended, `~60–80 ms` contended on 2 vCPUs). (5) **Never use `eager: true`** (3.59 MB base64 IPC wipes out the win). |
-| **`--renderer-process-limit=4` + `--disable-site-isolation-trials`** | **-11.0% PSS** (`733.5 -> 652.5 MiB`, `16 -> 4` renderers) or **-26.7% PSS** with limit `2` (`538.0 MiB`, `16 -> 2` renderers) **only within 1 shared `BrowserContext`** | `--trusted-ci` *only* for single-context multi-tab workloads (or if using full `chrome` instead of `chrome-headless-shell`) | **Zero effect** on Bloodwright's standard model (ephemeral `BrowserContext` per test) on `chrome-headless-shell`. Weakens cross-site process isolation if used with untrusted third-party frames in a shared context. |
+| **`--renderer-process-limit=4` + `--disable-site-isolation-trials`** | **-11.0% PSS** (`733.5 -> 652.5 MiB`, `16 -> 4` renderers) or **-26.7% PSS** with limit `2` (`538.0 MiB`, `16 -> 2` renderers) **only within 1 shared `BrowserContext`** | `--trusted-ci` *only* for single-context multi-tab workloads (or if using full `chrome` instead of `chrome-headless-shell`) | **Zero effect** on Millwright's standard model (ephemeral `BrowserContext` per test) on `chrome-headless-shell`. Weakens cross-site process isolation if used with untrusted third-party frames in a shared context. |
 
 ### 3. No-Op or Broken (Do Not Use)
 
@@ -75,7 +75,7 @@ We empirically benchmarked two classes of zero-recompile Chromium tuning levers 
 - **Protocol:** 1 warm `chrome-headless-shell` root running **24 fresh ephemeral `BrowserContext`s** (Context 0 warms/produces the bytecode cache; Contexts 1–23 are measured).
 - **Load Modes:**
   1. **Sequential (`c=1`, unpinned):** isolates pure per-context parse/compile/IPC latency.
-  2. **2-vCPU Concurrent (`c=8`, `taskset -c 0,1`):** models Bloodwright's dense 2-vCPU GitHub Actions runner where V8 background parse threads contend directly for CPU cores.
+  2. **2-vCPU Concurrent (`c=8`, `taskset -c 0,1`):** models Millwright's dense 2-vCPU GitHub Actions runner where V8 background parse threads contend directly for CPU cores.
 - **Ground-Truth Verification:** Before measuring contexts 1–23, a dedicated browser-level CDP `Tracing.start` capture (`v8,v8.compile,disabled-by-default-v8.compile,devtools.timeline,blink`) records exact `v8.parseOnBackground`, `v8.compile`, `V8.CompileDeserialize`, `EvaluateScript`, and `v8.run` durations.
 - **Flag Merging Note:** Playwright 1.62.1 passes a 16-item `--disable-features=...` default switch. Because Chromium's `base::CommandLine` overwrites earlier values for duplicate switches, `ScriptStreaming` was appended to Playwright's full default list (`--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,...,ScriptStreaming`).
 
@@ -173,9 +173,9 @@ We empirically benchmarked two classes of zero-recompile Chromium tuning levers 
 | 16 pages in **1 shared `BrowserContext`** (16 distinct `site0..15.test` origins), default | 733.5 | 21 | **16** |
 | 16 pages in **1 shared `BrowserContext`** (16 distinct sites), `--disable-site-isolation-trials --renderer-process-limit=4` | **652.5** (-11.0%) | **9** | **4** |
 | 16 pages in **1 shared `BrowserContext`** (16 distinct sites), `--disable-site-isolation-trials --renderer-process-limit=2` | **538.0** (-26.7%) | **7** | **2** |
-| 16 **separate `BrowserContext`s** (Playwright/Bloodwright isolation), `--renderer-process-limit=2` | 840.4 (+0.4%) | **21** | **16** *(ignored)* |
+| 16 **separate `BrowserContext`s** (Playwright/Millwright isolation), `--renderer-process-limit=2` | 840.4 (+0.4%) | **21** | **16** *(ignored)* |
 
-*Finding:* Chromium's `RenderProcessHostImpl` enforces strict `BrowserContext` / `StoragePartition` boundaries and refuses to reuse renderer processes across separate `BrowserContext`s. `--renderer-process-limit` therefore has **zero effect** on Bloodwright's per-test isolated context model.
+*Finding:* Chromium's `RenderProcessHostImpl` enforces strict `BrowserContext` / `StoragePartition` boundaries and refuses to reuse renderer processes across separate `BrowserContext`s. `--renderer-process-limit` therefore has **zero effect** on Millwright's per-test isolated context model.
 
 #### Probe C: Controlled 2-Rep Verification of Bonus V8 & GPU Levers (16 Concurrent Contexts, `taskset -c 0,1`, With Hot-JS Loop Check)
 
@@ -199,7 +199,7 @@ We empirically benchmarked two classes of zero-recompile Chromium tuning levers 
 
 ---
 
-## Actionable Recommendations for Bloodwright
+## Actionable Recommendations for Millwright
 
 1. **Default launch flags:** Keep Playwright 1.62.1's stock `chrome-headless-shell` flags untouched. Do **not** add `--disable-gpu`, `--disable-software-rasterizer`, `--disable-site-isolation-trials`, `--renderer-process-limit`, or `--js-flags=--optimize-for-size`/`--lite-mode` to defaults—none provide a reliable safe win on `chrome-headless-shell` 156.
 2. **Ship `--fast-headless` opt-in preset** containing:

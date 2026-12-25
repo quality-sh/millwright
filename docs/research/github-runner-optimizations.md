@@ -1,4 +1,4 @@
-# GitHub Actions Runner Optimizations & 4-Arm Benchmark Architecture for Bloodwright
+# GitHub Actions Runner Optimizations & 4-Arm Benchmark Architecture for Millwright
 
 **Provenance Question:** `question_github_runner_optimizations`  
 **Target Reference:** Pinned Playwright `v1.62.1` (commit `26a9e470a7b3c7822084b09fb7f13902c5f37b51`)  
@@ -67,7 +67,7 @@
     if (options.chromiumSandbox !== true)
       chromeArguments.push('--no-sandbox');
     ```
-    Stock Playwright disables Chromium's sandbox by default unless `chromiumSandbox: true` is explicitly specified. (Note: `PLAYWRIGHT_AGENT_BRIEF.md` Section 4 explicitly requires preserving the actual browser sandbox and tenant/process isolation where enabled — Bloodwright must never silently strip `chromiumSandbox: true`.)
+    Stock Playwright disables Chromium's sandbox by default unless `chromiumSandbox: true` is explicitly specified. (Note: `PLAYWRIGHT_AGENT_BRIEF.md` Section 4 explicitly requires preserving the actual browser sandbox and tenant/process isolation where enabled — Millwright must never silently strip `chromiumSandbox: true`.)
 - **Core Switches (`packages/playwright-core/src/server/chromium/chromiumSwitches.ts:20-99`):**
   - **`/dev/shm`:** `--disable-dev-shm-usage` (`chromiumSwitches.ts:66`) is enabled unconditionally, redirecting Chromium shared memory backing files from `/dev/shm` to `/tmp`.
   - **Renderer Process & Throttling:** Playwright keeps Chromium's multi-process renderer architecture (no `--single-process` / `--in-process-gpu`) and disables background throttling so concurrent tabs/contexts execute at full speed: `--disable-background-timer-throttling` (`:57`), `--disable-backgrounding-occluded-windows` (`:58`), `--disable-renderer-backgrounding` (`:76`), `--disable-back-forward-cache` (`:59`), `--allow-pre-commit-input` (`:71`), `--disable-hang-monitor` (`:72`), `--disable-ipc-flooding-protection` (`:73`). Context isolation is created via CDP `Target.createBrowserContext({ disposeOnDetach: true, ... })` (`packages/playwright-core/src/server/chromium/crBrowser.ts:121-125`).
@@ -98,7 +98,7 @@
 - Inside containerized jobs (`jobs.<id>.container`, Kubernetes self-hosted runners, or systemd slices with `CPUQuota`), `os.cpus().length` reports the **host** logical CPU count rather than the container's CFS bandwidth quota. Even Node's `os.availableParallelism()` only reflects `sched_getaffinity()` (cpuset) and ignores cgroup v2 `cpu.max` quota throttling.
 - Similarly, `os.totalmem()` reports host physical RAM, ignoring cgroup v2 `memory.max`.
 
-**Required cgroup v2 Sensing Contract for Bloodwright:**
+**Required cgroup v2 Sensing Contract for Millwright:**
 1. Resolve active cgroup v2 mount path from `/proc/self/cgroup` (unified hierarchy line `0::<relpath>` → `/sys/fs/cgroup<relpath>`, walking up parent directories to take the **minimum** ancestor limit, because nested cgroups inherit tighter parent bounds).
 2. **Effective vCPU count:**
    - Read `cpu.max` (`"<quota_us> <period_us>"`, e.g. `200000 100000` → `2.0`, or `"max 100000"` → `∞`).
@@ -147,7 +147,7 @@ All numbers below are **directly measured pilot facts** (synthetic invoice fixtu
 
 ### 3.2 Concrete AIMD + Pressure-Gated Concurrency Controller (Hypothesis for Calibration)
 
-Because optimal concurrency varies by 4×+ across workloads (16–32 on heavy DOM vs 48–64 on light wait-heavy DOM on 2 vCPU) and static `workers` either underutilizes the machine (`workers: 1–2`) or triggers thrashing/OOM, Bloodwright should run a closed-loop **AIMD + Pressure-Gated Admission Controller** sampling every **250–500 ms**:
+Because optimal concurrency varies by 4×+ across workloads (16–32 on heavy DOM vs 48–64 on light wait-heavy DOM on 2 vCPU) and static `workers` either underutilizes the machine (`workers: 1–2`) or triggers thrashing/OOM, Millwright should run a closed-loop **AIMD + Pressure-Gated Admission Controller** sampling every **250–500 ms**:
 
 ```text
 State:
@@ -214,7 +214,7 @@ State:
 ### 4.2 Candidate Parity-Safe Optimizations (Hypotheses Requiring Benchmark + Conformance Proof)
 
 - **Adaptive `/dev/shm` Usage:** Probe `statvfs("/dev/shm")`. Keep `--disable-dev-shm-usage` (`chromiumSwitches.ts:66`) unconditionally whenever `/dev/shm < 1 GiB` (e.g., default Docker 64 MiB). On bare GitHub VMs with ≥ 2 GiB free `tmpfs` `/dev/shm`, benchmark whether dropping `--disable-dev-shm-usage` reduces ext4 `/tmp` writeback latency without increasing cgroup OOM risk.
-- **Direct Pipe CDP Transport (`--remote-debugging-pipe`):** Stock Playwright uses pipe IPC (`chromium.ts:357`) for local launches, whereas `launchServer` + `connectOptions` inserts a Node WebSocket server hop (`playwrightServer.ts:96-166`). Bloodwright's local coordinator talking directly over `--remote-debugging-pipe` eliminates the extra WebSocket framing/serialization hop.
+- **Direct Pipe CDP Transport (`--remote-debugging-pipe`):** Stock Playwright uses pipe IPC (`chromium.ts:357`) for local launches, whereas `launchServer` + `connectOptions` inserts a Node WebSocket server hop (`playwrightServer.ts:96-166`). Millwright's local coordinator talking directly over `--remote-debugging-pipe` eliminates the extra WebSocket framing/serialization hop.
 - **Narrow Background-Subsystem Flags Not Yet in `chromiumSwitches.ts`:** Because `chromiumSwitches.ts:20-99` already strips almost all major startup/background subsystems, only narrow additions remain worth testing against the conformance suite (e.g., `--disable-domain-reliability`, `--disable-print-preview`, `--no-pings`, `--disable-speech-api`, `--disable-crash-reporter`). Expect small marginal gains; measure before adopting.
 - **Read-Only Loopback Static-Asset Proxy (Only If Profiling Shows JS Parse/Fetch Bottleneck):** Because `Target.createBrowserContext` creates isolated incognito profiles, neither HTTP disk cache nor V8 bytecode cache is shared across contexts. Never share mutable `userDataDir` profiles across tests. If Grafana profiling shows repeated static JS/CSS transfer/parse dominates CPU, test a strictly read-only loopback asset cache for immutable content-hashed assets (never caching cookies, auth, or API responses) as a separate opt-in experiment.
 - **Specialised MicroVM / Unikernel Snapshots (Separate Future Workstream):** Prior art such as Kernel's Unikraft Chromium images reports sub-20 ms VM restarts (`PLAYWRIGHT_AGENT_BRIEF.md` Section 5, `CI-PILOT.md:38-44`), but warm `BrowserContext` creation is already **2.36 ms** (`CI-PILOT.md:84`). Must not be claimed as a suite speedup unless end-to-end benchmarks prove advantage over warm pooled Linux browsers while preserving sandbox, fonts, codecs, and clean state.
@@ -236,7 +236,7 @@ State:
 
 ## 5. 4-Arm Real-App Benchmark Harness Specification (Section 4 of Brief)
 
-### 5.1 The Four Benchmark Arms (Unifying Brief Section 4 & Bloodwright Evaluation)
+### 5.1 The Four Benchmark Arms (Unifying Brief Section 4 & Millwright Evaluation)
 
 All four arms run identical test files, assertions, fixtures, retries, trace/artifact policy, browser binary, and cgroup v2 limits:
 
@@ -244,8 +244,8 @@ All four arms run identical test files, assertions, fixtures, retries, trace/art
 |---|---|---|---|
 | **Arm 1** | `stock` | Tuned stock Playwright Test `v1.62.1` (1 OS Node worker + 1 Chromium per worker). Swept across `workers ∈ {1, 2, 4, 8, 16}` to find **tuned best** (never compared only against stock CI default `workers: 1`). | Full stock baseline (Node workers + per-worker browsers). |
 | **Arm 2** | `stock + connectOptions` | Tuned stock Playwright Test `v1.62.1` workers connecting via `use.connectOptions.wsEndpoint` to pre-launched loopback `chromium.launchServer({ host: '127.0.0.1' })` (measured inside the same cgroup; confirm process counts & close server in teardown; optionally sweep 1 vs 2 server roots). | Isolates **browser sharing** while retaining 100% stock OS Node worker isolation and runner semantics. |
-| **Arm 3** | `Bloodwright virtual` | Bloodwright high-density runner with Playwright parity (fixture lifecycle, retries, reporters, traces/artifacts, worker-scoped isolation, adaptive AIMD controller). Evaluated at **1 browser root** (`Arm 3a`) and **2 browser roots** (`Arm 3b`) per Brief Section 4 to quantify crash-isolation cost. | Measures full drop-in Bloodwright performance + parity overhead + blast-radius trade-off. |
-| **Arm 4** | `async baseline` | Minimal single-process Node async coordinator driving `playwright-core` directly over shared browser(s) + fresh contexts (no full Playwright Test worker/fixture/reporter machinery; evaluated at 1 and 2 roots). | Empirical **overhead floor / JS-driver upper bound** so Bloodwright's parity tax (`Arm 3` vs `Arm 4`) is transparent. |
+| **Arm 3** | `Millwright virtual` | Millwright high-density runner with Playwright parity (fixture lifecycle, retries, reporters, traces/artifacts, worker-scoped isolation, adaptive AIMD controller). Evaluated at **1 browser root** (`Arm 3a`) and **2 browser roots** (`Arm 3b`) per Brief Section 4 to quantify crash-isolation cost. | Measures full drop-in Millwright performance + parity overhead + blast-radius trade-off. |
+| **Arm 4** | `async baseline` | Minimal single-process Node async coordinator driving `playwright-core` directly over shared browser(s) + fresh contexts (no full Playwright Test worker/fixture/reporter machinery; evaluated at 1 and 2 roots). | Empirical **overhead floor / JS-driver upper bound** so Millwright's parity tax (`Arm 3` vs `Arm 4`) is transparent. |
 
 ### 5.2 Pinned Workload & Environment Matrix
 
@@ -296,12 +296,12 @@ No performance number is valid unless the same arm passes all controls:
    - Zero browser-state or Node-global leakage across overlapping sentinel tests.
    - Browser sandbox (`chromiumSandbox`) and trace/artifact/retry parity preserved identically across compared arms.
 2. **Gate 2 — Fair Baseline Discipline:**
-   - Claims must compare `Arm 3 (Bloodwright virtual)` against **both** `tuned best Arm 1 (stock)` **and** `tuned best Arm 2 (stock + connectOptions)` at identical correctness, trace policy, and cgroup limits — never against stock CI default `workers: 1`.
+   - Claims must compare `Arm 3 (Millwright virtual)` against **both** `tuned best Arm 1 (stock)` **and** `tuned best Arm 2 (stock + connectOptions)` at identical correctness, trace policy, and cgroup limits — never against stock CI default `workers: 1`.
 3. **Gate 3 — Material Gain Threshold (per `PLAYWRIGHT_AGENT_BRIEF.md` Section 4):**
    - Reproducible **≥ 1.5× improvement in verified completions/minute** over the strongest stock baseline (`max(Arm 1, Arm 2)`) at matched correctness and cgroup envelope, **OR** a **≥ 40–50% reduction in whole-job `memory.peak` / peak PSS** at matched throughput (enabling smaller runner class or higher safe density), **AND** a demonstrated net reduction in **GitHub Actions billed minutes (`ceil(total_job_s / 60)`)** on actual GitHub-hosted runners.
 4. **Gate 4 — Architectural Decision Branches:**
    - **Branch A (`Arm 2` wins):** If `stock + connectOptions` recovers ≥ 75–80% of `Arm 4`'s throughput/memory gain on real Grafana workloads, prefer the low-risk pooled-browser approach or promote `Arm 2` as the new baseline before building a new runner.
-   - **Branch B (`Arm 3` wins cleanly):** If `Bloodwright virtual` beats both `Arm 1` and `Arm 2` by ≥ 1.5× while staying within ≤ 15% overhead of `Arm 4 (async baseline)` with full parity, profile remaining hot paths before evaluating a native Rust core.
+   - **Branch B (`Arm 3` wins cleanly):** If `Millwright virtual` beats both `Arm 1` and `Arm 2` by ≥ 1.5× while staying within ≤ 15% overhead of `Arm 4 (async baseline)` with full parity, profile remaining hot paths before evaluating a native Rust core.
    - **Branch C (Renderer/SUT bound):** If Chromium rendering or Grafana backend CPU exceeds ~80% of active wall time across all four arms, optimize repeated app/renderer work before investing in driver language rewrites or custom VM/unikernel runtimes.
 
 ---

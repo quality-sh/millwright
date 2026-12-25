@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 
-const traceDir = process.argv[2] || 'conformance/runs/bloodwright-virtual';
+const traceDir = process.argv[2] || 'conformance/runs/millwright-virtual';
 const paths = [
   'ordered', 'parallel', 'retry', 'exhaust', 'serial-group',
   'fixtures', 'fixture-failure', 'teardown-failure', 'context',

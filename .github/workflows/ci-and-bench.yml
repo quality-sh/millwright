@@ -1,4 +1,4 @@
-name: Bloodwright CI, Conformance & 4-Arm Benchmark
+name: Millwright CI, Conformance & 4-Arm Benchmark
 
 on:
   push:
@@ -20,8 +20,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Run exhaustive BFS, 8/8 mutants, 2000-seed DST, and AIMD unit tests
         run: cargo test --release -- --nocapture
-      - name: Build bloodwright-sched coprocess binary
-        run: cargo build --release --bin bloodwright-sched
+      - name: Build millwright-sched coprocess binary
+        run: cargo build --release --bin millwright-sched
 
   conformance:
     name: Playwright v1.62.1 Conformance Parity & Security Witnesses
@@ -37,7 +37,7 @@ jobs:
         run: |
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci
           npx playwright install --with-deps chromium-headless-shell
-          cargo build --release --bin bloodwright-sched
+          cargo build --release --bin millwright-sched
       - name: Run full 3-engine conformance matrix + defect/security witnesses
         run: npm run test:conformance
 
@@ -57,9 +57,9 @@ jobs:
         run: |
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci
           npx playwright install --with-deps chromium-headless-shell
-          cargo build --release --bin bloodwright-sched
+          cargo build --release --bin millwright-sched
       - name: Record runner resource budget
-        run: node packages/bloodwright/bin/bloodwright.mjs --print-budget
+        run: node packages/millwright/bin/millwright.mjs --print-budget
       - name: Run 2-vCPU (taskset -c 0,1) wait-heavy SPA & synthetic light benchmarks
         run: |
           BENCH_CPUS=0,1 BENCH_REPS=2 python3 bench/spa-wait/run-spa-bench.py
@@ -73,7 +73,7 @@ jobs:
       - name: Publish benchmark summary
         run: |
           {
-            echo "## Bloodwright Real GitHub Actions 4-Arm Benchmark Results"
+            echo "## Millwright Real GitHub Actions 4-Arm Benchmark Results"
             echo ""
             echo "Runner: \`ubuntu-latest\` ($(nproc) vCPU / $(free -h | awk '/Mem:/ {print $2}') RAM)"
             echo ""
@@ -88,5 +88,5 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: bloodwright-bench-results
+          name: millwright-bench-results
           path: bench/results/

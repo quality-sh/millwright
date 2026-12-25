@@ -1,0 +1,921 @@
+'use strict';
+
+// Millwright surgical in-memory runtime patcher for pinned Playwright v1.62.1 bundles.
+// Implements ratified Provenance decisions without mutating node_modules on disk:
+// - res_virtualized_workers_with_process_fallback (AsyncLocalStorage single-isolate virtual workers + shared pooled browsers)
+// - res_fix_four_upstream_playwright_defects (4 runtime bug fixes)
+// - res_fresh_context_default_and_clean_reuse (clean reuseContext permissions/geo/headers/offline)
+// - res_adopt_security_hardening_tiers (Tier-1 default fixes + Tier-2 --strict-isolation)
+
+const fs = require('node:fs');
+const Module = require('node:module');
+const path = require('node:path');
+
+const asyncContextPath = path.join(__dirname, 'asyncContext.cjs');
+const schedulerBridgePath = path.join(__dirname, 'schedulerBridge.cjs');
+const warmPoolPath = path.join(__dirname, 'warmPool.cjs');
+const workStealClientPath = path.join(__dirname, 'workStealClient.cjs');
+
+if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
+  globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__ = true;
+
+  const strictIsolation = process.env.MILLWRIGHT_STRICT_ISOLATION === '1';
+
+  function replaceExact(source, label, target, replacement) {
+    if (!source.includes(target)) {
+      throw new Error(`[millwright] Failed to apply patch "${label}": target snippet not found (Playwright v1.62.1 mismatch)`);
+    }
+    return source.replace(target, replacement);
+  }
+
+  function patchGlobalsJs(source) {
+    const prelude = `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});\n`;
+    source = replaceExact(
+      source,
+      'virtual-globals-als',
+      [
+        'let currentTestInfoValue = null;',
+        'function setCurrentTestInfo(testInfo) {',
+        '  currentTestInfoValue = testInfo;',
+        '}',
+        'function currentTestInfo() {',
+        '  return currentTestInfoValue;',
+        '}',
+        'let currentFileSuite;',
+        'function setCurrentlyLoadingFileSuite(suite) {',
+        '  currentFileSuite = suite;',
+        '}',
+        'function currentlyLoadingFileSuite() {',
+        '  return currentFileSuite;',
+        '}',
+        'let _isWorkerProcess = false;',
+        'function setIsWorkerProcess() {',
+        '  _isWorkerProcess = true;',
+        '}',
+        'function isWorkerProcess() {',
+        '  return _isWorkerProcess;',
+        '}',
+      ].join('\n'),
+      [
+        'let currentTestInfoValue = null;',
+        'function setCurrentTestInfo(testInfo) {',
+        '  const s = __bwAsyncCtx.workerStorage.getStore();',
+        '  if (s) { s.currentTestInfo = testInfo; return; }',
+        '  currentTestInfoValue = testInfo;',
+        '}',
+        'function currentTestInfo() {',
+        '  const s = __bwAsyncCtx.workerStorage.getStore();',
+        '  return s ? s.currentTestInfo : currentTestInfoValue;',
+        '}',
+        'let currentFileSuite;',
+        'function setCurrentlyLoadingFileSuite(suite) {',
+        '  const s = __bwAsyncCtx.workerStorage.getStore();',
+        '  if (s) { s.currentFileSuite = suite; return; }',
+        '  currentFileSuite = suite;',
+        '}',
+        'function currentlyLoadingFileSuite() {',
+        '  const s = __bwAsyncCtx.workerStorage.getStore();',
+        '  return s ? s.currentFileSuite : currentFileSuite;',
+        '}',
+        'let _isWorkerProcess = false;',
+        'function setIsWorkerProcess() {',
+        '  const s = __bwAsyncCtx.workerStorage.getStore();',
+        '  if (s) { s.isWorkerProcess = true; return; }',
+        '  _isWorkerProcess = true;',
+        '}',
+        'function isWorkerProcess() {',
+        '  const s = __bwAsyncCtx.workerStorage.getStore();',
+        '  return s ? !!s.isWorkerProcess : _isWorkerProcess;',
+        '}',
+      ].join('\n'),
+    );
+    return prelude + source;
+  }
+
+  function patchExpectJs(source) {
+    const prelude = `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});\n`;
+
+    // Single-isolate virtual worker: isolate _expectConfig per worker via AsyncLocalStorage
+    source = replaceExact(
+      source,
+      'virtual-expect-config-als',
+      [
+        'var _expectConfig = { testInfo: null, filteredStackTrace: unfilteredStackTrace, ignoreSnapshots: false, updateSnapshots: "missing" };',
+        'function setExpectConfig(config) {',
+        '  _expectConfig = config;',
+        '}',
+        'function expectConfig() {',
+        '  return _expectConfig;',
+        '}',
+      ].join('\n'),
+      [
+        'var _expectConfig = { testInfo: null, filteredStackTrace: unfilteredStackTrace, ignoreSnapshots: false, updateSnapshots: "missing" };',
+        'function setExpectConfig(config) {',
+        '  const s = __bwAsyncCtx.workerStorage.getStore();',
+        '  if (s) { s.expectConfig = config; return; }',
+        '  _expectConfig = config;',
+        '}',
+        'function expectConfig() {',
+        '  const s = __bwAsyncCtx.workerStorage.getStore();',
+        '  return (s && s.expectConfig) ? s.expectConfig : _expectConfig;',
+        '}',
+      ].join('\n'),
+    );
+
+    // Defect fix #2a: expectTypes null receiver guard (matcherHint.ts:60)
+    source = replaceExact(
+      source,
+      'defect-expect-types-null',
+      'if (typeof receiver !== "object" || !types.includes(receiver._apiName)) {',
+      'if (receiver === null || typeof receiver !== "object" || !types.includes(receiver._apiName)) {',
+    );
+
+    // Defect fix #2b: toHaveURL(predicate) receiver validation (toHaveURL.ts:35)
+    source = replaceExact(
+      source,
+      'defect-toHaveURL-predicate-receiver',
+      'async function toHaveURLWithPredicate(page, expected, options) {\n  const matcherName = "toHaveURL";',
+      'async function toHaveURLWithPredicate(page, expected, options) {\n  const matcherName = "toHaveURL";\n  expectTypes(page, ["Page"], matcherName);',
+    );
+
+    // Defect fix #3: allow expect.poll(...).toBeOK() on single-shot APIResponse probes (expect.ts:431)
+    source = replaceExact(
+      source,
+      'defect-expect-poll-toBeOK',
+      'if (promise || customAsyncMatchers[matcherName])',
+      'if (promise || (customAsyncMatchers[matcherName] && matcherName !== "toBeOK"))',
+    );
+
+    return prelude + source;
+  }
+
+  function patchCommonIndexJs(source) {
+    const prelude = `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});\n`;
+
+    // 1. Capture WorkerMain factory when loaded in-process by coordinator
+    source = replaceExact(
+      source,
+      'virtual-startProcessRunner-capture',
+      'function startProcessRunner(create) {\n  sendMessageToParent({ method: "ready" });',
+      'function startProcessRunner(create) {\n  if (globalThis.__MILLWRIGHT_CAPTURE_WORKER_CREATE__) {\n    globalThis.__MILLWRIGHT_WORKER_CREATE__ = create;\n    return;\n  }\n  sendMessageToParent({ method: "ready" });',
+    );
+
+    // 2. Route sendMessageToParent through AsyncLocalStorage virtual worker channel when active
+    source = replaceExact(
+      source,
+      'virtual-sendMessageToParent-als',
+      'function sendMessageToParent(message) {\n  try {\n    process.send(message);',
+      'function sendMessageToParent(message) {\n  const __bwStore = __bwAsyncCtx.workerStorage.getStore();\n  if (__bwStore && __bwStore.sendToHost) {\n    __bwStore.sendToHost(message);\n    return;\n  }\n  try {\n    process.send(message);',
+    );
+
+    // 3. Per-worker cachedFileSuites map + per-worker isolated ESM/CJS spec module loading
+    source = replaceExact(
+      source,
+      'virtual-requireOrImport-isolation',
+      [
+        '  if (isModule) {',
+        '    const fileName = import_url2.default.pathToFileURL(file);',
+        '    const esmImport = () => eval(`import(${JSON.stringify(fileName)})`);',
+      ].join('\n'),
+      [
+        '  if (isModule) {',
+        '    const __bwStore = __bwAsyncCtx.workerStorage.getStore();',
+        '    const fileName = import_url2.default.pathToFileURL(file);',
+        '    const __bwUrl = __bwStore ? `${fileName.href}?bw_worker=${__bwStore.workerIndex}` : fileName;',
+        '    const esmImport = () => eval(`import(${JSON.stringify(__bwUrl)})`);',
+      ].join('\n'),
+    );
+
+    source = replaceExact(
+      source,
+      'virtual-requireOrImport-cjs-isolation',
+      '  const result = require(file);',
+      '  if (__bwAsyncCtx.workerStorage.getStore()) { try { delete require.cache[require.resolve(file)]; } catch {} }\n  const result = require(file);',
+    );
+
+    source = replaceExact(
+      source,
+      'virtual-cachedFileSuites-als',
+      [
+        'async function loadTestFile(file2, config, testErrors) {',
+        '  if (cachedFileSuites.has(file2))',
+        '    return cachedFileSuites.get(file2);',
+      ].join('\n'),
+      [
+        'async function loadTestFile(file2, config, testErrors) {',
+        '  const __bwSuiteCache = __bwAsyncCtx.workerStorage.getStore()?.cachedFileSuites || cachedFileSuites;',
+        '  if (__bwSuiteCache.has(file2))',
+        '    return __bwSuiteCache.get(file2);',
+      ].join('\n'),
+    );
+
+    source = replaceExact(
+      source,
+      'virtual-cachedFileSuites-set-als',
+      '    await requireOrImport(file2);\n    cachedFileSuites.set(file2, suite);',
+      '    await requireOrImport(file2);\n    __bwSuiteCache.set(file2, suite);',
+    );
+
+    return prelude + source;
+  }
+
+  function patchWorkerProcessEntryJs(source) {
+    const prelude = `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});\n`;
+
+    // Defect fix #4: test.skip() in afterEach/afterAll records an error instead of marking passed test skipped (workerMain.ts:429-430)
+    source = replaceExact(
+      source,
+      'defect-after-hooks-disallow-skip',
+      'testInfo.duration = testInfo._timeoutManager.defaultSlot().elapsed | 0;\n    testInfo._allowSkips = true;',
+      'testInfo.duration = testInfo._timeoutManager.defaultSlot().elapsed | 0;\n    testInfo._allowSkips = false;',
+    );
+
+    // Exact testUsesPage detection via Playwright's resolved FixtureRunner dependency closure:
+    // handles custom Page Object fixtures (which transitively depend on `page`) and never
+    // false-positives on `{ context }` tests that mention `page` in their body.
+    source = replaceExact(
+      source,
+      'virtual-track-test-uses-page',
+      '    for (const name of names)\n      this._collectFixturesInSetupOrder(this.pool.resolve(name), collector);\n    for (const registration of collector)\n      await this._setupFixtureForRegistration(registration, testInfo, runnable);',
+      '    for (const name of names)\n      this._collectFixturesInSetupOrder(this.pool.resolve(name), collector);\n    const __bwS = __bwAsyncCtx.workerStorage.getStore();\n    if (__bwS && autoFixtures === "test") {\n      __bwS.testUsesPage = Array.from(collector).some((r) => r && r.name === "page");\n    }\n    for (const registration of collector)\n      await this._setupFixtureForRegistration(registration, testInfo, runnable);',
+    );
+
+    // Single-isolate virtual worker: avoid clobbering coordinator stdout/stderr/global handlers per WorkerMain
+    source = replaceExact(
+      source,
+      'virtual-workerMain-process-hooks',
+      [
+        '    process.on("unhandledRejection", (reason) => this.unhandledError(reason));',
+        '    process.on("uncaughtException", (error) => this.unhandledError(error));',
+        '    process.stdout.write = (chunk, cb) => {',
+        '      this.dispatchEvent("stdOut", import_common3.ipc.stdioChunkToParams(chunk));',
+        '      this._currentTest?._tracing.appendStdioToTrace("stdout", chunk);',
+        '      if (typeof cb === "function")',
+        '        process.nextTick(cb);',
+        '      return true;',
+        '    };',
+        '    if (!process.env.PW_RUNNER_DEBUG) {',
+        '      process.stderr.write = (chunk, cb) => {',
+        '        this.dispatchEvent("stdErr", import_common3.ipc.stdioChunkToParams(chunk));',
+        '        this._currentTest?._tracing.appendStdioToTrace("stderr", chunk);',
+        '        if (typeof cb === "function")',
+        '          process.nextTick(cb);',
+        '        return true;',
+        '      };',
+        '    }',
+      ].join('\n'),
+      [
+        '    if (!__bwAsyncCtx.workerStorage.getStore()) {',
+        '      process.on("unhandledRejection", (reason) => this.unhandledError(reason));',
+        '      process.on("uncaughtException", (error) => this.unhandledError(error));',
+        '      process.stdout.write = (chunk, cb) => {',
+        '        this.dispatchEvent("stdOut", import_common3.ipc.stdioChunkToParams(chunk));',
+        '        this._currentTest?._tracing.appendStdioToTrace("stdout", chunk);',
+        '        if (typeof cb === "function")',
+        '          process.nextTick(cb);',
+        '        return true;',
+        '      };',
+        '      if (!process.env.PW_RUNNER_DEBUG) {',
+        '        process.stderr.write = (chunk, cb) => {',
+        '          this.dispatchEvent("stdErr", import_common3.ipc.stdioChunkToParams(chunk));',
+        '          this._currentTest?._tracing.appendStdioToTrace("stderr", chunk);',
+        '          if (typeof cb === "function")',
+        '            process.nextTick(cb);',
+        '          return true;',
+        '        };',
+        '      }',
+        '    }',
+      ].join('\n'),
+    );
+
+    // Single-isolate virtual worker: never kill sibling workers' shared Chromium roots in gracefullyCloseAll()
+    source = replaceExact(
+      source,
+      'virtual-workerMain-gracefullyClose',
+      '      await fakeTestInfo._runWithTimeout(runnable, () => gracefullyCloseAll()).catch(() => {\n      });',
+      '      if (!__bwAsyncCtx.workerStorage.getStore()) {\n        await fakeTestInfo._runWithTimeout(runnable, () => gracefullyCloseAll()).catch(() => {\n        });\n      }',
+    );
+
+    return prelude + source;
+  }
+
+  function patchPlaywrightIndexJs(source) {
+    const prelude = [
+      `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});`,
+      `const { warmContextPool: __bwWarmPool } = require(${JSON.stringify(warmPoolPath)});`,
+      `function __bwIsOwnTest(testInfo) {`,
+      `  const s = __bwAsyncCtx.workerStorage.getStore();`,
+      `  if (!s) return true;`,
+      `  return globals.currentTestInfo() === testInfo;`,
+      `}`,
+      `function __bwIsOwnContext(context, testInfo) {`,
+      `  const s = __bwAsyncCtx.workerStorage.getStore();`,
+      `  if (!s) return true;`,
+      `  if (context && context.__bwOwnerTestInfo) return context.__bwOwnerTestInfo === testInfo;`,
+      `  return globals.currentTestInfo() === testInfo;`,
+      `}`,
+      `function __bwFilterOwnedContexts(list, testInfo) {`,
+      `  if (!__bwAsyncCtx.workerStorage.getStore()) return list;`,
+      `  return list.filter((c) => c && c.__bwOwnerTestInfo === testInfo);`,
+      `}`,
+    ].join('\n') + '\n';
+
+    // 0. Isolate per-worker properties on the shared playwright-core singleton
+    source = replaceExact(
+      source,
+      'virtual-isolate-playwright-singleton',
+      '  playwright: [async ({}, use) => {\n    await use(require("playwright-core"));\n  }, { scope: "worker", box: true }],',
+      '  playwright: [async ({}, use) => {\n    const __bwPw = require("playwright-core");\n    if (__bwAsyncCtx.workerStorage.getStore()) __bwAsyncCtx.isolatePlaywrightSingleton(__bwPw);\n    await use(__bwPw);\n  }, { scope: "worker", box: true }],',
+    );
+
+    // 1. Scope ALL _setupArtifacts csiListener hooks strictly to their own concurrent testInfo
+    source = replaceExact(
+      source,
+      'virtual-csiListener-scope',
+      [
+        '      onApiCallBegin: (data, channel) => {',
+        '        const testInfo2 = globals.currentTestInfo();',
+        '        if (!testInfo2 || data.apiName.includes("setTestIdAttribute") || data.apiName === "tracing.groupEnd")',
+        '          return;',
+      ].join('\n'),
+      [
+        '      onApiCallBegin: (data, channel) => {',
+        '        const testInfo2 = globals.currentTestInfo();',
+        '        if (!testInfo2 || testInfo2 !== testInfo || data.apiName.includes("setTestIdAttribute") || data.apiName === "tracing.groupEnd")',
+        '          return;',
+      ].join('\n'),
+    );
+
+    source = replaceExact(
+      source,
+      'virtual-csiListener-end-scope',
+      [
+        '      onApiCallEnd: (data) => {',
+        '        if (data.apiName === "tracing.group")',
+      ].join('\n'),
+      [
+        '      onApiCallEnd: (data) => {',
+        '        if (!__bwIsOwnTest(testInfo))',
+        '          return;',
+        '        if (data.apiName === "tracing.group")',
+      ].join('\n'),
+    );
+
+    source = replaceExact(
+      source,
+      'virtual-csiListener-context-hooks-scope',
+      [
+        '      onWillPause: ({ keepTestTimeout }) => {',
+        '        if (!keepTestTimeout)',
+        '          globals.currentTestInfo()?._setIgnoreTimeouts(true);',
+        '      },',
+        '      runBeforeCreateBrowserContext: async (options) => {',
+        '        for (const [key, value] of Object.entries(_combinedContextOptions)) {',
+        '          if (!(key in options))',
+        '            options[key] = value;',
+        '        }',
+        '      },',
+        '      runBeforeCreateRequestContext: async (options) => {',
+        '        for (const [key, value] of Object.entries(_combinedContextOptions)) {',
+        '          if (!(key in options))',
+        '            options[key] = value;',
+        '        }',
+        '      },',
+        '      runAfterCreateBrowserContext: async (context) => {',
+        '        context.debugger.on("pausedstatechanged", () => {',
+      ].join('\n'),
+      [
+        '      onWillPause: ({ keepTestTimeout }) => {',
+        '        if (!__bwIsOwnTest(testInfo))',
+        '          return;',
+        '        if (!keepTestTimeout)',
+        '          globals.currentTestInfo()?._setIgnoreTimeouts(true);',
+        '      },',
+        '      runBeforeCreateBrowserContext: async (options) => {',
+        '        if (!__bwIsOwnTest(testInfo))',
+        '          return;',
+        '        for (const [key, value] of Object.entries(_combinedContextOptions)) {',
+        '          if (!(key in options))',
+        '            options[key] = value;',
+        '        }',
+        '      },',
+        '      runBeforeCreateRequestContext: async (options) => {',
+        '        if (!__bwIsOwnTest(testInfo))',
+        '          return;',
+        '        for (const [key, value] of Object.entries(_combinedContextOptions)) {',
+        '          if (!(key in options))',
+        '            options[key] = value;',
+        '        }',
+        '      },',
+        '      runAfterCreateBrowserContext: async (context) => {',
+        '        if (!__bwIsOwnTest(testInfo))',
+        '          return;',
+        '        context.__bwOwnerTestInfo = testInfo;',
+        '        context.debugger.on("pausedstatechanged", () => {',
+      ].join('\n'),
+    );
+
+    source = replaceExact(
+      source,
+      'virtual-csiListener-close-hooks-scope',
+      [
+        '      runAfterCreateRequestContext: async (context) => {',
+        '        await artifactsRecorder.didCreateRequestContext(context);',
+        '      },',
+        '      runBeforeCloseBrowserContext: async (context) => {',
+        '        await artifactsRecorder.willCloseBrowserContext(context);',
+        '      },',
+        '      runBeforeCloseRequestContext: async (context) => {',
+        '        await artifactsRecorder.willCloseRequestContext(context);',
+        '      }',
+      ].join('\n'),
+      [
+        '      runAfterCreateRequestContext: async (context) => {',
+        '        if (!__bwIsOwnTest(testInfo))',
+        '          return;',
+        '        context.__bwOwnerTestInfo = testInfo;',
+        '        await artifactsRecorder.didCreateRequestContext(context);',
+        '      },',
+        '      runBeforeCloseBrowserContext: async (context) => {',
+        '        if (!__bwIsOwnContext(context, testInfo))',
+        '          return;',
+        '        await artifactsRecorder.willCloseBrowserContext(context);',
+        '      },',
+        '      runBeforeCloseRequestContext: async (context) => {',
+        '        if (!__bwIsOwnContext(context, testInfo))',
+        '          return;',
+        '        await artifactsRecorder.willCloseRequestContext(context);',
+        '      }',
+      ].join('\n'),
+    );
+
+    // 1b. Scope SnapshotRecorder & ArtifactsRecorder to only contexts owned by this virtual worker's testInfo
+    source = replaceExact(
+      source,
+      'virtual-snapshot-recorder-scope',
+      '    await Promise.all(this._artifactsRecorder._playwright._allPages().map((page) => this._snapshotPage(page, false)));',
+      '    const __bwPages = __bwAsyncCtx.workerStorage.getStore()\n      ? __bwFilterOwnedContexts(this._artifactsRecorder._playwright._allContexts(), this.testInfo).flatMap((c) => c.pages())\n      : this._artifactsRecorder._playwright._allPages();\n    await Promise.all(__bwPages.map((page) => this._snapshotPage(page, false)));',
+    );
+
+    source = replaceExact(
+      source,
+      'virtual-artifacts-recorder-start-scope',
+      [
+        '    await Promise.all(this._playwright._allContexts().map((context) => this.didCreateBrowserContext(context)));',
+        '    const existingApiRequests = Array.from(this._playwright.request._contexts);',
+      ].join('\n'),
+      [
+        '    await Promise.all(__bwFilterOwnedContexts(this._playwright._allContexts(), testInfo).map((context) => this.didCreateBrowserContext(context)));',
+        '    const existingApiRequests = __bwFilterOwnedContexts(Array.from(this._playwright.request._contexts), testInfo);',
+      ].join('\n'),
+    );
+
+    source = replaceExact(
+      source,
+      'virtual-artifacts-recorder-finish-scope',
+      [
+        '    const leftoverContexts = this._playwright._allContexts();',
+        '    const leftoverApiRequests = Array.from(this._playwright.request._contexts);',
+      ].join('\n'),
+      [
+        '    const leftoverContexts = __bwFilterOwnedContexts(this._playwright._allContexts(), this._testInfo);',
+        '    const leftoverApiRequests = __bwFilterOwnedContexts(Array.from(this._playwright.request._contexts), this._testInfo);',
+      ].join('\n'),
+    );
+
+    // 2. Shared in-process CDP-pipe BrowserPool inside single-isolate virtual workers
+    source = replaceExact(
+      source,
+      'virtual-shared-browser-fixture',
+      [
+        '    const browser = await playwright[browserName].launch();',
+        '    if (process.env.PLAYWRIGHT_DASHBOARD)',
+        '      await browser.bind(`worker-${workerInfo.parallelIndex}`);',
+        '    await use(browser);',
+        '    await browser.close({ reason: "Test ended." });',
+      ].join('\n'),
+      [
+        '    const __bwStore = __bwAsyncCtx.workerStorage.getStore();',
+        '    if (__bwStore && __bwStore.sharedBrowserRootCount > 0) {',
+        '      const __bwRootIdx = workerInfo.parallelIndex % __bwStore.sharedBrowserRootCount;',
+        '      __bwStore.browserAcquireArgs = { playwright, browserName, rootIdx: __bwRootIdx, launchOptions: _browserOptions };',
+        '      const __bwBrowser = await __bwAsyncCtx.sharedBrowserPool.acquire(playwright, browserName, __bwRootIdx, _browserOptions);',
+        '      await use(__bwBrowser);',
+        '      return;',
+        '    }',
+        '    const browser = await playwright[browserName].launch();',
+        '    if (process.env.PLAYWRIGHT_DASHBOARD)',
+        '      await browser.bind(`worker-${workerInfo.parallelIndex}`);',
+        '    await use(browser);',
+        '    await browser.close({ reason: "Test ended." });',
+      ].join('\n'),
+    );
+
+    // 3. Pre-warmed ephemeral BrowserContext pool with full _combinedContextOptions key,
+    // trace bypass, owner tagging, and transparent pooled browser crash recovery.
+    source = replaceExact(
+      source,
+      'virtual-warm-context-and-asset-cache',
+      '      const context = await browser.newContext({ ...videoOptions, ...options });',
+      [
+        '      const __bwStoreCtx = __bwAsyncCtx.workerStorage.getStore();',
+        '      let __bwLiveBrowser = browser;',
+        '      if (__bwStoreCtx && __bwStoreCtx.sharedBrowserRootCount > 0 && !__bwLiveBrowser.isConnected() && __bwStoreCtx.browserAcquireArgs) {',
+        '        const __a = __bwStoreCtx.browserAcquireArgs;',
+        '        __bwLiveBrowser = await __bwAsyncCtx.sharedBrowserPool.acquire(__a.playwright, __a.browserName, __a.rootIdx, __a.launchOptions);',
+        '      }',
+        '      const __bwFullOpts = { ..._combinedContextOptions, ...videoOptions, ...options };',
+        '      const __bwTraceActive = !!testInfo._tracing.traceOptions();',
+        '      const __bwWantsWarmPage = !captureVideo && !__bwTraceActive && !!__bwStoreCtx?.testUsesPage && !options;',
+        '      const context = (__bwStoreCtx && !captureVideo && !__bwTraceActive)',
+        '        ? await __bwWarmPool.takeOrCreate(__bwLiveBrowser, __bwFullOpts, __bwWantsWarmPage)',
+        '        : await __bwLiveBrowser.newContext({ ...videoOptions, ...options });',
+        '      if (__bwStoreCtx && !context.__bwOwnerTestInfo) context.__bwOwnerTestInfo = testInfo;',
+      ].join('\n'),
+    );
+
+    // 4. Consume pre-warmed untouched blank page in page fixture (saves ~20ms newPage cold latency)
+    source = replaceExact(
+      source,
+      'virtual-warm-page-consume',
+      [
+        '  page: async ({ context, _reuseContext }, use) => {',
+        '    if (!_reuseContext) {',
+        '      await use(await context.newPage());',
+      ].join('\n'),
+      [
+        '  page: async ({ context, _reuseContext }, use) => {',
+        '    if (!_reuseContext) {',
+        '      const __bwPrePage = context.__bwWarmPage && !context.__bwWarmPage.isClosed() ? context.__bwWarmPage : null;',
+        '      if (__bwPrePage) context.__bwWarmPage = null;',
+        '      await use(__bwPrePage || await context.newPage());',
+      ].join('\n'),
+    );
+
+    return prelude + source;
+  }
+
+  function patchCoreBundleJs(source) {
+    // Defect fix #1: trial: true never dispatches page input events even with force: true or dragAndDrop (dom.ts:456)
+    source = replaceExact(
+      source,
+      'defect-trial-blocks-input-with-force-and-drag',
+      'progress3.log(`  performing ${actionName} action`);\n          await action(progress3, point);',
+      'progress3.log(`  performing ${actionName} action`);\n          if (!(options.trial && (force || actionName === "move and up" || actionName === "move and down")))\n            await action(progress3, point);',
+    );
+
+    // res_fresh_context_default_and_clean_reuse: resetForReuse clears permissions, geolocation, extraHTTPHeaders, offline
+    source = replaceExact(
+      source,
+      'reuse-context-hygiene-reset',
+      'await this.setStorageState(progress2, this._options.storageState, "resetForReuse");\n        await page?.resetForReuse(progress2);',
+      [
+        'await this.setStorageState(progress2, this._options.storageState, "resetForReuse");',
+        '        await progress2.race(this.clearPermissions()).catch(() => {});',
+        '        await progress2.race(this.setGeolocation(this._options.geolocation)).catch(() => {});',
+        '        await progress2.race(this.setExtraHTTPHeaders(this._options.extraHTTPHeaders || [])).catch(() => {});',
+        '        await progress2.race(this.setOffline(!!this._options.offline)).catch(() => {});',
+        '        await page?.resetForReuse(progress2);',
+      ].join('\n'),
+    );
+
+    // Tier-1 Security T1-01: bind internal SOCKS5 forwarder strictly to 127.0.0.1 and close on browser launch failure
+    source = replaceExact(
+      source,
+      'security-t1-01-socks-loopback',
+      'launchOptions.socksProxyPort = await socksProxy.listen(0);',
+      'launchOptions.socksProxyPort = await socksProxy.listen(0, "127.0.0.1");',
+    );
+    source = replaceExact(
+      source,
+      'security-t1-01-socks-cleanup-on-launch-error',
+      'const browser = await controller.run((progress2) => browserType.launch(progress2, launchOptions), launchOptions.timeout);',
+      'let browser;\n        try {\n          browser = await controller.run((progress2) => browserType.launch(progress2, launchOptions), launchOptions.timeout);\n        } catch (launchErr) {\n          if (socksProxy) await socksProxy.close().catch(() => {});\n          throw launchErr;\n        }',
+    );
+
+    // Tier-1 Security T1-02: never allow PWTEST_UNDER_TEST to bypass filterLaunchOptions remote RCE guards
+    source = replaceExact(
+      source,
+      'security-t1-02-filter-launch-options-firefox',
+      'firefoxUserPrefs: isUnderTest() || allowUnsafe ? options.firefoxUserPrefs : void 0,',
+      'firefoxUserPrefs: allowUnsafe ? options.firefoxUserPrefs : void 0,',
+    );
+    source = replaceExact(
+      source,
+      'security-t1-02-filter-launch-options-exec',
+      'executablePath: isUnderTest() || allowUnsafe ? options.executablePath : void 0,',
+      'executablePath: allowUnsafe ? options.executablePath : void 0,',
+    );
+
+    // Tier-1 Security T1-03: GET /json on launchServer must never disclose secret wsPath token
+    source = replaceExact(
+      source,
+      'security-t1-03-hide-wspath-json',
+      'response2.end(JSON.stringify({\n                wsEndpointPath: this._options.path\n              }));',
+      'response2.end(JSON.stringify({\n                ok: true\n              }));',
+    );
+
+    // Tier-1 Security T1-06: _isAllowedOrigin must validate exact host:port (prevent cross-port CSWSH on loopback)
+    source = replaceExact(
+      source,
+      'security-t1-06-cswsh-origin-port',
+      [
+        '      _isAllowedOrigin(origin) {',
+        '        if (!origin)',
+        '          return true;',
+        '        try {',
+        '          const hostname = new URL(origin).hostname.toLowerCase();',
+        '          const bracketed = hostname.includes(":") ? `[${hostname}]` : hostname;',
+        '          return this._allowedHosts.has(hostname) || this._allowedHosts.has(bracketed);',
+        '        } catch {',
+        '          return false;',
+        '        }',
+        '      }',
+      ].join('\n'),
+      [
+        '      _isAllowedOrigin(origin) {',
+        '        if (!origin)',
+        '          return true;',
+        '        try {',
+        '          const parsed = new URL(origin);',
+        '          const host = parsed.host.toLowerCase();',
+        '          const serverPort = this.server?.address()?.port;',
+        '          const originPort = parsed.port || (parsed.protocol === "https:" ? "443" : "80");',
+        '          if (serverPort && String(serverPort) !== String(originPort))',
+        '            return false;',
+        '          const hostname = parsed.hostname.toLowerCase();',
+        '          const bracketed = hostname.includes(":") ? `[${hostname}]` : hostname;',
+        '          return this._allowedHosts.has(host) || this._allowedHosts.has(hostname) || this._allowedHosts.has(bracketed);',
+        '        } catch {',
+        '          return false;',
+        '        }',
+        '      }',
+      ].join('\n'),
+    );
+
+    // Tier-1 Security T1-15: BrowserContextDispatcher.createTempFiles rejects '..' / '.' / path separators in rootDirName
+    source = replaceExact(
+      source,
+      'security-t1-15-createTempFiles-rootDirName',
+      'const tempDirWithRootName = params2.rootDirName ? import_path35.default.join(tmpDir, import_path35.default.basename(params2.rootDirName)) : tmpDir;',
+      'const tempDirWithRootName = params2.rootDirName ? (() => { const base = import_path35.default.basename(params2.rootDirName); if (!base || base === "." || base === ".." || base !== params2.rootDirName || /[\\\\/]/.test(params2.rootDirName)) throw new Error("Invalid rootDirName: " + params2.rootDirName); return import_path35.default.join(tmpDir, base); })() : tmpDir;',
+    );
+
+    if (strictIsolation) {
+      globalThis.__MILLWRIGHT_STRICT_ISOLATION__ = true;
+    }
+
+    return source;
+  }
+
+  function patchRunnerIndexJs(source) {
+    const prelude = [
+      `const { schedulerBridge: __bwSched } = require(${JSON.stringify(schedulerBridgePath)});`,
+      `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});`,
+      `const { warmContextPool: __bwWarmPool } = require(${JSON.stringify(warmPoolPath)});`,
+      `const { workStealClient: __bwWs } = require(${JSON.stringify(workStealClientPath)});`,
+    ].join('\n') + '\n';
+
+    // Hook Dispatcher.run to initialize Rust AIMD + optional cross-runner work-stealing + clean pool shutdown
+    source = replaceExact(
+      source,
+      'sched-dispatcher-run-init',
+      [
+        '    this._queue = testGroups;',
+        '    for (const group of testGroups)',
+        '      this._updateCounterForWorkerHash(group.workerHash, 1);',
+        '    this._isStopped = false;',
+        '    this._workerSlots = [];',
+        '    if (!this._ignoreMaxFailures && this._testRun.hasReachedMaxFailures())',
+        '      void this.stop();',
+        '    for (let i = 0; i < this._testRun.config.config.workers; i++)',
+        '      this._workerSlots.push({});',
+        '    for (let i = 0; i < this._workerSlots.length; i++)',
+        '      this._scheduleJob();',
+        '    this._checkFinished();',
+        '    await this._finished;',
+      ].join('\n'),
+      [
+        '    __bwSched.init(this._testRun.config.config.workers, () => this._scheduleJob());',
+        '    if (__bwWs.isEnabled()) {',
+        '      await __bwWs.register(testGroups, this._testRun.config.config.rootDir, this._ignoreMaxFailures ? 0 : this._testRun.config.config.maxFailures);',
+        '      __bwWs.startHeartbeat(() => { void this.stop().catch(() => {}); });',
+        '      this._queue = [];',
+        '    } else {',
+        '      this._queue = testGroups;',
+        '      for (const group of testGroups)',
+        '        this._updateCounterForWorkerHash(group.workerHash, 1);',
+        '    }',
+        '    this._isStopped = false;',
+        '    this._workerSlots = [];',
+        '    if (!this._ignoreMaxFailures && this._testRun.hasReachedMaxFailures())',
+        '      void this.stop();',
+        '    for (let i = 0; i < this._testRun.config.config.workers; i++)',
+        '      this._workerSlots.push({});',
+        '    for (let i = 0; i < this._workerSlots.length; i++)',
+        '      this._scheduleJob();',
+        '    this._checkFinished();',
+        '    try {',
+        '      await this._finished;',
+        '    } finally {',
+        '      if (__bwWs.isEnabled()) __bwWs.stopHeartbeat();',
+        '      await __bwWarmPool.drainAll().catch(() => {});',
+        '      await __bwAsyncCtx.sharedBrowserPool.closeAll().catch(() => {});',
+        '    }',
+      ].join('\n'),
+    );
+
+    // Keep retries/remaining jobs bound to their work-stealing lease until all local attempts complete
+    source = replaceExact(
+      source,
+      'worksteal-preserve-lease-on-retries',
+      [
+        '    if (!this._isStopped) {',
+        '      if (result.remainingJob) {',
+        '        this._queue.unshift(result.remainingJob);',
+        '        this._updateCounterForWorkerHash(result.remainingJob.workerHash, 1);',
+        '      }',
+        '      if (result.isolatedRetriesJob) {',
+        '        this._isolatedJobs.add(result.isolatedRetriesJob);',
+        '        this._queue.push(result.isolatedRetriesJob);',
+        '        this._updateCounterForWorkerHash(result.isolatedRetriesJob.workerHash, 1);',
+        '      }',
+        '    }',
+      ].join('\n'),
+      [
+        '    if (job.__bwLease && result.didFail) {',
+        '      job.__bwLease.failedCount = (job.__bwLease.failedCount || 0) + 1;',
+        '    }',
+        '    if (!this._isStopped) {',
+        '      if (result.remainingJob) {',
+        '        if (job.__bwLease) { result.remainingJob.__bwLease = job.__bwLease; job.__bwLease.pendingLocalJobs++; }',
+        '        this._queue.unshift(result.remainingJob);',
+        '        this._updateCounterForWorkerHash(result.remainingJob.workerHash, 1);',
+        '      }',
+        '      if (result.isolatedRetriesJob) {',
+        '        if (job.__bwLease) { result.isolatedRetriesJob.__bwLease = job.__bwLease; job.__bwLease.pendingLocalJobs++; }',
+        '        this._isolatedJobs.add(result.isolatedRetriesJob);',
+        '        this._queue.push(result.isolatedRetriesJob);',
+        '        this._updateCounterForWorkerHash(result.isolatedRetriesJob.workerHash, 1);',
+        '      }',
+        '    }',
+        '    if (job.__bwLease) {',
+        '      job.__bwLease.pendingLocalJobs--;',
+        '      if (job.__bwLease.pendingLocalJobs <= 0) {',
+        '        const __wsRes = await __bwWs.finishLease(job.__bwLease);',
+        '        if (__wsRes && __wsRes.stop) void this.stop().catch(() => {});',
+        '      }',
+        '    }',
+      ].join('\n'),
+    );
+
+    // Keep Dispatcher open while cross-runner work-stealing claims or wait-retries are in-flight
+    source = replaceExact(
+      source,
+      'worksteal-check-finished-and-redundancy',
+      [
+        '  _checkFinished() {',
+        '    if (this._finished.isDone())',
+        '      return;',
+        '    if (this._queue.length && !this._isStopped)',
+        '      return;',
+        '    if (this._workerSlots.some((w) => !!w.jobDispatcher))',
+        '      return;',
+        '    this._finished.resolve();',
+        '  }',
+        '  _isWorkerRedundant(worker) {',
+      ].join('\n'),
+      [
+        '  _checkFinished() {',
+        '    if (this._finished.isDone())',
+        '      return;',
+        '    if (this._queue.length && !this._isStopped)',
+        '      return;',
+        '    if (this._workerSlots.some((w) => !!w.jobDispatcher))',
+        '      return;',
+        '    if (__bwWs.isEnabled() && !this._isStopped && (!__bwWs.isDrained() || __bwWs.hasInFlightClaims()))',
+        '      return;',
+        '    this._finished.resolve();',
+        '  }',
+        '  _isWorkerRedundant(worker) {',
+        '    if (__bwWs.isEnabled() && !__bwWs.isDrained()) return false;',
+      ].join('\n'),
+    );
+
+    // Hook Dispatcher._scheduleJob to consult Rust AIMD admission ceiling & pull from Rust work-stealing coordinator
+    source = replaceExact(
+      source,
+      'sched-dispatcher-schedule-job',
+      [
+        '  _scheduleJob() {',
+        '    if (this._isStopped)',
+        '      return;',
+        '    const jobIndex = this._findFirstJobToRun();',
+        '    if (jobIndex === -1)',
+        '      return;',
+        '    const job = this._queue[jobIndex];',
+        '    let workerIndex = this._workerSlots.findIndex((w) => !w.jobDispatcher && w.worker && w.worker.hash() === job.workerHash && !w.worker.didSendStop());',
+        '    if (workerIndex === -1)',
+        '      workerIndex = this._workerSlots.findIndex((w) => !w.jobDispatcher);',
+        '    if (workerIndex === -1) {',
+        '      return;',
+        '    }',
+        '    this._queue.splice(jobIndex, 1);',
+        '    const jobDispatcher = new JobDispatcher(job, this._testRun, this._ignoreMaxFailures ? void 0 : () => this.stop().catch(() => {',
+        '    }));',
+        '    this._workerSlots[workerIndex].jobDispatcher = jobDispatcher;',
+        '    void this._runJobInWorker(workerIndex, jobDispatcher).then(() => {',
+        '      this._workerSlots[workerIndex].jobDispatcher = void 0;',
+        '      this._checkFinished();',
+        '      this._scheduleJob();',
+        '    });',
+        '  }',
+      ].join('\n'),
+      [
+        '  _scheduleJob() {',
+        '    if (this._isStopped)',
+        '      return;',
+        '    const __bwActive = this._workerSlots.filter((w) => !!w.jobDispatcher).length;',
+        '    if (__bwSched.shouldThrottle(__bwActive))',
+        '      return;',
+        '    const jobIndex = this._findFirstJobToRun();',
+        '    if (jobIndex === -1) {',
+        '      if (__bwWs.isEnabled() && !__bwWs.isDrained()) {',
+        '        const __freeSlot = this._workerSlots.findIndex((w) => !w.jobDispatcher);',
+        '        if (__freeSlot !== -1) {',
+        '          const __pref = this._workerSlots.filter((w) => !w.jobDispatcher && w.worker && !w.worker.didSendStop()).map((w) => w.worker.hash());',
+        '          void __bwWs.claimNext(__pref).then((res) => {',
+        '            if (this._isStopped) { this._checkFinished(); return; }',
+        '            if (res.action === "run" && res.group) {',
+        '              this._queue.push(res.group);',
+        '              this._updateCounterForWorkerHash(res.group.workerHash, 1);',
+        '              this._scheduleJob();',
+        '            } else if (res.action === "stop") {',
+        '              void this.stop().catch(() => {});',
+        '            } else if (res.action === "wait") {',
+        '              __bwWs.scheduleWaitRetry(res.retry_after_ms, () => this._scheduleJob());',
+        '            } else {',
+        '              this._checkFinished();',
+        '            }',
+        '          }).catch((err) => {',
+        '            console.error("[millwright-coord] claim failed:", err?.message || err);',
+        '            void this.stop().catch(() => {});',
+        '          });',
+        '        }',
+        '      }',
+        '      return;',
+        '    }',
+        '    const job = this._queue[jobIndex];',
+        '    let workerIndex = this._workerSlots.findIndex((w) => !w.jobDispatcher && w.worker && w.worker.hash() === job.workerHash && !w.worker.didSendStop());',
+        '    if (workerIndex === -1)',
+        '      workerIndex = this._workerSlots.findIndex((w) => !w.jobDispatcher);',
+        '    if (workerIndex === -1) {',
+        '      return;',
+        '    }',
+        '    this._queue.splice(jobIndex, 1);',
+        '    const jobDispatcher = new JobDispatcher(job, this._testRun, this._ignoreMaxFailures ? void 0 : () => this.stop().catch(() => {',
+        '    }));',
+        '    this._workerSlots[workerIndex].jobDispatcher = jobDispatcher;',
+        '    const __bwStart = Date.now();',
+        '    __bwSched.onDispatch(workerIndex, this._workerSlots[workerIndex].worker?.workerIndex);',
+        '    void this._runJobInWorker(workerIndex, jobDispatcher).then(() => {',
+        '      this._workerSlots[workerIndex].jobDispatcher = void 0;',
+        '      __bwSched.onComplete(workerIndex, Date.now() - __bwStart);',
+        '      this._checkFinished();',
+        '      this._scheduleJob();',
+        '    });',
+        '  }',
+      ].join('\n'),
+    );
+
+    return prelude + source;
+  }
+
+  // Hook Module.prototype._compile so Playwright's own transform/pirates hook on Module._extensions['.js']
+  // can never bypass Millwright's in-memory patches.
+  const origCompile = Module.prototype._compile;
+  Module.prototype._compile = function millwrightCompile(content, filename) {
+    const normalized = String(filename || '').replace(/\\/g, '/');
+    let patcher = null;
+    if (normalized.endsWith('/playwright/lib/globals.js')) {
+      patcher = patchGlobalsJs;
+    } else if (normalized.endsWith('/playwright/lib/matchers/expect.js')) {
+      patcher = patchExpectJs;
+    } else if (normalized.endsWith('/playwright/lib/common/index.js')) {
+      patcher = patchCommonIndexJs;
+    } else if (normalized.endsWith('/playwright/lib/worker/workerProcessEntry.js')) {
+      patcher = patchWorkerProcessEntryJs;
+    } else if (normalized.endsWith('/playwright/lib/runner/index.js')) {
+      patcher = patchRunnerIndexJs;
+    } else if (normalized.endsWith('/playwright/lib/index.js')) {
+      patcher = patchPlaywrightIndexJs;
+    } else if (normalized.endsWith('/playwright-core/lib/coreBundle.js')) {
+      patcher = patchCoreBundleJs;
+    }
+    if (!patcher) {
+      return origCompile.call(this, content, filename);
+    }
+    const patched = patcher(content);
+    return origCompile.call(this, patched, filename);
+  };
+}

@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "bloodwright-scheduler"
+name = "millwright-scheduler"
 version = "0.1.0"

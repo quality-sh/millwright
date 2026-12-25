@@ -1,0 +1,902 @@
+//! Persistent zero-dependency Rust scheduler binary for Millwright (`millwright-sched`).
+//!
+//! Supports two modes in one small static binary:
+//! 1. Default (no args): stdin/stdout NDJSON coprocess running the live AIMD 3-gate admission
+//!    controller (`aimd::AimdController`) + 12-invariant shadow monitor.
+//! 2. `serve`: zero-dependency HTTP/1.1 JSON dynamic cross-runner work-stealing coordinator
+//!    (`work_steal::WorkStealCoordinator`) with LPT ordering, monotonic lease fencing,
+//!    automatic crash reclaim, global `max_failures` fast-stop, and optional Bearer auth.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use millwright_scheduler::aimd::{
+    read_linux_memory_ratio, AimdConfig, AimdController, ResourceSample,
+};
+use millwright_scheduler::work_steal::{ClaimDecision, GroupSpec, WorkStealCoordinator};
+
+struct LiveMonitor {
+    max_workers: usize,
+    aimd: AimdController,
+    active_slots: BTreeMap<usize, (String, u32)>,
+    seen_workers: BTreeSet<u32>,
+    max_worker_seen: Option<u32>,
+    stopped: bool,
+    dispatches: u64,
+    completions: u64,
+    violations: Vec<String>,
+}
+
+impl LiveMonitor {
+    fn new(max_workers: usize) -> Self {
+        Self {
+            max_workers: max_workers.max(1),
+            aimd: AimdController::new(AimdConfig::for_max_workers(max_workers)),
+            active_slots: BTreeMap::new(),
+            seen_workers: BTreeSet::new(),
+            max_worker_seen: None,
+            stopped: false,
+            dispatches: 0,
+            completions: 0,
+            violations: Vec::new(),
+        }
+    }
+
+    fn on_dispatch(&mut self, slot: usize, job_id: String, worker_index: Option<u32>) -> Result<(), String> {
+        self.dispatches += 1;
+        if self.stopped {
+            let msg = format!("I10 live dispatch after stop on slot {} job {}", slot, job_id);
+            self.violations.push(msg.clone());
+            return Err(msg);
+        }
+        if slot >= self.max_workers {
+            let msg = format!("I2 live slot {} >= max_workers {}", slot, self.max_workers);
+            self.violations.push(msg.clone());
+            return Err(msg);
+        }
+        if let Some((existing_job, _)) = self.active_slots.get(&slot) {
+            let msg = format!(
+                "I1 double active lease on slot {}: existing={} new={}",
+                slot, existing_job, job_id
+            );
+            self.violations.push(msg.clone());
+            return Err(msg);
+        }
+        let wi = worker_index.unwrap_or(0);
+        if let Some(w) = worker_index {
+            self.seen_workers.insert(w);
+            self.max_worker_seen = Some(self.max_worker_seen.map_or(w, |m| m.max(w)));
+        }
+        self.active_slots.insert(slot, (job_id, wi));
+        Ok(())
+    }
+
+    fn on_complete(&mut self, slot: usize, duration_ms: f64, cpu_ratio: f64) -> (usize, f64, f64) {
+        self.completions += 1;
+        self.active_slots.remove(&slot);
+        self.aimd.record_latency_ms(duration_ms);
+        let mem_ratio = read_linux_memory_ratio();
+        let decision = self.aimd.step(ResourceSample {
+            mem_ratio,
+            cpu_ratio,
+            active_slots: self.active_slots.len(),
+        });
+        (decision.target_workers, decision.mem_ratio, decision.latency_ratio)
+    }
+
+    fn on_stop(&mut self) {
+        self.stopped = true;
+    }
+}
+
+// ---------------- Minimal Zero-Dependency JSON Parser & Escaper ----------------
+
+#[derive(Debug, Clone)]
+enum JsonVal {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<JsonVal>),
+    Obj(BTreeMap<String, JsonVal>),
+}
+
+impl JsonVal {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            JsonVal::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            JsonVal::Num(n) if *n >= 0.0 => Some(*n as u64),
+            _ => None,
+        }
+    }
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            JsonVal::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+    fn as_arr(&self) -> Option<&[JsonVal]> {
+        match self {
+            JsonVal::Arr(a) => Some(a.as_slice()),
+            _ => None,
+        }
+    }
+    fn get(&self, key: &str) -> Option<&JsonVal> {
+        match self {
+            JsonVal::Obj(m) => m.get(key),
+            _ => None,
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(s: &'a str) -> Self {
+        Self { bytes: s.as_bytes(), pos: 0 }
+    }
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.bytes.get(self.pos).copied()
+    }
+    fn parse_val(&mut self) -> Result<JsonVal, String> {
+        match self.peek() {
+            Some(b'{') => self.parse_obj(),
+            Some(b'[') => self.parse_arr(),
+            Some(b'"') => self.parse_str().map(JsonVal::Str),
+            Some(b't') => {
+                if self.bytes[self.pos..].starts_with(b"true") {
+                    self.pos += 4;
+                    Ok(JsonVal::Bool(true))
+                } else {
+                    Err("invalid true".into())
+                }
+            }
+            Some(b'f') => {
+                if self.bytes[self.pos..].starts_with(b"false") {
+                    self.pos += 5;
+                    Ok(JsonVal::Bool(false))
+                } else {
+                    Err("invalid false".into())
+                }
+            }
+            Some(b'n') => {
+                if self.bytes[self.pos..].starts_with(b"null") {
+                    self.pos += 4;
+                    Ok(JsonVal::Null)
+                } else {
+                    Err("invalid null".into())
+                }
+            }
+            Some(c) if c.is_ascii_digit() || c == b'-' => self.parse_num(),
+            _ => Err("unexpected json token".into()),
+        }
+    }
+    fn parse_str(&mut self) -> Result<String, String> {
+        self.skip_ws();
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return Err("expected quote".into());
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if b == b'"' {
+                return Ok(out);
+            }
+            if b == b'\\' {
+                if self.pos >= self.bytes.len() {
+                    return Err("unterminated escape".into());
+                }
+                let esc = self.bytes[self.pos];
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        if self.pos + 4 > self.bytes.len() {
+                            return Err("short unicode escape".into());
+                        }
+                        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                            .map_err(|_| "bad utf8")?;
+                        let code = u32::from_str_radix(hex, 16).map_err(|_| "bad hex")?;
+                        self.pos += 4;
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                        }
+                    }
+                    _ => return Err("invalid escape".into()),
+                }
+            } else {
+                // Handle UTF-8 multi-byte characters cleanly
+                let start = self.pos - 1;
+                let s = std::str::from_utf8(&self.bytes[start..]).map_err(|_| "invalid utf8")?;
+                let ch = s.chars().next().ok_or("eof")?;
+                out.push(ch);
+                self.pos = start + ch.len_utf8();
+            }
+        }
+        Err("unterminated string".into())
+    }
+    fn parse_num(&mut self) -> Result<JsonVal, String> {
+        self.skip_ws();
+        let start = self.pos;
+        while self.pos < self.bytes.len() {
+            let c = self.bytes[self.pos];
+            if c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.' | b'e' | b'E') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "bad num")?;
+        s.parse::<f64>().map(JsonVal::Num).map_err(|_| "invalid number".into())
+    }
+    fn parse_arr(&mut self) -> Result<JsonVal, String> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonVal::Arr(items));
+        }
+        loop {
+            items.push(self.parse_val()?);
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonVal::Arr(items));
+                }
+                _ => return Err("expected , or ]".into()),
+            }
+        }
+    }
+    fn parse_obj(&mut self) -> Result<JsonVal, String> {
+        self.pos += 1; // '{'
+        let mut map = BTreeMap::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonVal::Obj(map));
+        }
+        loop {
+            let k = self.parse_str()?;
+            if self.peek() != Some(b':') {
+                return Err("expected :".into());
+            }
+            self.pos += 1;
+            let v = self.parse_val()?;
+            map.insert(k, v);
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonVal::Obj(map));
+                }
+                _ => return Err("expected , or }".into()),
+            }
+        }
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+// ---------------- Work-Stealing HTTP/1.1 Server (`millwright-sched serve`) ----------------
+
+const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+struct ServerState {
+    coord: Mutex<WorkStealCoordinator>,
+    auth_token: Option<String>,
+    history_file: Option<String>,
+}
+
+impl ServerState {
+    fn persist_history(&self, history: &BTreeMap<String, u64>) {
+        let Some(ref path) = self.history_file else {
+            return;
+        };
+        let mut body = String::from("{");
+        for (idx, (k, v)) in history.iter().enumerate() {
+            if idx > 0 {
+                body.push(',');
+            }
+            body.push_str(&json_escape(k));
+            body.push(':');
+            body.push_str(&v.to_string());
+        }
+        body.push('}');
+        let tmp = format!("{path}.tmp");
+        if fs::write(&tmp, body).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+}
+
+fn write_http_response(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn handle_http_connection(mut stream: TcpStream, state: Arc<ServerState>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let mut reader = BufReader::new(match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    });
+
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let parts: Vec<&str> = req_line.trim().split_whitespace().collect();
+    if parts.len() < 2 {
+        write_http_response(&mut stream, 400, "Bad Request", "{\"error\":\"bad_request\"}");
+        return;
+    }
+    let method = parts[0];
+    let raw_path = parts[1].split('?').next().unwrap_or(parts[1]);
+
+    let mut content_len: usize = 0;
+    let mut auth_header: Option<String> = None;
+    loop {
+        let mut hline = String::new();
+        if reader.read_line(&mut hline).unwrap_or(0) == 0 {
+            break;
+        }
+        let trimmed = hline.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            if kl == "content-length" {
+                content_len = v.trim().parse::<usize>().unwrap_or(0);
+            } else if kl == "authorization" {
+                auth_header = Some(v.trim().to_string());
+            }
+        }
+    }
+
+    if content_len > MAX_HTTP_BODY_BYTES {
+        write_http_response(&mut stream, 413, "Payload Too Large", "{\"error\":\"body_too_large\"}");
+        return;
+    }
+
+    if let Some(ref expected_token) = state.auth_token {
+        let expected_hdr = format!("Bearer {expected_token}");
+        let ok = auth_header
+            .as_deref()
+            .map(|h| constant_time_eq(h.as_bytes(), expected_hdr.as_bytes()))
+            .unwrap_or(false);
+        if !ok && raw_path != "/health" {
+            write_http_response(&mut stream, 401, "Unauthorized", "{\"error\":\"unauthorized\"}");
+            return;
+        }
+    }
+
+    let mut body_buf = vec![0u8; content_len];
+    if content_len > 0 && reader.read_exact(&mut body_buf).is_err() {
+        write_http_response(&mut stream, 400, "Bad Request", "{\"error\":\"incomplete_body\"}");
+        return;
+    }
+    let body_str = String::from_utf8_lossy(&body_buf);
+
+    if method == "GET" && raw_path == "/health" {
+        write_http_response(&mut stream, 200, "OK", "{\"ok\":true}");
+        return;
+    }
+
+    // Routes: /v1/runs/<run_id>/(register|claim|heartbeat|complete|status)
+    let segs: Vec<&str> = raw_path.trim_start_matches('/').split('/').collect();
+    if segs.len() != 4 || segs[0] != "v1" || segs[1] != "runs" || segs[2].is_empty() {
+        write_http_response(&mut stream, 404, "Not Found", "{\"error\":\"not_found\"}");
+        return;
+    }
+    let run_id = segs[2];
+    let action = segs[3];
+    let now_ms = now_epoch_ms();
+
+    if method == "GET" && action == "status" {
+        let snap = state.coord.lock().unwrap().snapshot_run(run_id, now_ms);
+        let mut runners_json = String::from("{");
+        for (idx, (rid, rstats)) in snap.runners.iter().enumerate() {
+            if idx > 0 {
+                runners_json.push(',');
+            }
+            runners_json.push_str(&format!(
+                "{}:{{\"claimed\":{},\"completed\":{},\"failed_tests\":{},\"total_duration_ms\":{}}}",
+                json_escape(rid),
+                rstats.claimed,
+                rstats.completed,
+                rstats.failed_tests,
+                rstats.total_duration_ms
+            ));
+        }
+        runners_json.push('}');
+        let out = format!(
+            "{{\"total\":{},\"pending\":{},\"leased\":{},\"completed\":{},\"reclaimed\":{},\"stale_rejected\":{},\"total_failures\":{},\"max_failures\":{},\"stopped\":{},\"runners\":{}}}",
+            snap.total,
+            snap.pending,
+            snap.leased,
+            snap.completed,
+            snap.reclaimed,
+            snap.stale_rejected,
+            snap.total_failures,
+            snap.max_failures,
+            snap.stopped,
+            runners_json
+        );
+        write_http_response(&mut stream, 200, "OK", &out);
+        return;
+    }
+
+    if method != "POST" {
+        write_http_response(&mut stream, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+        return;
+    }
+
+    let parsed = match JsonParser::new(&body_str).parse_val() {
+        Ok(v) => v,
+        Err(e) => {
+            write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                &format!("{{\"error\":{}}}", json_escape(&e)),
+            );
+            return;
+        }
+    };
+
+    match action {
+        "register" => {
+            let max_failures = parsed.get("max_failures").and_then(JsonVal::as_u64).unwrap_or(0);
+            let mut specs = Vec::new();
+            if let Some(arr) = parsed.get("groups").and_then(JsonVal::as_arr) {
+                for item in arr {
+                    if let Some(key) = item.get("key").and_then(JsonVal::as_str) {
+                        let worker_hash = item
+                            .get("worker_hash")
+                            .and_then(JsonVal::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let estimated_ms = item
+                            .get("estimated_ms")
+                            .and_then(JsonVal::as_u64)
+                            .unwrap_or(1000);
+                        specs.push(GroupSpec {
+                            key: key.to_string(),
+                            worker_hash,
+                            estimated_ms,
+                        });
+                    }
+                }
+            }
+            let snap = state
+                .coord
+                .lock()
+                .unwrap()
+                .register_groups(run_id, &specs, max_failures, now_ms);
+            let out = format!(
+                "{{\"ok\":true,\"total\":{},\"pending\":{},\"leased\":{},\"completed\":{}}}",
+                snap.total, snap.pending, snap.leased, snap.completed
+            );
+            write_http_response(&mut stream, 200, "OK", &out);
+        }
+        "claim" => {
+            let runner_id = parsed
+                .get("runner_id")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("runner");
+            let wait_for_reclaim = parsed
+                .get("wait_for_reclaim")
+                .and_then(JsonVal::as_bool)
+                .unwrap_or(false);
+            let mut pref = Vec::new();
+            if let Some(arr) = parsed.get("preferred_worker_hashes").and_then(JsonVal::as_arr) {
+                for item in arr {
+                    if let Some(h) = item.as_str() {
+                        pref.push(h.to_string());
+                    }
+                }
+            }
+            let decision = state
+                .coord
+                .lock()
+                .unwrap()
+                .claim(run_id, runner_id, &pref, wait_for_reclaim, now_ms);
+            let out = match decision {
+                ClaimDecision::Run {
+                    group_key,
+                    lease_id,
+                    estimated_ms,
+                    attempts,
+                } => format!(
+                    "{{\"action\":\"run\",\"group_key\":{},\"lease_id\":{},\"estimated_ms\":{},\"attempts\":{}}}",
+                    json_escape(&group_key),
+                    lease_id,
+                    estimated_ms,
+                    attempts
+                ),
+                ClaimDecision::Wait { retry_after_ms } => {
+                    format!("{{\"action\":\"wait\",\"retry_after_ms\":{retry_after_ms}}}")
+                }
+                ClaimDecision::Done => "{\"action\":\"done\"}".to_string(),
+                ClaimDecision::Stop { reason } => {
+                    format!("{{\"action\":\"stop\",\"reason\":{}}}", json_escape(&reason))
+                }
+            };
+            write_http_response(&mut stream, 200, "OK", &out);
+        }
+        "heartbeat" => {
+            let runner_id = parsed
+                .get("runner_id")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("runner");
+            let mut lease_ids = Vec::new();
+            if let Some(arr) = parsed.get("lease_ids").and_then(JsonVal::as_arr) {
+                for item in arr {
+                    if let Some(id) = item.as_u64() {
+                        lease_ids.push(id);
+                    }
+                }
+            }
+            let (renewed, stop) = state
+                .coord
+                .lock()
+                .unwrap()
+                .heartbeat(run_id, runner_id, &lease_ids, now_ms);
+            write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                &format!("{{\"ok\":true,\"renewed\":{renewed},\"stop\":{stop}}}"),
+            );
+        }
+        "complete" => {
+            let runner_id = parsed
+                .get("runner_id")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("runner");
+            let lease_id = parsed.get("lease_id").and_then(JsonVal::as_u64).unwrap_or(0);
+            let group_key = parsed
+                .get("group_key")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("");
+            let duration_ms = parsed
+                .get("duration_ms")
+                .and_then(JsonVal::as_u64)
+                .unwrap_or(1);
+            let failed_count = parsed
+                .get("failed_count")
+                .and_then(JsonVal::as_u64)
+                .unwrap_or(0);
+
+            let (res, hist_copy) = {
+                let mut guard = state.coord.lock().unwrap();
+                let res = guard.complete(
+                    run_id,
+                    runner_id,
+                    lease_id,
+                    group_key,
+                    duration_ms,
+                    failed_count,
+                    now_ms,
+                );
+                let hist = if res.accepted && state.history_file.is_some() {
+                    Some(guard.history_ms.clone())
+                } else {
+                    None
+                };
+                (res, hist)
+            };
+            if let Some(hist) = hist_copy {
+                state.persist_history(&hist);
+            }
+            let reason_field = match res.reason {
+                Some(r) => format!(",\"reason\":{}", json_escape(&r)),
+                None => String::new(),
+            };
+            write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                &format!(
+                    "{{\"accepted\":{},\"stop\":{}{}}}",
+                    res.accepted, res.stop, reason_field
+                ),
+            );
+        }
+        _ => {
+            write_http_response(&mut stream, 404, "Not Found", "{\"error\":\"not_found\"}");
+        }
+    }
+}
+
+fn run_serve_mode(args: &[String]) {
+    // Tier-1 Security: bind strictly to 127.0.0.1 by default
+    let mut bind_addr = String::from("127.0.0.1:7700");
+    let mut lease_ttl_ms: u64 = 30_000;
+    let mut auth_token = env::var("MILLWRIGHT_COORD_TOKEN").ok().filter(|s| !s.is_empty());
+    let mut history_file: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bind" if i + 1 < args.len() => {
+                bind_addr = args[i + 1].clone();
+                i += 2;
+            }
+            "--lease-ttl-ms" if i + 1 < args.len() => {
+                lease_ttl_ms = args[i + 1].parse::<u64>().unwrap_or(30_000);
+                i += 2;
+            }
+            "--auth-token" if i + 1 < args.len() => {
+                auth_token = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--history-file" if i + 1 < args.len() => {
+                history_file = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other if other.starts_with("--bind=") => {
+                bind_addr = other.split_once('=').unwrap().1.to_string();
+                i += 1;
+            }
+            other if other.starts_with("--lease-ttl-ms=") => {
+                lease_ttl_ms = other.split_once('=').unwrap().1.parse::<u64>().unwrap_or(30_000);
+                i += 1;
+            }
+            other if other.starts_with("--auth-token=") => {
+                auth_token = Some(other.split_once('=').unwrap().1.to_string());
+                i += 1;
+            }
+            other if other.starts_with("--history-file=") => {
+                history_file = Some(other.split_once('=').unwrap().1.to_string());
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    let mut coord = WorkStealCoordinator::new(lease_ttl_ms);
+    if let Some(ref hf) = history_file {
+        if let Ok(raw) = fs::read_to_string(hf) {
+            if let Ok(JsonVal::Obj(map)) = JsonParser::new(&raw).parse_val() {
+                let mut hist = BTreeMap::new();
+                for (k, v) in map {
+                    if let Some(n) = v.as_u64() {
+                        hist.insert(k, n);
+                    }
+                }
+                coord.load_history(hist);
+            }
+        }
+    }
+
+    let listener = TcpListener::bind(&bind_addr).unwrap_or_else(|e| {
+        eprintln!("[millwright-sched] failed to bind {bind_addr}: {e}");
+        std::process::exit(1);
+    });
+    let local_addr = listener.local_addr().unwrap();
+    println!("{{\"listening\":\"http://{local_addr}\"}}");
+    let _ = io::stdout().flush();
+
+    let state = Arc::new(ServerState {
+        coord: Mutex::new(coord),
+        auth_token,
+        history_file,
+    });
+
+    for incoming in listener.incoming() {
+        let Ok(stream) = incoming else { continue };
+        let st = Arc::clone(&state);
+        thread::spawn(move || handle_http_connection(stream, st));
+    }
+}
+
+// ---------------- Default NDJSON AIMD + Shadow Invariant Coprocess ----------------
+
+fn extract_str<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{}\":\"", key);
+    let idx = line.find(&pat)? + pat.len();
+    let rest = &line[idx..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+fn extract_num(line: &str, key: &str) -> Option<f64> {
+    let pat = format!("\"{}\":", key);
+    let idx = line.find(&pat)? + pat.len();
+    let rest = line[idx..].trim_start();
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-')
+        .unwrap_or(rest.len());
+    rest[..end].parse::<f64>().ok()
+}
+
+fn run_stdio_coprocess() {
+    let trace_path = env::var("MILLWRIGHT_SCHED_TRACE").ok();
+    let mut trace_file = trace_path.as_ref().and_then(|p| {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+            .ok()
+    });
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    let mut monitor = LiveMonitor::new(4);
+
+    for line_res in stdin.lock().lines() {
+        let Ok(line) = line_res else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(tf) = trace_file.as_mut() {
+            let _ = writeln!(tf, "{}", trimmed);
+        }
+
+        let cmd = extract_str(trimmed, "cmd").unwrap_or("");
+        match cmd {
+            "init" => {
+                let max_workers = extract_num(trimmed, "workers").unwrap_or(4.0).max(1.0) as usize;
+                monitor = LiveMonitor::new(max_workers);
+                let mem = read_linux_memory_ratio();
+                let _ = writeln!(
+                    out,
+                    "{{\"ok\":true,\"target_workers\":{},\"mem_ratio\":{:.4}}}",
+                    monitor.aimd.target_workers(),
+                    mem
+                );
+            }
+            "admit" => {
+                let active = extract_num(trimmed, "active")
+                    .map(|v| v as usize)
+                    .unwrap_or_else(|| monitor.active_slots.len());
+                let mem = read_linux_memory_ratio();
+                let target = monitor.aimd.target_workers();
+                let allow = !monitor.stopped && active < target;
+                let _ = writeln!(
+                    out,
+                    "{{\"ok\":true,\"allow\":{},\"target_workers\":{},\"active\":{},\"mem_ratio\":{:.4}}}",
+                    allow, target, active, mem
+                );
+            }
+            "dispatch" => {
+                let slot = extract_num(trimmed, "slot").unwrap_or(0.0) as usize;
+                let job_id = extract_str(trimmed, "job").unwrap_or("job").to_string();
+                let worker_index = extract_num(trimmed, "worker_index").map(|v| v as u32);
+                match monitor.on_dispatch(slot, job_id, worker_index) {
+                    Ok(()) => {
+                        let _ = writeln!(
+                            out,
+                            "{{\"ok\":true,\"target_workers\":{}}}",
+                            monitor.aimd.target_workers()
+                        );
+                    }
+                    Err(err) => {
+                        let _ = writeln!(out, "{{\"ok\":false,\"violation\":\"{}\"}}", err);
+                    }
+                }
+            }
+            "complete" => {
+                let slot = extract_num(trimmed, "slot").unwrap_or(0.0) as usize;
+                let duration_ms = extract_num(trimmed, "duration_ms").unwrap_or(0.0);
+                let cpu_ratio = extract_num(trimmed, "cpu_ratio").unwrap_or(0.0);
+                let (target, mem, lat_ratio) = monitor.on_complete(slot, duration_ms, cpu_ratio);
+                let _ = writeln!(
+                    out,
+                    "{{\"ok\":true,\"target_workers\":{},\"mem_ratio\":{:.4},\"latency_ratio\":{:.3}}}",
+                    target, mem, lat_ratio
+                );
+            }
+            "stop" => {
+                monitor.on_stop();
+                let _ = writeln!(out, "{{\"ok\":true}}");
+            }
+            "stats" => {
+                let _ = writeln!(
+                    out,
+                    "{{\"ok\":true,\"dispatches\":{},\"completions\":{},\"active\":{},\"target_workers\":{},\"shed_events\":{},\"increase_events\":{},\"violations\":{}}}",
+                    monitor.dispatches,
+                    monitor.completions,
+                    monitor.active_slots.len(),
+                    monitor.aimd.target_workers(),
+                    monitor.aimd.shed_events,
+                    monitor.aimd.increase_events,
+                    monitor.violations.len()
+                );
+            }
+            "quit" => {
+                let _ = writeln!(out, "{{\"ok\":true}}");
+                let _ = out.flush();
+                break;
+            }
+            _ => {
+                let _ = writeln!(out, "{{\"ok\":false,\"error\":\"unknown_cmd\"}}");
+            }
+        }
+        let _ = out.flush();
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("serve") {
+        run_serve_mode(&args[1..]);
+    } else {
+        run_stdio_coprocess();
+    }
+}

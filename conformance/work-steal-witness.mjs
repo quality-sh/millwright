@@ -8,8 +8,8 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
-const bloodwrightBin = path.join(repoRoot, 'packages/bloodwright/bin/bloodwright.mjs');
-const cfgPath = path.join(__dirname, 'bloodwright.config.mjs');
+const millwrightBin = path.join(repoRoot, 'packages/millwright/bin/millwright.mjs');
+const cfgPath = path.join(__dirname, 'millwright.config.mjs');
 
 function spawnRunner(args, env) {
   return new Promise((resolve, reject) => {
@@ -32,10 +32,10 @@ async function runWorkStealWitness() {
   const historyFile = path.join(tmpDir, 'history.json');
   const authToken = crypto.randomBytes(16).toString('hex');
 
-  // 1. Launch Rust work-stealing coordinator (`bloodwright coord`)
+  // 1. Launch Rust work-stealing coordinator (`millwright coord`)
   const coord = spawn(
     process.execPath,
-    [bloodwrightBin, 'coord', '--bind', '127.0.0.1:0', '--lease-ttl-ms', '15000', '--auth-token', authToken, '--history-file', historyFile],
+    [millwrightBin, 'coord', '--bind', '127.0.0.1:0', '--lease-ttl-ms', '15000', '--auth-token', authToken, '--history-file', historyFile],
     { cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] },
   );
 
@@ -72,12 +72,12 @@ async function runWorkStealWitness() {
     const staticResults = await Promise.all([1, 2, 3].map((shardIdx) =>
       spawnRunner(
         [
-          bloodwrightBin, '--worker-isolation=virtual', '--browser-roots=0',
+          millwrightBin, '--worker-isolation=virtual', '--browser-roots=0',
           'test', '-c', cfgPath, 'work-steal-skewed.spec.mjs',
           '--workers=1', `--shard=${shardIdx}/3`,
           '--output', path.join(tmpDir, `static-out-${shardIdx}`),
         ],
-        { WS_EXEC_LOG: staticLog, BLOODWRIGHT_RUNNER_ID: `static-${shardIdx}` },
+        { WS_EXEC_LOG: staticLog, MILLWRIGHT_RUNNER_ID: `static-${shardIdx}` },
       ),
     ));
     const staticMs = Date.now() - tStatic0;
@@ -91,7 +91,7 @@ async function runWorkStealWitness() {
     const run1Results = await Promise.all(['r1', 'r2', 'r3'].map((rid) =>
       spawnRunner(
         [
-          bloodwrightBin, '--worker-isolation=virtual', '--browser-roots=0',
+          millwrightBin, '--worker-isolation=virtual', '--browser-roots=0',
           '--coordinator-url', coordUrl, '--run-id', 'witness-run-1', '--runner-id', rid, '--auth-token', authToken,
           'test', '-c', cfgPath, 'work-steal-skewed.spec.mjs',
           '--workers=1',
@@ -123,7 +123,7 @@ async function runWorkStealWitness() {
     const run2Results = await Promise.all(['r1', 'r2', 'r3'].map((rid) =>
       spawnRunner(
         [
-          bloodwrightBin, '--worker-isolation=virtual', '--browser-roots=0',
+          millwrightBin, '--worker-isolation=virtual', '--browser-roots=0',
           '--coordinator-url', coordUrl, '--run-id', 'witness-run-2', '--runner-id', rid, '--auth-token', authToken,
           'test', '-c', cfgPath, 'work-steal-skewed.spec.mjs',
           '--workers=1',

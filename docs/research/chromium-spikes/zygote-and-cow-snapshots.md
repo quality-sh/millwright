@@ -1,10 +1,10 @@
 # Chromium Spike: Single-Renderer Multi-Context Packing, Warm App-Shell Zygotes, and MicroVM CoW Snapshots
 
-> **Epistemic Hygiene Notice:** Throughout this document, **Observed Facts** (measured Bloodwright runs, Chromium C++ source architecture, Linux kernel semantics, published benchmark/pricing data) are explicitly separated from **Hypotheses / Estimates** (modeled memory deltas, projected throughput, unbuilt patch sizing).
+> **Epistemic Hygiene Notice:** Throughout this document, **Observed Facts** (measured Millwright runs, Chromium C++ source architecture, Linux kernel semantics, published benchmark/pricing data) are explicitly separated from **Hypotheses / Estimates** (modeled memory deltas, projected throughput, unbuilt patch sizing).
 
 ## Executive Summary
 
-Bloodwright's virtual-worker + pooled-Chromium architecture already eliminates Node/Playwright worker duplication (`N × ~142 MiB`), dropping peak PSS on local 2-vCPU runs from **3,700–3,854 MiB** (stock Playwright) to **794–988 MiB** (`n=16`). However, Bloodwright's real GitHub Actions benchmark (`n=16` wait-heavy enterprise SPA) still hits **56 OS processes and 1,382 MiB PSS** — roughly **~2.5 OS processes and ~45–50 MiB PSS per concurrent `BrowserContext`**.
+Millwright's virtual-worker + pooled-Chromium architecture already eliminates Node/Playwright worker duplication (`N × ~142 MiB`), dropping peak PSS on local 2-vCPU runs from **3,700–3,854 MiB** (stock Playwright) to **794–988 MiB** (`n=16`). However, Millwright's real GitHub Actions benchmark (`n=16` wait-heavy enterprise SPA) still hits **56 OS processes and 1,382 MiB PSS** — roughly **~2.5 OS processes and ~45–50 MiB PSS per concurrent `BrowserContext`**.
 
 This spike investigates three architectural levers to push past Chromium's per-context process/memory wall and eliminate repeated SPA boot/hydration cost:
 
@@ -20,16 +20,16 @@ This spike investigates three architectural levers to push past Chromium's per-c
 
 | Environment & Workload | Arm | Concurrency (`n`) | Peak OS Procs | Peak PSS | Source |
 |---|---|---:|---:|---:|---|
-| Local 2-vCPU (`taskset -c 0,1`), Synthetic Light (48 tests) | `stock` | 16 | 114 | 3,700 MiB | **Observed** ([README.md](file:///home/ben/Documents/repos/bloodwright/README.md)) |
-| Local 2-vCPU (`taskset -c 0,1`), Synthetic Light (48 tests) | `bloodwright-1root` | 16 | 23 | 794 MiB | **Observed** ([README.md](file:///home/ben/Documents/repos/bloodwright/README.md)) |
-| Local 2-vCPU (`taskset -c 0,1`), Multi-Page SaaS CUJ | `bloodwright-2roots` | 16 | 28 | 988 MiB | **Observed** ([README.md](file:///home/ben/Documents/repos/bloodwright/README.md)) |
-| Hosted GitHub Actions (`ubuntu-latest`), Wait-Heavy SPA | `bloodwright` (pooled) | 16 | **56** | **1,382 MiB** | **Observed** (Bloodwright GHA CI run) |
+| Local 2-vCPU (`taskset -c 0,1`), Synthetic Light (48 tests) | `stock` | 16 | 114 | 3,700 MiB | **Observed** ([README.md](file:///home/ben/Documents/repos/millwright/README.md)) |
+| Local 2-vCPU (`taskset -c 0,1`), Synthetic Light (48 tests) | `millwright-1root` | 16 | 23 | 794 MiB | **Observed** ([README.md](file:///home/ben/Documents/repos/millwright/README.md)) |
+| Local 2-vCPU (`taskset -c 0,1`), Multi-Page SaaS CUJ | `millwright-2roots` | 16 | 28 | 988 MiB | **Observed** ([README.md](file:///home/ben/Documents/repos/millwright/README.md)) |
+| Hosted GitHub Actions (`ubuntu-latest`), Wait-Heavy SPA | `millwright` (pooled) | 16 | **56** | **1,382 MiB** | **Observed** (Millwright GHA CI run) |
 
 ### 1.2 Why Process Count Scales at ~2.5× Concurrent `BrowserContext`s
 
 **Observed Architecture (Chromium `content/browser/`):**
 
-When Playwright/Bloodwright isolates each test via CDP `Target.createBrowserContext`, Chromium allocates a new off-the-record `content::BrowserContext` with its own default `content::StoragePartitionImpl` and `network::mojom::NetworkContext`. When `Target.createTarget` navigates a page in that context, `SiteInstanceImpl::GetProcess()` invokes `RenderProcessHostImpl::GetProcessHostForSiteInstance()`, which walks existing processes via `GetExistingProcessHost()` / `FindReusableProcessHostForSiteInstance()`.
+When Playwright/Millwright isolates each test via CDP `Target.createBrowserContext`, Chromium allocates a new off-the-record `content::BrowserContext` with its own default `content::StoragePartitionImpl` and `network::mojom::NetworkContext`. When `Target.createTarget` navigates a page in that context, `SiteInstanceImpl::GetProcess()` invokes `RenderProcessHostImpl::GetProcessHostForSiteInstance()`, which walks existing processes via `GetExistingProcessHost()` / `FindReusableProcessHostForSiteInstance()`.
 
 Every candidate process is gated by **`RenderProcessHostImpl::IsSuitableHost()`** (`content/browser/renderer_host/render_process_host_impl.cc`), which enforces **two hard invariants that NO CLI flag overrides**:
 
@@ -61,10 +61,10 @@ Crucially, `RenderProcessHostImpl` stores a single immutable `raw_ptr<BrowserCon
 
 | Process Category | Count at `n=16` | Status | Root Cause |
 |---|---:|---|---|
-| Bloodwright Node coordinator + Rust `bloodwright-sched` | 2 | **Observed** | Virtual-worker host + AIMD coprocess |
+| Millwright Node coordinator + Rust `millwright-sched` | 2 | **Observed** | Virtual-worker host + AIMD coprocess |
 | Fixed Chromium root infra (1–2 roots: Browser, GPU/SwiftShader, `NetworkService`, `StorageService`, 2 Linux Zygotes per root) | 6–12 | **Observed** | `chrome-headless-shell` spawns sandboxed + unsandboxed Zygote on Linux when userns sandbox is active; doubles with `--browser-roots=2` |
 | Active primary renderer per `BrowserContext` (`n=16`) | 16 | **Observed** | `IsSuitableHost()` hard `BrowserContext`/`StoragePartition` barrier |
-| Pre-warmed / spare renderers (`--warm-contexts` + `SpareRenderProcessHostManager`) | 8–16 | **Observed / Mechanism** | Chromium's `SpareRenderProcessHostManager` keeps spare renderers per context; Bloodwright's `--warm-contexts` keeps idle contexts alive |
+| Pre-warmed / spare renderers (`--warm-contexts` + `SpareRenderProcessHostManager`) | 8–16 | **Observed / Mechanism** | Chromium's `SpareRenderProcessHostManager` keeps spare renderers per context; Millwright's `--warm-contexts` keeps idle contexts alive |
 | Transient navigation / swap / worker / utility PIDs (captured by 150 ms peak-PID polling) | 8–16 | **Observed / Mechanism** | Process swaps on `about:blank` → `http://app` (`RenderDocument`/BFCache teardown lag), OOPIFs/ServiceWorkers, short-lived `DataDecoderService` / crashpad helpers |
 | **Total Peak OS Processes** | **~46–62** | **Matches 56 observed** | **~2.5 dynamic OS processes per concurrent context above fixed base** |
 
@@ -92,7 +92,7 @@ On Linux, Chromium forks every renderer from a single-threaded Zygote process cr
 
 Chromium's `--single-process` flag merges the Browser process and Renderer onto threads in one OS process. It is explicitly unsupported upstream, suffers from static-global leaks between browser/renderer code, deadlocks on synchronous Mojo IPC, and crashes under concurrent contexts.
 
-Instead, Bloodwright needs a **Multi-Partition Shared Renderer Pool** (`--bloodwright-shared-renderer-pool=K`, `K=1..2` on 2–4 vCPU runners): keep Chromium's normal multi-process topology (Browser + GPU + NetworkService + StorageService + **`K` Renderer processes**), but decouple `RenderProcessHost` lifetime from 1:1 `BrowserContext`/`StoragePartition` ownership.
+Instead, Millwright needs a **Multi-Partition Shared Renderer Pool** (`--millwright-shared-renderer-pool=K`, `K=1..2` on 2–4 vCPU runners): keep Chromium's normal multi-process topology (Browser + GPU + NetworkService + StorageService + **`K` Renderer processes**), but decouple `RenderProcessHost` lifetime from 1:1 `BrowserContext`/`StoragePartition` ownership.
 
 ```mermaid
 flowchart LR
@@ -159,17 +159,17 @@ This mode is explicitly named **"Trusted First-Party CI"** because its isolation
   2. **Shared Blink Main Thread & V8 GC Jitter (Head-of-Line Blocking):** Every context in a renderer shares **one main thread** and **one V8 Isolate**. A 150 ms synchronous React render or a 40 ms Major V8/Oilpan GC pause in Test A stalls Tests B..P in that renderer.
      - *Mitigation:* Set `K = min(vCPUs, 2..4)` rather than `K = 1` on multi-core runners (packing 8–16 contexts per renderer instead of 32+), avoiding single-core starvation while capturing ~75–85% of the RAM win.
   3. **V8 4 GiB Pointer-Compression Cage Limit:** V8's pointer compression caps a single `v8::Isolate` heap at **4 GiB**. Packing 16–32 SPA contexts (~10–15 MiB JS heap each = 160–480 MiB) fits comfortably, but packing >150 heavy contexts into one Isolate risks cage OOM.
-  4. **Crash Blast Radius:** A renderer OOM or SIGSEGV kills all contexts in that renderer (recoverable via Bloodwright's verified Rust scheduler retry logic + `K ≥ 2` sharding).
+  4. **Crash Blast Radius:** A renderer OOM or SIGSEGV kills all contexts in that renderer (recoverable via Millwright's verified Rust scheduler retry logic + `K ≥ 2` sharding).
   5. **COOP/COEP (`SharedArrayBuffer`) & Interactive `debugger`:** Pages requiring cross-origin isolation (`Cross-Origin-Opener-Policy: same-origin` + `COEP`) or interactive JS breakpoints should auto-route to an unpooled overflow renderer.
 
 ### 2.4 Zero-Fork Validation Experiment (Testable on Stock Chromium Today)
 
-Before committing to a 2,500 LOC Chromium fork, Bloodwright can empirically validate the RAM & CPU-jitter profile of Multi-Context Single-Renderer Packing on **completely unpatched Chromium**:
+Before committing to a 2,500 LOC Chromium fork, Millwright can empirically validate the RAM & CPU-jitter profile of Multi-Context Single-Renderer Packing on **completely unpatched Chromium**:
 
 - Launch 1 Chromium root with `--disable-site-isolation-trials --renderer-process-limit=2`.
 - Open `n=16` tabs inside **1 `BrowserContext`**, routing worker `i` to a synthetic loopback subdomain `http://w<i>.app.localhost:<port>` (supported natively by RFC 6761 `.localhost` DNS resolution without `/etc/hosts` edits!).
 - **What this gives for free on stock Chromium:** Separate origin-scoped `localStorage`, `IndexedDB`, `CacheStorage`, `ServiceWorker`s, and host-only cookies — all packed into **2 OS renderer processes**!
-- **Why it's a spike, not a universal drop-in:** Breaks apps that set wildcard `Domain=.app.localhost` cookies, hardcode exact `Origin` / CORS allowlists, or use `sessionStorage` + OAuth redirect URIs bound to a single hostname. Still, benchmarking this on Bloodwright's `spa-wait` workload will measure the **exact real-world PSS floor and main-thread GC jitter** in 1 day before writing a single line of C++.
+- **Why it's a spike, not a universal drop-in:** Breaks apps that set wildcard `Domain=.app.localhost` cookies, hardcode exact `Origin` / CORS allowlists, or use `sessionStorage` + OAuth redirect URIs bound to a single hostname. Still, benchmarking this on Millwright's `spa-wait` workload will measure the **exact real-world PSS floor and main-thread GC jitter** in 1 day before writing a single line of C++.
 
 ---
 
@@ -184,7 +184,7 @@ A tempting idea is: *"Boot a renderer, navigate to `/app-shell`, hydrate React, 
 **Observed Technical Reality — Why Post-Hydration `fork()` Fails:**
 1. **POSIX `fork()` + Multithreading Deadlock:** Chromium's Linux Zygote (`content/zygote/zygote_linux.cc`) deliberately runs **strictly single-threaded** before `base::ThreadPool`, V8 background workers, Blink Compositor, Mojo IO thread, or Oilpan sweeper threads start. Calling `fork()` *after* hydrating a page clones only the calling thread; every mutex held by vanished threads (PartitionAlloc, V8 Isolate locks, glibc malloc, Skia font locks) remains permanently locked, causing instant deadlocks in the child.
 2. **Orphaned IPC / Browser-Side State:** A hydrated renderer holds active Mojo message pipes, epoll fds, Viz compositor shared memory, and Browser-side `RenderFrameHost` / `FrameTreeNode` / `StoragePartition` tables. Forking the renderer leaves the Browser process with no matching host objects, broken Mojo ports, and duplicated fds.
-3. **CRIU (`criu dump` / `criu restore`) Reality Check:** Although GitHub Actions runners grant passwordless `sudo` (allowing `CAP_CHECKPOINT_RESTORE`), checkpointing and restoring a live multi-process Chromium tree with CRIU requires per-clone PID/mount/network namespaces, breaks frequently on Chromium's seccomp-bpf filters and sealed `memfd` Mojo segments, and takes **~150–400 ms per restore** (estimated/published CRIU overhead for ~300 MiB multi-threaded apps) — *slower* and more fragile than Bloodwright's existing `--warm-contexts`.
+3. **CRIU (`criu dump` / `criu restore`) Reality Check:** Although GitHub Actions runners grant passwordless `sudo` (allowing `CAP_CHECKPOINT_RESTORE`), checkpointing and restoring a live multi-process Chromium tree with CRIU requires per-clone PID/mount/network namespaces, breaks frequently on Chromium's seccomp-bpf filters and sealed `memfd` Mojo segments, and takes **~150–400 ms per restore** (estimated/published CRIU overhead for ~300 MiB multi-threaded apps) — *slower* and more fragile than Millwright's existing `--warm-contexts`.
 
 ### 3.2 What *Is* Feasible on Tier A (No KVM)
 
@@ -199,20 +199,20 @@ Three concrete techniques deliver substantial Tier A speedups without KVM:
    - Pre-warm FontConfig caches, Skia typeface tables, and `v8_context_snapshot.bin` inside the single-threaded Zygote *before* its fork loop. (Chromium already pre-maps `v8_context_snapshot.bin` and ICU; custom V8 `v8::SnapshotCreator` app snapshots are technically possible for pure-JS framework initialization, but fragile for arbitrary user SPAs because closures capturing live DOM nodes, timers, or `Math.random()` cannot be serialized cleanly.)
 
 3. **Tier A Optimal Stack (Combining Section 2 + Section 3.2):**
-   - **Short-term (zero fork):** Bloodwright virtual workers + `--asset-cache` + `--warm-contexts` (pre-allocated `about:blank` or **opt-in App-Shell Warm Reset** where the app exposes `window.__bloodwrightReset()` to wipe Redux/router state and reuse a hydrated context on trusted suites).
+   - **Short-term (zero fork):** Millwright virtual workers + `--asset-cache` + `--warm-contexts` (pre-allocated `about:blank` or **opt-in App-Shell Warm Reset** where the app exposes `window.__millwrightReset()` to wipe Redux/router state and reuse a hydrated context on trusted suites).
    - **Medium-term (patched Chromium on GHA):** **Multi-Partition Shared Renderer (`K=2`)** + **Shared Immutable V8 `GeneratedCodeCache`** + **Dual-Tier `MemoryCache`**. Because all contexts share 1–2 live V8 Isolates, the SPA bundle is parsed, compiled, and JIT-warmed **only `K` times per test suite** rather than `N_tests` times — achieving most of a "warm app-shell zygote's" CPU & RAM benefit **with zero KVM**.
 
 ---
 
 ## 4. Warm App-Shell CoW Snapshots: Tier B (Dedicated Bare-Metal / KVM Fleet)
 
-When Bloodwright runs on dedicated bare-metal or KVM-enabled cloud nodes (e.g., for high-volume enterprise CI or a Bloodwright Cloud runner fleet), hardware virtualization unlocks **true sub-20 ms cloning of a fully booted, parsed, and hydrated SPA** — with **100% hardware-enforced isolation per test** and **zero Chromium fork maintenance**.
+When Millwright runs on dedicated bare-metal or KVM-enabled cloud nodes (e.g., for high-volume enterprise CI or a Millwright Cloud runner fleet), hardware virtualization unlocks **true sub-20 ms cloning of a fully booted, parsed, and hydrated SPA** — with **100% hardware-enforced isolation per test** and **zero Chromium fork maintenance**.
 
 ### 4.1 Architecture: Boot Once → Hydrate Once → Snapshot → Clone N Tests
 
 ```mermaid
 sequenceDiagram
-    participant Orch as "Bloodwright Fleet Orchestrator"
+    participant Orch as "Millwright Fleet Orchestrator"
     participant BaseVM as "Template MicroVM (Firecracker)"
     participant Cache as "Host tmpfs / Page Cache (mem.snap)"
     participant Clone as "Test Clone MicroVM #1..N (MAP_PRIVATE CoW)"
@@ -236,7 +236,7 @@ Precision on Linux `mmap` flags is critical — naive `userfaultfd` setups often
 
 - **Why naive `MAP_SHARED` fails for clones:** Mapping `mem.snap` `MAP_SHARED` directly into guest microVMs causes Guest A's writes to corrupt the base snapshot seen by Guest B.
 - **Why naive `userfaultfd` (`UFFDIO_COPY`) hurts single-node density:** Classic `UFFDIO_COPY` allocates a private anonymous host page even on **read** faults, duplicating read-only Chromium `.text`/V8/DOM pages across every clone and adding userspace-kernel context switches (causing the well-documented ~20× initial page-fault slowdown in FunctionBench/vHive benchmarks).
-- **Optimal Single-Node Bare-Metal Strategy (Bloodwright Default):**
+- **Optimal Single-Node Bare-Metal Strategy (Millwright Default):**
   1. Keep the PR's `mem.snap` file pinned in host **`tmpfs` (RAM)** or local Gen4 NVMe page cache.
   2. Restore every Firecracker clone using Firecracker's native **`File` backend (`mmap(..., MAP_PRIVATE)`)**.
   3. **Result:** All read accesses across hundreds of concurrent microVMs map directly to the **single physical copy in host RAM** with zero userspace fault overhead; only written 4 KiB pages trigger hardware CoW faults.
@@ -264,16 +264,16 @@ Cloning a live Linux+Chromium snapshot breaks subtly unless four systems hazards
 
 Recent browser-agent platforms (notably **Kernel / `onkernel/kernel-images`** running on **Unikraft Cloud**) have popularized running Chromium with <20 ms snapshot resume and scale-to-zero standby. It is critical to separate **what Unikernels actually contribute** from **what KVM snapshotting contributes**:
 
-| Dimension | True Unikernel / Unikraft LibOS | Firecracker / Cloud Hypervisor + Stripped Linux 6.x | Verdict for Bloodwright CI |
+| Dimension | True Unikernel / Unikraft LibOS | Firecracker / Cloud Hypervisor + Stripped Linux 6.x | Verdict for Millwright CI |
 |---|---|---|---|
 | **Sub-20 ms Restore Latency** | <20 ms (from KVM memory snapshot restore) | **4–25 ms API restore** (from KVM memory snapshot restore; ~50–150 ms end-to-end with vsock/netns ready) | **Tie** — the <20 ms win comes from **KVM snapshotting**, not from replacing Linux with a LibOS. |
 | **Guest Kernel RAM Overhead** | ~2–8 MiB | ~12–20 MiB stripped `vmlinux` | **Irrelevant under CoW:** 20 MiB read-only Linux kernel shared across 200 clones = **0.10 MiB/clone** (0.2% of Chromium's footprint). |
 | **Chromium Multi-Process & Syscall Compatibility** | Requires Unikraft Linux-ELF compatibility shims (`elfloader`/POSIX subset) or custom VMM; high breakage risk across Chromium upgrades (`clone3`, `memfd`, `futex`, `epoll`, `seccomp`, NSS). | **100% native upstream Linux kernel ABI**; zero Chromium patches needed. | **Linux microVM wins decisively.** |
 | **Fonts, Rendering & Screenshot Parity** | Must reconstruct FontConfig/FreeType/emoji/locale environment in custom rootfs; subtle visual-diff drift vs `ubuntu-latest`. | Read-only squashfs built directly from the exact Ubuntu/Playwright base image → **bit-for-bit visual parity**. | **Linux microVM wins decisively.** |
 | **Networking / DNS / `vmgenid` / `vsock`** | Custom LibOS lwIP/network stack; fewer battle-tested `netns`/NAT/CRNG-reseed primitives. | Native Linux `ip netns`, `virtio-vsock`, `virtio-rng`, `vmgenid` CRNG reseed, Cloud Hypervisor KSM (`mergeable=on`). | **Linux microVM wins decisively.** |
-| **Where Unikraft *Does* Shine** | Long-lived **AI-agent browser sessions** pausing/resuming for hours (scale-to-zero idle billing) and tiny single-process microservices. | Equally capable of pause-to-NVMe scale-to-zero, though slightly heavier (~15 MiB) on cold non-snapshotted boot. | Unikraft's niche is long-lived agentic standby; Bloodwright CI is high-density burst execution. |
+| **Where Unikraft *Does* Shine** | Long-lived **AI-agent browser sessions** pausing/resuming for hours (scale-to-zero idle billing) and tiny single-process microservices. | Equally capable of pause-to-NVMe scale-to-zero, though slightly heavier (~15 MiB) on cold non-snapshotted boot. | Unikraft's niche is long-lived agentic standby; Millwright CI is high-density burst execution. |
 
-**Recommendation for Tier B:** Standardize on **Firecracker** (primary: lowest <5 MiB VMM overhead, battle-tested `MAP_PRIVATE` CoW + `vsock` + `vmgenid`) with **Cloud Hypervisor** as an evaluation candidate for its built-in `ondemand` background prefetcher and KSM (`mergeable=on`). Do **not** bet Bloodwright CI on a single-address-space unikernel LibOS.
+**Recommendation for Tier B:** Standardize on **Firecracker** (primary: lowest <5 MiB VMM overhead, battle-tested `MAP_PRIVATE` CoW + `vsock` + `vmgenid`) with **Cloud Hypervisor** as an evaluation candidate for its built-in `ondemand` background prefetcher and KSM (`mergeable=on`). Do **not** bet Millwright CI on a single-address-space unikernel LibOS.
 
 ### 4.5 Rough Unit Economics vs. GitHub Actions (`$0.008/min`)
 
@@ -285,15 +285,15 @@ Recent browser-agent platforms (notably **Kernel / `onkernel/kernel-images`** ru
 | Fleet Option | Monthly Node Cost | Cost per Active 4-vCPU-min (25% util) | Cost per Active 4-vCPU-min (55% util) | Effective Cost per 1,000 SPA Tests (incl. Warm Snapshot Speedup)* |
 |---|---:|---:|---:|---|
 | **GitHub Actions (Stock Playwright)** | Pay-as-you-go | `$0.0080` | `$0.0080` | **1.00× baseline** |
-| **GitHub Actions + Bloodwright Tier A** | Pay-as-you-go | `$0.0080` | `$0.0080` | **~0.40–0.50×** (observed ~2.1–2.4× higher throughput on same runner) |
+| **GitHub Actions + Millwright Tier A** | Pay-as-you-go | `$0.0080` | `$0.0080` | **~0.40–0.50×** (observed ~2.1–2.4× higher throughput on same runner) |
 | **Hetzner Bare-Metal + Tier B CoW Fleet** | ~$825/mo | `$0.0027` (+30% ops ≈ `$0.0035`) | `$0.0012` (+30% ops ≈ `$0.0016`) | **~0.08–0.18×** (2.3–5× cheaper compute × ~2.5–3× faster warm-shell test execution) |
 | **AWS `c7i.metal` (1-yr SP) + Tier B CoW Fleet** | ~$1,950/mo | `$0.0075` (+25% ops ≈ `$0.0094`) | `$0.0034` (+25% ops ≈ `$0.0043`) | **~0.18–0.35×** (wins at ≥45% utilization; loses at low/spiky utilization) |
 
 *\*Modeled estimate assuming Warm App-Shell CoW snapshots eliminate ~50–65% of per-test boot/parse/hydrate CPU time compared to cold contexts.*
 
 **Economic Takeaway:**
-- **Single org <200k CI runner-min/month:** Stay on **GitHub Actions + Bloodwright Tier A** (zero fleet ops, zero idle-capacity tax).
-- **Multi-tenant Bloodwright Cloud SaaS (50%+ fleet utilization) or enterprise >500k min/month:** A **Tier B Firecracker bare-metal fleet** delivers a **~5×–12× reduction in raw compute cost per 1,000 E2E tests** vs. stock Playwright on GitHub Actions, while providing stronger hardware isolation than containers.
+- **Single org <200k CI runner-min/month:** Stay on **GitHub Actions + Millwright Tier A** (zero fleet ops, zero idle-capacity tax).
+- **Multi-tenant Millwright Cloud SaaS (50%+ fleet utilization) or enterprise >500k min/month:** A **Tier B Firecracker bare-metal fleet** delivers a **~5×–12× reduction in raw compute cost per 1,000 E2E tests** vs. stock Playwright on GitHub Actions, while providing stronger hardware isolation than containers.
 
 ---
 
@@ -304,7 +304,7 @@ Recent browser-agent platforms (notably **Kernel / `onkernel/kernel-images`** ru
 | Architecture | Fixed Base RAM | Marginal RAM / Concurrent Context | Projected PSS at `n=16` | Projected OS Procs at `n=16` | RAM-Limited Max `n` (5.8 GiB) | Realistic Bottleneck on 2–4 vCPU |
 |---|---:|---:|---:|---:|---:|---|
 | **Stock Playwright** (Observed local light/CUJ) | ~150 MiB | ~230 MiB | **~3,700–3,850 MiB** *(obs)* | **113–114** *(obs)* | ~24 | **RAM-bound** (~16–24) |
-| **Bloodwright Today** (Pooled 1–2 roots, `--warm-contexts`, GHA SPA) | ~450 MiB | ~48 MiB *(obs ~45–55)* | **1,382 MiB** *(obs GHA)* | **56** *(obs GHA)* | ~110 | **CPU / Process-churn bound** (~16–32) |
+| **Millwright Today** (Pooled 1–2 roots, `--warm-contexts`, GHA SPA) | ~450 MiB | ~48 MiB *(obs ~45–55)* | **1,382 MiB** *(obs GHA)* | **56** *(obs GHA)* | ~110 | **CPU / Process-churn bound** (~16–32) |
 | **Tier A+ Multi-Partition Shared Renderer** (`K=2` renderers + shared code/asset cache) | ~450 MiB *(est)* | **~12 MiB** *(est 8–15)* | **~642 MiB** *(est)* | **~10–12** *(est)* | **~445** *(est)* | **CPU / Main-thread jitter bound** (~32–64 wait-heavy) |
 
 ### 5.2 Target 2: 64-Core (128-Thread) / 256 GiB Bare-Metal KVM Node (~230 GiB Usable After ~26 GiB Host OS/Orchestrator)

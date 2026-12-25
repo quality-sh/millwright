@@ -1,7 +1,0 @@
-[package]
-name = "bloodwright-scheduler"
-version = "0.1.0"
-edition = "2021"
-description = "Pure deterministic Playwright-compatible scheduler state machine, exhaustive model checker, and DST harness for Bloodwright."
-
-[dependencies]

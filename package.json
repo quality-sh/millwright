@@ -1,14 +1,14 @@
 {
-  "name": "bloodwright",
+  "name": "millwright",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "description": "High-density, drop-in Playwright v1.62.1 runner with virtual workers, pooled hardened browser roots, and formal scheduler invariants",
   "bin": {
-    "bloodwright": "./packages/bloodwright/bin/bloodwright.mjs"
+    "millwright": "./packages/millwright/bin/millwright.mjs"
   },
   "scripts": {
-    "build:rust": "cargo build --release --bin bloodwright-sched",
+    "build:rust": "cargo build --release --bin millwright-sched",
     "stage:npm-binary": "node scripts/stage-npm-binary.mjs",
     "test:rust": "cargo test --release",
     "test:conformance": "node conformance/run-suite.mjs",

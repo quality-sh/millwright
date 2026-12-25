@@ -4,13 +4,13 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { resolveChromiumExecutable } from '../packages/bloodwright/src/browserPool.mjs';
+import { resolveChromiumExecutable } from '../packages/millwright/src/browserPool.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 const require = createRequire(import.meta.url);
 const playwrightCli = path.join(path.dirname(require.resolve('@playwright/test/package.json')), 'cli.js');
-const bloodwrightBin = path.join(repoRoot, 'packages/bloodwright/bin/bloodwright.mjs');
+const millwrightBin = path.join(repoRoot, 'packages/millwright/bin/millwright.mjs');
 const chromeBin = resolveChromiumExecutable();
 
 const matrix = [
@@ -37,18 +37,18 @@ const engines = [
     ],
   },
   {
-    name: 'bloodwright-virtual',
+    name: 'millwright-virtual',
     buildCommand: (spec, args, outputDir) => [
-      bloodwrightBin, '--worker-isolation=virtual',
+      millwrightBin, '--worker-isolation=virtual',
       spec === 'context.spec.mjs' ? '--browser-roots=1' : '--browser-roots=0',
       'test', '-c', path.join(__dirname, 'playwright.config.mjs'),
       spec, ...args, '--output', outputDir,
     ],
   },
   {
-    name: 'bloodwright-process',
+    name: 'millwright-process',
     buildCommand: (spec, args, outputDir) => [
-      bloodwrightBin, '--worker-isolation=process',
+      millwrightBin, '--worker-isolation=process',
       spec === 'context.spec.mjs' ? '--browser-roots=1' : '--browser-roots=0',
       'test', '-c', path.join(__dirname, 'playwright.config.mjs'),
       spec, ...args, '--output', outputDir,
@@ -108,23 +108,23 @@ for (const engine of engines) {
     failed = true;
 }
 
-// Now run Bloodwright's ratified defect-fix, Tier-1 security, and virtual-isolation witness specs
-console.log('\n=== Bloodwright Ratified Improvements & Security Witnesses ===');
+// Now run Millwright's ratified defect-fix, Tier-1 security, and virtual-isolation witness specs
+console.log('\n=== Millwright Ratified Improvements & Security Witnesses ===');
 const bwRun = spawnSync(
   process.execPath,
   [
-    bloodwrightBin,
+    millwrightBin,
     '--worker-isolation=virtual',
     '--browser-roots=2',
     '--asset-cache',
     'test',
-    '-c', path.join(__dirname, 'bloodwright.config.mjs'),
+    '-c', path.join(__dirname, 'millwright.config.mjs'),
     'defects.spec.mjs',
     'security.spec.mjs',
     'virtual-isolation.spec.mjs',
     'asset-cache.spec.mjs',
     'realworld-ts-pom.spec.ts',
-    '--output', path.join(__dirname, 'runs', 'bloodwright-improvements'),
+    '--output', path.join(__dirname, 'runs', 'millwright-improvements'),
   ],
   {
     cwd: __dirname,
@@ -137,18 +137,18 @@ if (bwRun.status !== 0)
   failed = true;
 
 // Verify Defect #4: test.skip() in afterEach fails (exit 1) instead of silently marking test skipped
-console.log('\n=== Bloodwright Defect #4 Witness (afterEach test.skip fails) ===');
+console.log('\n=== Millwright Defect #4 Witness (afterEach test.skip fails) ===');
 const defect4Run = spawnSync(
   process.execPath,
   [
-    bloodwrightBin,
+    millwrightBin,
     '--worker-isolation=virtual',
     '--browser-roots=0',
     'test',
-    '-c', path.join(__dirname, 'bloodwright.config.mjs'),
+    '-c', path.join(__dirname, 'millwright.config.mjs'),
     'defect4-aftereach-skip.spec.mjs',
     '--reporter=json',
-    '--output', path.join(__dirname, 'runs', 'bloodwright-defect4'),
+    '--output', path.join(__dirname, 'runs', 'millwright-defect4'),
   ],
   {
     cwd: __dirname,
@@ -170,18 +170,18 @@ if (!defect4Ok)
   failed = true;
 
 // Verify opt-in --fast-headless preserves hover/pointer media queries while skipping image decode
-console.log('\n=== Bloodwright Opt-In --fast-headless Witness ===');
+console.log('\n=== Millwright Opt-In --fast-headless Witness ===');
 const fastHeadlessRun = spawnSync(
   process.execPath,
   [
-    bloodwrightBin,
+    millwrightBin,
     '--worker-isolation=virtual',
     '--browser-roots=1',
     '--fast-headless',
     'test',
-    '-c', path.join(__dirname, 'bloodwright.config.mjs'),
+    '-c', path.join(__dirname, 'millwright.config.mjs'),
     'fast-headless.spec.mjs',
-    '--output', path.join(__dirname, 'runs', 'bloodwright-fast-headless'),
+    '--output', path.join(__dirname, 'runs', 'millwright-fast-headless'),
   ],
   {
     cwd: __dirname,
@@ -194,18 +194,18 @@ if (fastHeadlessRun.status !== 0)
   failed = true;
 
 // Verify pooled browser crash auto-respawn in an isolated 1-root run
-console.log('\n=== Bloodwright Pooled Browser Crash Auto-Respawn Witness ===');
+console.log('\n=== Millwright Pooled Browser Crash Auto-Respawn Witness ===');
 const crashRecoveryRun = spawnSync(
   process.execPath,
   [
-    bloodwrightBin,
+    millwrightBin,
     '--worker-isolation=virtual',
     '--browser-roots=1',
     'test',
-    '-c', path.join(__dirname, 'bloodwright.config.mjs'),
+    '-c', path.join(__dirname, 'millwright.config.mjs'),
     'browser-crash-recovery.spec.mjs',
     '--workers=1',
-    '--output', path.join(__dirname, 'runs', 'bloodwright-crash-recovery'),
+    '--output', path.join(__dirname, 'runs', 'millwright-crash-recovery'),
   ],
   {
     cwd: __dirname,
@@ -218,19 +218,19 @@ if (crashRecoveryRun.status !== 0)
   failed = true;
 
 // Verify parallel trace + screenshot-on-failure + error-context isolation across concurrent virtual workers
-console.log('\n=== Bloodwright Parallel Artifacts (Trace / Screenshot / Error-Context) Isolation Witness ===');
+console.log('\n=== Millwright Parallel Artifacts (Trace / Screenshot / Error-Context) Isolation Witness ===');
 const artifactsRun = spawnSync(
   process.execPath,
   [
-    bloodwrightBin,
+    millwrightBin,
     '--worker-isolation=virtual',
     '--browser-roots=1',
     'test',
-    '-c', path.join(__dirname, 'bloodwright.config.mjs'),
+    '-c', path.join(__dirname, 'millwright.config.mjs'),
     'artifacts-isolation.spec.mjs',
     '--workers=2',
     '--reporter=json',
-    '--output', path.join(__dirname, 'runs', 'bloodwright-artifacts'),
+    '--output', path.join(__dirname, 'runs', 'millwright-artifacts'),
   ],
   {
     cwd: __dirname,
@@ -274,7 +274,7 @@ if (!artifactsOk)
   failed = true;
 
 // Verify Rust dynamic cross-runner work-stealing (3 concurrent runners, Bearer auth, LPT history, exactly-once)
-console.log('\n=== Bloodwright Rust Dynamic Cross-Runner Work-Stealing Witness ===');
+console.log('\n=== Millwright Rust Dynamic Cross-Runner Work-Stealing Witness ===');
 const wsWitness = spawnSync(
   process.execPath,
   [path.join(__dirname, 'work-steal-witness.mjs')],
@@ -292,5 +292,5 @@ if (failed) {
   console.error('\nCONFORMANCE FAILED');
   process.exitCode = 1;
 } else {
-  console.log('\nALL CONFORMANCE WITNESSES PASSED (3x15/15 matrix + Bloodwright defect/security/isolation witnesses)');
+  console.log('\nALL CONFORMANCE WITNESSES PASSED (3x15/15 matrix + Millwright defect/security/isolation witnesses)');
 }

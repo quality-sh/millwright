@@ -1,16 +1,19 @@
-# Bloodwright
+# Millwright
 
-High-density, drop-in Playwright v1.62.1 test runner targeting constrained CI runners (2 vCPU / 8 GiB and 4 vCPU / 16 GiB), grounded in a [Provenance](.provenance/) living specification backtraced from pinned Microsoft Playwright v1.62.1 (`26a9e470a7b3c7822084b09fb7f13902c5f37b51`) and backed by a formally verified Rust scheduler + AIMD admission controller.
+High-density, drop-in Playwright v1.62.1 CI runner targeting constrained Linux CI runners (2 vCPU / 8 GiB and 4 vCPU / 16 GiB), grounded in a [Provenance](.provenance/) living specification backtraced from pinned Microsoft Playwright v1.62.1 (`26a9e470a7b3c7822084b09fb7f13902c5f37b51`) and backed by a formally verified Rust scheduler, AIMD admission controller, and dynamic cross-runner work-stealing coordinator.
 
 ## Architecture
 
-- **Single-Isolate Virtual Workers (`--worker-isolation=virtual`, default):** Runs Playwright's real `WorkerMain`, fixtures, assertions, timeouts, retries, and reporters inside one Node process using `AsyncLocalStorage` (`globals`, `expectConfig`, `process.env` overlay, per-worker `process.exit()` containment) and per-worker ESM/CJS spec module isolation (`?bw_worker=<workerIndex>`). Eliminates `N × ~142 MiB` duplicate Playwright/V8 bundle loading while keeping full drop-in compatibility.
-- **Opt-In Stronger Isolation:** `--worker-isolation=thread` (`worker_threads.Worker` V8 isolates + pooled loopback `BrowserServer`) and `--worker-isolation=process` (OS `child_process.fork` fallback for legacy tests using `process.chdir()` or native global state).
-- **Pooled Chromium Roots (`--browser-roots=auto|N`):** Shares 1–2 Chromium roots directly over in-process CDP pipes (`--worker-isolation=virtual`) or hardened loopback `127.0.0.1` `BrowserServer`s (`thread`/`process`) while creating a fresh ephemeral `BrowserContext` per test by default.
-- **Verified Rust Scheduler & Live AIMD Admission Controller ([`crates/bloodwright-scheduler`](crates/bloodwright-scheduler/)):**
-  - Pure deterministic state machine verified by exhaustive BFS (**33,813 states / 37,626 edges**, **0 violations** across 12 safety invariants), mutation testing (**8/8 single-fault mutants caught**), and **2,000-seed DST** (`68,409` steps, `7,736` rejected stale completions).
-  - Live `bloodwright-sched` NDJSON coprocess (`--adaptive` / `--sched-verify`) reading Linux cgroup v2 memory pressure + rolling p95 latency for 3-gate AIMD concurrency control and real-time slot/lease invariant monitoring.
-  - Draft Lean 4 formalization in [`formal/lean/BloodwrightScheduler.lean`](formal/lean/BloodwrightScheduler.lean) (unchecked until `lean`/`lake` is installed).
+- **Single-Isolate Virtual Workers (`--worker-isolation=virtual`, default):** Runs Playwright's real `WorkerMain`, fixtures, TypeScript compilation, assertions, traces, failure screenshots, timeouts, retries, and reporters inside one Node process using `AsyncLocalStorage` (`globals`, `expectConfig`, `process.env` overlay, per-worker `process.exit()` containment, `process.chdir()` safety guard, and scoped `csiListener`/`ArtifactsRecorder`/`SnapshotRecorder` isolation) plus per-worker ESM/CJS spec isolation. Eliminates `N × ~142 MiB` duplicate Playwright/V8 bundle loading while keeping full drop-in compatibility.
+- **Opt-In Stronger Isolation:** `--worker-isolation=thread` (`worker_threads.Worker` V8 isolates + pooled loopback `BrowserServer`) and `--worker-isolation=process` (OS `child_process.fork` fallback for legacy suites using `process.chdir()` or native global state).
+- **Pooled Chromium Roots (`--browser-roots=auto|N`) + Warm Contexts (`--warm-contexts`):** Shares 1–2 Chromium roots directly over in-process CDP pipes with full normalized launch-option keying, crash auto-respawn, and pre-warmed untouched ephemeral `BrowserContext`s (zero state reuse across tests).
+- **Strict RFC-9111 Loopback HTTP Asset Proxy (`--asset-cache`):** Zero-base64 native TCP loopback proxy (`127.0.0.1:0`) that deduplicates strictly RFC-9111 shared-cacheable (`Cache-Control: immutable` or positive `max-age`/`s-maxage`, never caching unmarked/private/`Set-Cookie`/`Vary: Cookie` responses) static assets across isolated contexts, tunnels HTTPS `CONNECT` untouched (zero TLS MITM), and yields cleanly to `page.route()`.
+- **Verified Rust Scheduler, AIMD & Dynamic Cross-Runner Work-Stealing ([`crates/millwright-scheduler`](crates/millwright-scheduler/)):**
+  - Single zero-dependency Rust binary (`millwright-sched`, packaged via npm `optionalDependencies` `@millwright/sched-*`).
+  - Core scheduler verified by exhaustive BFS (**33,813 states / 37,626 edges**, **0 violations** across 12 safety invariants), mutation testing (**8/8 single-fault mutants caught**), and **2,000-seed DST** (`68,409` steps, `7,736` rejected stale completions).
+  - Live NDJSON AIMD 3-gate admission controller (`--adaptive` / `--sched-verify`) reading Linux cgroup v2 memory pressure + rolling p95 latency.
+  - Dynamic cross-runner work-stealing HTTP coordinator (`millwright coord`, verified by **500-seed DST**) with Longest-Processing-Time-First (LPT) EMA timing history, monotonic `lease_id` fencing, automatic crash reclaim, Bearer token auth, and global `--max-failures` fast-stop.
+  - Draft Lean 4 formalization in [`formal/lean/MillwrightScheduler.lean`](formal/lean/MillwrightScheduler.lean).
 - **Documented Improvements (Ratified in Provenance):**
   - Fixes 4 Playwright v1.62.1 runtime defects (`trial: true` with `force: true` & `dragAndDrop`, `expectTypes` null + `toHaveURL(predicate)` validation, `expect.poll(...).toBeOK()`, `test.skip()` in `afterEach`/`afterAll` recording failure).
   - Applies 25 Tier-1 drop-in-safe security protections by default (loopback SOCKS5 + launch-error cleanup, `GET /json` hiding `wsPath`, removing `PWTEST_UNDER_TEST` remote RCE bypass, host:port CSWSH origin validation, `createTempFiles` `..` rejection, `0700` artifacts dirs) and exposes 7 Tier-2 strict checks behind `--strict-isolation`.
@@ -23,30 +26,33 @@ PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install
 npm run build:rust
 
 # Drop-in test execution
-npx bloodwright test
-npx bloodwright --adaptive --browser-roots=2 test
-npx bloodwright --worker-isolation=process test
+npx millwright test
+npx millwright --adaptive --asset-cache --browser-roots=2 test
+npx millwright --fast-headless test
+npx millwright --worker-isolation=process test
+
+# Dynamic cross-runner work-stealing (replaces static --shard=i/N)
+npx millwright coord --bind 0.0.0.0:7700 --auth-token "$TOKEN" --history-file .mw-history.json
+npx millwright --coordinator-url=http://coord:7700 --run-id="$GITHUB_RUN_ID" --auth-token="$TOKEN" test --reporter=blob
 
 # Verify everything
 npm run test:rust
 npm run test:conformance
-npm run bench:4arm
-npm run bench:cuj
+npm run stage:npm-binary
 ```
 
-## Measured Local 2-vCPU (`taskset -c 0,1`) Results
+## Real GitHub Actions `ubuntu-latest` Benchmark Results
 
-Local Linux x86_64 (i7-7700K pinned to 2 logical CPUs via `taskset -c 0,1`, Chrome for Testing `156.0.8078.4` headless shell, whole-process-tree PSS). Not yet calibrated on a hosted GitHub Actions runner; see [`.github/workflows/ci-and-bench.yml`](.github/workflows/ci-and-bench.yml) for CI calibration.
+Measured on hosted GitHub Actions `ubuntu-latest` (`4 vCPU / 16 GiB`, 2-vCPU runs pinned via `taskset -c 0,1`, Chrome headless shell, whole-process-tree PSS, 2 reps per arm, 100% pass rate — [Run 51848758961](https://github.com/quality-sh/millwright/actions/runs/51848758961)):
 
-| Workload | Arm (`n=16`, heavy `n=8`) | Median Time | Completions/min | Median Peak PSS | Peak OS Procs |
-|---|---|---:|---:|---:|---:|
-| Synthetic Light (48 tests, 200 rows) | `stock` | 14.02 s | 205.8 | 3,700 MiB | 114 |
-| Synthetic Light (48 tests, 200 rows) | `stock-pooled` | 12.57 s | 229.1 | 3,209 MiB | 39 |
-| Synthetic Light (48 tests, 200 rows) | **`bloodwright-1root`** | **5.79 s** | **498.0** | **794 MiB** | **23** |
-| Synthetic Light (48 tests, 200 rows) | **`bloodwright-2roots`** | **6.00 s** | **480.6** | **839 MiB** | **28** |
-| Synthetic Heavy (48 tests, 6,000 els, `n=8`) | `stock` | 15.59 s | 184.8 | 2,564 MiB | 58 |
-| Synthetic Heavy (48 tests, 6,000 els, `n=8`) | **`bloodwright-2roots`** | **11.71 s** | **246.0** | **1,196 MiB** | **20** |
-| Multi-Page SaaS CUJ (24 journeys) | `stock` | 17.15 s | 84.1 | 3,854 MiB | 113 |
-| Multi-Page SaaS CUJ (24 journeys) | `stock-pooled` | 16.07 s | 89.6 | 3,288 MiB | 39 |
-| Multi-Page SaaS CUJ (24 journeys) | **`bloodwright-1root` (`--adaptive`)** | **8.07 s** | **178.6** | **946 MiB** | **23** |
-| Multi-Page SaaS CUJ (24 journeys) | **`bloodwright-2roots` (`--adaptive`)** | **8.07 s** | **178.4** | **988 MiB** | **28** |
+| Workload & Runner Profile | Arm | Workers | Median Time | Completions/min | Median Peak PSS | Peak OS Procs | Origin Asset Fetches |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Enterprise SPA (48 journeys, **2 vCPU**) | `stock` | 16 | 35.96 s | 80.1 | 4,636 MiB | 193 | 144 |
+| Enterprise SPA (48 journeys, **2 vCPU**) | `stock` (fastest) | 4 | 30.40 s | 94.8 | 1,508 MiB | 49 | 144 |
+| Enterprise SPA (48 journeys, **2 vCPU**) | **`millwright-cached-1root`** | 16 | **26.77 s** | **107.5** | **1,548 MiB** | 74 | **3** |
+| Enterprise SPA (48 journeys, **2 vCPU**) | **`millwright-cached-1root`** | 24 | **26.43 s** | **109.0** | **1,994 MiB** | 106 | **3** |
+| Enterprise SPA (48 journeys, **4 vCPU**) | `stock` | 16 | 20.00 s | 144.0 | 4,310 MiB | 193 | 144 |
+| Enterprise SPA (48 journeys, **4 vCPU**) | **`millwright-cached-2roots`** | 16 | **19.09 s** | **150.9** | **1,734 MiB** | 69 | **3** |
+| Enterprise SPA (48 journeys, **4 vCPU**) | **`millwright-cached-2roots`** | 24 | **19.05 s** | **151.2** | **2,196 MiB** | 100 | **3** |
+| Synthetic Light (48 tests, **2 vCPU**) | `stock` | 16 | 27.16 s | 106.0 | 4,558 MiB | 194 | — |
+| Synthetic Light (48 tests, **2 vCPU**) | **`millwright-1root`** | 16 | **16.58 s** | **173.7** | **1,445 MiB** | **62** | — |

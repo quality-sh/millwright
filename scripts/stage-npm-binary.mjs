@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Stages the compiled Rust `bloodwright-sched` release binary into its platform-specific
-// npm optionalDependency package directory (`dist/npm/@bloodwright/sched-<os>-<arch>`),
+// Stages the compiled Rust `millwright-sched` release binary into its platform-specific
+// npm optionalDependency package directory (`dist/npm/@millwright/sched-<os>-<arch>`),
 // matching the esbuild / Biome / Provenance prebuilt distribution pattern.
 
 import fs from 'node:fs';
@@ -10,16 +10,16 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
-const mainPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'packages/bloodwright/package.json'), 'utf8'));
+const mainPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'packages/millwright/package.json'), 'utf8'));
 
 const TARGETS = {
-  'linux-x64': { pkg: '@bloodwright/sched-linux-x64', os: ['linux'], cpu: ['x64'], libc: ['glibc'], bin: 'bloodwright-sched' },
-  'linux-x64-musl': { pkg: '@bloodwright/sched-linux-x64-musl', os: ['linux'], cpu: ['x64'], libc: ['musl'], bin: 'bloodwright-sched' },
-  'linux-arm64': { pkg: '@bloodwright/sched-linux-arm64', os: ['linux'], cpu: ['arm64'], libc: ['glibc'], bin: 'bloodwright-sched' },
-  'linux-arm64-musl': { pkg: '@bloodwright/sched-linux-arm64-musl', os: ['linux'], cpu: ['arm64'], libc: ['musl'], bin: 'bloodwright-sched' },
-  'darwin-arm64': { pkg: '@bloodwright/sched-darwin-arm64', os: ['darwin'], cpu: ['arm64'], bin: 'bloodwright-sched' },
-  'darwin-x64': { pkg: '@bloodwright/sched-darwin-x64', os: ['darwin'], cpu: ['x64'], bin: 'bloodwright-sched' },
-  'win32-x64': { pkg: '@bloodwright/sched-win32-x64', os: ['win32'], cpu: ['x64'], bin: 'bloodwright-sched.exe' },
+  'linux-x64': { pkg: '@millwright/sched-linux-x64', os: ['linux'], cpu: ['x64'], libc: ['glibc'], bin: 'millwright-sched' },
+  'linux-x64-musl': { pkg: '@millwright/sched-linux-x64-musl', os: ['linux'], cpu: ['x64'], libc: ['musl'], bin: 'millwright-sched' },
+  'linux-arm64': { pkg: '@millwright/sched-linux-arm64', os: ['linux'], cpu: ['arm64'], libc: ['glibc'], bin: 'millwright-sched' },
+  'linux-arm64-musl': { pkg: '@millwright/sched-linux-arm64-musl', os: ['linux'], cpu: ['arm64'], libc: ['musl'], bin: 'millwright-sched' },
+  'darwin-arm64': { pkg: '@millwright/sched-darwin-arm64', os: ['darwin'], cpu: ['arm64'], bin: 'millwright-sched' },
+  'darwin-x64': { pkg: '@millwright/sched-darwin-x64', os: ['darwin'], cpu: ['x64'], bin: 'millwright-sched' },
+  'win32-x64': { pkg: '@millwright/sched-win32-x64', os: ['win32'], cpu: ['x64'], bin: 'millwright-sched.exe' },
 };
 
 const targetKey = process.argv[2] || `${process.platform}-${process.arch}`;
@@ -39,7 +39,7 @@ const binCandidates = [
 
 const srcBin = binCandidates.find(p => fs.existsSync(p));
 if (!srcBin) {
-  console.error(`Compiled binary "${target.bin}" not found. Build it first with: cargo build --release --bin bloodwright-sched`);
+  console.error(`Compiled binary "${target.bin}" not found. Build it first with: cargo build --release --bin millwright-sched`);
   process.exit(1);
 }
 
@@ -55,7 +55,7 @@ if (!target.bin.endsWith('.exe'))
 const pkgManifest = {
   name: target.pkg,
   version: mainPkg.version,
-  description: `Prebuilt Rust bloodwright-sched binary for ${targetKey}`,
+  description: `Prebuilt Rust millwright-sched binary for ${targetKey}`,
   license: mainPkg.license,
   os: target.os,
   cpu: target.cpu,

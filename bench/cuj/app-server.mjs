@@ -39,7 +39,7 @@ function makeInitialPanels(user) {
 }
 
 const loginHtml = `<!doctype html><html><head><meta charset=utf-8><title>Sign in</title></head><body>
-<h1>Bloodwright Analytics Sign In</h1>
+<h1>Millwright Analytics Sign In</h1>
 <form id="login-form">
   <label>Username <input id="username" name="username" required></label>
   <label>Password <input id="password" name="password" type="password" required></label>

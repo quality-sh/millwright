@@ -55,7 +55,7 @@ def get_asset_fetches(base_url: str) -> int:
 def run_case(arm: str, n: int, rep: int, cpus: str, base_url: str, chrome_bin: str):
     log_path = RESULTS_DIR / f"spa-{arm}-n{n}-r{rep}.log"
     pw_cli = str(REPO_ROOT / "node_modules/@playwright/test/cli.js")
-    bw_bin = str(REPO_ROOT / "packages/bloodwright/bin/bloodwright.mjs")
+    bw_bin = str(REPO_ROOT / "packages/millwright/bin/millwright.mjs")
     cfg = str(SPA_DIR / "playwright.config.mjs")
 
     env = {
@@ -81,13 +81,13 @@ def run_case(arm: str, n: int, rep: int, cpus: str, base_url: str, chrome_bin: s
             "})();"
         )
         cmd = ["node", "-e", wrapper, pw_cli, cfg, str(n)]
-    elif arm == "bloodwright-cached-1root":
+    elif arm == "millwright-cached-1root":
         cmd = [
             "node", bw_bin, "--worker-isolation=virtual", "--browser-roots=1",
             "--adaptive", "--asset-cache", "--warm-contexts",
             "test", "-c", cfg, f"--workers={n}",
         ]
-    elif arm == "bloodwright-cached-2roots":
+    elif arm == "millwright-cached-2roots":
         cmd = [
             "node", bw_bin, "--worker-isolation=virtual", "--browser-roots=2",
             "--adaptive", "--asset-cache", "--warm-contexts",
@@ -150,7 +150,7 @@ def main():
             "node",
             "--input-type=module",
             "-e",
-            "import { resolveChromiumExecutable } from './packages/bloodwright/src/browserPool.mjs'; console.log(resolveChromiumExecutable() || '');",
+            "import { resolveChromiumExecutable } from './packages/millwright/src/browserPool.mjs'; console.log(resolveChromiumExecutable() || '');",
         ],
         cwd=str(REPO_ROOT),
         text=True,
@@ -177,11 +177,11 @@ def main():
             ("stock", 16),
             ("stock-pooled", 8),
             ("stock-pooled", 16),
-            ("bloodwright-cached-1root", 8),
-            ("bloodwright-cached-1root", 16),
-            ("bloodwright-cached-1root", 24),
-            ("bloodwright-cached-2roots", 16),
-            ("bloodwright-cached-2roots", 24),
+            ("millwright-cached-1root", 8),
+            ("millwright-cached-1root", 16),
+            ("millwright-cached-1root", 24),
+            ("millwright-cached-2roots", 16),
+            ("millwright-cached-2roots", 24),
         ]
         cases = [(arm, n, rep) for rep in range(1, reps + 1) for (arm, n) in matrix]
         random.Random(77).shuffle(cases)
