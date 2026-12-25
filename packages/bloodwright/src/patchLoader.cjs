@@ -13,6 +13,8 @@ const path = require('node:path');
 
 const asyncContextPath = path.join(__dirname, 'asyncContext.cjs');
 const schedulerBridgePath = path.join(__dirname, 'schedulerBridge.cjs');
+const warmPoolPath = path.join(__dirname, 'warmPool.cjs');
+const assetCachePath = path.join(__dirname, 'assetCache.cjs');
 
 if (!globalThis.__BLOODWRIGHT_PATCH_LOADER_INSTALLED__) {
   globalThis.__BLOODWRIGHT_PATCH_LOADER_INSTALLED__ = true;
@@ -228,6 +230,15 @@ if (!globalThis.__BLOODWRIGHT_PATCH_LOADER_INSTALLED__) {
       'testInfo.duration = testInfo._timeoutManager.defaultSlot().elapsed | 0;\n    testInfo._allowSkips = false;',
     );
 
+    // Track whether the current test function requests the { page } fixture so WarmContextPool
+    // only pre-warms a blank page when the test actually uses { page } (preserving context.pages().length === 0 otherwise)
+    source = replaceExact(
+      source,
+      'virtual-track-test-uses-page',
+      'const params = await this._fixtureRunner.resolveParametersForFunction(test.fn, testInfo, "test", { type: "test" });',
+      'const __bwS = __bwAsyncCtx.workerStorage.getStore();\n        if (__bwS) __bwS.testUsesPage = /\\bpage\\b/.test(Function.prototype.toString.call(test.fn).slice(0, 200));\n        const params = await this._fixtureRunner.resolveParametersForFunction(test.fn, testInfo, "test", { type: "test" });',
+    );
+
     // Single-isolate virtual worker: avoid clobbering coordinator stdout/stderr/global handlers per WorkerMain
     source = replaceExact(
       source,
@@ -288,7 +299,11 @@ if (!globalThis.__BLOODWRIGHT_PATCH_LOADER_INSTALLED__) {
   }
 
   function patchPlaywrightIndexJs(source) {
-    const prelude = `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});\n`;
+    const prelude = [
+      `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});`,
+      `const { warmContextPool: __bwWarmPool } = require(${JSON.stringify(warmPoolPath)});`,
+      `const { sharedAssetCache: __bwAssetCache } = require(${JSON.stringify(assetCachePath)});`,
+    ].join('\n') + '\n';
 
     // 1. Scope _setupArtifacts csiListener strictly to its own concurrent testInfo
     source = replaceExact(
@@ -347,6 +362,40 @@ if (!globalThis.__BLOODWRIGHT_PATCH_LOADER_INSTALLED__) {
         '      await browser.bind(`worker-${workerInfo.parallelIndex}`);',
         '    await use(browser);',
         '    await browser.close({ reason: "Test ended." });',
+      ].join('\n'),
+    );
+
+    // 3. Pre-warmed ephemeral BrowserContext pool + shared read-only static asset cache
+    source = replaceExact(
+      source,
+      'virtual-warm-context-and-asset-cache',
+      '      const context = await browser.newContext({ ...videoOptions, ...options });',
+      [
+        '      const __bwFullOpts = { ...videoOptions, ...options };',
+        '      const __bwStoreCtx = __bwAsyncCtx.workerStorage.getStore();',
+        '      const __bwWantsWarmPage = !captureVideo && !!__bwStoreCtx?.testUsesPage && !options;',
+        '      const context = (__bwStoreCtx && !captureVideo)',
+        '        ? await __bwWarmPool.takeOrCreate(browser, __bwFullOpts, __bwWantsWarmPage)',
+        '        : await browser.newContext(__bwFullOpts);',
+        '      await __bwAssetCache.installOnContext(context);',
+      ].join('\n'),
+    );
+
+    // 4. Consume pre-warmed untouched blank page in page fixture (saves ~20ms newPage cold latency)
+    source = replaceExact(
+      source,
+      'virtual-warm-page-consume',
+      [
+        '  page: async ({ context, _reuseContext }, use) => {',
+        '    if (!_reuseContext) {',
+        '      await use(await context.newPage());',
+      ].join('\n'),
+      [
+        '  page: async ({ context, _reuseContext }, use) => {',
+        '    if (!_reuseContext) {',
+        '      const __bwPrePage = context.__bwWarmPage && !context.__bwWarmPage.isClosed() ? context.__bwWarmPage : null;',
+        '      if (__bwPrePage) context.__bwWarmPage = null;',
+        '      await use(__bwPrePage || await context.newPage());',
       ].join('\n'),
     );
 

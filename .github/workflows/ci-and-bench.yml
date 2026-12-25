@@ -60,18 +60,16 @@ jobs:
           cargo build --release --bin bloodwright-sched
       - name: Record runner resource budget
         run: node packages/bloodwright/bin/bloodwright.mjs --print-budget
-      - name: Run 2-vCPU (taskset -c 0,1) synthetic light & CUJ benchmarks
+      - name: Run 2-vCPU (taskset -c 0,1) wait-heavy SPA & synthetic light benchmarks
         run: |
+          BENCH_CPUS=0,1 BENCH_REPS=2 python3 bench/spa-wait/run-spa-bench.py
+          cp bench/results/summary-spa.md bench/results/summary-spa-2vcpu.md
           WORKLOAD=light BENCH_CPUS=0,1 BENCH_REPS=2 BENCH_NS=4,8,16 python3 bench/run-4arm.py
           cp bench/results/summary-light.md bench/results/summary-light-2vcpu.md
-          BENCH_CPUS=0,1 BENCH_REPS=2 BENCH_NS=4,8,16 python3 bench/cuj/run-cuj-bench.py
-          cp bench/results/summary-cuj.md bench/results/summary-cuj-2vcpu.md
-      - name: Run native 4-vCPU runner synthetic light & CUJ benchmarks
+      - name: Run native 4-vCPU runner wait-heavy SPA benchmark
         run: |
-          WORKLOAD=light BENCH_CPUS="" BENCH_REPS=2 BENCH_NS=4,8,16 python3 bench/run-4arm.py
-          cp bench/results/summary-light.md bench/results/summary-light-4vcpu.md
-          BENCH_CPUS="" BENCH_REPS=2 BENCH_NS=4,8,16 python3 bench/cuj/run-cuj-bench.py
-          cp bench/results/summary-cuj.md bench/results/summary-cuj-4vcpu.md
+          BENCH_CPUS="" BENCH_REPS=2 python3 bench/spa-wait/run-spa-bench.py
+          cp bench/results/summary-spa.md bench/results/summary-spa-4vcpu.md
       - name: Publish benchmark summary
         run: |
           {
@@ -79,17 +77,14 @@ jobs:
             echo ""
             echo "Runner: \`ubuntu-latest\` ($(nproc) vCPU / $(free -h | awk '/Mem:/ {print $2}') RAM)"
             echo ""
+            echo "### Wait-Heavy Enterprise SPA (48 journeys, ~1.05 MB immutable SPA + ~1.1s API wait — 2 vCPU via taskset -c 0,1)"
+            cat bench/results/summary-spa-2vcpu.md
+            echo ""
+            echo "### Wait-Heavy Enterprise SPA (Native 4 vCPU)"
+            cat bench/results/summary-spa-4vcpu.md
+            echo ""
             echo "### Synthetic Light Workload (2 vCPU via taskset -c 0,1)"
             cat bench/results/summary-light-2vcpu.md
-            echo ""
-            echo "### Synthetic Light Workload (Native 4 vCPU)"
-            cat bench/results/summary-light-4vcpu.md
-            echo ""
-            echo "### Multi-Page SaaS CUJ Workload (2 vCPU via taskset -c 0,1)"
-            cat bench/results/summary-cuj-2vcpu.md
-            echo ""
-            echo "### Multi-Page SaaS CUJ Workload (Native 4 vCPU)"
-            cat bench/results/summary-cuj-4vcpu.md
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:

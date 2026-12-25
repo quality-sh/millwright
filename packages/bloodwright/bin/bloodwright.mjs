@@ -19,6 +19,9 @@ function parseArgs(argv) {
   let strictIsolation = process.env.BLOODWRIGHT_STRICT_ISOLATION === '1';
   let adaptive = process.env.BLOODWRIGHT_ADAPTIVE === '1';
   let schedVerify = process.env.BLOODWRIGHT_SCHED_VERIFY === '1';
+  let assetCache = process.env.BLOODWRIGHT_ASSET_CACHE === '1';
+  let warmContexts = process.env.BLOODWRIGHT_WARM_CONTEXTS !== '0';
+  let fastHeadless = process.env.BLOODWRIGHT_FAST_HEADLESS === '1';
   let printBudget = false;
   const passthrough = [];
 
@@ -33,6 +36,16 @@ function parseArgs(argv) {
       schedVerify = true;
     } else if (arg === '--sched-verify') {
       schedVerify = true;
+    } else if (arg === '--asset-cache') {
+      assetCache = true;
+    } else if (arg === '--no-asset-cache') {
+      assetCache = false;
+    } else if (arg === '--warm-contexts') {
+      warmContexts = true;
+    } else if (arg === '--no-warm-contexts') {
+      warmContexts = false;
+    } else if (arg === '--fast-headless') {
+      fastHeadless = true;
     } else if (arg.startsWith('--worker-isolation=')) {
       workerIsolation = arg.split('=')[1];
     } else if (arg === '--worker-isolation' && argv[i + 1]) {
@@ -50,11 +63,11 @@ function parseArgs(argv) {
     throw new Error(`Invalid --worker-isolation="${workerIsolation}" (expected "virtual", "thread", or "process")`);
   }
 
-  return { workerIsolation, browserRootsArg, strictIsolation, adaptive, schedVerify, printBudget, passthrough };
+  return { workerIsolation, browserRootsArg, strictIsolation, adaptive, schedVerify, assetCache, warmContexts, fastHeadless, printBudget, passthrough };
 }
 
 async function main() {
-  const { workerIsolation, browserRootsArg, strictIsolation, adaptive, schedVerify, printBudget, passthrough } = parseArgs(process.argv.slice(2));
+  const { workerIsolation, browserRootsArg, strictIsolation, adaptive, schedVerify, assetCache, warmContexts, fastHeadless, printBudget, passthrough } = parseArgs(process.argv.slice(2));
   const budget = detectResourceBudget();
 
   if (printBudget) {
@@ -87,6 +100,9 @@ async function main() {
     process.env.BLOODWRIGHT_WORKER_ISOLATION = 'virtual';
     process.env.BLOODWRIGHT_SHARED_BROWSER_ROOTS = String(rootCount);
     process.env.BLOODWRIGHT_STRICT_ISOLATION = strictIsolation ? '1' : '0';
+    process.env.BLOODWRIGHT_ASSET_CACHE = assetCache ? '1' : '0';
+    process.env.BLOODWRIGHT_WARM_CONTEXTS = warmContexts ? '1' : '0';
+    process.env.BLOODWRIGHT_FAST_HEADLESS = fastHeadless ? '1' : '0';
     if (adaptive)
       process.env.BLOODWRIGHT_ADAPTIVE = '1';
     if (schedVerify)

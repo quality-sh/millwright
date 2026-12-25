@@ -116,11 +116,13 @@ const bwRun = spawnSync(
     bloodwrightBin,
     '--worker-isolation=virtual',
     '--browser-roots=2',
+    '--asset-cache',
     'test',
     '-c', path.join(__dirname, 'bloodwright.config.mjs'),
     'defects.spec.mjs',
     'security.spec.mjs',
     'virtual-isolation.spec.mjs',
+    'asset-cache.spec.mjs',
     '--output', path.join(__dirname, 'runs', 'bloodwright-improvements'),
   ],
   {
@@ -164,6 +166,30 @@ try {
   console.error('  defect-4 parse error:', err.message, defect4Run.stdout, defect4Run.stderr);
 }
 if (!defect4Ok)
+  failed = true;
+
+// Verify opt-in --fast-headless preserves hover/pointer media queries while skipping image decode
+console.log('\n=== Bloodwright Opt-In --fast-headless Witness ===');
+const fastHeadlessRun = spawnSync(
+  process.execPath,
+  [
+    bloodwrightBin,
+    '--worker-isolation=virtual',
+    '--browser-roots=1',
+    '--fast-headless',
+    'test',
+    '-c', path.join(__dirname, 'bloodwright.config.mjs'),
+    'fast-headless.spec.mjs',
+    '--output', path.join(__dirname, 'runs', 'bloodwright-fast-headless'),
+  ],
+  {
+    cwd: __dirname,
+    env: { ...process.env, ...(chromeBin ? { CHROME_BIN: chromeBin } : {}) },
+    stdio: 'inherit',
+    timeout: 30000,
+  },
+);
+if (fastHeadlessRun.status !== 0)
   failed = true;
 
 if (failed) {

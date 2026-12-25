@@ -38,7 +38,27 @@ class SharedBrowserPool {
       // Pooled browser crashed/disconnected — respawn cleanly
       this._browsers.delete(key);
     }
-    const launchPromise = playwright[browserName].launch(launchOptions);
+    const effectiveOpts = { ...(launchOptions || {}) };
+    if (browserName === 'chromium' && process.env.BLOODWRIGHT_FAST_HEADLESS === '1') {
+      const existingArgs = Array.isArray(effectiveOpts.args) ? [...effectiveOpts.args] : [];
+      // Verified by docs/research/chromium-spikes/stock-chromium-tuning.md:
+      // Merge Playwright's 4 hover/pointer blink settings with imagesEnabled=false + --in-process-gpu
+      // (-30.2% wall time, -34.4% steady PSS, preserves hover/pointer media queries & WebGL).
+      const mergedBlink = '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4,imagesEnabled=false';
+      const filteredArgs = existingArgs.filter(a => !String(a).startsWith('--blink-settings='));
+      filteredArgs.push(mergedBlink);
+      if (!filteredArgs.includes('--in-process-gpu'))
+        filteredArgs.push('--in-process-gpu');
+      effectiveOpts.args = filteredArgs;
+      const existingIgnore = Array.isArray(effectiveOpts.ignoreDefaultArgs) ? [...effectiveOpts.ignoreDefaultArgs] : [];
+      if (effectiveOpts.ignoreDefaultArgs !== true) {
+        const defaultBlink = '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4';
+        if (!existingIgnore.includes(defaultBlink))
+          existingIgnore.push(defaultBlink);
+        effectiveOpts.ignoreDefaultArgs = existingIgnore;
+      }
+    }
+    const launchPromise = playwright[browserName].launch(effectiveOpts);
     this._browsers.set(key, launchPromise);
     try {
       return await launchPromise;
