@@ -25,6 +25,45 @@ test('counts overlap by elapsed time including gaps, but not touching endpoints'
   });
 });
 
+test('CPU comparisons preserve boxed and API step locations and CDP payloads', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-cpu-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const specs = path.join(dir, 'tests/playwright/e2e');
+  fs.mkdirSync(specs, { recursive: true });
+  fs.writeFileSync(path.join(specs, 'reporting.spec.ts'), `
+    const { test, expect } = require('@playwright/test');
+    test('location', async ({ page }) => {
+      await test.step('boxed', async () => {
+        const payload = '🏭\\0'.repeat(30000);
+        expect(await page.evaluate(s => s, payload)).toBe(payload);
+      }, { box: true });
+      await page.setContent('<button>Ready</button>');
+      await page.locator('button').click();
+    });
+  `);
+  const origin = http.createServer((_, res) => res.end('{"assetRequests":0}'));
+  await new Promise(resolve => origin.listen(0, '127.0.0.1', resolve));
+  t.after(() => origin.close());
+  await promisify(execFile)(process.execPath, [
+    fileURLToPath(new URL('./oss-concurrency-bench.mjs', import.meta.url)),
+    '--target-app', 'xyflow', '--app-dir', dir,
+    '--target-url', `http://127.0.0.1:${origin.address().port}`,
+    '--workers', '1', '--no-profile', '--out-dir', 'reports', '--spec-filter', 'ALL',
+  ], { cwd: dir, env: { ...process.env, BENCH_CPU_SWEEP: 'true', BENCH_PROBE: 'true',
+    BENCH_SKIP_PSS: 'true', GITHUB_STEP_SUMMARY: '' } });
+  const { rows } = JSON.parse(fs.readFileSync(path.join(dir, 'reports/results.json')));
+  assert.deepEqual(rows.map(r => r.arm), [
+    'stock', 'millwright', 'step-stacks', 'pipe', 'both', 'v8-cache', 'v8-both', 'repeat-control',
+  ]);
+  const locations = row => row.diagnostics.coordinator.tests[0].steps
+    .filter(s => s.category !== 'hook').map(s => [s.title, s.location?.line, s.location?.column, s.location?.file]);
+  assert.deepEqual(locations(rows[0]).map(([, line]) => line), [4, 8, 9]);
+  for (const row of rows) {
+    assert.ok(row.strictPass);
+    assert.deepEqual(locations(row), locations(rows[0]), row.arm);
+  }
+});
+
 test('ALL includes upstream exclusions and captures each repeat from both runners', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-report-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

@@ -4,6 +4,10 @@ run-name: ${{ inputs.target_app }} / ${{ inputs.millwright_mode }} / W=${{ input
 on:
   workflow_dispatch:
     inputs:
+      cpu_sweep:
+        description: "Compare step stacks, single pipe writes, V8 slots and combined settings on two CPUs"
+        type: boolean
+        default: false
       cpu_trace:
         description: "Collect Chromium thread CPU traces and Node coordinator profiles (small workloads only)"
         type: boolean
@@ -551,10 +555,11 @@ jobs:
           REPEAT_EACH: ${{ inputs.repeat_each }}
           STOCK_MAX_WORKERS: ${{ inputs.stock_max_workers }}
           COMPARE_PAINT: ${{ inputs.compare_paint }}
-          TWO_CPU: ${{ inputs.two_cpu }}
+          TWO_CPU: ${{ inputs.two_cpu || inputs.cpu_sweep }}
+          BENCH_CPU_SWEEP: ${{ inputs.cpu_sweep }}
           BENCH_DIAGNOSE: ${{ inputs.diagnose }}
-          BENCH_PROBE: ${{ inputs.diagnose || inputs.skip_pss || inputs.cpu_trace }}
-          BENCH_SKIP_PSS: ${{ inputs.skip_pss || inputs.cpu_trace }}
+          BENCH_PROBE: ${{ inputs.diagnose || inputs.skip_pss || inputs.cpu_trace || inputs.cpu_sweep }}
+          BENCH_SKIP_PSS: ${{ inputs.skip_pss || inputs.cpu_trace || inputs.cpu_sweep }}
           BENCH_CPU_TRACE: ${{ inputs.cpu_trace }}
           SPEC_FILTER: ${{ inputs.spec_filter }}
           MILLWRIGHT_MODE: ${{ inputs.millwright_mode }}

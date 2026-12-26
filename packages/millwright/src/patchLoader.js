@@ -228,6 +228,17 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   function patchWorkerProcessEntryJs(source) {
     const prelude = `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});\n`;
 
+    // Internal steps have no reporter or trace location. Keep the original
+    // capture for boxed steps and whenever a public location needs inference.
+    if (process.env.MILLWRIGHT_EXPERIMENT_STEP_STACKS === '1') {
+      source = replaceExact(
+        source,
+        'experiment-step-stacks',
+        'const filteredStack = filteredStackTrace3(captureRawStack());',
+        'const filteredStack = !data.box && (data.location || data.group === "internal") ? [] : filteredStackTrace3(captureRawStack());',
+      );
+    }
+
     // Defect fix #4: test.skip() in afterEach/afterAll records an error instead of marking passed test skipped (workerMain.ts:429-430)
     source = replaceExact(
       source,
@@ -595,6 +606,24 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   }
 
   function patchCoreBundleJs(source) {
+    // Treat the virtual worker's dispatch frame like Playwright's own runner
+    // frames. Otherwise test.step({box:true}) can point at runtimeBootstrap.
+    source = replaceExact(
+      source,
+      'virtual-boxed-stack-prefix',
+      '_boxedStackPrefixes = prefixes;',
+      `_boxedStackPrefixes = [...prefixes, ${JSON.stringify(__dirname + path.sep)}];`,
+    );
+
+    if (process.env.MILLWRIGHT_EXPERIMENT_PIPE_WRITE === '1') {
+      source = replaceExact(
+        source,
+        'experiment-pipe-write',
+        'this._pipeWrite.write(JSON.stringify(message));\n        this._pipeWrite.write("\\0");',
+        'this._pipeWrite.write(JSON.stringify(message) + "\\0");',
+      );
+    }
+
     // Defect fix #1: trial: true never dispatches page input events even with force: true or dragAndDrop (dom.ts:456)
     source = replaceExact(
       source,

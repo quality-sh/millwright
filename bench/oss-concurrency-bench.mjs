@@ -38,6 +38,17 @@ const probe = process.env.BENCH_PROBE === 'true';
 const diagnose = process.env.BENCH_DIAGNOSE === 'true';
 const skipPss = process.env.BENCH_SKIP_PSS === 'true';
 const cpuTrace = process.env.BENCH_CPU_TRACE === 'true';
+const cpuSweep = process.env.BENCH_CPU_SWEEP === 'true';
+const cpuVariants = {
+  stock: {},
+  millwright: {},
+  'step-stacks': { stacks: true },
+  pipe: { pipe: true },
+  both: { stacks: true, pipe: true },
+  'v8-cache': { cache: true },
+  'v8-both': { stacks: true, pipe: true, cache: true },
+  'repeat-control': {},
+};
 const clockTicks = probe ? Number(spawnSync('getconf', ['CLK_TCK'], { encoding: 'utf8' }).stdout) : 0;
 
 const MILLWRIGHT_MODES = {
@@ -1046,6 +1057,7 @@ async function runSingleSweepArm({
   if (probe) fs.rmSync(stepsPath, { force: true });
   try { fs.unlinkSync(jsonReportPath); } catch {}
 
+  const variant = cpuSweep ? cpuVariants[arm] : {};
   let nodeArgs;
   if (arm === 'stock') {
     nodeArgs = [
@@ -1064,6 +1076,7 @@ async function runSingleSweepArm({
         !(arm === 'direct' && flag === '--asset-cache')),
       ...(arm === 'two-hosts' ? ['--node-hosts=2'] : []),
       ...(arm === 'four-roots' ? ['--browser-roots=4'] : []),
+      ...(variant.cache ? ['--v8-code-cache'] : []),
       'test',
       '-c', adapter.configPath,
       `--workers=${workers}`,
@@ -1093,6 +1106,8 @@ async function runSingleSweepArm({
     cwd: adapter.testCwd,
     env: buildCleanEnv(adapter, chromeBin, {
       PLAYWRIGHT_JSON_OUTPUT_FILE: jsonReportPath,
+      ...(variant.stacks ? { MILLWRIGHT_EXPERIMENT_STEP_STACKS: '1' } : {}),
+      ...(variant.pipe ? { MILLWRIGHT_EXPERIMENT_PIPE_WRITE: '1' } : {}),
       ...(cpuTrace ? {
         CHROME_BIN: path.join(__dirname, 'trace-chromium.sh'),
         BENCH_CHROMIUM: chromeBin,
@@ -1152,7 +1167,8 @@ async function runSingleSweepArm({
   try { process.kill(-child.pid, 'SIGKILL'); } catch {}
 
   const wallSec = round(Number(process.hrtime.bigint() - t0) / 1e9, 2);
-  const meanCpuCores = cpuBefore === null ? null : round((cpuUsec() - cpuBefore) / 1e6 / wallSec, 2);
+  const cpuSec = cpuBefore === null ? null : (cpuUsec() - cpuBefore) / 1e6;
+  const meanCpuCores = cpuSec === null ? null : round(cpuSec / wallSec, 2);
   let diagnostics;
   if (probe) {
     const after = pressure();
@@ -1165,6 +1181,7 @@ async function runSingleSweepArm({
       sampledCpuSec,
       nodeCpuSec: sampledCpuSec.node ?? 0,
       samplerCpuSec: (sampler.user + sampler.system) / 1e6,
+      workloadCpuSec: cpuSec === null ? null : cpuSec - (sampler.user + sampler.system) / 1e6,
       // Fraction of wall time with at least one task stalled on each resource.
       pressurePct: Object.fromEntries(Object.entries(stalls).map(([resource, before]) =>
         [resource, before === null ? null : round((after[resource] - before) / 1e4 / wallSec, 2)])),
@@ -1458,6 +1475,7 @@ function buildMarkdownSummary(payload) {
   // Full sweep table
   lines.push('### Concurrency Sweep Results');
   if (meta.cpuTrace) lines.push('CPU profiling enabled. Use the traces for attribution, not capacity or timing comparisons.');
+  if (meta.cpuSweep) lines.push('CPU comparison: both combines step stacks and pipe writes; v8-both adds persistent V8 slots. Repeat-control repeats unmodified Millwright.');
   if (meta.skipPss) lines.push('Timing run: process memory sampling disabled. No memory or density estimates.');
   if (diagnose) lines.push('All test processes use two CPUs except four-cpu. Each diagnostic changes one setting from millwright. Direct bypasses the asset proxy; repeat-control repeats millwright.');
   lines.push('W = requested / peak / time-weighted mean overlapping tests, including waits. Mean spans first start to last finish. Capacity and MiB/W use peak overlap.');
@@ -1557,6 +1575,8 @@ function buildMarkdownSummary(payload) {
 async function main() {
   const opts = parseCliArgs(process.argv.slice(2));
   const runner = getRunnerHardware();
+  if (cpuSweep && (!probe || !skipPss || diagnose || opts.comparePaint || opts.millwrightMode !== 'default-virtual'))
+    throw new Error('CPU sweep requires timing probes, default-virtual and no other comparisons');
   if (diagnose && (!probe || opts.millwrightMode !== 'default-virtual' || !process.env.BENCH_CGROUP))
     throw new Error('Diagnostic comparisons require probes, a cgroup and default-virtual mode');
   if (process.env.BENCH_CGROUP && (runner.vcpus !== (diagnose ? 4 : 2) || runner.totalMemGiB !== 8))
@@ -1638,7 +1658,7 @@ async function main() {
   suite.ids = manifest.ids;
   const rows = [];
   for (const w of opts.workersList) {
-    const arms = diagnose
+    const arms = cpuSweep ? Object.keys(cpuVariants) : diagnose
       ? ['stock', 'millwright', 'four-cpu', 'native-paint', 'two-hosts', 'four-roots', 'direct', 'repeat-control']
       : opts.comparePaint ? ['stock', 'native-paint', 'millwright'] : ['stock', 'millwright'];
     for (const arm of arms) {
@@ -1670,6 +1690,7 @@ async function main() {
       comparePaint: opts.comparePaint,
       skipPss,
       cpuTrace,
+      cpuSweep,
       millwrightMode: opts.millwrightMode,
       millwrightFlags: MILLWRIGHT_MODES[opts.millwrightMode].flags,
       originalPlaywrightVersions,
