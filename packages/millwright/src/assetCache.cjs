@@ -179,6 +179,51 @@ function isCacheableResponse(status, resHeaders, reqHeaders = {}) {
   return evaluateCacheableResponse(status, resHeaders, reqHeaders) !== null;
 }
 
+function stripHopByHopRawHeaders(rawHeaders, extraDrop = []) {
+  if (!Array.isArray(rawHeaders) || rawHeaders.length === 0)
+    return [];
+  const drop = new Set(HOP_BY_HOP_HEADERS);
+  for (const h of extraDrop)
+    drop.add(h.toLowerCase());
+  for (let i = 0; i < rawHeaders.length; i += 2) {
+    if (String(rawHeaders[i]).toLowerCase() === 'connection') {
+      for (const token of String(rawHeaders[i + 1] || '').split(',')) {
+        const t = token.trim().toLowerCase();
+        if (t) drop.add(t);
+      }
+    }
+  }
+  const out = [];
+  for (let i = 0; i < rawHeaders.length; i += 2) {
+    const name = rawHeaders[i];
+    const value = rawHeaders[i + 1];
+    if (drop.has(String(name).toLowerCase()))
+      continue;
+    out.push(name, value);
+  }
+  return out;
+}
+
+function rewriteSyntheticRawHeaders(rawHeaders, syn) {
+  if (!syn || !Array.isArray(rawHeaders))
+    return rawHeaders;
+  const out = [];
+  for (let i = 0; i < rawHeaders.length; i += 2) {
+    const name = rawHeaders[i];
+    const lower = String(name).toLowerCase();
+    let val = rawHeaders[i + 1];
+    if (lower === 'set-cookie') {
+      val = stripCookieDomain(val);
+    } else if (lower === 'location' && typeof val === 'string' && val.startsWith(syn.realOrigin)) {
+      val = syn.syntheticOrigin + val.slice(syn.realOrigin.length);
+    } else if (lower === 'access-control-allow-origin' && typeof val === 'string' && val.trim() === syn.realOrigin) {
+      val = syn.syntheticOrigin;
+    }
+    out.push(name, val);
+  }
+  return out;
+}
+
 function stripHopByHopHeaders(headers, extraDrop = []) {
   const drop = new Set(HOP_BY_HOP_HEADERS);
   for (const h of extraDrop)
@@ -314,7 +359,7 @@ class SharedAssetProxy {
     return null;
   }
 
-  _store(url, reqHeaders, status, resHeaders, body, policy) {
+  _store(url, reqHeaders, status, statusMessage, resHeaders, body, policy) {
     const size = body.length;
     if (size > MAX_ENTRY_BYTES)
       return null;
@@ -334,6 +379,7 @@ class SharedAssetProxy {
     cleanHeaders['content-length'] = String(size);
     const entry = {
       status,
+      statusMessage: statusMessage || undefined,
       headers: cleanHeaders,
       body,
       size,
@@ -544,7 +590,7 @@ class SharedAssetProxy {
     // 1. Fast path: zero-base64 in-memory cache hit
     const cached = this._lookup(canonicalUrl, clientReq.headers);
     if (cached) {
-      clientRes.writeHead(cached.status, rewriteSyntheticResponseHeaders(cached.headers, syn));
+      clientRes.writeHead(cached.status, cached.statusMessage, rewriteSyntheticResponseHeaders(cached.headers, syn));
       clientRes.end(cached.body);
       return;
     }
@@ -559,7 +605,7 @@ class SharedAssetProxy {
         if (entry && Date.now() < entry.expiresAt) {
           this.hits++;
           this.bytesSaved += entry.size;
-          clientRes.writeHead(entry.status, rewriteSyntheticResponseHeaders(entry.headers, syn));
+          clientRes.writeHead(entry.status, entry.statusMessage, rewriteSyntheticResponseHeaders(entry.headers, syn));
           clientRes.end(entry.body);
           return;
         }
@@ -609,6 +655,7 @@ class SharedAssetProxy {
       },
       (upstreamRes) => {
         const status = upstreamRes.statusCode || 502;
+        const statusMessage = upstreamRes.statusMessage;
         const policy = tryCache ? evaluateCacheableResponse(status, upstreamRes.headers, clientReq.headers) : null;
         const contentLength = parseNonNegativeInt(String(upstreamRes.headers['content-length'] || ''));
         const tooLarge = contentLength !== null && contentLength > MAX_ENTRY_BYTES;
@@ -617,9 +664,11 @@ class SharedAssetProxy {
           // Immediately unblock any coalesced waiters so non-cacheable HTML/API never stalls
           if (resolveInflight) resolveInflight(null);
           if (tryCache) this.bypassed++;
-          const outHeaders = rewriteSyntheticResponseHeaders(stripHopByHopHeaders(upstreamRes.headers), syn);
+          const outHeaders = Array.isArray(upstreamRes.rawHeaders) && upstreamRes.rawHeaders.length > 0
+            ? rewriteSyntheticRawHeaders(stripHopByHopRawHeaders(upstreamRes.rawHeaders), syn)
+            : rewriteSyntheticResponseHeaders(stripHopByHopHeaders(upstreamRes.headers), syn);
           if (!clientRes.headersSent)
-            clientRes.writeHead(status, outHeaders);
+            clientRes.writeHead(status, statusMessage, outHeaders);
           upstreamRes.pipe(clientRes);
           return;
         }
@@ -638,9 +687,11 @@ class SharedAssetProxy {
           if (total > MAX_ENTRY_BYTES) {
             overflowed = true;
             if (resolveInflight) resolveInflight(null);
-            const outHeaders = rewriteSyntheticResponseHeaders(stripHopByHopHeaders(upstreamRes.headers), syn);
+            const outHeaders = Array.isArray(upstreamRes.rawHeaders) && upstreamRes.rawHeaders.length > 0
+              ? rewriteSyntheticRawHeaders(stripHopByHopRawHeaders(upstreamRes.rawHeaders), syn)
+              : rewriteSyntheticResponseHeaders(stripHopByHopHeaders(upstreamRes.headers), syn);
             if (!clientRes.headersSent)
-              clientRes.writeHead(status, outHeaders);
+              clientRes.writeHead(status, statusMessage, outHeaders);
             for (const c of chunks)
               clientRes.write(c);
             chunks.length = 0;
@@ -656,13 +707,13 @@ class SharedAssetProxy {
             return;
           }
           const body = Buffer.concat(chunks, total);
-          const entry = this._store(canonicalUrl, clientReq.headers, status, upstreamRes.headers, body, policy);
+          const entry = this._store(canonicalUrl, clientReq.headers, status, statusMessage, upstreamRes.headers, body, policy);
           if (resolveInflight) resolveInflight(entry);
           if (!clientRes.writableEnded && !clientRes.destroyed) {
             const rawOut = entry ? entry.headers : stripHopByHopHeaders(upstreamRes.headers);
             const outHeaders = rewriteSyntheticResponseHeaders(rawOut, syn);
             if (!clientRes.headersSent)
-              clientRes.writeHead(status, outHeaders);
+              clientRes.writeHead(status, statusMessage, outHeaders);
             clientRes.end(body);
           }
         });
@@ -676,9 +727,10 @@ class SharedAssetProxy {
 
     upstreamReq.on('error', () => {
       if (resolveInflight) resolveInflight(null);
-      if (!clientRes.headersSent && !clientRes.destroyed) {
-        clientRes.writeHead(502);
-        clientRes.end('Bad Gateway');
+      // Destroy the proxy socket instead of fabricating HTTP 502 so Chromium surfaces a genuine
+      // network error (matching direct-connection semantics on ECONNREFUSED / aborted upstream).
+      if (clientReq.socket && !clientReq.socket.destroyed) {
+        clientReq.socket.destroy();
       } else if (!clientRes.destroyed) {
         clientRes.destroy();
       }

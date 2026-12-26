@@ -18,6 +18,7 @@ const v8CodeCachePoolPath = path.join(__dirname, 'v8CodeCachePool.cjs');
 const packedRendererPoolPath = path.join(__dirname, 'packedRendererPool.cjs');
 const workStealClientPath = path.join(__dirname, 'workStealClient.cjs');
 const lazyPaintDriverPath = path.join(__dirname, 'lazyPaintDriver.cjs');
+const timewarpPath = path.join(__dirname, 'timewarp.cjs');
 
 if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__ = true;
@@ -310,6 +311,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       `const { warmContextPool: __bwWarmPool } = require(${JSON.stringify(warmPoolPath)});`,
       `const { v8CodeCachePool: __bwV8Pool } = require(${JSON.stringify(v8CodeCachePoolPath)});`,
       `const { packedRendererPool: __bwPackedPool } = require(${JSON.stringify(packedRendererPoolPath)});`,
+      `const { getTimewarpInitScript: __bwGetTimewarpScript } = require(${JSON.stringify(timewarpPath)});`,
       `function __bwIsOwnTest(testInfo) {`,
       `  const s = __bwAsyncCtx.workerStorage.getStore();`,
       `  if (!s) return true;`,
@@ -553,6 +555,11 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '            ? await __bwWarmPool.takeOrCreate(__bwLiveBrowser, __bwFullOpts, __bwWantsWarmPage)',
         '            : await __bwLiveBrowser.newContext({ ...videoOptions, ...options });',
         '      if (__bwStoreCtx && !context.__bwOwnerTestInfo) context.__bwOwnerTestInfo = testInfo;',
+        '      const __bwTwScript = __bwGetTimewarpScript();',
+        '      if (__bwTwScript && !context.__bwTimewarpApplied) {',
+        '        context.__bwTimewarpApplied = true;',
+        '        await context.addInitScript(__bwTwScript).catch(() => {});',
+        '      }',
       ].join('\n'),
     );
 
@@ -695,14 +702,17 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
     // Zero-Fork Stock-Chromium Lazy Paint Driver (--lazy-paint) on CRPage / CRPDF:
     // Drives HeadlessExperimental.beginFrame({ noDisplayUpdates: true }) during normal test steps
     // and wakes display paint on demand for Page.captureScreenshot, Page.startScreencast, and Page.printToPDF.
-    const lazyPaintPrelude = `const { attachLazyPaintDriver: __mwAttachLazyPaint } = require(${JSON.stringify(lazyPaintDriverPath)});\n`;
+    const lazyPaintPrelude = [
+      `const { attachLazyPaintDriver: __mwAttachLazyPaint } = require(${JSON.stringify(lazyPaintDriverPath)});`,
+      `const { attachTimewarpCDP: __mwAttachTimewarp } = require(${JSON.stringify(timewarpPath)});`,
+    ].join('\n') + '\n';
     source = lazyPaintPrelude + source;
 
     source = replaceExact(
       source,
       'lazy-paint-crpage-attach',
       'this._mainFrameSession = new FrameSession(this, client, targetId, null);',
-      'this._mainFrameSession = new FrameSession(this, client, targetId, null);\n        __mwAttachLazyPaint(client, this._page);',
+      'this._mainFrameSession = new FrameSession(this, client, targetId, null);\n        __mwAttachLazyPaint(client, this._page);\n        __mwAttachTimewarp(client);',
     );
 
     source = replaceExact(

@@ -13,8 +13,8 @@
 
 ## Phase 3 — Breaking the Renderer, Clock & Transport Ceilings (`In Progress`)
 - **3A. Zero-Fork Single-Renderer Multi-Test Packing (`Done`):** Shipped opt-in `--pack-renderers` + `--renderer-limit=K` using RFC 6761 synthetic per-test loopback origins rewritten transparently by Millwright's loopback proxy (scoped to trusted first-party HTTP CI apps, with automatic fallback to isolated `BrowserContext`s for incompatible options). On our synthetic 1.5s API-wait SPA fixture, reached **518.6 tests/min at 64w on 2 vCPUs** (`1,737 MiB`, `10` OS procs) and **846.1 tests/min at 192w / `512/512` pass at 256w on 4 vCPUs**.
-- **3B. Opt-In Deterministic Clock Acceleration (`--timewarp` — `Next`):** Fast-forward idle JS timers, debounces, and CSS transitions/animations deterministically via opt-in flag when tests wait on client-side time rather than backend I/O.
-- **3C. Fleet & Transport Scaling:** Native Rust CDP transport evaluation (removing Node single-thread CDP/JSON overhead at 64+ tabs) and Firecracker microVM CoW snapshots for bare-metal KVM fleets.
+- **3B. Opt-In Deterministic Clock Acceleration (`--timewarp` — `Done`):** Shipped `--timewarp[=factor]` (default `10×`) combining Chromium CDP `Animation.setPlaybackRate` with a lockstep monotonic JS timer/`Date`/`performance.now` scale script (respecting a 15 s watchdog ceiling so long session timers do not fire prematurely).
+- **3C. Fleet & Transport Scaling (`Next`):** Native Rust CDP transport evaluation (removing Node single-thread CDP/JSON overhead at 64+ tabs) and Firecracker microVM CoW snapshots for bare-metal KVM fleets.
 
 ## Phase 4 — Workload Profiles & Suite Profiler (`Last`)
 - **Named Profiles (`--profile=<name>`):** Thin, overridable CLI flag presets (`balanced`, `io-dense`, `spa-heavy`, `compat`) tailored to different suite workload shapes once core modes are built.

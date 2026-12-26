@@ -65,3 +65,7 @@ _Avoid_: Persistent profile reuse, shared browser profile
 **Packed-Renderer Mode**:
 An opt-in Millwright mode (`--pack-renderers`) on stock Chromium that packs concurrent tests onto a fixed pool of warm Chromium renderer processes while isolating each test on its own synthetic loopback origin rewritten transparently by Millwright's local HTTP proxy.
 _Avoid_: Single-process Chromium, shared origin mode
+
+**Timewarp Mode**:
+An opt-in Millwright mode (`--timewarp[=factor]`) on stock Chromium that scales client-side JS timers (up to a configurable watchdog cap), virtual `Date`/`performance` clocks, and CDP CSS/Web Animations playback rate by a constant factor so UI debounces and animations complete faster without changing real backend I/O.
+_Avoid_: Fake clock mode, instant timers

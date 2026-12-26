@@ -78,6 +78,7 @@ class PackedContextSession {
   constructor(slotId, sharedContext, baseURL, testInfo) {
     this.slotId = slotId;
     this.sharedContext = sharedContext;
+    this.facade = null;
     this.baseURL = baseURL || null;
     this.testInfo = testInfo || null;
     this.ownedPages = new Set();
@@ -86,6 +87,9 @@ class PackedContextSession {
     // syntheticOrigin -> realOrigin
     this.synToReal = new Map();
     this.routes = [];
+    this.initScripts = [];
+    this.defaultTimeout = undefined;
+    this.defaultNavigationTimeout = undefined;
     this.closed = false;
   }
 
@@ -140,7 +144,20 @@ class PackedContextSession {
     });
 
     const origGoto = page.goto.bind(page);
-    page.goto = (url, options) => origGoto(this.toSyntheticUrl(url), options);
+    page.goto = async (url, options) => {
+      const resp = await origGoto(this.toSyntheticUrl(url), options);
+      if (resp && typeof resp.url === 'function' && !resp.__mwUrlWrapped) {
+        resp.__mwUrlWrapped = true;
+        const origRespUrl = resp.url.bind(resp);
+        resp.url = () => this.toRealUrl(origRespUrl());
+      }
+      return resp;
+    };
+
+    // Ensure page.context() returns the test-scoped PackedContextFacade, never raw sharedContext
+    if (this.facade) {
+      page.context = () => this.facade;
+    }
 
     const origUrl = page.url.bind(page);
     page.url = () => this.toRealUrl(origUrl());
@@ -177,17 +194,25 @@ class PackedContextSession {
       }
     }
 
-    // Apply any context-level routes registered on this test's session strictly to this test's page
-    for (const r of this.routes) {
-      page.route(r.url, r.handler, r.options).catch(() => {});
-    }
+    // Apply any context-level timeouts synchronously; routes & init scripts are awaited in newPage()
+    if (this.defaultTimeout !== undefined)
+      page.setDefaultTimeout(this.defaultTimeout);
+    if (this.defaultNavigationTimeout !== undefined)
+      page.setDefaultNavigationTimeout(this.defaultNavigationTimeout);
 
     return page;
   }
 
   async newPage() {
     const page = await workerStorage.exit(() => this.sharedContext.newPage());
-    return this.wrapPage(page);
+    this.wrapPage(page);
+    for (const s of this.initScripts) {
+      await page.addInitScript(s.script, s.arg).catch(() => {});
+    }
+    for (const r of this.routes) {
+      await page.route(r.url, r.handler, r.options).catch(() => {});
+    }
+    return page;
   }
 
   async close() {
@@ -239,7 +264,7 @@ function createPackedContextFacade(session) {
   let ownerTestInfo = session.testInfo;
   let warmPage = null;
 
-  return new Proxy(shared, {
+  const facade = new Proxy(shared, {
     get(target, prop) {
       if (prop === '__bwPackedSession') return session;
       if (prop === '__bwOwnerTestInfo') return ownerTestInfo;
@@ -248,6 +273,34 @@ function createPackedContextFacade(session) {
       if (prop === 'newPage') return () => session.newPage();
       if (prop === 'pages') return () => Array.from(session.ownedPages);
       if (prop === 'close') return () => session.close();
+      if (prop === 'setDefaultTimeout') {
+        return (timeout) => {
+          session.defaultTimeout = timeout;
+          for (const p of session.ownedPages) p.setDefaultTimeout(timeout);
+        };
+      }
+      if (prop === 'setDefaultNavigationTimeout') {
+        return (timeout) => {
+          session.defaultNavigationTimeout = timeout;
+          for (const p of session.ownedPages) p.setDefaultNavigationTimeout(timeout);
+        };
+      }
+      if (prop === 'addInitScript') {
+        return async (script, arg) => {
+          session.initScripts.push({ script, arg });
+          await Promise.all(Array.from(session.ownedPages).map(p => p.addInitScript(script, arg).catch(() => {})));
+        };
+      }
+      if (prop === 'exposeFunction') {
+        return async (name, callback) => {
+          await Promise.all(Array.from(session.ownedPages).map(p => p.exposeFunction(name, callback).catch(() => {})));
+        };
+      }
+      if (prop === 'exposeBinding') {
+        return async (name, callback, opts) => {
+          await Promise.all(Array.from(session.ownedPages).map(p => p.exposeBinding(name, callback, opts).catch(() => {})));
+        };
+      }
       if (prop === 'route') {
         return async (url, handler, options) => {
           session.routes.push({ url, handler, options });
@@ -281,8 +334,21 @@ function createPackedContextFacade(session) {
       if (prop === 'addCookies') {
         return async (cookies) => {
           const rewritten = (cookies || []).map((c) => {
-            if (c && c.url) {
+            if (!c) return c;
+            if (c.url) {
               return { ...c, url: session.toSyntheticUrl(c.url) };
+            }
+            if (c.domain && session.baseURL) {
+              try {
+                const bu = new URL(session.baseURL);
+                const cleanDom = String(c.domain).replace(/^\./, '').toLowerCase();
+                if (cleanDom === bu.hostname.toLowerCase()) {
+                  // Ensure synthetic origin is registered for baseURL and bind cookie to synthetic host
+                  const synUrl = session.toSyntheticUrl(session.baseURL);
+                  const su = new URL(synUrl);
+                  return { ...c, domain: su.hostname };
+                }
+              } catch {}
             }
             return c;
           });
@@ -307,8 +373,11 @@ function createPackedContextFacade(session) {
       return Reflect.set(target, prop, value, target);
     },
   });
+  session.facade = facade;
+  return facade;
 }
 
+// @provenance rule: rule_mw_pack_renderers_origin_isolation
 class PackedRendererPool {
   constructor() {
     // WeakMap<Browser, Map<string, Promise<BrowserContext>>>

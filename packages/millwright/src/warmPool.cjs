@@ -6,6 +6,7 @@
 // creation latency asynchronously with the previous test's execution.
 
 const { workerStorage, sharedBrowserPool } = require('./asyncContext.cjs');
+const { getTimewarpInitScript } = require('./timewarp.cjs');
 
 const DISQUALIFYING_KEYS = new Set([
   'recordVideo',
@@ -147,6 +148,11 @@ class WarmContextPool {
             if (!browser.isConnected?.())
               return;
             const context = await browser.newContext(optionsClone);
+            const twScript = getTimewarpInitScript();
+            if (twScript) {
+              context.__bwTimewarpApplied = true;
+              await context.addInitScript(twScript).catch(() => {});
+            }
             let page = null;
             if (withBlankPage) {
               page = await context.newPage();

@@ -83,6 +83,7 @@ async function getSharedTestServer() {
 
 test.describe.configure({ mode: 'parallel' });
 
+// @provenance verification: rule_mw_pack_renderers_origin_isolation (examples)
 for (let i = 0; i < 16; i++) {
   test(`packed-slot-${i}: isolated origin, cookies, storage, routes, and <= 2 renderers`, async ({ context, page }) => {
     const { baseUrl, port, getAssetFetches } = await getSharedTestServer();

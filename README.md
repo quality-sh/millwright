@@ -11,6 +11,7 @@ High-density, drop-in Playwright v1.62.1 CI runner targeting constrained Linux C
 - **Zero-Fork Stock-Chromium Lazy Paint (`--lazy-paint`):** Drives stock `chrome-headless-shell` with `--enable-begin-frame-control` + `--run-all-compositor-stages-before-draw` and per-browser serialized, damage-adaptive `HeadlessExperimental.beginFrame({ noDisplayUpdates: true })`, cutting >90% of Skia tile rasterization and 100% of `SoftwareRenderer::DoDrawQuad` during test interactions while turning full display paint on automatically for screenshots, screencasts, and PDFs (bit-for-bit PNG parity).
 - **Zero-Fork V8 Bytecode Cache (`--v8-code-cache`):** Uses slot-scoped RAM profiles (`/dev/shm`) so native Chromium `Code Cache/js/` bytecode persists across sequential tests on each slot while wiping cookies, web storage, IndexedDB, CacheStorage, permissions, custom routes, and open pages between tests. Best at moderate worker counts (2–8 workers) on JS-heavy SPAs.
 - **Zero-Fork Single-Renderer Multi-Test Packing (`--pack-renderers --renderer-limit=K`, opt-in scoped mode):** Packs 16–160+ concurrent HTTP tests onto a small fixed pool of `K` warm Chromium Renderer OS processes (`--disable-site-isolation-trials --renderer-process-limit=K`) inside a shared `BrowserContext` using RFC 6761 synthetic loopback origins (`http://t<id>.mw.localhost:<port>`) transparently rewritten by Millwright's loopback proxy (`Host`, `Origin`, `Referer`, `Location`, host-only `Set-Cookie`, canonical asset cache key, `page.url()`, `toHaveURL()`, and per-test `context.route()`/`pages()`/`cookies()`). Built specifically for trusted first-party HTTP CI apps (inside page JS, `window.location.hostname` is `t<id>.mw.localhost`); tests using `trace`, `recordVideo`, `storageState`, `https://` `baseURL`, or custom context headers/permissions automatically fall back to isolated `BrowserContext`s.
+- **Opt-In Clock & Animation Acceleration (`--timewarp[=N]`):** Scales client-side JS timers (up to a 15 s watchdog cap), virtual `Date`/`performance` clocks, and Chromium CDP `Animation.setPlaybackRate` by `N×` (default `10×`) in lockstep so debounces and CSS transitions (`transitionend`/`animationend`) complete faster without breaking long watchdogs or requiring a browser fork.
 - **Model-Checked Rust Scheduler, AIMD & Dynamic Cross-Runner Work-Stealing ([`crates/millwright-scheduler`](crates/millwright-scheduler/)):**
   - Single zero-dependency Rust binary (`millwright-sched`, packaged via npm `optionalDependencies` `@millwright/sched-*`).
   - Core scheduler checked by exhaustive bounded BFS (**33,813 states / 37,626 edges**, **0 violations** across 12 safety invariants), mutation testing (**8/8 single-fault mutants caught**), and **2,000-seed DST** (`68,409` steps, `7,736` rejected stale completions).
@@ -33,6 +34,7 @@ npx millwright test
 npx millwright --adaptive --asset-cache --browser-roots=2 test
 npx millwright --lazy-paint test
 npx millwright --pack-renderers --asset-cache --lazy-paint test
+npx millwright --timewarp=10 test
 npx millwright --v8-code-cache --lazy-paint test
 npx millwright --fast-headless test
 npx millwright --worker-isolation=process test
