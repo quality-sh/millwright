@@ -89,6 +89,15 @@ test('chromium capture parity: layout, transformed hit-test, ARIA, screenshot, a
         }));
         expect(animEnded).toBe(true);
 
+        // 2c. Mouse wheel input must resolve promptly under --lazy-paint (Chromium compositor wheel gesture ACK)
+        await page.evaluate(() => {
+          window.__wheelCount = 0;
+          window.addEventListener('wheel', () => { window.__wheelCount++; });
+        });
+        await page.mouse.move(100, 100);
+        await page.mouse.wheel(0, 120);
+        await expect.poll(() => page.evaluate(() => window.__wheelCount)).toBeGreaterThanOrEqual(1);
+
         // 3. On-demand full-page PNG screenshot capture
         const png = await page.screenshot();
         expect(png.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe(true);

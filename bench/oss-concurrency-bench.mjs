@@ -214,8 +214,9 @@ function getAppAdapter(targetApp, appDir, targetUrl) {
         baseURL: `${targetUrl}/`,
         testTimeoutMs: 30_000,
         viewport: { width: 1280, height: 720 },
-        testIgnore: [],
-        defaultExcludePatterns: [/screenshot/i, /visual/i],
+        // Exclude upstream react-wiring.spec.ts (test.fail() that unexpectedly passes on React 19 in stock Playwright too)
+        testIgnore: ['**/react-wiring.spec.ts'],
+        defaultExcludePatterns: [/screenshot/i, /visual/i, /react-wiring/i],
         extraEnv: { FRAMEWORK: 'react' },
         playwrightPkgJsonPaths: [
           path.join(appDir, 'tests/playwright/package.json'),
@@ -444,6 +445,9 @@ export default defineConfig({
   retries: 0,
   timeout: ${configObj.timeout},
   testIgnore: ${JSON.stringify(configObj.testIgnore)},
+  reporter: process.env.PLAYWRIGHT_JSON_OUTPUT_FILE
+    ? [['json', { outputFile: process.env.PLAYWRIGHT_JSON_OUTPUT_FILE }]]
+    : 'dot',
   use: {
     baseURL: process.env.TARGET_URL ? ${adapter.baseURL.endsWith('/') ? 'process.env.TARGET_URL.replace(/\\/+$/, "") + "/"' : 'process.env.TARGET_URL.replace(/\\/+$/, "")'} : ${JSON.stringify(configObj.use.baseURL)},
     viewport: ${JSON.stringify(configObj.use.viewport)},
@@ -643,7 +647,7 @@ function parsePlaywrightJsonReport(jsonFilePath, fallbackStdout = '') {
 }
 
 function parsePlainTextListOutput(stdout) {
-  const byFile = new Map();
+  const byFile = {};
   let uniqueTotal = 0;
   const seen = new Set();
   for (const rawLine of String(stdout || '').split('\n')) {
@@ -654,9 +658,7 @@ function parsePlainTextListOutput(stdout) {
     if (seen.has(key)) continue;
     seen.add(key);
     uniqueTotal++;
-    const cur = byFile.get(file) || { total: 0, passed: 0, failed: 0, skipped: 0, timedOut: 0 };
-    cur.total++;
-    byFile.set(file, cur);
+    byFile[file] = (byFile[file] || 0) + 1;
   }
   return {
     parsed: uniqueTotal > 0,
@@ -989,7 +991,6 @@ async function runSingleSweepArm({
       'test',
       '-c', adapter.configPath,
       `--workers=${workers}`,
-      '--reporter=json',
       ...suite.pwArgs,
     ];
   } else {
@@ -1001,7 +1002,6 @@ async function runSingleSweepArm({
       'test',
       '-c', adapter.configPath,
       `--workers=${workers}`,
-      '--reporter=json',
       ...suite.pwArgs,
     ];
   }

@@ -124,6 +124,21 @@ function getBrowserScheduler(client) {
   return sched;
 }
 
+const COMPOSITOR_COMMIT_INPUT_METHODS = new Set([
+  'Input.dispatchTouchEvent',
+  'Input.emulateTouchFromMouseEvent',
+]);
+
+function requiresCompositorCommit(method, params) {
+  if (typeof method !== 'string')
+    return false;
+  if (COMPOSITOR_COMMIT_INPUT_METHODS.has(method))
+    return true;
+  if (method === 'Input.dispatchMouseEvent' && params && params.type === 'mouseWheel')
+    return true;
+  return false;
+}
+
 // @provenance rule: rule_mw_chromium_prepaint_cut
 class LazyPaintDriver {
   constructor(client, page) {
@@ -178,13 +193,18 @@ class LazyPaintDriver {
     if (this._page && typeof this._page.once === 'function') {
       this._page.once('close', () => this.stop());
     }
-    // Wrap client.send lightly to wake adaptive pacing on any page-level CDP activity
+    // Wrap client.send lightly to wake adaptive pacing on any page-level CDP activity,
+    // and elevate to withPaint() for wheel/touch input events whose Chromium compositor
+    // gesture queues require a display commit ACK before resolving.
     if (typeof this._client.send === 'function' && !this._origSend) {
       const orig = this._client.send.bind(this._client);
       this._origSend = orig;
       this._client.send = (method, params) => {
         if (typeof method === 'string' && !method.startsWith('HeadlessExperimental.')) {
           this.noteActivity();
+          if (requiresCompositorCommit(method, params)) {
+            return this.withPaint(() => orig(method, params));
+          }
         }
         return orig(method, params);
       };
