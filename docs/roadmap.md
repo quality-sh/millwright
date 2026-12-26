@@ -11,11 +11,11 @@
 - **Lazy-Paint Mode (`--lazy-paint`):** Serialized, damage-adaptive `HeadlessExperimental.beginFrame({ noDisplayUpdates: true })` on stock `chrome-headless-shell` with on-demand display updates for screenshots, screencasts, and PDFs (bit-for-bit PNG parity).
 - **Bytecode-Cache Mode (`--v8-code-cache`):** Slot-scoped `/dev/shm` persistent profiles preserving native Chromium `Code Cache/js/` bytecode across sequential tests with full CDP/Playwright state wipe between tests.
 
-## Phase 3 — Workload Profiles & Suite Profiler (`Planned`)
-- **Named Profiles (`--profile=<name>`):** Thin, overridable CLI flag presets (`balanced`, `io-dense`, `spa-heavy`, `compat`) tailored to different suite workload shapes instead of hardcoded one-size-fits-all limits.
-- **Workload Profiler (`millwright profile`):** Runs a suite or sample with lightweight instrumentation to measure I/O-vs-CPU ratio, cacheable JS/CSS volume, per-worker PSS breakdown, and test duration skew, then recommends a profile and concurrency settings.
+## Phase 3 — Breaking the Renderer, Clock & Transport Ceilings (`Next`)
+- **3A. Zero-Fork Single-Renderer Multi-Test Packing (`zygote-and-cow-snapshots.md`):** Pack concurrent tests into a small fixed pool of warm Chromium Renderer processes (attacking the 61–66% Renderer PSS + per-test renderer spawn cost measured at 48–64 workers) using synthetic per-test origin partitioning through Millwright's loopback proxy.
+- **3B. Opt-In Deterministic Clock Acceleration (`--timewarp`):** Fast-forward idle JS timers, debounces, and CSS transitions/animations deterministically via opt-in flag when tests wait on client-side time rather than backend I/O.
+- **3C. Fleet & Transport Scaling:** Native Rust CDP transport evaluation (removing Node single-thread CDP/JSON overhead at 64+ tabs) and Firecracker microVM CoW snapshots for bare-metal KVM fleets.
 
-## Phase 4 — Exploratory / Infrastructure-Level Research (`Backlog`)
-- Opt-in `--timewarp` deterministic clock acceleration (see `docs/research/chromium-spikes/`).
-- Firecracker microVM / CoW browser snapshots for fleet-scale cold-start elimination.
-- Native Rust CDP transport evaluation.
+## Phase 4 — Workload Profiles & Suite Profiler (`Last`)
+- **Named Profiles (`--profile=<name>`):** Thin, overridable CLI flag presets (`balanced`, `io-dense`, `spa-heavy`, `compat`) tailored to different suite workload shapes once core modes are built.
+- **Workload Profiler (`millwright profile`):** Runs a suite or sample with lightweight instrumentation to measure I/O-vs-CPU ratio, cacheable JS/CSS volume, per-worker PSS breakdown, and test duration skew, then recommends a profile and concurrency settings.
