@@ -8,6 +8,9 @@
 //   open pages) because Chromium's Viz GPU process crashes with
 //   `Got overlapping IssueExternalBeginFrame` if two pages in the same browser issue
 //   beginFrame concurrently.
+// - Damage-adaptive & activity-driven pacing: ticks quickly (default 12ms) while a page has
+//   active CDP commands or pending visual damage, and backs off (120ms) while a page is idle
+//   waiting on network/API I/O to eliminate wasted CDP chatter.
 // - Pulses `noDisplayUpdates: true` during normal test interactions (~92% less Skia tile
 //   raster, 0 ms SoftwareRenderer::DoDrawQuad, full Blink layout / hit-test / rAF parity).
 // - Elevates to `noDisplayUpdates: false` on demand for Page.captureScreenshot,
@@ -16,9 +19,10 @@
 const browserSchedulers = new WeakMap();
 
 class BrowserBeginFrameScheduler {
-  constructor(intervalMs) {
+  constructor(activeIntervalMs, idleIntervalMs) {
     this._drivers = new Set();
-    this._intervalMs = intervalMs;
+    this._activeIntervalMs = activeIntervalMs;
+    this._idleIntervalMs = idleIntervalMs;
     this._running = false;
     this._timer = null;
     this._rrIndex = 0;
@@ -42,7 +46,7 @@ class BrowserBeginFrameScheduler {
   _ensureTimer() {
     if (this._timer)
       return;
-    this._timer = setInterval(() => this.kick(), this._intervalMs);
+    this._timer = setInterval(() => this.kick(), this._activeIntervalMs);
     if (this._timer.unref)
       this._timer.unref();
   }
@@ -72,7 +76,8 @@ class BrowserBeginFrameScheduler {
       return;
     this._running = true;
     try {
-      const list = Array.from(this._drivers).filter(d => d._enabled && !d._closed);
+      const now = Date.now();
+      const list = Array.from(this._drivers).filter(d => d._enabled && !d._closed && d._isDue(now, this._activeIntervalMs, this._idleIntervalMs));
       if (list.length === 0)
         return;
       const start = this._rrIndex % list.length;
@@ -106,12 +111,12 @@ class BrowserBeginFrameScheduler {
 }
 
 function getBrowserScheduler(client) {
-  // CRSession._connection is shared across all pages belonging to one Chromium browser process
   const key = client._connection || client;
   let sched = browserSchedulers.get(key);
   if (!sched) {
-    const intervalMs = Math.max(8, Number(process.env.MILLWRIGHT_LAZY_PAINT_INTERVAL_MS || 20));
-    sched = new BrowserBeginFrameScheduler(intervalMs);
+    const activeMs = Math.max(8, Number(process.env.MILLWRIGHT_LAZY_PAINT_INTERVAL_MS || 12));
+    const idleMs = Math.max(activeMs * 4, Number(process.env.MILLWRIGHT_LAZY_PAINT_IDLE_MS || 120));
+    sched = new BrowserBeginFrameScheduler(activeMs, idleMs);
     browserSchedulers.set(key, sched);
   }
   return sched;
@@ -127,16 +132,39 @@ class LazyPaintDriver {
     this._closed = false;
     this._paintDemand = 0;
     this._screencastHeld = false;
+    this._idleStreak = 0;
+    this._lastFrameAt = 0;
+    this._lastActivityAt = Date.now();
+    this._origSend = null;
+  }
+
+  noteActivity() {
+    this._lastActivityAt = Date.now();
+    this._idleStreak = 0;
+  }
+
+  _isDue(now, activeMs, idleMs) {
+    if (this._paintDemand > 0)
+      return (now - this._lastFrameAt) >= activeMs;
+    const recentlyActive = (now - this._lastActivityAt) < 160;
+    const interval = (recentlyActive || this._idleStreak < 3) ? activeMs : idleMs;
+    return (now - this._lastFrameAt) >= interval;
   }
 
   async _sendOneFrame(forceDisplay) {
     if (this._closed || !this._enabled)
       return;
+    this._lastFrameAt = Date.now();
     try {
       const wantDisplay = Boolean(forceDisplay || this._paintDemand > 0);
-      await this._client.send('HeadlessExperimental.beginFrame', {
+      const sendFn = this._origSend || this._client.send.bind(this._client);
+      const res = await sendFn('HeadlessExperimental.beginFrame', {
         noDisplayUpdates: !wantDisplay,
       });
+      if (res && res.hasDamage)
+        this._idleStreak = 0;
+      else
+        this._idleStreak++;
     } catch {
       this.stop();
     }
@@ -148,10 +176,23 @@ class LazyPaintDriver {
     if (this._page && typeof this._page.once === 'function') {
       this._page.once('close', () => this.stop());
     }
-    this._client.send('HeadlessExperimental.enable').then(() => {
+    // Wrap client.send lightly to wake adaptive pacing on any page-level CDP activity
+    if (typeof this._client.send === 'function' && !this._origSend) {
+      const orig = this._client.send.bind(this._client);
+      this._origSend = orig;
+      this._client.send = (method, params) => {
+        if (typeof method === 'string' && !method.startsWith('HeadlessExperimental.')) {
+          this.noteActivity();
+        }
+        return orig(method, params);
+      };
+    }
+    const sendFn = this._origSend || this._client.send.bind(this._client);
+    sendFn('HeadlessExperimental.enable').then(() => {
       if (this._closed)
         return;
       this._enabled = true;
+      this.noteActivity();
       this._scheduler.add(this);
     }).catch(() => {
       this._closed = true;
@@ -163,6 +204,7 @@ class LazyPaintDriver {
       return;
     this._screencastHeld = true;
     this._paintDemand++;
+    this.noteActivity();
     if (this._enabled)
       this._scheduler.kick();
   }
@@ -178,6 +220,7 @@ class LazyPaintDriver {
     if (this._closed || !this._enabled)
       return await fn();
     this._paintDemand++;
+    this.noteActivity();
     try {
       const resultPromise = fn();
       let done = false;

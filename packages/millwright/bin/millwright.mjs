@@ -23,7 +23,6 @@ function parseArgs(argv) {
   let warmContexts = process.env.MILLWRIGHT_WARM_CONTEXTS !== '0';
   let fastHeadless = process.env.MILLWRIGHT_FAST_HEADLESS === '1';
   let lazyPaint = process.env.MILLWRIGHT_LAZY_PAINT === '1';
-  let sharedCodeCache = process.env.MILLWRIGHT_SHARED_CODE_CACHE === '1';
   let coordinatorUrl = process.env.MILLWRIGHT_COORDINATOR_URL || '';
   let runId = process.env.MILLWRIGHT_RUN_ID || '';
   let runnerId = process.env.MILLWRIGHT_RUNNER_ID || '';
@@ -57,8 +56,6 @@ function parseArgs(argv) {
       lazyPaint = true;
     } else if (arg === '--no-lazy-paint') {
       lazyPaint = false;
-    } else if (arg === '--shared-code-cache') {
-      sharedCodeCache = true;
     } else if (arg === '--wait-for-reclaim') {
       waitForReclaim = true;
     } else if (arg.startsWith('--coordinator-url=')) {
@@ -104,7 +101,6 @@ function parseArgs(argv) {
     warmContexts,
     fastHeadless,
     lazyPaint,
-    sharedCodeCache,
     coordinatorUrl,
     runId,
     runnerId,
@@ -148,7 +144,6 @@ async function main() {
     warmContexts,
     fastHeadless,
     lazyPaint,
-    sharedCodeCache,
     coordinatorUrl,
     runId,
     runnerId,
@@ -193,7 +188,6 @@ async function main() {
     process.env.MILLWRIGHT_WARM_CONTEXTS = warmContexts ? '1' : '0';
     process.env.MILLWRIGHT_FAST_HEADLESS = fastHeadless ? '1' : '0';
     process.env.MILLWRIGHT_LAZY_PAINT = lazyPaint ? '1' : '0';
-    process.env.MILLWRIGHT_SHARED_CODE_CACHE = sharedCodeCache ? '1' : '0';
     if (adaptive)
       process.env.MILLWRIGHT_ADAPTIVE = '1';
     if (schedVerify)
@@ -241,7 +235,6 @@ async function main() {
     MILLWRIGHT_BROWSER_ENDPOINTS: JSON.stringify(endpoints),
     MILLWRIGHT_STRICT_ISOLATION: strictIsolation ? '1' : '0',
     MILLWRIGHT_LAZY_PAINT: lazyPaint ? '1' : '0',
-    MILLWRIGHT_SHARED_CODE_CACHE: sharedCodeCache ? '1' : '0',
     ...(adaptive ? { MILLWRIGHT_ADAPTIVE: '1' } : {}),
     ...(schedVerify ? { MILLWRIGHT_SCHED_VERIFY: '1' } : {}),
     ...(coordinatorUrl ? { MILLWRIGHT_COORDINATOR_URL: coordinatorUrl } : {}),

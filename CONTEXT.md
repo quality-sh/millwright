@@ -54,10 +54,6 @@ _Avoid_: Work-stealing mode, dynamic sharding
 Millwright's central lease server for multi-runner mode that grants exclusive test-group leases, releases expired leases, and enforces a global error limit across runners.
 _Avoid_: Rust coordinator, lease broker
 
-**Millwright Chromium**:
-An optional Millwright-patched headless Chromium browser, distinct from stock Chromium.
-_Avoid_: Phase 2 Chromium, custom shell
-
-**No-Paint Mode**:
-A Millwright Chromium mode that skips off-screen frame paint during headless steps until Playwright starts screenshot, screencast, or PDF capture.
-_Avoid_: Pre-paint cut, headless skip-raster
+**Lazy-Paint Mode**:
+An opt-in Millwright mode on stock headless Chromium that pulses serialized `noDisplayUpdates` begin-frame ticks during normal test steps and enables full display paint on demand for screenshots, screencasts, and PDFs.
+_Avoid_: No-paint fork, Millwright Chromium, pre-paint cut

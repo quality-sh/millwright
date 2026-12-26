@@ -112,29 +112,14 @@ class SharedBrowserPool {
 
     if (browserName === 'chromium') {
       const fs = require('node:fs');
-      const os = require('node:os');
-      const path = require('node:path');
-      if (process.env.MILLWRIGHT_LAZY_PAINT === '1' || process.env.MILLWRIGHT_SHARED_CODE_CACHE === '1') {
-        const customBin = (process.env.MILLWRIGHT_CHROMIUM_BIN && fs.existsSync(process.env.MILLWRIGHT_CHROMIUM_BIN))
-          ? process.env.MILLWRIGHT_CHROMIUM_BIN
-          : path.join(os.homedir(), '.cache', 'millwright', 'chromium', 'millwright-headless-shell');
-        if (!effectiveOpts.executablePath && fs.existsSync(customBin)) {
-          effectiveOpts.executablePath = customBin;
-          const args = Array.isArray(effectiveOpts.args) ? [...effectiveOpts.args] : [];
-          if (process.env.MILLWRIGHT_LAZY_PAINT === '1' && !args.includes('--millwright-lazy-paint'))
-            args.push('--millwright-lazy-paint');
-          if (process.env.MILLWRIGHT_SHARED_CODE_CACHE === '1' && !args.includes('--millwright-shared-code-cache'))
-            args.push('--millwright-shared-code-cache');
-          effectiveOpts.args = args;
-        } else if (process.env.MILLWRIGHT_LAZY_PAINT === '1' && effectiveOpts.headless !== false) {
-          // Zero-fork stock chrome-headless-shell lazy paint via HeadlessExperimental.beginFrame({ noDisplayUpdates: true })
-          const args = Array.isArray(effectiveOpts.args) ? [...effectiveOpts.args] : [];
-          if (!args.includes('--enable-begin-frame-control'))
-            args.push('--enable-begin-frame-control');
-          if (!args.includes('--run-all-compositor-stages-before-draw'))
-            args.push('--run-all-compositor-stages-before-draw');
-          effectiveOpts.args = args;
-        }
+      if (process.env.MILLWRIGHT_LAZY_PAINT === '1' && effectiveOpts.headless !== false) {
+        // Zero-fork stock chrome-headless-shell lazy paint via HeadlessExperimental.beginFrame({ noDisplayUpdates: true })
+        const args = Array.isArray(effectiveOpts.args) ? [...effectiveOpts.args] : [];
+        if (!args.includes('--enable-begin-frame-control'))
+          args.push('--enable-begin-frame-control');
+        if (!args.includes('--run-all-compositor-stages-before-draw'))
+          args.push('--run-all-compositor-stages-before-draw');
+        effectiveOpts.args = args;
       }
       if (!effectiveOpts.executablePath && process.env.CHROME_BIN && fs.existsSync(process.env.CHROME_BIN)) {
         effectiveOpts.executablePath = process.env.CHROME_BIN;

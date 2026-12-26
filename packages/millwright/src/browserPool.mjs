@@ -3,23 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export function resolveMillwrightChromium() {
-  if (process.env.MILLWRIGHT_CHROMIUM_BIN && fs.existsSync(process.env.MILLWRIGHT_CHROMIUM_BIN))
-    return process.env.MILLWRIGHT_CHROMIUM_BIN;
-  const cacheCandidate = path.join(os.homedir(), '.cache', 'millwright', 'chromium', 'millwright-headless-shell');
-  if (fs.existsSync(cacheCandidate))
-    return cacheCandidate;
-  return undefined;
-}
-
 export function resolveChromiumExecutable(explicitPath) {
   if (explicitPath && fs.existsSync(explicitPath))
     return explicitPath;
-  if (process.env.MILLWRIGHT_LAZY_PAINT === '1' || process.env.MILLWRIGHT_SHARED_CODE_CACHE === '1') {
-    const customBin = resolveMillwrightChromium();
-    if (customBin)
-      return customBin;
-  }
   if (process.env.CHROME_BIN && fs.existsSync(process.env.CHROME_BIN))
     return process.env.CHROME_BIN;
 
