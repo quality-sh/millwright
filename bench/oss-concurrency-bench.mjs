@@ -1,0 +1,1530 @@
+#!/usr/bin/env node
+/**
+ * Two-Runner OSS Concurrency Capacity Benchmark (Stock Playwright vs Millwright).
+ *
+ * Designed to run on a dedicated benchmark runner (Job 2) against a live open-source
+ * web application hosted on a separate runner (Job 1) over an ephemeral tunnel
+ * (bore HTTP or cloudflared HTTPS), eliminating app-server CPU contention on the
+ * test runner.
+ *
+ * Sweeps Stock Playwright vs Millwright across increasing worker counts (W = 4, 8, 16, 32...)
+ * on the exact same pinned @playwright/test@1.62.1 + Chromium binary, measuring:
+ *   1. Max 100%-pass concurrency W & max comfortable concurrency W (p95 <= 2.0x stock baseline)
+ *   2. Per-test duration p50 / p95 / max and starvation ratio vs stock baseline
+ *   3. Peak whole-tree PSS (MiB) and MiB per concurrent worker
+ *   4. Actual observed peak OS processes & Chromium renderers
+ *   5. Tests/min and concurrency density (Tests/min per GiB)
+ *   6. Millwright workload profiler recommendations (`millwright profile`)
+ */
+
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, '..');
+const MILLWRIGHT_BIN = path.join(REPO_ROOT, 'packages/millwright/bin/millwright.mjs');
+const STOCK_PW_CLI = path.join(REPO_ROOT, 'node_modules/@playwright/test/cli.js');
+const MW_NODE_MODULES = path.join(REPO_ROOT, 'node_modules');
+
+const SAMPLE_INTERVAL_MS = 150;
+const COOLDOWN_MS = 1500;
+const COMFORTABLE_P95_RATIO = 2.0;
+
+const MILLWRIGHT_MODES = {
+  'default-virtual': {
+    label: 'millwright (default-virtual)',
+    flags: ['--worker-isolation=virtual', '--lazy-paint', '--asset-cache'],
+    description: '--worker-isolation=virtual --lazy-paint --asset-cache',
+  },
+  'v8-cache': {
+    label: 'millwright (v8-cache)',
+    flags: ['--worker-isolation=virtual', '--lazy-paint', '--asset-cache', '--v8-code-cache'],
+    description: '--worker-isolation=virtual --lazy-paint --asset-cache --v8-code-cache',
+  },
+  'pack-renderers': {
+    label: 'millwright (pack-renderers)',
+    flags: [
+      '--worker-isolation=virtual',
+      '--lazy-paint',
+      '--asset-cache',
+      '--pack-renderers',
+      '--pack-origin-mode=passthrough',
+    ],
+    description: '--worker-isolation=virtual --lazy-paint --asset-cache --pack-renderers --pack-origin-mode=passthrough',
+  },
+  'sharded-2h': {
+    label: 'millwright (sharded-2h)',
+    flags: ['--worker-isolation=virtual', '--node-hosts=2', '--lazy-paint', '--asset-cache'],
+    description: '--worker-isolation=virtual --node-hosts=2 --lazy-paint --asset-cache',
+  },
+};
+
+function parseCliArgs(argv) {
+  const opts = {
+    targetApp: process.env.TARGET_APP || 'xyflow',
+    appDir: process.env.APP_DIR || '/tmp/target-app',
+    targetUrl: process.env.TARGET_URL || '',
+    tunnelMode: process.env.TUNNEL_MODE || 'bore',
+    workersRaw: process.env.WORKERS_LIST || '4,8,16,32',
+    millwrightMode: process.env.MILLWRIGHT_MODE || 'default-virtual',
+    specFilter: (process.env.SPEC_FILTER || '').trim(),
+    maxDefaultTests: Number(process.env.MAX_DEFAULT_TESTS ?? '56'),
+    perRunTimeoutSec: Number(process.env.PER_RUN_TIMEOUT_SEC ?? '240'),
+    outDir: process.env.OUT_DIR || path.join(REPO_ROOT, 'bench/results/oss-two-runner'),
+    summaryFile: process.env.GITHUB_STEP_SUMMARY || '',
+    runProfile: process.env.RUN_PROFILE !== 'false' && process.env.RUN_PROFILE !== '0',
+    runLiveProfile: process.env.RUN_LIVE_PROFILE !== 'false' && process.env.RUN_LIVE_PROFILE !== '0',
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    const next = () => argv[++i];
+    if (arg === '--target-app') opts.targetApp = next();
+    else if (arg.startsWith('--target-app=')) opts.targetApp = arg.slice('--target-app='.length);
+    else if (arg === '--app-dir') opts.appDir = next();
+    else if (arg.startsWith('--app-dir=')) opts.appDir = arg.slice('--app-dir='.length);
+    else if (arg === '--target-url') opts.targetUrl = next();
+    else if (arg.startsWith('--target-url=')) opts.targetUrl = arg.slice('--target-url='.length);
+    else if (arg === '--tunnel-mode') opts.tunnelMode = next();
+    else if (arg.startsWith('--tunnel-mode=')) opts.tunnelMode = arg.slice('--tunnel-mode='.length);
+    else if (arg === '--workers') opts.workersRaw = next();
+    else if (arg.startsWith('--workers=')) opts.workersRaw = arg.slice('--workers='.length);
+    else if (arg === '--millwright-mode') opts.millwrightMode = next();
+    else if (arg.startsWith('--millwright-mode=')) opts.millwrightMode = arg.slice('--millwright-mode='.length);
+    else if (arg === '--spec-filter') opts.specFilter = (next() || '').trim();
+    else if (arg.startsWith('--spec-filter=')) opts.specFilter = arg.slice('--spec-filter='.length).trim();
+    else if (arg === '--max-default-tests') opts.maxDefaultTests = Number(next());
+    else if (arg.startsWith('--max-default-tests=')) opts.maxDefaultTests = Number(arg.slice('--max-default-tests='.length));
+    else if (arg === '--per-run-timeout-sec') opts.perRunTimeoutSec = Number(next());
+    else if (arg.startsWith('--per-run-timeout-sec=')) opts.perRunTimeoutSec = Number(arg.slice('--per-run-timeout-sec='.length));
+    else if (arg === '--out-dir') opts.outDir = next();
+    else if (arg.startsWith('--out-dir=')) opts.outDir = arg.slice('--out-dir='.length);
+    else if (arg === '--summary-file') opts.summaryFile = next();
+    else if (arg.startsWith('--summary-file=')) opts.summaryFile = arg.slice('--summary-file='.length);
+    else if (arg === '--no-profile') opts.runProfile = false;
+    else if (arg === '--no-live-profile') opts.runLiveProfile = false;
+    else if (arg === '--help' || arg === '-h') {
+      console.log(`Usage: node bench/oss-concurrency-bench.mjs [options]
+  --target-app <xyflow|lexical|super-productivity>
+  --app-dir <path>
+  --target-url <http(s)://...>
+  --tunnel-mode <bore|cloudflared|local>
+  --workers <4,8,16,32>
+  --millwright-mode <default-virtual|v8-cache|pack-renderers|sharded-2h>
+  --spec-filter <paths | grep:pattern | ALL>
+  --max-default-tests <N>  (default 56; 0 = unlimited)
+  --per-run-timeout-sec <N> (default 240)
+  --out-dir <path>
+  --summary-file <path>
+  --no-profile / --no-live-profile`);
+      process.exit(0);
+    } else {
+      throw new Error(`Unknown CLI argument: ${arg}`);
+    }
+  }
+
+  if (!opts.targetUrl) {
+    throw new Error('Missing required --target-url (or TARGET_URL env var)');
+  }
+  if (!/^https?:\/\//i.test(opts.targetUrl)) {
+    throw new Error(`Invalid --target-url "${opts.targetUrl}": must start with http:// or https://`);
+  }
+  if (!MILLWRIGHT_MODES[opts.millwrightMode]) {
+    throw new Error(
+      `Invalid --millwright-mode "${opts.millwrightMode}". Valid: ${Object.keys(MILLWRIGHT_MODES).join(', ')}`,
+    );
+  }
+
+  const workersList = opts.workersRaw
+    .split(',')
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isInteger(n) && n >= 1 && n <= 256);
+  if (workersList.length === 0) {
+    throw new Error(`Invalid --workers "${opts.workersRaw}": provide comma-separated positive integers`);
+  }
+  opts.workersList = Array.from(new Set(workersList)).sort((a, b) => a - b);
+  opts.targetUrl = opts.targetUrl.replace(/\/+$/, '');
+  return opts;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function round(val, digits = 1) {
+  if (val === null || val === undefined || !Number.isFinite(val)) return null;
+  const factor = 10 ** digits;
+  return Math.round(val * factor) / factor;
+}
+
+function percentile(sorted, p) {
+  if (!sorted.length) return 0;
+  const idx = Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * p));
+  return Math.round(sorted[idx]);
+}
+
+function readJsonSafe(filePath) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function getGitHeadInfo(dir) {
+  const res = spawnSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: dir, encoding: 'utf8' });
+  const sha = res.status === 0 ? res.stdout.trim() : 'unknown';
+  const branchRes = spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: dir, encoding: 'utf8' });
+  const branch = branchRes.status === 0 ? branchRes.stdout.trim() : 'unknown';
+  return { sha, branch };
+}
+
+function getRunnerHardware() {
+  const cpus = os.cpus()?.length || 1;
+  const totalMemGiB = round(os.totalmem() / (1024 ** 3), 2);
+  let memAvailableGiB = null;
+  try {
+    const meminfo = fs.readFileSync('/proc/meminfo', 'utf8');
+    const m = meminfo.match(/^MemAvailable:\s+(\d+)\s+kB/m);
+    if (m) memAvailableGiB = round(Number(m[1]) / (1024 * 1024), 2);
+  } catch {}
+  return {
+    platform: `${os.platform()}/${os.arch()}`,
+    nodeVersion: process.version,
+    vcpus: cpus,
+    totalMemGiB,
+    memAvailableGiB,
+  };
+}
+
+function getAppAdapter(targetApp, appDir, targetUrl) {
+  switch (targetApp) {
+    case 'xyflow': {
+      const testCwd = path.join(appDir, 'tests/playwright');
+      return {
+        id: 'xyflow',
+        repoUrl: 'https://github.com/xyflow/xyflow.git',
+        testCwd,
+        configPath: path.join(testCwd, 'mw-bench.config.mjs'),
+        testDirRel: './e2e',
+        baseURL: `${targetUrl}/`,
+        testTimeoutMs: 30_000,
+        viewport: { width: 1280, height: 720 },
+        testIgnore: [],
+        defaultExcludePatterns: [/screenshot/i, /visual/i],
+        extraEnv: { FRAMEWORK: 'react' },
+        playwrightPkgJsonPaths: [
+          path.join(appDir, 'tests/playwright/package.json'),
+          path.join(appDir, 'package.json'),
+        ],
+        linkNodeModulesDirs: [
+          path.join(appDir, 'tests/playwright/node_modules'),
+          path.join(appDir, 'node_modules'),
+        ],
+        patchRepo: () => [],
+      };
+    }
+
+    case 'lexical': {
+      const testCwd = appDir;
+      return {
+        id: 'lexical',
+        repoUrl: 'https://github.com/facebook/lexical.git',
+        testCwd,
+        configPath: path.join(testCwd, 'mw-bench.config.mjs'),
+        testDirRel: './packages/lexical-playground/__tests__/e2e',
+        baseURL: targetUrl,
+        testTimeoutMs: 30_000,
+        viewport: { width: 1250, height: 1000 },
+        testIgnore: ['**/Collab*.spec.*', '**/Collaboration*.spec.*'],
+        defaultExcludePatterns: [/collab/i, /yjs/i, /server/i, /clipboard/i],
+        extraEnv: { E2E_BROWSER: 'chromium', LEGACY_EVENTS: 'false' },
+        playwrightPkgJsonPaths: [
+          path.join(appDir, 'package.json'),
+          path.join(appDir, 'packages/lexical-playground/package.json'),
+        ],
+        linkNodeModulesDirs: [
+          path.join(appDir, 'node_modules'),
+          path.join(appDir, 'packages/lexical-playground/node_modules'),
+        ],
+        patchRepo: () => {
+          const patched = [];
+          const candidates = [
+            path.join(appDir, 'packages/lexical-playground/__tests__/utils/index.mjs'),
+            path.join(appDir, 'packages/lexical-playground/__tests__/utils/index.ts'),
+            path.join(appDir, 'packages/lexical-playground/__tests__/utils/index.js'),
+          ];
+          for (const filePath of candidates) {
+            if (!fs.existsSync(filePath)) continue;
+            const orig = fs.readFileSync(filePath, 'utf8');
+            let next = orig;
+            // Replace template literals like `http://localhost:${E2E_PORT}/...` or `http://localhost:3000`
+            next = next.replace(
+              /`http:\/\/localhost:\$\{[^}]+\}/g,
+              '`${(process.env.TARGET_URL || "http://localhost:3000").replace(/\\/+$/, "")}',
+            );
+            next = next.replace(
+              /(['"`])http:\/\/localhost:3000/g,
+              (m, q) =>
+                q === '`'
+                  ? '`${(process.env.TARGET_URL || "http://localhost:3000").replace(/\\/+$/, "")}'
+                  : '(process.env.TARGET_URL || "http://localhost:3000").replace(/\\/+$/, "") + ' + q,
+            );
+            if (next !== orig) {
+              fs.writeFileSync(filePath, next, 'utf8');
+              patched.push(path.relative(appDir, filePath));
+            }
+          }
+          return patched;
+        },
+      };
+    }
+
+    case 'super-productivity': {
+      const testCwd = appDir;
+      const e2eDir = path.join(appDir, 'e2e');
+      return {
+        id: 'super-productivity',
+        repoUrl: 'https://github.com/johannesjo/super-productivity.git',
+        testCwd,
+        configPath: path.join(e2eDir, 'mw-bench.config.mjs'),
+        testDirRel: './tests',
+        baseURL: targetUrl,
+        testTimeoutMs: 45_000,
+        viewport: { width: 1280, height: 800 },
+        testIgnore: [
+          '**/sync/**',
+          '**/supersync/**',
+          '**/webdav/**',
+          '**/dropbox/**',
+          '**/local-file-sync/**',
+          '**/pwa/**',
+        ],
+        defaultExcludePatterns: [/sync/i, /webdav/i, /dropbox/i, /screenshot/i, /pwa/i, /electron/i],
+        extraEnv: { BASE_URL: targetUrl, E2E_BASE_URL: targetUrl },
+        playwrightPkgJsonPaths: [
+          path.join(appDir, 'package.json'),
+          path.join(appDir, 'e2e/package.json'),
+        ],
+        linkNodeModulesDirs: [
+          path.join(appDir, 'node_modules'),
+          path.join(appDir, 'e2e/node_modules'),
+        ],
+        patchRepo: () => {
+          const patched = [];
+          const fixturesDir = path.join(appDir, 'e2e/fixtures');
+          const utilsDir = path.join(appDir, 'e2e/utils');
+          const scanDirs = [fixturesDir, utilsDir].filter((d) => fs.existsSync(d));
+          const walk = (dir) => {
+            for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, ent.name);
+              if (ent.isDirectory()) {
+                walk(full);
+              } else if (/\.[cm]?[jt]s$/.test(ent.name)) {
+                const orig = fs.readFileSync(full, 'utf8');
+                if (!orig.includes('http://localhost:4200')) continue;
+                const next = orig
+                  .replace(
+                    /`http:\/\/localhost:4200/g,
+                    '`${(process.env.TARGET_URL || "http://localhost:4200").replace(/\\/+$/, "")}',
+                  )
+                  .replace(
+                    /(['"])http:\/\/localhost:4200(['"])/g,
+                    '(process.env.TARGET_URL || "http://localhost:4200")',
+                  );
+                if (next !== orig) {
+                  fs.writeFileSync(full, next, 'utf8');
+                  patched.push(path.relative(appDir, full));
+                }
+              }
+            }
+          };
+          for (const d of scanDirs) walk(d);
+          return patched;
+        },
+      };
+    }
+
+    default:
+      throw new Error(`Unsupported --target-app "${targetApp}". Expected: xyflow, lexical, super-productivity`);
+  }
+}
+
+function detectOriginalPlaywrightVersions(pkgJsonPaths) {
+  const found = [];
+  for (const p of pkgJsonPaths) {
+    const pkg = readJsonSafe(p);
+    if (!pkg) continue;
+    const ver =
+      pkg.devDependencies?.['@playwright/test'] ||
+      pkg.dependencies?.['@playwright/test'] ||
+      pkg.devDependencies?.playwright ||
+      pkg.dependencies?.playwright ||
+      null;
+    if (ver) {
+      found.push({ file: p, version: ver });
+    }
+  }
+  return found;
+}
+
+function symlinkForce(target, linkPath) {
+  fs.mkdirSync(path.dirname(linkPath), { recursive: true });
+  try {
+    const st = fs.lstatSync(linkPath);
+    if (st.isSymbolicLink() || st.isFile()) {
+      fs.unlinkSync(linkPath);
+    } else if (st.isDirectory()) {
+      fs.rmSync(linkPath, { recursive: true, force: true });
+    }
+  } catch {
+    // Does not exist yet
+  }
+  fs.symlinkSync(target, linkPath, 'dir');
+}
+
+function pinPlaywrightToMillwright(adapter) {
+  const mwPwPkg = readJsonSafe(path.join(MW_NODE_MODULES, '@playwright/test/package.json'));
+  const mwPwVersion = mwPwPkg?.version || 'unknown';
+
+  const packagesToLink = [
+    ['@playwright', 'test'],
+    ['playwright'],
+    ['playwright-core'],
+  ];
+
+  const linkedPaths = [];
+  for (const nmDir of adapter.linkNodeModulesDirs) {
+    for (const segs of packagesToLink) {
+      const src = path.join(MW_NODE_MODULES, ...segs);
+      if (!fs.existsSync(src)) continue;
+      const dst = path.join(nmDir, ...segs);
+      symlinkForce(src, dst);
+      linkedPaths.push(dst);
+    }
+  }
+
+  return {
+    pinnedVersion: mwPwVersion,
+    millwrightPlaywrightRealpath: fs.realpathSync(path.join(MW_NODE_MODULES, '@playwright/test')),
+    linkedPaths,
+  };
+}
+
+function writeBenchmarkConfig(adapter, chromeBin) {
+  const configObj = {
+    testDir: adapter.testDirRel,
+    fullyParallel: true,
+    forbidOnly: false,
+    retries: 0,
+    timeout: adapter.testTimeoutMs,
+    testIgnore: adapter.testIgnore,
+    use: {
+      baseURL: adapter.baseURL,
+      viewport: adapter.viewport,
+      trace: 'off',
+      video: 'off',
+      screenshot: 'off',
+      ...(chromeBin ? { launchOptions: { executablePath: chromeBin } } : {}),
+    },
+  };
+
+  const content = `// Auto-generated by bench/oss-concurrency-bench.mjs for apples-to-apples
+// two-runner benchmarking (zero local webServer, pinned @playwright/test@1.62.1).
+import { defineConfig, devices } from '@playwright/test';
+
+export default defineConfig({
+  testDir: ${JSON.stringify(configObj.testDir)},
+  fullyParallel: true,
+  forbidOnly: false,
+  retries: 0,
+  timeout: ${configObj.timeout},
+  testIgnore: ${JSON.stringify(configObj.testIgnore)},
+  use: {
+    baseURL: process.env.TARGET_URL ? ${adapter.baseURL.endsWith('/') ? 'process.env.TARGET_URL.replace(/\\/+$/, "") + "/"' : 'process.env.TARGET_URL.replace(/\\/+$/, "")'} : ${JSON.stringify(configObj.use.baseURL)},
+    viewport: ${JSON.stringify(configObj.use.viewport)},
+    trace: 'off',
+    video: 'off',
+    screenshot: 'off',
+    ...(process.env.CHROME_BIN ? { launchOptions: { executablePath: process.env.CHROME_BIN } } : {}),
+  },
+  projects: [
+    {
+      name: 'chromium',
+      use: {
+        ...devices['Desktop Chrome'],
+        viewport: ${JSON.stringify(configObj.use.viewport)},
+      },
+    },
+  ],
+});
+`;
+  fs.writeFileSync(adapter.configPath, content, 'utf8');
+  return adapter.configPath;
+}
+
+function buildCleanEnv(adapter, chromeBin, extra = {}) {
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (
+      k.startsWith('MILLWRIGHT_') ||
+      k === 'TEST_WORKER_INDEX' ||
+      k === 'TEST_PARALLEL_INDEX' ||
+      k === 'PLAYWRIGHT_JSON_OUTPUT_FILE' ||
+      k === 'PLAYWRIGHT_JSON_OUTPUT_NAME'
+    ) {
+      continue;
+    }
+    env[k] = v;
+  }
+  const existingNodePath = env.NODE_PATH ? `${MW_NODE_MODULES}${path.delimiter}${env.NODE_PATH}` : MW_NODE_MODULES;
+  return {
+    ...env,
+    ...adapter.extraEnv,
+    NODE_PATH: existingNodePath,
+    TARGET_URL: adapter.baseURL.replace(/\/+$/, ''),
+    BASE_URL: adapter.baseURL.replace(/\/+$/, ''),
+    PLAYWRIGHT_TEST_BASE_URL: adapter.baseURL.replace(/\/+$/, ''),
+    CI: 'true',
+    ...(chromeBin ? { CHROME_BIN: chromeBin } : {}),
+    ...extra,
+  };
+}
+
+function walkPlaywrightSuites(suites, parentTitles = [], visitor) {
+  if (!Array.isArray(suites)) return;
+  for (const suite of suites) {
+    const nextTitles = suite.title ? [...parentTitles, suite.title] : parentTitles;
+    for (const spec of suite.specs || []) {
+      const file = spec.file || suite.file || '';
+      for (const testObj of spec.tests || []) {
+        visitor({
+          file,
+          suiteTitles: nextTitles,
+          title: spec.title || '',
+          projectName: testObj.projectName || 'chromium',
+          testObj,
+        });
+      }
+    }
+    walkPlaywrightSuites(suite.suites, nextTitles, visitor);
+  }
+}
+
+function parsePlaywrightJsonReport(jsonFilePath, fallbackStdout = '') {
+  const empty = {
+    parsed: false,
+    topLevelErrors: [],
+    uniqueTotal: 0,
+    uniquePassed: 0,
+    failed: 0,
+    timedOutTests: 0,
+    interrupted: 0,
+    skipped: 0,
+    flaky: 0,
+    durationsMs: [],
+    p50Ms: 0,
+    p95Ms: 0,
+    maxMs: 0,
+    meanMs: 0,
+    byFile: {},
+    sampleFailures: [],
+  };
+
+  let raw = '';
+  if (jsonFilePath && fs.existsSync(jsonFilePath)) {
+    try {
+      raw = fs.readFileSync(jsonFilePath, 'utf8');
+    } catch {}
+  }
+  if (!raw && fallbackStdout) {
+    raw = fallbackStdout;
+  }
+  if (!raw) return empty;
+
+  let json = null;
+  try {
+    json = JSON.parse(raw);
+  } catch {
+    const startIdx = raw.indexOf('{');
+    const endIdx = raw.lastIndexOf('}');
+    if (startIdx >= 0 && endIdx > startIdx) {
+      try {
+        json = JSON.parse(raw.slice(startIdx, endIdx + 1));
+      } catch {
+        return empty;
+      }
+    }
+  }
+
+  if (!json || !Array.isArray(json.suites)) {
+    return empty;
+  }
+
+  const topLevelErrors = Array.isArray(json.errors) ? json.errors : [];
+  const seenKeys = new Map();
+  const byFile = {};
+  const sampleFailures = [];
+
+  walkPlaywrightSuites(json.suites, [], ({ file, suiteTitles, title, projectName, testObj }) => {
+    const key = `${file}::${suiteTitles.join(' > ')}::${title}::${projectName}`;
+    const results = Array.isArray(testObj.results) ? testObj.results : [];
+    const finalRes = results[results.length - 1] || null;
+    const status = finalRes?.status || testObj.status || 'unknown';
+    const durationMs = typeof finalRes?.duration === 'number' ? finalRes.duration : 0;
+
+    if (!seenKeys.has(key)) {
+      seenKeys.set(key, { file, title, status, durationMs, outcome: testObj.status || status, finalRes });
+      byFile[file] = (byFile[file] || 0) + 1;
+    }
+  });
+
+  let uniquePassed = 0;
+  let failed = 0;
+  let timedOutTests = 0;
+  let interrupted = 0;
+  let skipped = 0;
+  let flaky = 0;
+  const durationsMs = [];
+
+  for (const entry of seenKeys.values()) {
+    if (entry.outcome === 'flaky') flaky++;
+    if (entry.status === 'passed' || entry.status === 'expected') {
+      uniquePassed++;
+      durationsMs.push(entry.durationMs);
+    } else if (entry.status === 'skipped') {
+      skipped++;
+    } else if (entry.status === 'timedOut') {
+      timedOutTests++;
+      failed++;
+      if (sampleFailures.length < 5) {
+        sampleFailures.push(`${entry.file} :: ${entry.title} (timedOut)`);
+      }
+    } else if (entry.status === 'interrupted') {
+      interrupted++;
+      failed++;
+      if (sampleFailures.length < 5) {
+        sampleFailures.push(`${entry.file} :: ${entry.title} (interrupted)`);
+      }
+    } else {
+      failed++;
+      if (sampleFailures.length < 5) {
+        const msg = entry.finalRes?.error?.message?.split('\n')[0] || entry.status;
+        sampleFailures.push(`${entry.file} :: ${entry.title} (${msg.slice(0, 140)})`);
+      }
+    }
+  }
+
+  durationsMs.sort((a, b) => a - b);
+  const sum = durationsMs.reduce((a, b) => a + b, 0);
+
+  return {
+    parsed: true,
+    topLevelErrors,
+    uniqueTotal: seenKeys.size,
+    uniquePassed,
+    failed,
+    timedOutTests,
+    interrupted,
+    skipped,
+    flaky,
+    durationsMs,
+    p50Ms: percentile(durationsMs, 0.5),
+    p95Ms: percentile(durationsMs, 0.95),
+    maxMs: durationsMs.length ? Math.round(durationsMs[durationsMs.length - 1]) : 0,
+    meanMs: durationsMs.length ? Math.round(sum / durationsMs.length) : 0,
+    byFile,
+    sampleFailures,
+  };
+}
+
+function listTests(adapter, chromeBin, extraPwArgs, outDir, label) {
+  const listJsonPath = path.join(outDir, `list-${label}.json`);
+  try { fs.unlinkSync(listJsonPath); } catch {}
+  const args = [
+    STOCK_PW_CLI,
+    'test',
+    '-c', adapter.configPath,
+    '--list',
+    '--reporter=json',
+    ...extraPwArgs,
+  ];
+  const res = spawnSync(process.execPath, args, {
+    cwd: adapter.testCwd,
+    env: buildCleanEnv(adapter, chromeBin, { PLAYWRIGHT_JSON_OUTPUT_FILE: listJsonPath }),
+    encoding: 'utf8',
+    timeout: 90_000,
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  if (res.status !== 0) {
+    throw new Error(
+      `Playwright --list (${label}) exited ${res.status}:\n${(res.stderr || res.stdout || '').slice(-2000)}`,
+    );
+  }
+  const parsed = parsePlaywrightJsonReport(listJsonPath, res.stdout);
+  if (!parsed.parsed || parsed.uniqueTotal === 0) {
+    throw new Error(`Playwright --list (${label}) discovered 0 tests. Output:\n${(res.stdout || '').slice(-1500)}`);
+  }
+  return parsed;
+}
+
+function toExactPlaywrightFileFilter(fileRelFromTestDir) {
+  const posix = String(fileRelFromTestDir).replace(/\\/g, '/').replace(/^\.\//, '');
+  const escaped = posix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return `(?:^|/)${escaped}$`;
+}
+
+function discoverSuiteSubset(adapter, chromeBin, opts, outDir) {
+  // User-specified filter
+  if (opts.specFilter && opts.specFilter.toUpperCase() !== 'ALL') {
+    let pwFilterArgs;
+    if (opts.specFilter.startsWith('grep:')) {
+      pwFilterArgs = ['--grep', opts.specFilter.slice('grep:'.length).trim()];
+    } else {
+      pwFilterArgs = opts.specFilter.split(/[\s,]+/).filter(Boolean);
+    }
+    const listed = listTests(adapter, chromeBin, pwFilterArgs, outDir, 'filtered');
+    return {
+      mode: 'user-filter',
+      filterDescription: opts.specFilter,
+      pwArgs: pwFilterArgs,
+      selectedFiles: Object.keys(listed.byFile).sort(),
+      expectedUniqueTests: listed.uniqueTotal,
+      totalAvailableTests: listed.uniqueTotal,
+    };
+  }
+
+  // Full discovery first
+  const fullList = listTests(adapter, chromeBin, [], outDir, 'full');
+  const allFiles = Object.entries(fullList.byFile)
+    .map(([file, count]) => ({ file, count }))
+    .filter(({ file }) => !adapter.defaultExcludePatterns.some((re) => re.test(file)))
+    .sort((a, b) => a.file.localeCompare(b.file));
+
+  const totalAvailableTests = allFiles.reduce((acc, f) => acc + f.count, 0);
+
+  if (opts.specFilter.toUpperCase() === 'ALL' || opts.maxDefaultTests <= 0 || totalAvailableTests <= opts.maxDefaultTests) {
+    const selectedFiles = allFiles.map((f) => f.file);
+    const pwArgs = selectedFiles.map(toExactPlaywrightFileFilter);
+    const listed = listTests(adapter, chromeBin, pwArgs, outDir, 'selected-all');
+    return {
+      mode: opts.specFilter.toUpperCase() === 'ALL' ? 'all' : 'full-fit',
+      filterDescription: opts.specFilter.toUpperCase() === 'ALL' ? 'ALL' : `all (${listed.uniqueTotal} tests)`,
+      pwArgs,
+      selectedFiles,
+      expectedUniqueTests: listed.uniqueTotal,
+      totalAvailableTests,
+    };
+  }
+
+  // Select complete spec files deterministically up to ~maxDefaultTests,
+  // preferring files with <= 16 tests first so concurrency spreads across multiple specs cleanly.
+  const ordered = [
+    ...allFiles.filter((f) => f.count >= 2 && f.count <= 16),
+    ...allFiles.filter((f) => f.count === 1),
+    ...allFiles.filter((f) => f.count > 16),
+  ];
+
+  const picked = [];
+  let sum = 0;
+  for (const item of ordered) {
+    if (sum >= opts.maxDefaultTests) break;
+    // Allow slight overshoot (up to +12 tests) rather than skipping a modest file, unless already near cap
+    if (sum > 0 && sum + item.count > opts.maxDefaultTests + 12 && sum >= Math.floor(opts.maxDefaultTests * 0.7)) {
+      continue;
+    }
+    picked.push(item.file);
+    sum += item.count;
+  }
+  if (picked.length === 0 && allFiles.length > 0) {
+    picked.push(allFiles[0].file);
+  }
+  picked.sort();
+
+  const pwArgs = picked.map(toExactPlaywrightFileFilter);
+  const listed = listTests(adapter, chromeBin, pwArgs, outDir, 'selected-subset');
+  return {
+    mode: 'default-representative-subset',
+    filterDescription: `${picked.length} spec file(s) (${listed.uniqueTotal}/${totalAvailableTests} tests)`,
+    pwArgs,
+    selectedFiles: picked,
+    expectedUniqueTests: listed.uniqueTotal,
+    totalAvailableTests,
+  };
+}
+
+function classifyCmdline(cmd) {
+  const s = String(cmd || '');
+  if (!s) return 'other';
+  if (s.includes('--type=renderer')) return 'renderer';
+  if (s.includes('--type=gpu-process')) return 'gpu';
+  if (s.includes('--type=utility') || s.includes('--type=zygote')) return 'utility';
+  if (s.includes('chrome-headless-shell') || s.includes('headless_shell') || /(?:^|\/)chrome(?:\s|$)/.test(s)) {
+    return 'browser';
+  }
+  if (/(?:^|\/)node(?:\s|$)/.test(s)) return 'node';
+  return 'other';
+}
+
+class ProcessTreeTracker {
+  constructor(rootPid) {
+    this.rootPid = rootPid;
+    this.knownTreePids = new Set([rootPid]);
+    this.roleCache = new Map();
+    this.peakPssMiB = 0;
+    this.peakRssMiB = 0;
+    this.peakProcs = 0;
+    this.peakRenderers = 0;
+    this.peakBrowsers = 0;
+    this.peakNodeProcs = 0;
+    this.peakRolePssMiB = { node: 0, browser: 0, renderer: 0, gpu: 0, utility: 0, other: 0 };
+    this.samples = 0;
+  }
+
+  sample() {
+    this.samples++;
+    let entries;
+    try {
+      entries = fs.readdirSync('/proc');
+    } catch {
+      return;
+    }
+
+    const children = new Map();
+    const statMap = new Map();
+
+    for (const name of entries) {
+      if (!/^\d+$/.test(name)) continue;
+      const pid = Number(name);
+      try {
+        const st = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const rp = st.lastIndexOf(')');
+        if (rp < 0) continue;
+        const fields = st.slice(rp + 2).split(' ');
+        const ppid = Number(fields[1]);
+        const pgrp = Number(fields[2]);
+        statMap.set(pid, { ppid, pgrp });
+        if (!children.has(ppid)) children.set(ppid, []);
+        children.get(ppid).push(pid);
+      } catch {}
+    }
+
+    const aliveTree = new Set();
+    const queue = [];
+    const enqueue = (p) => {
+      if (statMap.has(p) && !aliveTree.has(p)) {
+        aliveTree.add(p);
+        queue.push(p);
+      }
+    };
+
+    enqueue(this.rootPid);
+    for (const p of this.knownTreePids) enqueue(p);
+    for (const [p, st] of statMap.entries()) {
+      if (st.pgrp === this.rootPid) enqueue(p);
+    }
+    while (queue.length > 0) {
+      const cur = queue.shift();
+      for (const c of children.get(cur) || []) enqueue(c);
+    }
+
+    let totalPssKb = 0;
+    let totalRssKb = 0;
+    const roleCounts = { node: 0, browser: 0, renderer: 0, gpu: 0, utility: 0, other: 0 };
+    const rolePssKb = { node: 0, browser: 0, renderer: 0, gpu: 0, utility: 0, other: 0 };
+
+    for (const pid of aliveTree) {
+      this.knownTreePids.add(pid);
+      let role = this.roleCache.get(pid);
+      if (!role) {
+        try {
+          const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
+          role = classifyCmdline(cmd);
+          if (cmd.trim()) this.roleCache.set(pid, role);
+        } catch {
+          role = 'other';
+        }
+      }
+      roleCounts[role] = (roleCounts[role] || 0) + 1;
+
+      let pssKb = 0;
+      let rssKb = 0;
+      try {
+        const rollup = fs.readFileSync(`/proc/${pid}/smaps_rollup`, 'utf8');
+        const mPss = rollup.match(/^Pss:\s+(\d+)/m);
+        const mRss = rollup.match(/^Rss:\s+(\d+)/m);
+        if (mPss) pssKb = Number(mPss[1]);
+        if (mRss) rssKb = Number(mRss[1]);
+      } catch {
+        try {
+          const status = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
+          const mVm = status.match(/^VmRSS:\s+(\d+)/m);
+          if (mVm) {
+            rssKb = Number(mVm[1]);
+            pssKb = rssKb;
+          }
+        } catch {}
+      }
+      totalPssKb += pssKb;
+      totalRssKb += rssKb;
+      rolePssKb[role] = (rolePssKb[role] || 0) + pssKb;
+    }
+
+    const pssMiB = Math.round(totalPssKb / 1024);
+    const rssMiB = Math.round(totalRssKb / 1024);
+    if (pssMiB > this.peakPssMiB) {
+      this.peakPssMiB = pssMiB;
+      for (const k of Object.keys(this.peakRolePssMiB)) {
+        this.peakRolePssMiB[k] = Math.round((rolePssKb[k] || 0) / 1024);
+      }
+    }
+    if (rssMiB > this.peakRssMiB) this.peakRssMiB = rssMiB;
+    if (aliveTree.size > this.peakProcs) this.peakProcs = aliveTree.size;
+    if (roleCounts.renderer > this.peakRenderers) this.peakRenderers = roleCounts.renderer;
+    if (roleCounts.browser > this.peakBrowsers) this.peakBrowsers = roleCounts.browser;
+    if (roleCounts.node > this.peakNodeProcs) this.peakNodeProcs = roleCounts.node;
+  }
+
+  summary() {
+    return {
+      samples: this.samples,
+      peakPssMiB: this.peakPssMiB,
+      peakRssMiB: this.peakRssMiB,
+      peakProcs: this.peakProcs,
+      peakRenderers: this.peakRenderers,
+      peakBrowsers: this.peakBrowsers,
+      peakNodeProcs: this.peakNodeProcs,
+      peakRolePssMiB: { ...this.peakRolePssMiB },
+    };
+  }
+}
+
+async function fetchOriginStats(targetUrl) {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    const res = await fetch(`${targetUrl}/__mw_stats`, { signal: controller.signal });
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data && typeof data.assetRequests === 'number') {
+      return data;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function killProcessGroup(pid) {
+  try { process.kill(-pid, 'SIGTERM'); } catch {}
+  setTimeout(() => {
+    try { process.kill(-pid, 'SIGKILL'); } catch {}
+  }, 3000).unref();
+}
+
+async function runSingleSweepArm({
+  arm,
+  workers,
+  adapter,
+  chromeBin,
+  suite,
+  millwrightMode,
+  perRunTimeoutSec,
+  outDir,
+  targetUrl,
+}) {
+  const safeArm = arm.replace(/[^a-z0-9_-]/gi, '_');
+  const jsonReportPath = path.join(outDir, `report-${safeArm}-w${workers}.json`);
+  const logPath = path.join(outDir, `run-${safeArm}-w${workers}.log`);
+  try { fs.unlinkSync(jsonReportPath); } catch {}
+
+  let nodeArgs;
+  if (arm === 'stock') {
+    nodeArgs = [
+      STOCK_PW_CLI,
+      'test',
+      '-c', adapter.configPath,
+      `--workers=${workers}`,
+      '--reporter=json',
+      ...suite.pwArgs,
+    ];
+  } else {
+    const mwCfg = MILLWRIGHT_MODES[millwrightMode];
+    nodeArgs = [
+      MILLWRIGHT_BIN,
+      '--no-config',
+      ...mwCfg.flags,
+      'test',
+      '-c', adapter.configPath,
+      `--workers=${workers}`,
+      '--reporter=json',
+      ...suite.pwArgs,
+    ];
+  }
+
+  const originBefore = await fetchOriginStats(targetUrl);
+  const t0 = process.hrtime.bigint();
+  let timedOut = false;
+  let exitCode = null;
+  let signal = null;
+  let stdoutBuf = '';
+  let stderrBuf = '';
+
+  const child = spawn(process.execPath, nodeArgs, {
+    cwd: adapter.testCwd,
+    env: buildCleanEnv(adapter, chromeBin, {
+      PLAYWRIGHT_JSON_OUTPUT_FILE: jsonReportPath,
+    }),
+    detached: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const tracker = new ProcessTreeTracker(child.pid);
+  tracker.sample();
+
+  child.stdout.on('data', (chunk) => {
+    if (stdoutBuf.length < 4 * 1024 * 1024) stdoutBuf += chunk.toString('utf8');
+  });
+  child.stderr.on('data', (chunk) => {
+    if (stderrBuf.length < 1 * 1024 * 1024) stderrBuf += chunk.toString('utf8');
+  });
+
+  const sampler = setInterval(() => tracker.sample(), SAMPLE_INTERVAL_MS);
+  const timeoutTimer = setTimeout(() => {
+    timedOut = true;
+    killProcessGroup(child.pid);
+  }, perRunTimeoutSec * 1000);
+
+  await new Promise((resolve) => {
+    child.on('exit', (code, sig) => {
+      exitCode = code;
+      signal = sig;
+      resolve();
+    });
+    child.on('error', (err) => {
+      stderrBuf += `\n[spawn error] ${err.message}\n`;
+      exitCode = 1;
+      resolve();
+    });
+  });
+
+  clearInterval(sampler);
+  clearTimeout(timeoutTimer);
+  // Ensure no stragglers remain in the child's process group
+  try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+
+  const wallSec = round(Number(process.hrtime.bigint() - t0) / 1e9, 2);
+  const originAfter = await fetchOriginStats(targetUrl);
+  const originAssetFetches =
+    originBefore && originAfter
+      ? Math.max(0, originAfter.assetRequests - originBefore.assetRequests)
+      : null;
+
+  fs.writeFileSync(
+    logPath,
+    `# CMD: node ${nodeArgs.join(' ')}\n# EXIT: ${exitCode} SIGNAL: ${signal} TIMED_OUT: ${timedOut} WALL: ${wallSec}s\n\n=== STDERR ===\n${stderrBuf}\n\n=== STDOUT (tail 8KB) ===\n${stdoutBuf.slice(-8192)}\n`,
+    'utf8',
+  );
+
+  const parsed = parsePlaywrightJsonReport(jsonReportPath, stdoutBuf);
+  const mem = tracker.summary();
+
+  const expected = suite.expectedUniqueTests;
+  const reasons = [];
+  if (timedOut) reasons.push(`timeout>${perRunTimeoutSec}s`);
+  if (signal) reasons.push(`signal=${signal}`);
+  if (exitCode !== 0) reasons.push(`exit=${exitCode}`);
+  if (!parsed.parsed) reasons.push('json-parse-failed');
+  if (parsed.topLevelErrors.length > 0) reasons.push(`topErrors=${parsed.topLevelErrors.length}`);
+  if (parsed.timedOutTests > 0) reasons.push(`timedOutTests=${parsed.timedOutTests}`);
+  if (parsed.interrupted > 0) reasons.push(`interrupted=${parsed.interrupted}`);
+  if (parsed.failed > 0) reasons.push(`failed=${parsed.failed}`);
+  if (parsed.parsed && expected > 0 && parsed.uniquePassed !== expected) {
+    reasons.push(`passed=${parsed.uniquePassed}/${expected}`);
+  } else if (parsed.parsed && parsed.uniquePassed === 0) {
+    reasons.push('zero-passed');
+  }
+
+  const strictPass = reasons.length === 0;
+  const testsPerMin = strictPass && wallSec > 0 ? round((parsed.uniquePassed / wallSec) * 60, 1) : 0;
+  const peakGiB = mem.peakPssMiB > 0 ? mem.peakPssMiB / 1024 : 0;
+  const testsPerMinPerGiB = strictPass && peakGiB > 0 ? round(testsPerMin / peakGiB, 1) : 0;
+  const mibPerWorker = mem.peakPssMiB > 0 ? round(mem.peakPssMiB / workers, 1) : 0;
+
+  const row = {
+    arm,
+    armLabel: arm === 'stock' ? 'stock' : MILLWRIGHT_MODES[millwrightMode].label,
+    workers,
+    strictPass,
+    failureReason: reasons.join(', ') || null,
+    exitCode,
+    signal,
+    timedOut,
+    wallSec,
+    expectedTests: expected,
+    uniqueTotal: parsed.uniqueTotal,
+    uniquePassed: parsed.uniquePassed,
+    failed: parsed.failed,
+    timedOutTests: parsed.timedOutTests,
+    interrupted: parsed.interrupted,
+    skipped: parsed.skipped,
+    topLevelErrorsCount: parsed.topLevelErrors.length,
+    p50Ms: parsed.p50Ms,
+    p95Ms: parsed.p95Ms,
+    maxMs: parsed.maxMs,
+    meanMs: parsed.meanMs,
+    testsPerMin,
+    testsPerMinPerGiB,
+    peakPssMiB: mem.peakPssMiB,
+    peakRssMiB: mem.peakRssMiB,
+    mibPerWorker,
+    peakProcs: mem.peakProcs,
+    peakRenderers: mem.peakRenderers,
+    peakBrowsers: mem.peakBrowsers,
+    peakNodeProcs: mem.peakNodeProcs,
+    peakRolePssMiB: mem.peakRolePssMiB,
+    originAssetFetches,
+    sampleFailures: parsed.sampleFailures,
+  };
+
+  console.log(
+    `[bench] arm=${arm} W=${workers} pass=${strictPass} (${parsed.uniquePassed}/${expected}) wall=${wallSec}s ` +
+      `p50=${parsed.p50Ms}ms p95=${parsed.p95Ms}ms pss=${mem.peakPssMiB}MiB (${mibPerWorker}MiB/W) ` +
+      `procs=${mem.peakProcs} renderers=${mem.peakRenderers}` +
+      (originAssetFetches !== null ? ` originAssets=${originAssetFetches}` : '') +
+      (reasons.length ? ` REASON=[${reasons.join(', ')}]` : ''),
+  );
+  return row;
+}
+
+function runMillwrightProfiler({ adapter, chromeBin, suite, sampleWorkers, live, outDir }) {
+  const modeName = live ? 'live' : 'static';
+  const args = [
+    MILLWRIGHT_BIN,
+    'profile',
+    ...(live ? [`--sample-workers=${sampleWorkers}`] : ['--static-only']),
+    '--json',
+    '--',
+    '-c', adapter.configPath,
+    ...suite.pwArgs,
+  ];
+  console.log(`[profile] Running millwright profile (${modeName})...`);
+  const res = spawnSync(process.execPath, args, {
+    cwd: adapter.testCwd,
+    env: buildCleanEnv(adapter, chromeBin),
+    encoding: 'utf8',
+    timeout: live ? 150_000 : 30_000,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+
+  const logFile = path.join(outDir, `millwright-profile-${modeName}.json`);
+  let report = null;
+  if (res.stdout) {
+    try {
+      const start = res.stdout.indexOf('{');
+      const end = res.stdout.lastIndexOf('}');
+      if (start >= 0 && end > start) {
+        report = JSON.parse(res.stdout.slice(start, end + 1));
+      }
+    } catch {}
+  }
+  if (report) {
+    fs.writeFileSync(logFile, JSON.stringify(report, null, 2), 'utf8');
+  } else {
+    fs.writeFileSync(
+      path.join(outDir, `millwright-profile-${modeName}.log`),
+      `EXIT=${res.status}\nSTDOUT:\n${res.stdout || ''}\nSTDERR:\n${res.stderr || ''}\n`,
+      'utf8',
+    );
+  }
+  return {
+    ok: res.status === 0 && report !== null,
+    exitCode: res.status,
+    report,
+    stderrTail: (res.stderr || '').slice(-600),
+  };
+}
+
+function computeStarvationAndHeadlines(rows) {
+  const stockRows = rows.filter((r) => r.arm === 'stock');
+  const mwRows = rows.filter((r) => r.arm === 'millwright');
+
+  const stockBaseline =
+    stockRows.find((r) => r.strictPass) ||
+    stockRows.find((r) => r.p95Ms > 0) ||
+    null;
+
+  const baseP50 = stockBaseline?.p50Ms || 0;
+  const baseP95 = stockBaseline?.p95Ms || 0;
+
+  for (const r of rows) {
+    r.p50Ratio = baseP50 > 0 && r.p50Ms > 0 ? round(r.p50Ms / baseP50, 2) : null;
+    r.p95Ratio = baseP95 > 0 && r.p95Ms > 0 ? round(r.p95Ms / baseP95, 2) : null;
+    r.comfortable = Boolean(r.strictPass && (r.p95Ratio === null || r.p95Ratio <= COMFORTABLE_P95_RATIO));
+  }
+
+  const summarizeArm = (armRows) => {
+    const passed = armRows.filter((r) => r.strictPass);
+    const comfortable = armRows.filter((r) => r.comfortable);
+    return {
+      maxPassW: passed.length ? Math.max(...passed.map((r) => r.workers)) : 0,
+      maxComfortableW: comfortable.length ? Math.max(...comfortable.map((r) => r.workers)) : 0,
+      peakTestsPerMin: passed.length ? Math.max(...passed.map((r) => r.testsPerMin)) : 0,
+      peakTestsPerMinPerGiB: passed.length ? Math.max(...passed.map((r) => r.testsPerMinPerGiB)) : 0,
+      minMiBPerWorker: passed.length ? Math.min(...passed.map((r) => r.mibPerWorker)) : null,
+      bestPassRow: passed.length
+        ? passed.reduce((best, cur) => (cur.testsPerMin > best.testsPerMin ? cur : best), passed[0])
+        : null,
+    };
+  };
+
+  const stockSummary = summarizeArm(stockRows);
+  const mwSummary = summarizeArm(mwRows);
+
+  // Highest W where BOTH stock and millwright passed 100%
+  const sharedPassWs = stockRows
+    .filter((s) => s.strictPass && mwRows.some((m) => m.workers === s.workers && m.strictPass))
+    .map((s) => s.workers);
+  const maxSharedPassW = sharedPassWs.length ? Math.max(...sharedPassWs) : null;
+
+  let sharedComparison = null;
+  if (maxSharedPassW !== null) {
+    const s = stockRows.find((r) => r.workers === maxSharedPassW);
+    const m = mwRows.find((r) => r.workers === maxSharedPassW);
+    sharedComparison = {
+      workers: maxSharedPassW,
+      pssReductionPct: s.peakPssMiB > 0 ? round(((s.peakPssMiB - m.peakPssMiB) / s.peakPssMiB) * 100, 1) : null,
+      wallSpeedupX: m.wallSec > 0 ? round(s.wallSec / m.wallSec, 2) : null,
+      densityGainX: s.testsPerMinPerGiB > 0 ? round(m.testsPerMinPerGiB / s.testsPerMinPerGiB, 2) : null,
+      stockPssMiB: s.peakPssMiB,
+      mwPssMiB: m.peakPssMiB,
+      stockProcs: s.peakProcs,
+      mwProcs: m.peakProcs,
+      stockRenderers: s.peakRenderers,
+      mwRenderers: m.peakRenderers,
+    };
+  }
+
+  return {
+    stockBaseline: stockBaseline
+      ? { workers: stockBaseline.workers, p50Ms: stockBaseline.p50Ms, p95Ms: stockBaseline.p95Ms }
+      : null,
+    stock: stockSummary,
+    millwright: mwSummary,
+    sharedComparison,
+  };
+}
+
+function formatRatio(val) {
+  if (val === null || val === undefined) return '—';
+  return `${val.toFixed(2)}×`;
+}
+
+function buildMarkdownSummary(payload) {
+  const { meta, suite, headlines, rows, profiler } = payload;
+  const lines = [];
+
+  lines.push(`## Millwright Two-Runner OSS Concurrency Benchmark — \`${meta.targetApp}\``);
+  lines.push('');
+  lines.push(
+    `- **Target App:** \`${meta.targetApp}\` (\`${meta.repoUrl}\` @ \`${meta.appGit.sha}\`)` +
+      ` | **Suite:** ${suite.filterDescription} (**${suite.expectedUniqueTests}** unique tests)`,
+  );
+  lines.push(
+    `- **Topology:** Dedicated App Host (Job 1) ➔ \`${meta.tunnelMode}\` tunnel (\`${meta.targetUrlProtocol.toUpperCase()}\`) ➔ Dedicated Bench Runner (Job 2: \`${meta.runner.vcpus} vCPU / ${meta.runner.totalMemGiB} GiB RAM\`, Node \`${meta.runner.nodeVersion}\`)`,
+  );
+  lines.push(
+    `- **Playwright Parity:** Repo originally pinned \`${meta.originalPlaywrightVersions.map((x) => x.version).join(', ') || 'n/a'}\` → both Stock & Millwright pinned identically to \`@playwright/test@${meta.pinnedPlaywrightVersion}\` + same Chromium binary (\`${meta.chromeBin ? path.basename(meta.chromeBin) : 'default'}\`)`,
+  );
+  lines.push(
+    `- **Millwright Mode:** \`${meta.millwrightMode}\` (\`${MILLWRIGHT_MODES[meta.millwrightMode].description}\`)`,
+  );
+
+  if (meta.tunnelMode === 'cloudflared' || meta.targetUrlProtocol === 'https') {
+    lines.push(
+      `- **HTTPS Tunnel Note:** Over \`https://\`, \`--asset-cache\` tunnels TLS untouched (zero MITM) and \`--pack-renderers\` safely falls back to native isolated contexts; virtual workers, \`--lazy-paint\`, \`--v8-code-cache\`, and \`--node-hosts\` remain active.`,
+    );
+  }
+  lines.push('');
+
+  // Headline capacity table
+  lines.push('### Headline Comfortable Concurrency Capacity');
+  lines.push('');
+  lines.push(
+    '| Metric | Stock Playwright | Millwright (`' + meta.millwrightMode + '`) |',
+  );
+  lines.push('|---|---:|---:|');
+  lines.push(
+    `| **Max 100%-Pass Concurrency (\`W\`)** | ${headlines.stock.maxPassW || '—'} | **${headlines.millwright.maxPassW || '—'}** |`,
+  );
+  lines.push(
+    `| **Max Comfortable \`W\` (100% pass & \`p95 ≤ ${COMFORTABLE_P95_RATIO.toFixed(1)}×\` stock base)** | ${headlines.stock.maxComfortableW || '—'} | **${headlines.millwright.maxComfortableW || '—'}** |`,
+  );
+  lines.push(
+    `| **Peak Throughput (Tests/min)** | ${headlines.stock.peakTestsPerMin ? headlines.stock.peakTestsPerMin.toFixed(1) : '—'} | **${headlines.millwright.peakTestsPerMin ? headlines.millwright.peakTestsPerMin.toFixed(1) : '—'}** |`,
+  );
+  lines.push(
+    `| **Peak Concurrency Density (Tests/min / GiB)** | ${headlines.stock.peakTestsPerMinPerGiB ? headlines.stock.peakTestsPerMinPerGiB.toFixed(1) : '—'} | **${headlines.millwright.peakTestsPerMinPerGiB ? headlines.millwright.peakTestsPerMinPerGiB.toFixed(1) : '—'}** |`,
+  );
+  lines.push(
+    `| **Lowest Memory per Worker (MiB/W)** | ${headlines.stock.minMiBPerWorker !== null ? headlines.stock.minMiBPerWorker.toFixed(1) : '—'} | **${headlines.millwright.minMiBPerWorker !== null ? headlines.millwright.minMiBPerWorker.toFixed(1) : '—'}** |`,
+  );
+  lines.push('');
+
+  if (headlines.sharedComparison) {
+    const sc = headlines.sharedComparison;
+    lines.push(
+      `> **Head-to-Head at highest shared passing concurrency (\`W=${sc.workers}\`):** ` +
+        `Peak PSS **${sc.stockPssMiB} MiB → ${sc.mwPssMiB} MiB** (${sc.pssReductionPct !== null ? `${sc.pssReductionPct > 0 ? '-' : '+'}${Math.abs(sc.pssReductionPct)}%` : 'n/a'}), ` +
+        `Peak OS Procs **${sc.stockProcs} → ${sc.mwProcs}**, Peak Renderers **${sc.stockRenderers} → ${sc.mwRenderers}**, ` +
+        `Wall Speedup **${sc.wallSpeedupX}×**, Concurrency Density **${sc.densityGainX}×**.`,
+    );
+    lines.push('');
+  }
+
+  // Full sweep table
+  lines.push('### Concurrency Sweep Results');
+  if (headlines.stockBaseline) {
+    lines.push(
+      `Starvation baseline: Stock \`W=${headlines.stockBaseline.workers}\` (\`p50=${headlines.stockBaseline.p50Ms} ms\`, \`p95=${headlines.stockBaseline.p95Ms} ms\`).`,
+    );
+  }
+  lines.push('');
+  lines.push(
+    '| Arm | W | Status | Pass/Exp | Wall (s) | Tests/min | Tests/min/GiB | p50 (ms) | p95 (ms) | p95 vs Base | Peak PSS (MiB) | MiB/W | Peak Procs | Peak Renderers | Origin Assets |',
+  );
+  lines.push(
+    '|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
+  );
+
+  for (const r of rows) {
+    let statusBadge;
+    if (r.strictPass && r.comfortable) statusBadge = 'PASS (comfy)';
+    else if (r.strictPass) statusBadge = 'PASS (starved)';
+    else statusBadge = `FAIL (${r.failureReason || 'err'})`;
+
+    const originCol = r.originAssetFetches !== null ? String(r.originAssetFetches) : '—';
+    lines.push(
+      `| ${r.armLabel} | ${r.workers} | ${statusBadge} | ${r.uniquePassed}/${r.expectedTests} | ${r.wallSec.toFixed(2)} | ${r.testsPerMin.toFixed(1)} | ${r.testsPerMinPerGiB.toFixed(1)} | ${r.p50Ms} | ${r.p95Ms} | ${formatRatio(r.p95Ratio)} | ${r.peakPssMiB} | ${r.mibPerWorker.toFixed(1)} | ${r.peakProcs} | ${r.peakRenderers} | ${originCol} |`,
+    );
+  }
+  lines.push('');
+
+  // Failure diagnostics (if any)
+  const failedRows = rows.filter((r) => !r.strictPass);
+  if (failedRows.length > 0) {
+    lines.push('### Failure Diagnostics');
+    for (const r of failedRows) {
+      lines.push(`- **${r.armLabel} W=${r.workers}**: \`${r.failureReason}\``);
+      for (const sample of r.sampleFailures || []) {
+        lines.push(`  - ${sample}`);
+      }
+    }
+    lines.push('');
+  }
+
+  // Profiler section
+  if (profiler) {
+    lines.push('### Millwright Workload Profiler Recommendation');
+    const chosen = profiler.live?.report || profiler.static?.report || null;
+    if (chosen) {
+      const rec = chosen.recommendations || {};
+      const compat = chosen.compatibility || {};
+      const r2 = rec.runnerSizing?.runner2vcpu8gib;
+      const r4 = rec.runnerSizing?.runner4vcpu16gib;
+      const sample = chosen.sample || null;
+      lines.push(
+        `- **Audit Mode:** ${profiler.live?.ok ? 'Static + Live Sample' : 'Static-Only'}` +
+          ` | **Spec Files Scanned:** ${compat.specFilesCount ?? 'n/a'}` +
+          ` | **Packable Files:** ${compat.effectivePackablePct ?? compat.packableFilePct ?? 'n/a'}%` +
+          ` | **Recommended Profile:** \`${rec.recommendedProfile || 'balanced'}\``,
+      );
+      if (r2 && r4) {
+        lines.push(
+          `- **Runner Sizing:** 2-vCPU/8 GiB ➔ up to **${r2.safeWorkers}w** (\`nodeHosts=${r2.nodeHosts}\`, bottleneck: \`${r2.bottleneck}\`, est. ~${r2.estimatedPeakMiB} MiB)` +
+            ` | 4-vCPU/16 GiB ➔ up to **${r4.safeWorkers}w** (\`nodeHosts=${r4.nodeHosts}\`, bottleneck: \`${r4.bottleneck}\`, est. ~${r4.estimatedPeakMiB} MiB)`,
+        );
+      }
+      if (sample) {
+        lines.push(
+          `- **Live Sample (${sample.sampleWorkers}w):** I/O wait **${sample.ioWaitPct}%**, Node CPU **${sample.nodeUtilPct}%**, Event-loop p95 **${sample.elP95Ms} ms**, Duration skew **${sample.durationSkew}×**` +
+            (sample.assetCache ? `, Asset cache hit rate **${sample.assetCache.hitRatePct}%**` : ''),
+        );
+      }
+      if (rec.fleetSizing?.guidance) {
+        lines.push(`- **Fleet / Sharding Guidance:** ${rec.fleetSizing.guidance}`);
+      }
+      const recConfig = chosen.recommendedConfig || rec.recommendedConfig;
+      if (recConfig) {
+        lines.push('');
+        lines.push('```json');
+        lines.push(JSON.stringify(recConfig, null, 2));
+        lines.push('```');
+      }
+      const notes = [...(rec.reasons || []), ...(compat.notes || [])];
+      if (notes.length > 0) {
+        lines.push('');
+        for (const note of notes.slice(0, 6)) {
+          lines.push(`- ${note}`);
+        }
+      }
+    } else {
+      lines.push('- Profiler did not produce a JSON report (check workflow logs/artifacts for details).');
+    }
+    lines.push('');
+  }
+
+  return lines.join('\n') + '\n';
+}
+
+async function main() {
+  const opts = parseCliArgs(process.argv.slice(2));
+  fs.mkdirSync(opts.outDir, { recursive: true });
+
+  if (!fs.existsSync(opts.appDir)) {
+    throw new Error(`Target app directory does not exist: ${opts.appDir}`);
+  }
+  if (!fs.existsSync(STOCK_PW_CLI)) {
+    throw new Error(`Stock Playwright CLI not found at ${STOCK_PW_CLI} (run npm ci in Millwright repo first)`);
+  }
+  if (!fs.existsSync(MILLWRIGHT_BIN)) {
+    throw new Error(`Millwright binary not found at ${MILLWRIGHT_BIN}`);
+  }
+
+  const { resolveChromiumExecutable } = await import(
+    path.join(REPO_ROOT, 'packages/millwright/src/browserPool.mjs')
+  );
+  const chromeBin = resolveChromiumExecutable() || '';
+
+  const adapter = getAppAdapter(opts.targetApp, opts.appDir, opts.targetUrl);
+  const appGit = getGitHeadInfo(opts.appDir);
+  const originalPlaywrightVersions = detectOriginalPlaywrightVersions(adapter.playwrightPkgJsonPaths);
+  const pinInfo = pinPlaywrightToMillwright(adapter);
+  const patchedFiles = adapter.patchRepo();
+  writeBenchmarkConfig(adapter, chromeBin);
+
+  console.log(`[setup] targetApp=${opts.targetApp} (${appGit.sha}) targetUrl=${opts.targetUrl}`);
+  console.log(
+    `[setup] original Playwright: ${originalPlaywrightVersions.map((x) => `${path.basename(path.dirname(x.file))}:${x.version}`).join(', ') || 'none'} -> pinned @playwright/test@${pinInfo.pinnedVersion}`,
+  );
+  console.log(`[setup] chromeBin=${chromeBin || 'playwright-default'} patchedFiles=${patchedFiles.join(', ') || 'none'}`);
+
+  // Quick reachability check against Job 1 tunnel URL
+  const probe = await fetch(opts.targetUrl, { signal: AbortSignal.timeout(15_000) });
+  if (!probe.ok) {
+    throw new Error(`Target URL ${opts.targetUrl} returned HTTP ${probe.status}`);
+  }
+  console.log(`[setup] Verified target URL reachable (HTTP ${probe.status})`);
+
+  // Discover exact test suite & subset
+  const suite = discoverSuiteSubset(adapter, chromeBin, opts, opts.outDir);
+  console.log(
+    `[setup] Suite ready: ${suite.filterDescription} (expectedUniqueTests=${suite.expectedUniqueTests}, mode=${suite.mode})`,
+  );
+
+  // Run Millwright profiler (non-fatal)
+  let profiler = null;
+  if (opts.runProfile) {
+    const staticProf = runMillwrightProfiler({
+      adapter,
+      chromeBin,
+      suite,
+      sampleWorkers: Math.min(4, opts.workersList[0]),
+      live: false,
+      outDir: opts.outDir,
+    });
+    let liveProf = null;
+    if (opts.runLiveProfile) {
+      liveProf = runMillwrightProfiler({
+        adapter,
+        chromeBin,
+        suite,
+        sampleWorkers: Math.min(4, opts.workersList[0]),
+        live: true,
+        outDir: opts.outDir,
+      });
+    }
+    profiler = { static: staticProf, live: liveProf };
+  }
+
+  // Sweep Stock Playwright vs Millwright across workersList
+  const rows = [];
+  for (const w of opts.workersList) {
+    const stockRow = await runSingleSweepArm({
+      arm: 'stock',
+      workers: w,
+      adapter,
+      chromeBin,
+      suite,
+      millwrightMode: opts.millwrightMode,
+      perRunTimeoutSec: opts.perRunTimeoutSec,
+      outDir: opts.outDir,
+      targetUrl: opts.targetUrl,
+    });
+    rows.push(stockRow);
+    await sleep(COOLDOWN_MS);
+
+    const mwRow = await runSingleSweepArm({
+      arm: 'millwright',
+      workers: w,
+      adapter,
+      chromeBin,
+      suite,
+      millwrightMode: opts.millwrightMode,
+      perRunTimeoutSec: opts.perRunTimeoutSec,
+      outDir: opts.outDir,
+      targetUrl: opts.targetUrl,
+    });
+    rows.push(mwRow);
+    await sleep(COOLDOWN_MS);
+  }
+
+  const headlines = computeStarvationAndHeadlines(rows);
+  const payload = {
+    timestamp: new Date().toISOString(),
+    meta: {
+      targetApp: opts.targetApp,
+      repoUrl: adapter.repoUrl,
+      appGit,
+      tunnelMode: opts.tunnelMode,
+      targetUrlProtocol: new URL(opts.targetUrl).protocol.replace(':', ''),
+      workersList: opts.workersList,
+      millwrightMode: opts.millwrightMode,
+      millwrightFlags: MILLWRIGHT_MODES[opts.millwrightMode].flags,
+      originalPlaywrightVersions,
+      pinnedPlaywrightVersion: pinInfo.pinnedVersion,
+      chromeBin,
+      patchedFiles,
+      runner: getRunnerHardware(),
+    },
+    suite,
+    headlines,
+    rows,
+    profiler,
+  };
+
+  const resultsJsonPath = path.join(opts.outDir, 'results.json');
+  const summaryMdPath = path.join(opts.outDir, 'summary.md');
+  const summaryMd = buildMarkdownSummary(payload);
+
+  fs.writeFileSync(resultsJsonPath, JSON.stringify(payload, null, 2), 'utf8');
+  fs.writeFileSync(summaryMdPath, summaryMd, 'utf8');
+
+  console.log('\n' + summaryMd);
+
+  if (opts.summaryFile) {
+    fs.appendFileSync(opts.summaryFile, summaryMd, 'utf8');
+    console.log(`[bench] Appended Markdown summary to ${opts.summaryFile}`);
+  }
+  console.log(`[bench] Wrote raw results JSON to ${resultsJsonPath}`);
+}
+
+main().catch((err) => {
+  console.error('[oss-concurrency-bench] FATAL:', err?.stack || err);
+  process.exit(1);
+});

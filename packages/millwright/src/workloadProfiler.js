@@ -10,6 +10,7 @@
 
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 
@@ -60,7 +61,8 @@ const CLOCK_PATTERNS = [
   { id: 'totp', re: /\btotp\b/i },
   { id: 'Date.now', re: /\bDate\.now\s*\(/ },
   { id: 'performance.now', re: /\bperformance\.now\s*\(/ },
-  { id: 'toBeGreaterThan', re: /\btoBeGreaterThan\s*\(/ },
+  { id: 'setSystemTime', re: /\bsetSystemTime\s*\(/ },
+  { id: 'clock.install', re: /\bclock\.install\s*\(/ },
 ];
 
 const PROCESS_ROLES = ['coordinator', 'worker-host', 'browser', 'renderer', 'gpu', 'utility', 'other'];
@@ -169,15 +171,86 @@ function discoverPlaywrightConfig(cwd, playwrightArgs = []) {
   return null;
 }
 
-function resolveScanRoot(cwd, configPath, configSource) {
-  if (!configPath)
-    return cwd;
-  const configDir = path.dirname(configPath);
-  if (!configSource)
-    return configDir;
+const RELATIVE_CONFIG_EXTENSIONS = ['.ts', '.mts', '.js', '.mjs', '.cjs'];
 
+function resolveRelativeImportFile(fromFilePath, specifier) {
+  if (!specifier || (!specifier.startsWith('./') && !specifier.startsWith('../')))
+    return null;
+  const fromResolved = path.resolve(fromFilePath);
+  const base = path.resolve(path.dirname(fromResolved), specifier);
+  const candidates = [base];
+  if (/\.[cm]?js$/i.test(base)) {
+    const stem = base.replace(/\.[cm]?js$/i, '');
+    candidates.push(`${stem}.ts`, `${stem}.mts`);
+  }
+  for (const ext of RELATIVE_CONFIG_EXTENSIONS) {
+    candidates.push(`${base}${ext}`);
+  }
+  for (const ext of RELATIVE_CONFIG_EXTENSIONS) {
+    candidates.push(path.join(base, `index${ext}`));
+  }
+
+  for (const candidate of candidates) {
+    if (path.resolve(candidate) === fromResolved)
+      continue;
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile())
+        return candidate;
+    } catch {}
+  }
+  return null;
+}
+
+function resolveBaseConfig(configPath, configSource) {
+  if (!configPath || !configSource)
+    return null;
   const clean = stripCommentLines(configSource);
-  const joinMatch = clean.match(/\btestDir\s*:\s*path\.(?:join|resolve)\s*\(\s*__dirname\s*,\s*['"`]([^'"`]+)['"`]\s*\)/);
+  const specifiers = [];
+  const importExportRe = /\b(?:import|export)\s+[^;\n]*?\bfrom\s*['"`](\.\.?\/[^'"`]+)['"`]/g;
+  const requireRe = /\brequire\s*\(\s*['"`](\.\.?\/[^'"`]+)['"`]\s*\)/g;
+
+  let m;
+  while ((m = importExportRe.exec(clean)) !== null) specifiers.push(m[1]);
+  while ((m = requireRe.exec(clean)) !== null) specifiers.push(m[1]);
+
+  const seen = new Set();
+  const candidates = [];
+  for (const spec of specifiers) {
+    const resolved = resolveRelativeImportFile(configPath, spec);
+    if (!resolved || seen.has(resolved))
+      continue;
+    seen.add(resolved);
+    try {
+      const source = fs.readFileSync(resolved, 'utf8');
+      candidates.push({ path: resolved, source });
+    } catch {}
+  }
+
+  if (candidates.length === 0)
+    return null;
+
+  // Prefer a candidate that clearly looks like a Playwright config
+  for (const cand of candidates) {
+    const cClean = stripCommentLines(cand.source);
+    if (
+      /\bdefineConfig\b/.test(cClean) ||
+      /\btestDir\s*:/.test(cClean) ||
+      /\bbaseURL\s*:/.test(cClean) ||
+      /config/i.test(path.basename(cand.path))
+    ) {
+      return cand;
+    }
+  }
+  return candidates[0];
+}
+
+function extractTestDirFromSource(configDir, configSource) {
+  if (!configSource)
+    return null;
+  const clean = stripCommentLines(configSource);
+  const joinMatch = clean.match(
+    /\btestDir\s*:\s*path\.(?:join|resolve)\s*\(\s*(?:__dirname|import\.meta\.dirname)\s*,\s*['"`]([^'"`]+)['"`]\s*\)/,
+  );
   if (joinMatch) {
     const resolved = path.resolve(configDir, joinMatch[1]);
     if (fs.existsSync(resolved))
@@ -188,6 +261,42 @@ function resolveScanRoot(cwd, configPath, configSource) {
     const resolved = path.resolve(configDir, strMatch[1]);
     if (fs.existsSync(resolved))
       return resolved;
+  }
+  return null;
+}
+
+function extractBaseUrlFromSource(configSource) {
+  if (!configSource)
+    return null;
+  const clean = stripCommentLines(configSource);
+  const direct = clean.match(/\bbaseURL\s*:\s*['"`](https?:\/\/[^'"`\s$]+)['"`]/i);
+  if (direct)
+    return direct[1];
+  const fallback = clean.match(/\bbaseURL\s*:[^\n,};]*?['"`](https?:\/\/[^'"`\s$]+)['"`]/i);
+  if (fallback)
+    return fallback[1];
+  return null;
+}
+
+function resolveScanRoot(cwd, configPath, configSource, baseConfig = undefined) {
+  if (!configPath)
+    return cwd;
+  const configDir = path.dirname(configPath);
+  if (!configSource)
+    return configDir;
+
+  const direct = extractTestDirFromSource(configDir, configSource);
+  if (direct)
+    return direct;
+
+  const base = baseConfig !== undefined ? baseConfig : resolveBaseConfig(configPath, configSource);
+  if (base && base.source) {
+    const fromBaseDir = extractTestDirFromSource(path.dirname(base.path), base.source);
+    if (fromBaseDir)
+      return fromBaseDir;
+    const fromConfigDir = extractTestDirFromSource(configDir, base.source);
+    if (fromConfigDir)
+      return fromConfigDir;
   }
   return configDir;
 }
@@ -252,36 +361,68 @@ function scanSourceText(source) {
   };
 }
 
-function auditSuiteCompatibility(cwd = process.cwd(), playwrightArgs = []) {
-  const configPath = discoverPlaywrightConfig(cwd, playwrightArgs);
-  let configSource = '';
-  if (configPath) {
-    try {
-      configSource = fs.readFileSync(configPath, 'utf8');
-    } catch {}
-  }
-
-  const scanRoot = resolveScanRoot(cwd, configPath, configSource);
-  const { specFiles, setupFiles } = walkSuiteFiles(scanRoot);
-
-  const rel = (p) => path.relative(cwd, p) || path.basename(p);
-
-  const configScan = configSource ? scanSourceText(configSource) : {
+function mergeConfigScans(configSource, baseConfigSource) {
+  const empty = {
     processChdir: false,
     hasHttps: false,
     hasHttp: false,
     nonPackableReasons: [],
     clockReasons: [],
   };
+  const ownScan = configSource ? scanSourceText(configSource) : empty;
+  const baseScan = baseConfigSource ? scanSourceText(baseConfigSource) : empty;
 
-  let baseUrlProtocol = 'unknown';
-  if (configSource) {
-    const cleanCfg = stripCommentLines(configSource);
-    const baseMatch = cleanCfg.match(/\bbaseURL\s*:\s*['"`](https?):\/\//i);
-    if (baseMatch) {
-      baseUrlProtocol = baseMatch[1].toLowerCase();
-    }
+  const cleanWrapper = stripCommentLines(configSource || '');
+  const cancelledReasons = new Set();
+  if (/\btrace\s*:\s*['"](?:off|retain-on-failure|on-first-retry)['"]/.test(cleanWrapper)) {
+    cancelledReasons.add('trace:on');
   }
+  if (/\bvideo\s*:\s*['"]off['"]/.test(cleanWrapper)) {
+    cancelledReasons.add('recordVideo');
+  }
+  if (/\bstorageState\s*:\s*(?:undefined|null)\b/.test(cleanWrapper)) {
+    cancelledReasons.add('storageState');
+  }
+  if (/\boffline\s*:\s*false\b/.test(cleanWrapper)) {
+    cancelledReasons.add('offline');
+  }
+
+  const mergedReasons = new Set(ownScan.nonPackableReasons);
+  for (const r of baseScan.nonPackableReasons) {
+    if (!cancelledReasons.has(r))
+      mergedReasons.add(r);
+  }
+
+  const ownBaseUrl = extractBaseUrlFromSource(configSource);
+  const baseBaseUrl = extractBaseUrlFromSource(baseConfigSource);
+  const resolvedBaseUrl = ownBaseUrl || baseBaseUrl || null;
+
+  return {
+    ownScan,
+    baseScan,
+    processChdir: ownScan.processChdir || baseScan.processChdir,
+    hasHttp: ownScan.hasHttp || baseScan.hasHttp,
+    hasHttps: ownScan.hasHttps || (baseScan.hasHttps && !(ownBaseUrl && /^http:\/\//i.test(ownBaseUrl))),
+    nonPackableReasons: Array.from(mergedReasons),
+    resolvedBaseUrl,
+  };
+}
+
+function buildCompatibilityAudit({
+  cwd,
+  configPath,
+  configSource,
+  baseConfig,
+  scanRoot,
+  specFiles,
+  setupFiles,
+  reportedTestDirs = [],
+  reportedBaseUrls = [],
+  assetCache = null,
+  scopedToExecuted = false,
+}) {
+  const rel = (p) => path.relative(cwd, p) || path.basename(p);
+  const configMerged = mergeConfigScans(configSource, baseConfig?.source || '');
 
   const processChdirFiles = [];
   const httpsFiles = [];
@@ -290,14 +431,19 @@ function auditSuiteCompatibility(cwd = process.cwd(), playwrightArgs = []) {
   const clockSensitiveFiles = [];
   const isolateSet = new Set();
 
-  if (configPath && configScan.processChdir)
+  if (configPath && configMerged.ownScan.processChdir)
     processChdirFiles.push(rel(configPath));
-  if (configPath && configScan.hasHttps)
+  if (baseConfig && configMerged.baseScan.processChdir)
+    processChdirFiles.push(rel(baseConfig.path));
+  if (configPath && configMerged.ownScan.hasHttps)
     httpsFiles.push(rel(configPath));
+  if (baseConfig && configMerged.baseScan.hasHttps && configMerged.hasHttps)
+    httpsFiles.push(rel(baseConfig.path));
 
-  let hasHttpUrls = configScan.hasHttp;
-  let hasHttpsUrls = configScan.hasHttps;
+  let hasHttpUrls = configMerged.hasHttp;
+  let hasHttpsUrls = configMerged.hasHttps;
 
+  const specSet = new Set(specFiles);
   for (const filePath of [...specFiles, ...setupFiles]) {
     let src = '';
     try {
@@ -306,7 +452,7 @@ function auditSuiteCompatibility(cwd = process.cwd(), playwrightArgs = []) {
       continue;
     }
     const scan = scanSourceText(src);
-    const isSpec = SPEC_FILE_RE.test(path.basename(filePath));
+    const isSpec = specSet.has(filePath);
     const relPath = rel(filePath);
     const baseName = path.basename(filePath);
 
@@ -342,10 +488,41 @@ function auditSuiteCompatibility(cwd = process.cwd(), playwrightArgs = []) {
     }
   }
 
-  if (baseUrlProtocol === 'unknown') {
-    if (hasHttpUrls && !hasHttpsUrls) baseUrlProtocol = 'http';
-    else if (hasHttpsUrls && !hasHttpUrls) baseUrlProtocol = 'https';
+  const baseUrlSet = new Set();
+  for (const u of reportedBaseUrls) {
+    if (typeof u === 'string' && /^https?:\/\//i.test(u))
+      baseUrlSet.add(u);
   }
+  if (configMerged.resolvedBaseUrl) {
+    baseUrlSet.add(configMerged.resolvedBaseUrl);
+  }
+  const baseUrls = Array.from(baseUrlSet);
+
+  let sawHttp = false;
+  let sawHttps = false;
+  for (const u of baseUrls) {
+    if (/^http:\/\//i.test(u)) sawHttp = true;
+    else if (/^https:\/\//i.test(u)) sawHttps = true;
+  }
+  if (assetCache) {
+    if ((assetCache.hits || 0) + (assetCache.misses || 0) + (assetCache.bypassed || 0) > 0) {
+      sawHttp = true;
+    }
+    if ((assetCache.tunnels || 0) > 0) {
+      sawHttps = true;
+    }
+  }
+  if (!sawHttp && !sawHttps) {
+    if (hasHttpUrls) sawHttp = true;
+    if (hasHttpsUrls) sawHttps = true;
+  }
+
+  let targetProtocol = 'unknown';
+  if (sawHttp && sawHttps) targetProtocol = 'mixed';
+  else if (sawHttp) targetProtocol = 'http';
+  else if (sawHttps) targetProtocol = 'https';
+
+  const baseUrlProtocol = targetProtocol;
 
   const specFilesCount = specFiles.length;
   const packableFilesCount = Math.max(0, specFilesCount - nonPackableFiles.length);
@@ -353,22 +530,28 @@ function auditSuiteCompatibility(cwd = process.cwd(), playwrightArgs = []) {
     ? Math.round((packableFilesCount / specFilesCount) * 100)
     : 100;
 
-  const configBlocksPacking = baseUrlProtocol === 'https' || configScan.nonPackableReasons.length > 0;
+  const configBlocksPacking = targetProtocol === 'https' || configMerged.nonPackableReasons.length > 0;
   const effectivePackablePct = configBlocksPacking ? 0 : packableFilePct;
   const isolateTests = Array.from(isolateSet).sort();
   const hasProcessChdir = processChdirFiles.length > 0;
 
   const notes = [];
+  if (baseConfig) {
+    notes.push(`Resolved wrapper config base: ${rel(baseConfig.path)} (inherited testDir/baseURL/options where not overridden).`);
+  }
+  if (scopedToExecuted) {
+    notes.push(`Scoped compatibility audit to ${specFilesCount} spec file(s) actually executed in Playwright's JSON report.`);
+  }
   if (hasProcessChdir) {
     notes.push(`process.chdir() detected in ${processChdirFiles.join(', ')} — virtual workers disallow CWD mutation; use profile "compat" (workerIsolation: "process").`);
   } else {
     notes.push('No process.chdir() calls detected — safe for virtual workers (workerIsolation: "virtual").');
   }
-  if (hasHttpsUrls || baseUrlProtocol === 'https') {
-    notes.push('HTTPS URLs detected — --asset-cache and --pack-renderers are HTTP-only; HTTPS traffic passes through safely via TCP CONNECT tunnel without breaking.');
+  if (targetProtocol === 'https' || targetProtocol === 'mixed') {
+    notes.push('HTTPS traffic detected — --asset-cache and --pack-renderers are HTTP-only; HTTPS traffic passes through safely via TCP CONNECT tunnel without breaking.');
   }
-  if (configScan.nonPackableReasons.length > 0) {
-    notes.push(`Playwright config defines project/global non-packable options (${configScan.nonPackableReasons.join(', ')}) — packed renderers would fall back to native contexts for affected projects.`);
+  if (configMerged.nonPackableReasons.length > 0) {
+    notes.push(`Playwright config defines project/global non-packable options (${configMerged.nonPackableReasons.join(', ')}) — packed renderers would fall back to native contexts for affected projects.`);
   }
   if (isolateTests.length > 0) {
     notes.push(`Detected ${isolateTests.length} non-packable spec file(s) (${isolateTests.join(', ')}) — auto-populated packRenderers.isolateTests for native context fallback.`);
@@ -382,16 +565,23 @@ function auditSuiteCompatibility(cwd = process.cwd(), playwrightArgs = []) {
 
   return {
     configPath: configPath ? rel(configPath) : null,
-    scanRoot: rel(scanRoot),
+    baseConfigPath: baseConfig ? rel(baseConfig.path) : null,
+    scanRoot: typeof scanRoot === 'string' ? (path.isAbsolute(scanRoot) ? rel(scanRoot) : scanRoot) : rel(cwd),
+    reportedTestDirs: reportedTestDirs.map((d) => rel(d)),
+    baseUrls,
+    scopedToExecuted,
     specFilesCount,
     setupFilesCount: setupFiles.length,
     hasProcessChdir,
     processChdirFiles,
+    targetProtocol,
     baseUrlProtocol,
+    detectedOriginMode: 'passthrough',
+    originModeProbe: null,
     hasHttpUrls,
     hasHttpsUrls,
     httpsFiles,
-    configNonPackableReasons: configScan.nonPackableReasons,
+    configNonPackableReasons: configMerged.nonPackableReasons,
     fileFindings,
     nonPackableFiles,
     isolateTests,
@@ -401,6 +591,87 @@ function auditSuiteCompatibility(cwd = process.cwd(), playwrightArgs = []) {
     clockSensitiveFiles,
     notes,
   };
+}
+
+function loadConfigAndBase(cwd, playwrightArgs = [], overrideConfigPath = null) {
+  const configPath = overrideConfigPath && fs.existsSync(overrideConfigPath)
+    ? overrideConfigPath
+    : discoverPlaywrightConfig(cwd, playwrightArgs);
+  let configSource = '';
+  if (configPath) {
+    try {
+      configSource = fs.readFileSync(configPath, 'utf8');
+    } catch {}
+  }
+  const baseConfig = resolveBaseConfig(configPath, configSource);
+  return { configPath, configSource, baseConfig };
+}
+
+function auditSuiteCompatibility(cwd = process.cwd(), playwrightArgs = []) {
+  const { configPath, configSource, baseConfig } = loadConfigAndBase(cwd, playwrightArgs);
+  const scanRoot = resolveScanRoot(cwd, configPath, configSource, baseConfig);
+  const { specFiles, setupFiles } = walkSuiteFiles(scanRoot);
+
+  return buildCompatibilityAudit({
+    cwd,
+    configPath,
+    configSource,
+    baseConfig,
+    scanRoot,
+    specFiles,
+    setupFiles,
+  });
+}
+
+function rescopeAuditWithSample(staticAudit, sample, cwd, playwrightArgs = []) {
+  if (!sample || !sample.reportParsed)
+    return staticAudit;
+
+  const { configPath, configSource, baseConfig } = loadConfigAndBase(
+    cwd,
+    playwrightArgs,
+    sample.reportedConfigFile || null,
+  );
+
+  const executedFiles = Array.isArray(sample.executedSpecFiles) ? sample.executedSpecFiles : [];
+  let specFiles = [];
+  let setupFiles = [];
+  let scopedToExecuted = false;
+  let scanRoot = sample.reportedTestDirs?.length === 1
+    ? sample.reportedTestDirs[0]
+    : (sample.reportedRootDir || resolveScanRoot(cwd, configPath, configSource, baseConfig));
+
+  if (executedFiles.length > 0) {
+    scopedToExecuted = true;
+    for (const f of executedFiles) {
+      const bn = path.basename(f);
+      if (SETUP_FILE_RE.test(bn) && !SPEC_FILE_RE.test(bn)) {
+        setupFiles.push(f);
+      } else {
+        specFiles.push(f);
+      }
+    }
+    specFiles.sort();
+    setupFiles.sort();
+  } else {
+    const walked = walkSuiteFiles(scanRoot);
+    specFiles = walked.specFiles;
+    setupFiles = walked.setupFiles;
+  }
+
+  return buildCompatibilityAudit({
+    cwd,
+    configPath,
+    configSource,
+    baseConfig,
+    scanRoot,
+    specFiles,
+    setupFiles,
+    reportedTestDirs: sample.reportedTestDirs || [],
+    reportedBaseUrls: sample.reportedBaseUrls || [],
+    assetCache: sample.assetCache || null,
+    scopedToExecuted,
+  });
 }
 
 function classifyCmdline(cmd) {
@@ -559,7 +830,53 @@ function percentile(sorted, p) {
   return Math.round(sorted[idx]);
 }
 
-function parsePlaywrightJsonReport(rawStdout) {
+function stripAnsi(str) {
+  return String(str || '').replace(/\x1b\[[0-9;]*m/g, '');
+}
+
+function firstErrorLine(rawText, fallback = 'Test failed') {
+  const clean = stripAnsi(rawText || '');
+  for (const line of clean.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed) {
+      return trimmed.length > 200 ? `${trimmed.slice(0, 197)}...` : trimmed;
+    }
+  }
+  return fallback;
+}
+
+function extractResultErrorLine(result, status) {
+  const raw = result?.error?.message
+    || result?.errors?.[0]?.message
+    || result?.error?.value
+    || result?.error?.stack
+    || '';
+  const fallback = status === 'timedOut' ? 'Test timed out' : 'Test failed';
+  return firstErrorLine(raw, fallback);
+}
+
+function resolveReportedSpecFile(rawFile, { rootDir, projectTestDir, allTestDirs, cwd }) {
+  if (!rawFile || typeof rawFile !== 'string')
+    return null;
+  const candidates = [];
+  if (path.isAbsolute(rawFile)) {
+    candidates.push(rawFile);
+  } else {
+    if (projectTestDir) candidates.push(path.resolve(projectTestDir, rawFile));
+    if (rootDir) candidates.push(path.resolve(rootDir, rawFile));
+    for (const td of allTestDirs) candidates.push(path.resolve(td, rawFile));
+    if (cwd) candidates.push(path.resolve(cwd, rawFile));
+  }
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c) && fs.statSync(c).isFile())
+        return c;
+    } catch {}
+  }
+  return null;
+}
+
+function parsePlaywrightJsonReport(rawStdout, cwd = process.cwd()) {
   const empty = {
     parsed: false,
     testsTotal: 0,
@@ -573,6 +890,13 @@ function parsePlaywrightJsonReport(rawStdout) {
     maxMs: 0,
     durationSkew: 1,
     slowestTests: [],
+    failedTests: [],
+    runErrors: [],
+    reportedConfigFile: null,
+    reportedRootDir: null,
+    reportedTestDirs: [],
+    reportedBaseUrls: [],
+    executedSpecFiles: [],
   };
 
   if (!rawStdout || typeof rawStdout !== 'string')
@@ -604,36 +928,98 @@ function parsePlaywrightJsonReport(rawStdout) {
   if (!json || !Array.isArray(json.suites))
     return empty;
 
+  const reportedConfigFile = typeof json.config?.configFile === 'string' ? json.config.configFile : null;
+  const reportedRootDir = typeof json.config?.rootDir === 'string' ? json.config.rootDir : null;
+  const testDirSet = new Set();
+  const baseUrlSet = new Set();
+  const projectTestDirById = new Map();
+  const projectTestDirByName = new Map();
+
+  if (typeof json.config?.use?.baseURL === 'string' && json.config.use.baseURL) {
+    baseUrlSet.add(json.config.use.baseURL);
+  }
+  if (Array.isArray(json.config?.projects)) {
+    for (const proj of json.config.projects) {
+      if (!proj || typeof proj !== 'object') continue;
+      if (typeof proj.testDir === 'string' && proj.testDir) {
+        testDirSet.add(proj.testDir);
+        if (proj.id) projectTestDirById.set(proj.id, proj.testDir);
+        if (proj.name) projectTestDirByName.set(proj.name, proj.testDir);
+      }
+      if (typeof proj.use?.baseURL === 'string' && proj.use.baseURL) {
+        baseUrlSet.add(proj.use.baseURL);
+      }
+    }
+  }
+  const reportedTestDirs = Array.from(testDirSet);
+  const reportedBaseUrls = Array.from(baseUrlSet);
+  const executedSpecSet = new Set();
+
   let testsTotal = 0;
   let testsPassed = 0;
   let testsFailed = 0;
   let testsSkipped = 0;
   const testRecords = [];
+  const failedTests = [];
 
-  function walk(suite) {
+  function walk(suite, parentTitles = [], inheritedFile = '') {
+    const suiteFile = suite.file || inheritedFile || '';
+    const nextTitles = suite.title && suite.title !== suite.file
+      ? [...parentTitles, suite.title]
+      : parentTitles;
+
     for (const spec of suite.specs || []) {
+      const rawSpecFile = spec.file || suiteFile;
+      const specTitle = spec.title || '';
+      const fullTitle = [...nextTitles, specTitle].filter(Boolean).join(' › ');
+
       for (const t of spec.tests || []) {
         testsTotal++;
+        const projTestDir = projectTestDirById.get(t.projectId)
+          || projectTestDirByName.get(t.projectName)
+          || null;
+        const resolvedFile = resolveReportedSpecFile(rawSpecFile, {
+          rootDir: reportedRootDir,
+          projectTestDir: projTestDir,
+          allTestDirs: reportedTestDirs,
+          cwd,
+        });
+        if (resolvedFile) executedSpecSet.add(resolvedFile);
+
         const results = Array.isArray(t.results) ? t.results : [];
         const finalRes = results[results.length - 1];
         const status = finalRes?.status || t.status || 'unknown';
-        if (status === 'passed' || status === 'expected') testsPassed++;
-        else if (status === 'skipped') testsSkipped++;
-        else testsFailed++;
+        if (status === 'passed' || status === 'expected') {
+          testsPassed++;
+        } else if (status === 'skipped') {
+          testsSkipped++;
+        } else {
+          testsFailed++;
+          failedTests.push({
+            title: fullTitle || specTitle || '(untitled test)',
+            file: rawSpecFile || '',
+            status,
+            error: extractResultErrorLine(finalRes, status),
+          });
+        }
 
         const durationMs = typeof finalRes?.duration === 'number' ? finalRes.duration : 0;
         testRecords.push({
-          title: spec.title || '',
-          file: spec.file || suite.file || '',
+          title: specTitle,
+          file: rawSpecFile,
           durationMs,
           status,
         });
       }
     }
-    for (const child of suite.suites || []) walk(child);
+    for (const child of suite.suites || []) walk(child, nextTitles, suiteFile);
   }
 
   for (const s of json.suites) walk(s);
+
+  const runErrors = Array.isArray(json.errors)
+    ? json.errors.map((e) => firstErrorLine(e?.message || e?.value || e?.stack || String(e || ''), 'Run error'))
+    : [];
 
   const durationsMs = testRecords
     .filter((r) => r.status !== 'skipped')
@@ -670,6 +1056,13 @@ function parsePlaywrightJsonReport(rawStdout) {
     maxMs,
     durationSkew,
     slowestTests,
+    failedTests,
+    runErrors,
+    reportedConfigFile,
+    reportedRootDir,
+    reportedTestDirs,
+    reportedBaseUrls,
+    executedSpecFiles: Array.from(executedSpecSet).sort(),
   };
 }
 
@@ -844,7 +1237,7 @@ async function runSampleMeasurement({
     totalCpuSec: 0,
   };
 
-  const reportStats = parsePlaywrightJsonReport(stdout);
+  const reportStats = parsePlaywrightJsonReport(stdout, cwd);
 
   const coordinatorCpuSec = probeData && typeof probeData.cpuSec === 'number'
     ? Math.max(probeData.cpuSec, procStats.coordinatorCpuSec)
@@ -896,6 +1289,7 @@ async function runSampleMeasurement({
 
   return {
     exitCode,
+    reportParsed: reportStats.parsed,
     sampleWorkers,
     workerIsolation,
     wallSec,
@@ -903,6 +1297,13 @@ async function runSampleMeasurement({
     testsPassed: reportStats.testsPassed,
     testsFailed: reportStats.testsFailed,
     testsSkipped: reportStats.testsSkipped,
+    failedTests: reportStats.failedTests,
+    runErrors: reportStats.runErrors,
+    reportedConfigFile: reportStats.reportedConfigFile,
+    reportedRootDir: reportStats.reportedRootDir,
+    reportedTestDirs: reportStats.reportedTestDirs,
+    reportedBaseUrls: reportStats.reportedBaseUrls,
+    executedSpecFiles: reportStats.executedSpecFiles,
     p50Ms: reportStats.p50Ms,
     p95Ms: reportStats.p95Ms,
     maxMs: reportStats.maxMs,
@@ -932,9 +1333,181 @@ async function runSampleMeasurement({
   };
 }
 
+function probeOriginMode(baseUrl, timeoutMs = 2000) {
+  let parsed;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    return Promise.resolve({
+      probed: false,
+      targetUrl: baseUrl,
+      probeHost: null,
+      statusCode: null,
+      detectedOriginMode: 'passthrough',
+      reason: `Invalid baseURL "${baseUrl}" — defaulting to originMode: "passthrough"`,
+    });
+  }
+
+  if (parsed.protocol !== 'http:') {
+    return Promise.resolve({
+      probed: false,
+      targetUrl: baseUrl,
+      probeHost: null,
+      statusCode: null,
+      detectedOriginMode: 'passthrough',
+      reason: 'Non-HTTP baseURL — skipping Host probe',
+    });
+  }
+
+  const port = parsed.port ? Number(parsed.port) : 80;
+  const portSuffix = parsed.port ? `:${parsed.port}` : '';
+  const probeHost = `mw-probe.localhost${portSuffix}`;
+  const reqPath = `${parsed.pathname || '/'}${parsed.search || ''}`;
+
+  const realOrigins = new Set([parsed.origin.toLowerCase()]);
+  if (parsed.hostname === '127.0.0.1') {
+    realOrigins.add(`http://localhost${portSuffix}`);
+  } else if (parsed.hostname === 'localhost') {
+    realOrigins.add(`http://127.0.0.1${portSuffix}`);
+  }
+  const realOriginList = Array.from(realOrigins);
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+
+    const req = http.request(
+      {
+        hostname: parsed.hostname,
+        port,
+        path: reqPath,
+        method: 'GET',
+        headers: {
+          Host: probeHost,
+          'User-Agent': 'millwright-profiler-probe',
+          Connection: 'close',
+        },
+      },
+      (res) => {
+        const statusCode = res.statusCode || 0;
+        const locationHeader = String(res.headers.location || '');
+        const contentType = String(res.headers['content-type'] || '').toLowerCase();
+        const isText = !contentType || /text\/|json|javascript|xml|html/.test(contentType);
+
+        const chunks = [];
+        let collected = 0;
+        const MAX_PROBE_BYTES = 64 * 1024;
+
+        res.on('data', (chunk) => {
+          if (!isText || collected >= MAX_PROBE_BYTES) return;
+          const remain = MAX_PROBE_BYTES - collected;
+          chunks.push(chunk.length > remain ? chunk.subarray(0, remain) : chunk);
+          collected += Math.min(chunk.length, remain);
+        });
+
+        res.on('end', () => {
+          const bodyText = isText ? Buffer.concat(chunks).toString('utf8') : '';
+          const locLower = locationHeader.toLowerCase();
+          const bodyLower = bodyText.toLowerCase();
+
+          if (statusCode === 400 || statusCode === 403 || statusCode === 421) {
+            finish({
+              probed: true,
+              targetUrl: baseUrl,
+              probeHost,
+              statusCode,
+              detectedOriginMode: 'rewrite',
+              reason: `HTTP Host probe (${probeHost}) rejected with status ${statusCode} — server enforces Host header; using originMode: "rewrite"`,
+            });
+            return;
+          }
+
+          const locMatch = realOriginList.find((orig) => locLower.includes(orig));
+          if (locMatch) {
+            finish({
+              probed: true,
+              targetUrl: baseUrl,
+              probeHost,
+              statusCode,
+              detectedOriginMode: 'rewrite',
+              reason: `HTTP Host probe (${probeHost}) returned Location header referencing real origin (${locMatch}) — using originMode: "rewrite"`,
+            });
+            return;
+          }
+
+          const bodyMatch = realOriginList.find((orig) => bodyLower.includes(orig));
+          if (bodyMatch) {
+            finish({
+              probed: true,
+              targetUrl: baseUrl,
+              probeHost,
+              statusCode,
+              detectedOriginMode: 'rewrite',
+              reason: `HTTP Host probe (${probeHost}) response body referenced real origin (${bodyMatch}) — using originMode: "rewrite"`,
+            });
+            return;
+          }
+
+          finish({
+            probed: true,
+            targetUrl: baseUrl,
+            probeHost,
+            statusCode,
+            detectedOriginMode: 'passthrough',
+            reason: `HTTP Host probe (${probeHost}) accepted with status ${statusCode} without leaking real origin — safe for originMode: "passthrough"`,
+          });
+        });
+
+        res.on('error', (err) => {
+          finish({
+            probed: false,
+            targetUrl: baseUrl,
+            probeHost,
+            statusCode: null,
+            detectedOriginMode: 'passthrough',
+            reason: `HTTP Host probe failed (${err.code || err.message}) — defaulting to originMode: "passthrough"`,
+          });
+        });
+      },
+    );
+
+    const timer = setTimeout(() => {
+      try { req.destroy(); } catch {}
+      finish({
+        probed: false,
+        targetUrl: baseUrl,
+        probeHost,
+        statusCode: null,
+        detectedOriginMode: 'passthrough',
+        reason: `HTTP Host probe timed out after ${timeoutMs}ms — defaulting to originMode: "passthrough"`,
+      });
+    }, timeoutMs);
+
+    req.on('error', (err) => {
+      finish({
+        probed: false,
+        targetUrl: baseUrl,
+        probeHost,
+        statusCode: null,
+        detectedOriginMode: 'passthrough',
+        reason: `HTTP Host probe unavailable (${err.code || err.message}) — defaulting to originMode: "passthrough"`,
+      });
+    });
+
+    req.end();
+  });
+}
+
 function buildRecommendations(audit, sample) {
-  const httpEligible = audit.baseUrlProtocol !== 'https' && !(audit.hasHttpsUrls && !audit.hasHttpUrls);
+  const protocol = audit.targetProtocol || audit.baseUrlProtocol || 'unknown';
+  const httpEligible = protocol !== 'https' && !(protocol === 'unknown' && audit.hasHttpsUrls && !audit.hasHttpUrls);
   const packablePct = audit.effectivePackablePct;
+  const detectedOriginMode = audit.detectedOriginMode === 'rewrite' ? 'rewrite' : 'passthrough';
   const reasons = [];
 
   let recommendedProfile = 'balanced';
@@ -951,6 +1524,12 @@ function buildRecommendations(audit, sample) {
       reasons.push(
         `HTTP-eligible suite (${packablePct}% packable) with high I/O wait (${sample.ioWaitPct}% I/O wait, ${sample.testWallToCpuRatio}x test-wall/CPU ratio) — packed renderers maximize safe concurrency density.`,
       );
+      if (detectedOriginMode === 'rewrite') {
+        reasons.push(
+          audit.originModeProbe?.reason
+            || 'Server requires canonical Host/origin — configuring packRenderers.originMode: "rewrite".',
+        );
+      }
     } else if (!isIoBound && (hasHeavyCachedBundles || isChromiumHeavy)) {
       recommendedProfile = 'spa-heavy';
       reasons.push(
@@ -981,7 +1560,7 @@ function buildRecommendations(audit, sample) {
 
   function sizeRunner(vcpus, ramGiB) {
     const usableMiB = ramGiB * 1024 * 0.65; // Leave 35% RAM headroom
-    const ramCap = Math.max(2, Math.floor((usableMiB - baseMiB) / effectiveMiBPerWorker));
+    const ramCeilingWorkers = Math.max(2, Math.floor((usableMiB - baseMiB) / effectiveMiBPerWorker));
     let cpuCap;
     if (recommendedProfile === 'compat') {
       cpuCap = vcpus * 4;
@@ -990,7 +1569,16 @@ function buildRecommendations(audit, sample) {
     } else {
       cpuCap = Math.min(vcpus <= 2 ? 16 : 32, Math.round(vcpus * (ioRatio >= 1.8 ? 8 : 4)));
     }
-    const safeWorkers = Math.max(2, Math.min(ramCap, cpuCap));
+    const cpuCeilingWorkers = Math.max(2, cpuCap);
+    const safeWorkers = Math.max(2, Math.min(ramCeilingWorkers, cpuCeilingWorkers));
+
+    const maxCeiling = Math.max(ramCeilingWorkers, cpuCeilingWorkers);
+    const diffRatio = Math.abs(ramCeilingWorkers - cpuCeilingWorkers) / Math.max(1, maxCeiling);
+    let bottleneck = 'balanced';
+    if (diffRatio > 0.15) {
+      bottleneck = cpuCeilingWorkers < ramCeilingWorkers ? 'cpu' : 'ram';
+    }
+
     const rendererLimit = recommendedProfile === 'io-dense'
       ? Math.max(2, Math.min(8, vcpus * 2))
       : null;
@@ -1028,6 +1616,9 @@ function buildRecommendations(audit, sample) {
       ramGiB,
       usableRamMiB: Math.round(usableMiB),
       effectiveMiBPerWorker,
+      ramCeilingWorkers,
+      cpuCeilingWorkers,
+      bottleneck,
       safeWorkers,
       nodeHosts,
       rendererLimit,
@@ -1063,7 +1654,7 @@ function buildRecommendations(audit, sample) {
   if (recommendedProfile === 'io-dense') {
     recommendedConfig.packRenderers = {
       enabled: true,
-      originMode: 'passthrough',
+      originMode: detectedOriginMode,
       hostInvariantAssets: false,
       ...(audit.isolateTests.length > 0 ? { isolateTests: [...audit.isolateTests] } : {}),
     };
@@ -1074,6 +1665,7 @@ function buildRecommendations(audit, sample) {
 
   return {
     recommendedProfile,
+    detectedOriginMode,
     reasons,
     runnerSizing: {
       runner2vcpu8gib,
@@ -1094,17 +1686,28 @@ function buildRecommendations(audit, sample) {
   };
 }
 
+function formatRunnerBottleneck(runner, sample) {
+  const bLabel = runner.bottleneck === 'cpu'
+    ? 'CPU'
+    : (runner.bottleneck === 'ram' ? 'RAM' : 'balanced');
+  const ioSuffix = sample ? `, ${sample.ioWaitPct}% I/O wait` : '';
+  return `RAM ceiling: ~${runner.ramCeilingWorkers}w, CPU/I/O ceiling: ~${runner.cpuCeilingWorkers}w — bottleneck: ${bLabel}${ioSuffix}`;
+}
+
 function formatProfileReport(report) {
   const { compatibility: c, sample: s, recommendations: r, writtenConfigPath } = report;
   const lines = [];
+  const protocol = c.targetProtocol || c.baseUrlProtocol || 'unknown';
+  const originMode = c.detectedOriginMode || r.detectedOriginMode || 'passthrough';
 
   lines.push('=== Millwright Workload Profile ===');
   lines.push('');
   lines.push('1. Compatibility Matrix');
-  lines.push(`   Config:               ${c.configPath || '(not found; scanned cwd)'}`);
-  lines.push(`   Specs scanned:        ${c.specFilesCount} spec(s), ${c.setupFilesCount} setup(s) under ${c.scanRoot}`);
+  lines.push(`   Config:               ${c.configPath || '(not found; scanned cwd)'}${c.baseConfigPath ? ` (base: ${c.baseConfigPath})` : ''}`);
+  lines.push(`   Specs scanned:        ${c.specFilesCount} spec(s), ${c.setupFilesCount} setup(s) under ${c.scanRoot}${c.scopedToExecuted ? ' (executed specs)' : ''}`);
   lines.push(`   Virtual workers:      ${c.hasProcessChdir ? `BLOCKED (process.chdir in ${c.processChdirFiles.join(', ')})` : 'COMPATIBLE (no process.chdir)'}`);
-  lines.push(`   Target protocol:      ${c.baseUrlProtocol}${c.hasHttpsUrls ? ' (HTTPS passes through safely; asset-cache & pack-renderers are HTTP-only)' : ''}`);
+  lines.push(`   Target protocol:      ${protocol}${(protocol === 'https' || protocol === 'mixed') ? ' (HTTPS passes through safely; asset-cache & pack-renderers are HTTP-only)' : ''}`);
+  lines.push(`   Pack origin mode:     ${originMode}${c.originModeProbe ? ` (${c.originModeProbe.reason})` : ''}`);
   lines.push(`   Pack qualification:   ${c.packableFilePct}% files packable (${c.packableFilesCount}/${c.specFilesCount}), effective=${c.effectivePackablePct}%`);
   if (c.configNonPackableReasons.length > 0) {
     lines.push(`   Config pack blockers: ${c.configNonPackableReasons.join(', ')}`);
@@ -1119,7 +1722,33 @@ function formatProfileReport(report) {
   if (!s) {
     lines.push('   (skipped — --static-only mode)');
   } else {
-    lines.push(`   Sample run:           ${s.testsPassed}/${s.testsTotal} passed (${s.testsFailed} failed) in ${s.wallSec}s at ${s.sampleWorkers}w (${s.workerIsolation})`);
+    const nonGreen = s.testsFailed > 0 || s.exitCode !== 0;
+    lines.push(`   Sample run:           ${s.testsPassed}/${s.testsTotal} passed (${s.testsFailed} failed) in ${s.wallSec}s at ${s.sampleWorkers}w (${s.workerIsolation})${nonGreen ? '  [NON-GREEN]' : ''}`);
+    if (s.testsFailed > 0) {
+      lines.push('');
+      lines.push(`   WARNING: Sample run had ${s.testsFailed} failed test(s) — timing and concurrency metrics may be skewed by failures:`);
+      const failedList = Array.isArray(s.failedTests) ? s.failedTests : [];
+      const maxShown = 10;
+      for (const ft of failedList.slice(0, maxShown)) {
+        const filePrefix = ft.file ? `[${ft.file}] ` : '';
+        lines.push(`     - ${filePrefix}${ft.title}: ${ft.error}`);
+      }
+      if (failedList.length > maxShown) {
+        lines.push(`     ... and ${failedList.length - maxShown} more failed test(s)`);
+      }
+      lines.push('');
+    } else if (s.exitCode !== 0) {
+      lines.push('');
+      lines.push(`   WARNING: Sample run exited with code ${s.exitCode} (non-green):`);
+      if (Array.isArray(s.runErrors) && s.runErrors.length > 0) {
+        for (const errLine of s.runErrors.slice(0, 5)) {
+          lines.push(`     - ${errLine}`);
+        }
+      } else if (s.stderrSnippet) {
+        lines.push(`     - ${firstErrorLine(s.stderrSnippet, `exit code ${s.exitCode}`)}`);
+      }
+      lines.push('');
+    }
     lines.push(`   Duration & skew:      p50=${s.p50Ms}ms  p95=${s.p95Ms}ms  max=${s.maxMs}ms  skew=${s.durationSkew}x`);
     lines.push(`   Memory footprint:     peak PSS=${s.peakPssMiB} MiB  (~${s.estimatedMiBPerWorker} MiB/worker, peak procs=${s.peakProcs}, renderers=${s.peakRendererProcs})`);
     lines.push(`   I/O vs CPU ratio:     ${s.ioWaitPct}% I/O wait (${s.testWallToCpuRatio}x test-wall/CPU; total CPU=${s.totalCpuSec}s: node=${s.coordinatorCpuSec}s, chromium=${s.chromiumCpuSec}s)`);
@@ -1127,7 +1756,10 @@ function formatProfileReport(report) {
     if (s.assetCache) {
       lines.push(`   HTTP asset cache:     hits=${s.assetCache.hits} misses=${s.assetCache.misses} hitRate=${s.assetCache.hitRatePct}% saved=${Math.round(s.assetCache.bytesSaved / 1024)} KiB tunnels=${s.assetCache.tunnels}`);
     }
-    lines.push(`   Concurrency density:  ${s.testsPerMin} tests/min  |  ${s.testsPerMinPerGiB} tests/min/GiB`);
+    const nonGreenTag = s.testsFailed > 0
+      ? `  [NON-GREEN: ${s.testsFailed} failed]`
+      : (s.exitCode !== 0 ? `  [NON-GREEN: exit=${s.exitCode}]` : '');
+    lines.push(`   Concurrency density:  ${s.testsPerMin} tests/min  |  ${s.testsPerMinPerGiB} tests/min/GiB${nonGreenTag}`);
   }
 
   lines.push('');
@@ -1138,8 +1770,8 @@ function formatProfileReport(report) {
   for (const reason of r.reasons) {
     lines.push(`     - ${reason}`);
   }
-  lines.push(`   2-vCPU / 8 GiB CI:    up to ${r2.safeWorkers} workers, nodeHosts=${r2.nodeHosts}${r2.rendererLimit ? `, rendererLimit=${r2.rendererLimit}` : ''} (~${r2.estimatedPeakMiB} MiB est. peak)`);
-  lines.push(`   4-vCPU / 16 GiB CI:   up to ${r4.safeWorkers} workers, nodeHosts=${r4.nodeHosts}${r4.rendererLimit ? `, rendererLimit=${r4.rendererLimit}` : ''} (~${r4.estimatedPeakMiB} MiB est. peak)`);
+  lines.push(`   2-vCPU / 8 GiB CI:    up to ${r2.safeWorkers} workers, nodeHosts=${r2.nodeHosts}${r2.rendererLimit ? `, rendererLimit=${r2.rendererLimit}` : ''} (${formatRunnerBottleneck(r2, s)}; ~${r2.estimatedPeakMiB} MiB est. peak)`);
+  lines.push(`   4-vCPU / 16 GiB CI:   up to ${r4.safeWorkers} workers, nodeHosts=${r4.nodeHosts}${r4.rendererLimit ? `, rendererLimit=${r4.rendererLimit}` : ''} (${formatRunnerBottleneck(r4, s)}; ~${r4.estimatedPeakMiB} MiB est. peak)`);
   lines.push(`   Node sharding:        ${r.nodeHosts.guidance}`);
   lines.push(`   CI Fleet / Sharding:  ${r.fleetSizing.guidance}`);
 
@@ -1163,7 +1795,7 @@ async function runWorkloadProfile({
   millwrightBin = path.resolve(__dirname, '../bin/millwright.mjs'),
   env = process.env,
 } = {}) {
-  const compatibility = auditSuiteCompatibility(cwd, playwrightArgs);
+  let compatibility = auditSuiteCompatibility(cwd, playwrightArgs);
 
   let sample = null;
   if (!staticOnly) {
@@ -1176,6 +1808,18 @@ async function runWorkloadProfile({
       millwrightBin,
       env,
     });
+
+    if (sample.reportParsed) {
+      compatibility = rescopeAuditWithSample(compatibility, sample, cwd, playwrightArgs);
+    }
+
+    const liveHttpBaseUrl = (compatibility.baseUrls || []).find((u) => /^http:\/\//i.test(u));
+    if (compatibility.targetProtocol === 'http' && liveHttpBaseUrl) {
+      const probe = await probeOriginMode(liveHttpBaseUrl, 2000);
+      compatibility.originModeProbe = probe;
+      compatibility.detectedOriginMode = probe.detectedOriginMode;
+      compatibility.notes.push(probe.reason);
+    }
   }
 
   const recommendations = buildRecommendations(compatibility, sample);
@@ -1203,6 +1847,7 @@ async function runWorkloadProfile({
 module.exports = {
   parseProfileCliArgs,
   auditSuiteCompatibility,
+  probeOriginMode,
   buildRecommendations,
   formatProfileReport,
   runWorkloadProfile,

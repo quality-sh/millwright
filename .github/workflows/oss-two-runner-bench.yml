@@ -1,0 +1,530 @@
+name: Two-Runner OSS Concurrency Capacity Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_app:
+        description: "Open-source web app under test"
+        type: choice
+        default: xyflow
+        options:
+          - xyflow
+          - lexical
+          - super-productivity
+      tunnel_mode:
+        description: "Ephemeral tunnel from Job 1 (app-host) to Job 2 (bench-runner)"
+        type: choice
+        default: bore
+        options:
+          - bore
+          - cloudflared
+      workers_list:
+        description: "Comma-separated concurrency sweep levels (e.g. 4,8,16,32 or 4,8,16,32,64)"
+        type: string
+        default: "4,8,16,32"
+      spec_filter:
+        description: "Optional spec filter (paths, 'grep:<pattern>', 'ALL', or empty for representative subset)"
+        type: string
+        required: false
+        default: ""
+      millwright_mode:
+        description: "Millwright execution mode to benchmark against Stock Playwright"
+        type: choice
+        default: default-virtual
+        options:
+          - default-virtual
+          - v8-cache
+          - pack-renderers
+          - sharded-2h
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  app-host:
+    name: App Host (${{ inputs.target_app }} / ${{ inputs.tunnel_mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Clone & build target OSS app
+        env:
+          TARGET_APP: ${{ inputs.target_app }}
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/target-app
+
+          case "$TARGET_APP" in
+            xyflow)
+              git clone --depth=1 https://github.com/xyflow/xyflow.git /tmp/target-app
+              cd /tmp/target-app
+              corepack enable
+              pnpm install --frozen-lockfile || pnpm install --no-frozen-lockfile
+              pnpm --filter=react-examples... build
+              STATIC_DIR="/tmp/target-app/examples/react/dist"
+              ;;
+
+            lexical)
+              git clone --depth=1 https://github.com/facebook/lexical.git /tmp/target-app
+              cd /tmp/target-app
+              if [ -f pnpm-lock.yaml ]; then
+                corepack enable
+                pnpm install --frozen-lockfile || pnpm install --no-frozen-lockfile
+                pnpm --filter lexical-playground... build || pnpm run build-prod
+              else
+                npm ci || npm install
+                npm run build-prod --workspace=packages/lexical-playground || npm run build
+              fi
+              if [ -d /tmp/target-app/packages/lexical-playground/build ]; then
+                STATIC_DIR="/tmp/target-app/packages/lexical-playground/build"
+              elif [ -d /tmp/target-app/packages/lexical-playground/dist ]; then
+                STATIC_DIR="/tmp/target-app/packages/lexical-playground/dist"
+              else
+                echo "::error::Could not locate built lexical-playground output directory"
+                exit 1
+              fi
+              ;;
+
+            super-productivity)
+              git clone --depth=1 https://github.com/johannesjo/super-productivity.git /tmp/target-app
+              cd /tmp/target-app
+              npm ci
+              npm run buildFrontend:e2e || npm run buildFrontend:prodWeb || npm run buildFrontend
+              STATIC_DIR=""
+              for candidate in \
+                /tmp/target-app/.tmp/angular-dist/browser \
+                /tmp/target-app/dist/browser \
+                /tmp/target-app/dist/super-productivity/browser \
+                /tmp/target-app/dist; do
+                if [ -f "${candidate}/index.html" ]; then
+                  STATIC_DIR="$candidate"
+                  break
+                fi
+              done
+              if [ -z "$STATIC_DIR" ]; then
+                echo "::error::Could not locate built super-productivity browser dist directory"
+                exit 1
+              fi
+              ;;
+
+            *)
+              echo "::error::Unsupported target_app: $TARGET_APP"
+              exit 1
+              ;;
+          esac
+
+          if [ ! -f "${STATIC_DIR}/index.html" ]; then
+            echo "::error::Missing index.html in STATIC_DIR=${STATIC_DIR}"
+            ls -la "$STATIC_DIR" || true
+            exit 1
+          fi
+          echo "STATIC_DIR=${STATIC_DIR}" >> "$GITHUB_ENV"
+          echo "Built ${TARGET_APP} successfully -> ${STATIC_DIR}"
+
+      - name: Start high-concurrency static HTTP server on 127.0.0.1:3000
+        run: |
+          set -euo pipefail
+          cat <<'EOF' > /tmp/mw-static-server.mjs
+          import fs from 'node:fs';
+          import http from 'node:http';
+          import path from 'node:path';
+
+          const rootDir = path.resolve(process.env.STATIC_DIR || '/tmp/target-app/dist');
+          const port = Number(process.env.PORT || '3000');
+
+          const MIME = {
+            '.html': 'text/html; charset=utf-8',
+            '.js': 'application/javascript; charset=utf-8',
+            '.mjs': 'application/javascript; charset=utf-8',
+            '.css': 'text/css; charset=utf-8',
+            '.json': 'application/json; charset=utf-8',
+            '.svg': 'image/svg+xml',
+            '.png': 'image/png',
+            '.jpg': 'image/jpeg',
+            '.jpeg': 'image/jpeg',
+            '.webp': 'image/webp',
+            '.gif': 'image/gif',
+            '.ico': 'image/x-icon',
+            '.woff': 'font/woff',
+            '.woff2': 'font/woff2',
+            '.ttf': 'font/ttf',
+            '.wasm': 'application/wasm',
+            '.map': 'application/json; charset=utf-8',
+            '.txt': 'text/plain; charset=utf-8',
+          };
+
+          const IMMUTABLE_EXTS = new Set([
+            '.js', '.mjs', '.css', '.svg', '.png', '.jpg', '.jpeg',
+            '.webp', '.gif', '.ico', '.woff', '.woff2', '.ttf', '.wasm',
+          ]);
+
+          const stats = {
+            totalRequests: 0,
+            assetRequests: 0,
+            htmlRequests: 0,
+          };
+
+          const indexHtmlPath = path.join(rootDir, 'index.html');
+
+          function serveFile(req, res, filePath, isSpaFallback = false) {
+            const ext = path.extname(filePath).toLowerCase();
+            const contentType = MIME[ext] || 'application/octet-stream';
+            const isImmutable = !isSpaFallback && IMMUTABLE_EXTS.has(ext);
+            const cacheControl = isImmutable
+              ? 'public, max-age=31536000, immutable'
+              : 'no-cache';
+
+            if (isImmutable) stats.assetRequests++;
+            else stats.htmlRequests++;
+
+            fs.stat(filePath, (err, st) => {
+              if (err || !st.isFile()) {
+                res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+                res.end('Not Found');
+                return;
+              }
+              res.writeHead(200, {
+                'Content-Type': contentType,
+                'Content-Length': st.size,
+                'Cache-Control': cacheControl,
+              });
+              if (req.method === 'HEAD') {
+                res.end();
+                return;
+              }
+              fs.createReadStream(filePath).pipe(res);
+            });
+          }
+
+          const server = http.createServer((req, res) => {
+            const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
+            const pathname = decodeURIComponent(urlObj.pathname);
+
+            if (pathname === '/__mw_health') {
+              res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+              res.end('ok');
+              return;
+            }
+            if (pathname === '/__mw_stats') {
+              res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+              res.end(JSON.stringify(stats));
+              return;
+            }
+
+            stats.totalRequests++;
+            const normalized = path.posix.normalize(pathname).replace(/^(\.\.(\/|\\|$))+/, '');
+            let target = path.join(rootDir, normalized);
+            if (!target.startsWith(rootDir)) {
+              res.writeHead(403);
+              res.end('Forbidden');
+              return;
+            }
+
+            try {
+              if (fs.existsSync(target) && fs.statSync(target).isDirectory()) {
+                target = path.join(target, 'index.html');
+              }
+              if (fs.existsSync(target) && fs.statSync(target).isFile()) {
+                serveFile(req, res, target, false);
+                return;
+              }
+            } catch {}
+
+            // SPA fallback for client-side routes
+            serveFile(req, res, indexHtmlPath, true);
+          });
+
+          server.keepAliveTimeout = 65_000;
+          server.headersTimeout = 66_000;
+          server.listen(port, '127.0.0.1', () => {
+            console.log(`[mw-static-server] Serving ${rootDir} on http://127.0.0.1:${port}`);
+          });
+          EOF
+
+          nohup env STATIC_DIR="$STATIC_DIR" PORT=3000 node /tmp/mw-static-server.mjs </dev/null >/tmp/app-server.log 2>&1 &
+          echo $! > /tmp/app-server.pid
+
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:3000/__mw_health >/dev/null 2>&1; then
+              curl -fsS http://127.0.0.1:3000/ >/dev/null
+              echo "Static server healthy on http://127.0.0.1:3000 (PID $(cat /tmp/app-server.pid))"
+              exit 0
+            fi
+            sleep 0.5
+          done
+          cat /tmp/app-server.log || true
+          echo "::error::Static HTTP server failed to start"
+          exit 1
+
+      - name: Start ephemeral tunnel & verify external URL
+        env:
+          TUNNEL_MODE: ${{ inputs.tunnel_mode }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/tunnel-handoff
+          rm -f /tmp/tunnel.log /tmp/tunnel.pid /tmp/tunnel-handoff/url.txt
+
+          TARGET_URL=""
+          if [ "$TUNNEL_MODE" = "bore" ]; then
+            curl -fsSL https://github.com/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-x86_64-unknown-linux-musl.tar.gz \
+              -o /tmp/bore.tar.gz
+            tar -xzf /tmp/bore.tar.gz -C /tmp
+            chmod +x /tmp/bore
+            nohup /tmp/bore local 3000 --to bore.pub </dev/null >/tmp/tunnel.log 2>&1 &
+            echo $! > /tmp/tunnel.pid
+
+            for i in $(seq 1 45); do
+              if ! kill -0 "$(cat /tmp/tunnel.pid)" 2>/dev/null; then
+                echo "::error::bore process exited unexpectedly"
+                cat /tmp/tunnel.log || true
+                exit 1
+              fi
+              HOST_PORT="$(grep -Eo 'bore\.pub:[0-9]+' /tmp/tunnel.log | head -n 1 || true)"
+              if [ -n "$HOST_PORT" ]; then
+                TARGET_URL="http://${HOST_PORT}"
+                break
+              fi
+              sleep 1
+            done
+          elif [ "$TUNNEL_MODE" = "cloudflared" ]; then
+            curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+              -o /tmp/cloudflared
+            chmod +x /tmp/cloudflared
+            nohup /tmp/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:3000 </dev/null >/tmp/tunnel.log 2>&1 &
+            echo $! > /tmp/tunnel.pid
+
+            for i in $(seq 1 45); do
+              if ! kill -0 "$(cat /tmp/tunnel.pid)" 2>/dev/null; then
+                echo "::error::cloudflared process exited unexpectedly"
+                cat /tmp/tunnel.log || true
+                exit 1
+              fi
+              CF_URL="$(grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/tunnel.log | head -n 1 || true)"
+              if [ -n "$CF_URL" ]; then
+                TARGET_URL="$CF_URL"
+                break
+              fi
+              sleep 1
+            done
+          else
+            echo "::error::Unsupported tunnel_mode: $TUNNEL_MODE"
+            exit 1
+          fi
+
+          if [ -z "$TARGET_URL" ]; then
+            echo "::error::Timed out waiting for tunnel URL (${TUNNEL_MODE})"
+            cat /tmp/tunnel.log || true
+            exit 1
+          fi
+
+          echo "Discovered tunnel URL: ${TARGET_URL}"
+          REACHABLE=0
+          for i in $(seq 1 25); do
+            if curl -fsS --max-time 15 "${TARGET_URL}/__mw_health" >/dev/null 2>&1; then
+              REACHABLE=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$REACHABLE" -ne 1 ]; then
+            echo "::error::Tunnel URL ${TARGET_URL} failed health verification"
+            cat /tmp/tunnel.log || true
+            exit 1
+          fi
+
+          printf '%s\n' "$TARGET_URL" > /tmp/tunnel-handoff/url.txt
+          echo "Verified ${TARGET_URL} reachable; ready to upload handoff artifact."
+
+      - name: Upload tunnel URL artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tunnel-url-${{ github.run_id }}
+          path: /tmp/tunnel-handoff/url.txt
+          retention-days: 1
+
+      - name: Wait for bench-runner completion (18-minute max safety valve)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          APP_PID="$(cat /tmp/app-server.pid)"
+          TUNNEL_PID="$(cat /tmp/tunnel.pid)"
+          DEADLINE=$(( $(date +%s) + 1080 ))
+
+          echo "Keeping app-host alive for bench-runner (run_id=${GITHUB_RUN_ID}, deadline=+18m)..."
+          while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+            if ! kill -0 "$APP_PID" 2>/dev/null; then
+              echo "::error::App server (PID ${APP_PID}) exited unexpectedly"
+              cat /tmp/app-server.log || true
+              exit 1
+            fi
+            if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+              echo "::error::Tunnel process (PID ${TUNNEL_PID}) exited unexpectedly"
+              cat /tmp/tunnel.log || true
+              exit 1
+            fi
+
+            BENCH_STATUS="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" \
+              --jq '.jobs[] | select(.name | startswith("Bench Runner")) | .status' 2>/dev/null | head -n 1 || true)"
+            echo "[$(date -u +%H:%M:%SZ)] bench-runner status=${BENCH_STATUS:-pending}"
+
+            if [ "$BENCH_STATUS" = "completed" ]; then
+              echo "bench-runner completed! Final origin server stats:"
+              curl -fsS http://127.0.0.1:3000/__mw_stats || true
+              echo ""
+              exit 0
+            fi
+            sleep 15
+          done
+
+          echo "::warning::Reached 18-minute safety timeout while waiting for bench-runner; shutting down app-host cleanly."
+          curl -fsS http://127.0.0.1:3000/__mw_stats || true
+          echo ""
+
+      - name: Cleanup app server & tunnel
+        if: always()
+        run: |
+          for pf in /tmp/tunnel.pid /tmp/app-server.pid; do
+            if [ -f "$pf" ]; then
+              kill "$(cat "$pf")" 2>/dev/null || true
+            fi
+          done
+
+  bench-runner:
+    name: Bench Runner (${{ inputs.target_app }} / ${{ inputs.millwright_mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install Millwright dependencies, Rust scheduler & Chromium headless shell
+        run: |
+          set -euo pipefail
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci
+          npx playwright install --with-deps chromium-headless-shell
+          cargo build --release --bin millwright-sched
+          node packages/millwright/bin/millwright.mjs --print-budget
+
+      - name: Clone target OSS repo & install test workspace dependencies
+        env:
+          TARGET_APP: ${{ inputs.target_app }}
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/target-app
+
+          case "$TARGET_APP" in
+            xyflow)
+              git clone --depth=1 https://github.com/xyflow/xyflow.git /tmp/target-app
+              cd /tmp/target-app
+              corepack enable
+              pnpm --filter=playwright... install --frozen-lockfile --ignore-scripts \
+                || pnpm install --no-frozen-lockfile --ignore-scripts
+              ;;
+            lexical)
+              git clone --depth=1 https://github.com/facebook/lexical.git /tmp/target-app
+              cd /tmp/target-app
+              if [ -f pnpm-lock.yaml ]; then
+                corepack enable
+                pnpm install --frozen-lockfile --ignore-scripts || pnpm install --no-frozen-lockfile --ignore-scripts
+              else
+                npm ci --ignore-scripts || npm install --ignore-scripts
+              fi
+              ;;
+            super-productivity)
+              git clone --depth=1 https://github.com/johannesjo/super-productivity.git /tmp/target-app
+              cd /tmp/target-app
+              npm ci --ignore-scripts || npm install --ignore-scripts
+              ;;
+            *)
+              echo "::error::Unsupported target_app: $TARGET_APP"
+              exit 1
+              ;;
+          esac
+
+      - name: Wait for App Host tunnel URL artifact & verify reachability
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/tunnel-handoff
+          ARTIFACT_NAME="tunnel-url-${GITHUB_RUN_ID}"
+          DEADLINE=$(( $(date +%s) + 600 ))
+
+          echo "Waiting for artifact ${ARTIFACT_NAME} from App Host..."
+          while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+            if gh run download "$GITHUB_RUN_ID" -n "$ARTIFACT_NAME" -D /tmp/tunnel-handoff 2>/dev/null; then
+              if [ -s /tmp/tunnel-handoff/url.txt ]; then
+                break
+              fi
+            fi
+
+            HOST_STATE="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" \
+              --jq '.jobs[] | select(.name | startswith("App Host")) | "\(.status):\(.conclusion // "")"' 2>/dev/null | head -n 1 || true)"
+            echo "[$(date -u +%H:%M:%SZ)] artifact not ready yet (app-host=${HOST_STATE:-pending})"
+            if [[ "$HOST_STATE" == completed:* ]]; then
+              echo "::error::App Host job finished (${HOST_STATE}) before uploading ${ARTIFACT_NAME}"
+              exit 1
+            fi
+            sleep 10
+          done
+
+          if [ ! -s /tmp/tunnel-handoff/url.txt ]; then
+            echo "::error::Timed out waiting 10m for artifact ${ARTIFACT_NAME}"
+            exit 1
+          fi
+
+          TARGET_URL="$(tr -d '[:space:]' < /tmp/tunnel-handoff/url.txt)"
+          echo "Received TARGET_URL=${TARGET_URL}"
+          echo "TARGET_URL=${TARGET_URL}" >> "$GITHUB_ENV"
+
+          REACHABLE=0
+          for i in $(seq 1 15); do
+            if curl -fsS --max-time 15 "$TARGET_URL" >/dev/null 2>&1; then
+              REACHABLE=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$REACHABLE" -ne 1 ]; then
+            echo "::error::Bench runner could not reach ${TARGET_URL}"
+            exit 1
+          fi
+          echo "Verified end-to-end connectivity from bench-runner to ${TARGET_URL}"
+
+      - name: Run Stock Playwright vs Millwright concurrency sweep
+        env:
+          TARGET_APP: ${{ inputs.target_app }}
+          TUNNEL_MODE: ${{ inputs.tunnel_mode }}
+          WORKERS_LIST: ${{ inputs.workers_list }}
+          SPEC_FILTER: ${{ inputs.spec_filter }}
+          MILLWRIGHT_MODE: ${{ inputs.millwright_mode }}
+        run: |
+          set -euo pipefail
+          node bench/oss-concurrency-bench.mjs \
+            --target-app "$TARGET_APP" \
+            --app-dir /tmp/target-app \
+            --target-url "$TARGET_URL" \
+            --tunnel-mode "$TUNNEL_MODE" \
+            --workers "$WORKERS_LIST" \
+            --millwright-mode "$MILLWRIGHT_MODE" \
+            --spec-filter "$SPEC_FILTER" \
+            --out-dir bench/results/oss-two-runner
+
+      - name: Upload raw benchmark results & logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oss-bench-${{ inputs.target_app }}-${{ inputs.millwright_mode }}-${{ github.run_id }}
+          path: bench/results/oss-two-runner/
+          retention-days: 14

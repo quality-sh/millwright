@@ -323,10 +323,23 @@ test('passkey credential & storageState flow', async ({ context, page }) => {
     expect(report.recommendations.fleetSizing.workStealingRecommended).toBe(true);
     expect(report.recommendations.fleetSizing.guidance).toContain('millwright coord');
 
-    // Verify runner sizing & nodeHosts guidance
-    expect(report.recommendations.runnerSizing.runner2vcpu8gib.nodeHosts).toBe(1);
-    expect(report.recommendations.runnerSizing.runner2vcpu8gib.safeWorkers).toBeGreaterThanOrEqual(2);
-    expect(report.recommendations.runnerSizing.runner4vcpu16gib.safeWorkers).toBeGreaterThanOrEqual(2);
+    // Verify runner sizing, explicit RAM vs CPU ceilings, bottleneck, & nodeHosts guidance
+    const r2 = report.recommendations.runnerSizing.runner2vcpu8gib;
+    const r4 = report.recommendations.runnerSizing.runner4vcpu16gib;
+    expect(r2.nodeHosts).toBe(1);
+    expect(r2.safeWorkers).toBeGreaterThanOrEqual(2);
+    expect(r4.safeWorkers).toBeGreaterThanOrEqual(2);
+    for (const r of [r2, r4]) {
+      expect(Number.isInteger(r.ramCeilingWorkers) && r.ramCeilingWorkers >= 2).toBe(true);
+      expect(Number.isInteger(r.cpuCeilingWorkers) && r.cpuCeilingWorkers >= 2).toBe(true);
+      expect(['cpu', 'ram', 'balanced']).toContain(r.bottleneck);
+      expect(r.safeWorkers).toBe(Math.max(2, Math.min(r.ramCeilingWorkers, r.cpuCeilingWorkers)));
+    }
+    expect(report.compatibility.scopedToExecuted).toBe(true);
+    expect(report.compatibility.targetProtocol).toBe('http');
+    expect(report.compatibility.detectedOriginMode).toBe('passthrough');
+    expect(report.compatibility.originModeProbe?.probed).toBe(true);
+    expect(report.compatibility.originModeProbe?.statusCode).toBe(200);
 
     // Verify generated config file exists, is valid JSON, and executes the fixture suite 100% cleanly!
     expect(fs.existsSync(outConfigPath)).toBe(true);
@@ -388,6 +401,243 @@ test('mutates cwd', async () => {
   } finally {
     srv.closeAllConnections?.();
     await new Promise((r) => srv.close(r));
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_workload_profiler_audit
+test('workload-profiler: wrapper config resolution, strict-Host 403 rewrite probe, clock false-positive fix, and failure warning formatting', async () => {
+  test.setTimeout(60000);
+
+  const bundleJs = 'window.__STRICT_BUNDLE = "ok-strict";\n';
+  const strictSrv = http.createServer((req, res) => {
+    const host = String(req.headers.host || '');
+    if (!host.startsWith('127.0.0.1:') && !host.startsWith('localhost:')) {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      res.end('Forbidden: unexpected Host header');
+      return;
+    }
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname === '/bundle.js') {
+      res.writeHead(200, {
+        'Content-Type': 'application/javascript',
+        'Cache-Control': 'public, max-age=3600, immutable',
+      });
+      res.end(bundleJs);
+      return;
+    }
+    if (u.pathname === '/api/io') {
+      setTimeout(() => {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ ok: true, signCount: 42 }));
+      }, 1200);
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
+    res.end(`<!doctype html><html><body>
+      <div id="out">pending</div>
+      <script src="/bundle.js"></script>
+      <script>
+        fetch('/api/io')
+          .then(r => r.json())
+          .then(d => { document.getElementById('out').textContent = d.signCount + ':' + window.__STRICT_BUNDLE; });
+      </script>
+    </body></html>`);
+  });
+
+  await new Promise((r) => strictSrv.listen(0, '127.0.0.1', r));
+  const port = strictSrv.address().port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  const runsDir = path.join(repoRoot, 'conformance', 'runs');
+  fs.mkdirSync(runsDir, { recursive: true });
+  const tmpRoot = fs.mkdtempSync(path.join(runsDir, 'mw-profiler-hardening-'));
+  const cleanChildEnv = Object.fromEntries(
+    Object.entries(process.env).filter(
+      ([k]) => !k.startsWith('MILLWRIGHT_') && k !== 'TEST_WORKER_INDEX' && k !== 'TEST_PARALLEL_INDEX',
+    ),
+  );
+
+  try {
+    const suiteDir = path.join(tmpRoot, 'wrapper-suite');
+    const e2eDir = path.join(suiteDir, 'e2e');
+    fs.mkdirSync(e2eDir, { recursive: true });
+
+    const chromeBin = process.env.CHROME_BIN || '';
+    const baseCfgPath = path.join(suiteDir, 'base.config.mjs');
+    const wrapperCfgPath = path.join(suiteDir, 'wrapper.config.mjs');
+
+    fs.writeFileSync(baseCfgPath, `import { defineConfig } from '@playwright/test';
+export default defineConfig({
+  testDir: 'e2e',
+  fullyParallel: true,
+  timeout: 15000,
+  retries: 0,
+  reporter: 'line',
+  use: {
+    baseURL: ${JSON.stringify(baseUrl)},
+    launchOptions: { ${chromeBin ? `executablePath: ${JSON.stringify(chromeBin)}` : ''} },
+    trace: 'off',
+    video: 'off',
+    screenshot: 'off',
+  },
+});
+`);
+
+    fs.writeFileSync(wrapperCfgPath, `import base from './base.config.mjs';
+export default {
+  ...base,
+  timeout: 15000,
+};
+`);
+
+    // Unrelated unit test outside testDir (`e2e/`) that contains process.chdir & recordVideo
+    fs.writeFileSync(path.join(suiteDir, 'unit.test.js'), `import { describe, it, expect } from 'vitest';
+describe('unrelated unit test', () => {
+  it('touches cwd and video string', () => {
+    process.chdir('.');
+    const cfg = { recordVideo: { dir: 'vids' } };
+    expect(cfg).toBeTruthy();
+  });
+});
+`);
+
+    // Two I/O-bound specs under `e2e/`, including `toBeGreaterThan` (must NOT false-positive as clock-sensitive)
+    for (let i = 1; i <= 2; i++) {
+      fs.writeFileSync(path.join(e2eDir, `strict-${i}.spec.mjs`), `import { test, expect } from '@playwright/test';
+test('strict-host io flow #${i}', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.locator('#out')).toHaveText('42:ok-strict');
+  const signCount = 42;
+  expect(signCount).toBeGreaterThan(0);
+});
+`);
+    }
+
+    // 1. Static-only audit on wrapper config follows 1-hop `base.config.mjs`, resolves `e2e/` & `baseURL`,
+    //    ignores `unit.test.js`, and does NOT false-positive on `toBeGreaterThan(`.
+    const staticProf = await runChild(
+      [
+        millwrightBin,
+        'profile',
+        '--json',
+        '--static-only',
+        '-c', wrapperCfgPath,
+      ],
+      {
+        cwd: repoRoot,
+        env: cleanChildEnv,
+        timeout: 15000,
+      },
+    );
+    expect(staticProf.status, `static wrapper profile stderr: ${staticProf.stderr}`).toBe(0);
+    const staticReport = JSON.parse(staticProf.stdout);
+    expect(staticReport.compatibility.baseConfigPath).toContain('base.config.mjs');
+    expect(staticReport.compatibility.specFilesCount).toBe(2);
+    expect(staticReport.compatibility.hasProcessChdir).toBe(false);
+    expect(staticReport.compatibility.targetProtocol).toBe('http');
+    expect(staticReport.compatibility.baseUrls).toContain(baseUrl);
+    expect(staticReport.compatibility.clockSensitiveFiles).toEqual([]);
+
+    // 2. Full live profile detects strict-Host 403 -> originMode: 'rewrite', scopes to executed specs,
+    //    reports RAM vs CPU/I/O ceilings & bottleneck, and produces a working millwright.config.json.
+    const outCfgPath = path.join(tmpRoot, 'strict-millwright.config.json');
+    const liveProf = await runChild(
+      [
+        millwrightBin,
+        'profile',
+        '--json',
+        '--write-config', outCfgPath,
+        '--sample-workers=2',
+        '-c', wrapperCfgPath,
+      ],
+      {
+        cwd: repoRoot,
+        env: cleanChildEnv,
+        timeout: 45000,
+      },
+    );
+    expect(liveProf.status, `live strict-host profile stderr: ${liveProf.stderr}`).toBe(0);
+    const liveReport = JSON.parse(liveProf.stdout);
+
+    expect(liveReport.compatibility.scopedToExecuted).toBe(true);
+    expect(liveReport.compatibility.specFilesCount).toBe(2);
+    expect(liveReport.compatibility.hasProcessChdir).toBe(false);
+    expect(liveReport.compatibility.targetProtocol).toBe('http');
+    expect(liveReport.compatibility.originModeProbe?.probed).toBe(true);
+    expect(liveReport.compatibility.originModeProbe?.statusCode).toBe(403);
+    expect(liveReport.compatibility.detectedOriginMode).toBe('rewrite');
+    expect(liveReport.recommendations.detectedOriginMode).toBe('rewrite');
+    expect(liveReport.recommendations.recommendedProfile).toBe('io-dense');
+    expect(liveReport.recommendedConfig.packRenderers?.originMode).toBe('rewrite');
+
+    for (const r of [
+      liveReport.recommendations.runnerSizing.runner2vcpu8gib,
+      liveReport.recommendations.runnerSizing.runner4vcpu16gib,
+    ]) {
+      expect(Number.isInteger(r.ramCeilingWorkers) && r.ramCeilingWorkers >= 2).toBe(true);
+      expect(Number.isInteger(r.cpuCeilingWorkers) && r.cpuCeilingWorkers >= 2).toBe(true);
+      expect(['cpu', 'ram', 'balanced']).toContain(r.bottleneck);
+    }
+
+    // Verify generated config (with originMode: 'rewrite') runs cleanly against the strict-Host server!
+    const runStrict = await runChild(
+      [
+        millwrightBin,
+        '--millwright-config', outCfgPath,
+        'test',
+        '-c', wrapperCfgPath,
+        '--workers=2',
+      ],
+      {
+        cwd: repoRoot,
+        env: cleanChildEnv,
+        timeout: 30000,
+      },
+    );
+    expect(runStrict.status, `strict-host generated config run failed:\n${runStrict.stdout}\n${runStrict.stderr}`).toBe(0);
+
+    // 3. Verify text report formatting for ceilings/bottleneck AND sample failure warning surfacing
+    const { formatProfileReport } = await import('../../packages/millwright/src/workloadProfiler.js');
+    const okText = formatProfileReport(liveReport);
+    expect(okText).toContain('RAM ceiling:');
+    expect(okText).toContain('CPU/I/O ceiling:');
+    expect(okText).toContain('bottleneck:');
+    expect(okText).toContain('Pack origin mode:     rewrite');
+
+    const failDir = path.join(tmpRoot, 'fail-suite');
+    fs.mkdirSync(path.join(failDir, 'specs'), { recursive: true });
+    const failCfg = path.join(failDir, 'playwright.config.mjs');
+    fs.writeFileSync(failCfg, `import { defineConfig } from '@playwright/test';
+export default defineConfig({ testDir: 'specs', retries: 0 });
+`);
+    fs.writeFileSync(path.join(failDir, 'specs', 'broken.spec.mjs'), `import { test, expect } from '@playwright/test';
+test('intentional failure title', async () => {
+  expect('actual-val').toBe('expected-val');
+});
+`);
+
+    const failProf = await runChild(
+      [
+        millwrightBin,
+        'profile',
+        '--sample-workers=1',
+        '-c', failCfg,
+      ],
+      {
+        cwd: repoRoot,
+        env: cleanChildEnv,
+        timeout: 30000,
+      },
+    );
+    expect(failProf.status, `failing sample profile stderr: ${failProf.stderr}`).toBe(0);
+    expect(failProf.stdout).toContain('WARNING:');
+    expect(failProf.stdout).toContain('intentional failure title');
+    expect(failProf.stdout).toContain('[NON-GREEN: 1 failed]');
+  } finally {
+    strictSrv.closeAllConnections?.();
+    await new Promise((r) => strictSrv.close(r));
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
