@@ -14,10 +14,10 @@ on:
       tunnel_mode:
         description: "Ephemeral tunnel from Job 1 (app-host) to Job 2 (bench-runner)"
         type: choice
-        default: bore
+        default: cloudflared
         options:
-          - bore
           - cloudflared
+          - bore
       workers_list:
         description: "Comma-separated concurrency sweep levels (e.g. 4,8,16,32 or 4,8,16,32,64)"
         type: string
@@ -412,6 +412,11 @@ jobs:
           set -euo pipefail
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci
           npx playwright install --with-deps chromium-headless-shell
+          HEADLESS_BIN="$(find "$HOME/.cache/ms-playwright" -name chrome-headless-shell -type f | head -n 1)"
+          if [ -n "$HEADLESS_BIN" ]; then
+            echo "CHROME_BIN=$HEADLESS_BIN" >> "$GITHUB_ENV"
+            echo "Resolved CHROME_BIN=$HEADLESS_BIN"
+          fi
           cargo build --release --bin millwright-sched
           node packages/millwright/bin/millwright.mjs --print-budget
 
@@ -428,7 +433,7 @@ jobs:
               git clone --depth=1 https://github.com/xyflow/xyflow.git /tmp/target-app
               cd /tmp/target-app
               corepack enable
-              pnpm --filter=playwright... install --frozen-lockfile --ignore-scripts \
+              pnpm install --frozen-lockfile --ignore-scripts \
                 || pnpm install --no-frozen-lockfile --ignore-scripts
               ;;
             lexical)
