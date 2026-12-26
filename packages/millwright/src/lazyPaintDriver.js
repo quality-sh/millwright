@@ -198,6 +198,23 @@ class LazyPaintDriver {
     await this._scheduler.runExclusiveFrame(this, false);
   }
 
+  // Explicit context.newCDPSession(page) channels have their own send path.
+  // Share the page's existing frame scheduler; never drive a second frame loop.
+  wrapSession(client) {
+    const orig = client.send.bind(client);
+    client.send = (method, params) => {
+      if (typeof method === 'string' && !method.startsWith('HeadlessExperimental.')) {
+        this.noteActivity();
+        if (method === 'DOM.getBoxModel' && this._enabled && !this._closed)
+          return this._flushGeometry().then(() => orig(method, params));
+        if (requiresCompositorCommit(method, params))
+          return this.withPaint(() => orig(method, params));
+      }
+      return orig(method, params);
+    };
+    return orig;
+  }
+
   start() {
     if (this._closed || this._enabled)
       return;
@@ -207,21 +224,8 @@ class LazyPaintDriver {
     // Wrap client.send lightly to wake adaptive pacing on any page-level CDP activity,
     // and elevate to withPaint() for wheel/touch input events whose Chromium compositor
     // gesture queues require a display commit ACK before resolving.
-    if (typeof this._client.send === 'function' && !this._origSend) {
-      const orig = this._client.send.bind(this._client);
-      this._origSend = orig;
-      this._client.send = (method, params) => {
-        if (typeof method === 'string' && !method.startsWith('HeadlessExperimental.')) {
-          this.noteActivity();
-          if (method === 'DOM.getBoxModel' && this._enabled && !this._closed)
-            return this._flushGeometry().then(() => orig(method, params));
-          if (requiresCompositorCommit(method, params)) {
-            return this.withPaint(() => orig(method, params));
-          }
-        }
-        return orig(method, params);
-      };
-    }
+    if (typeof this._client.send === 'function' && !this._origSend)
+      this._origSend = this.wrapSession(this._client);
     // Also wake immediately on browser-pushed navigation/network/DOM events so hydration
     // and requestAnimationFrame ticks never wait on idle backoff after server responses.
     if (typeof this._client.on === 'function') {

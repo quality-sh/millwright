@@ -2,6 +2,30 @@ import http from 'node:http';
 import { test, expect } from '@playwright/test';
 
 // @provenance verification: examples
+// @provenance rule: rule_mw_render_input
+// @provenance rule: rule_mw_chromium_prepaint_cut
+test('lazy paint: touch input through a separate page CDP session completes', async ({ page, context }) => {
+  await page.setContent(`<button style="width:150px;height:150px">touch</button>
+    <script>
+      window.received = [];
+      for (const type of ['touchstart', 'touchmove', 'touchend'])
+        document.querySelector('button').addEventListener(type, e => {
+          e.preventDefault();
+          received.push(e.type);
+        }, { passive: false });
+    </script>`);
+  const session = await context.newCDPSession(page);
+  for (const type of ['touchStart', 'touchMove', 'touchEnd']) {
+    const x = type === 'touchStart' ? 30 : 90;
+    await session.send('Input.dispatchTouchEvent', {
+      type, touchPoints: type === 'touchEnd' ? [] : [{ x, y: 50, id: 1 }],
+    });
+  }
+  await session.detach();
+  expect(await page.evaluate(() => window.received)).toEqual(['touchstart', 'touchmove', 'touchend']);
+});
+
+// @provenance verification: examples
 // @provenance rule: rule_mw_render_geometry
 // @provenance rule: rule_mw_render_input
 // @provenance rule: rule_mw_render_callbacks

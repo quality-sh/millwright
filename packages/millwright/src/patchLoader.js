@@ -718,6 +718,18 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
 
     source = replaceExact(
       source,
+      'lazy-paint-explicit-page-cdp-session',
+      'return rootSession.attachToTarget(targetId);',
+      [
+        'const __mwSession = await rootSession.attachToTarget(targetId);',
+        '        const __mwPage = page instanceof Page ? page : page._page;',
+        '        __mwPage.delegate._mainFrameSession._client.__mwLazyPaint?.wrapSession(__mwSession._session);',
+        '        return __mwSession;',
+      ].join('\n'),
+    );
+
+    source = replaceExact(
+      source,
       'lazy-paint-capture-screenshot',
       'const result2 = await progress2.race(this._mainFrameSession._client.send("Page.captureScreenshot", { format: format2, quality, clip, captureBeyondViewport: !fitsViewport }));',
       'const __mwLpCap = this._mainFrameSession._client.__mwLazyPaint;\n        const result2 = await progress2.race(__mwLpCap ? __mwLpCap.withPaint(() => this._mainFrameSession._client.send("Page.captureScreenshot", { format: format2, quality, clip, captureBeyondViewport: !fitsViewport })) : this._mainFrameSession._client.send("Page.captureScreenshot", { format: format2, quality, clip, captureBeyondViewport: !fitsViewport }));',
