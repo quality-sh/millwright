@@ -17,6 +17,16 @@ test('diagnostics reject a missing CPU budget before running the suite', async (
   /Diagnostic comparisons require/);
 });
 
+test('focused protocol comparisons reject control names, duplicates and unknown experiments', async () => {
+  for (const selection of ['stock', 'locator,locator', 'typo']) {
+    await assert.rejects(promisify(execFile)(process.execPath, [
+      fileURLToPath(new URL('./oss-concurrency-bench.mjs', import.meta.url)),
+      '--target-url', 'http://127.0.0.1',
+    ], { env: { ...process.env, BENCH_PROTOCOL_SWEEP: 'true', BENCH_PROTOCOL_CANDIDATES: selection } }),
+    /Invalid protocol candidates/);
+  }
+});
+
 test('an unreachable host reports the underlying error before discovery', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-unreachable-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -131,8 +141,10 @@ test('ESM failures keep stock TypeScript locations across virtual worker restart
 
 // @provenance verification: examples
 // @provenance rule: rule_mw_step_locations
-for (const protocol of [false, true])
-test(`${protocol ? 'Protocol' : 'CPU'} comparisons preserve boxed and API step locations and CDP payloads`, async (t) => {
+for (const comparison of ['CPU', 'Protocol', 'Focused protocol'])
+test(`${comparison} comparisons preserve boxed and API step locations and CDP payloads`, async (t) => {
+  const protocol = comparison !== 'CPU';
+  const focused = comparison === 'Focused protocol';
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-cpu-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const specs = path.join(dir, 'tests/playwright/e2e');
@@ -157,13 +169,17 @@ test(`${protocol ? 'Protocol' : 'CPU'} comparisons preserve boxed and API step l
     '--target-url', `http://127.0.0.1:${origin.address().port}`,
     '--workers', '1', '--no-profile', '--out-dir', 'reports', '--spec-filter', 'ALL',
   ], { cwd: dir, env: { ...process.env, BENCH_CPU_SWEEP: String(!protocol), BENCH_PROTOCOL_SWEEP: String(protocol), BENCH_PROBE: 'true',
+    BENCH_PROTOCOL_CANDIDATES: focused ? 'protocol-combined,stacks' : '',
     BENCH_SKIP_PSS: 'true', GITHUB_STEP_SUMMARY: '' } });
-  const { rows } = JSON.parse(fs.readFileSync(path.join(dir, 'reports/results.json')));
-  assert.deepEqual(rows.map(r => r.arm), protocol ? [
+  const { rows, meta } = JSON.parse(fs.readFileSync(path.join(dir, 'reports/results.json')));
+  assert.deepEqual(rows.map(r => r.arm), focused ? [
+    'stock', 'millwright', 'protocol-combined', 'stacks', 'repeat-control',
+  ] : protocol ? [
     'stock', 'millwright', 'one-write', 'cbor', 'locator', 'window', 'stacks', 'protocol-combined', 'repeat-control',
   ] : [
     'stock', 'millwright', 'step-stacks', 'stacks', 'no-stream', 'v8-cache', 'v8-no-stream', 'combined', 'repeat-control',
   ]);
+  assert.deepEqual(Object.keys(meta.cpuVariants), rows.map(r => r.arm));
   const locations = row => row.diagnostics.coordinator.tests[0].steps
     .filter(s => s.category !== 'hook').map(s => [s.title, s.location?.line, s.location?.column, s.location?.file]);
   assert.deepEqual(locations(rows[0]).map(([, line]) => line), [4, 8, 9]);

@@ -1497,7 +1497,7 @@ function buildMarkdownSummary(payload) {
   // Full sweep table
   lines.push('### Concurrency Sweep Results');
   if (meta.cpuTrace) lines.push('CPU profiling enabled. Use the traces for attribution, not capacity or timing comparisons.');
-  if (meta.protocolSweep) lines.push('Protocol comparison: one-write JSON, binary CDP, locator result reads, window lookup overlap, stacks and binary + locator + stacks. Repeat-control repeats baseline Millwright. All use fresh contexts.');
+  if (meta.protocolSweep) lines.push(`Fresh-context protocol comparison: ${Object.keys(meta.cpuVariants).join(', ')}. Repeat-control repeats baseline Millwright.`);
   else if (meta.cpuSweep) lines.push('CPU comparison: stacks combines step and race optimizations; no-stream disables Chromium script streaming. Combined uses both with persistent V8 slots. Repeat-control repeats baseline Millwright.');
   if (meta.skipPss) lines.push('Timing run: process memory sampling disabled. No memory or density estimates.');
   if (diagnose) lines.push('All test processes use two CPUs except four-cpu. Each diagnostic changes one setting from millwright. Direct bypasses the asset proxy; repeat-control repeats millwright.');
@@ -1595,8 +1595,26 @@ function buildMarkdownSummary(payload) {
   return lines.join('\n') + '\n';
 }
 
+function comparisonArms(opts) {
+  const selection = process.env.BENCH_PROTOCOL_CANDIDATES?.trim();
+  if (selection) {
+    const candidates = selection.split(',').map(name => name.trim());
+    const arms = ['stock', 'millwright', ...candidates, 'repeat-control'];
+    if (!protocolSweep || new Set(arms).size !== arms.length || arms.some(name => !Object.hasOwn(cpuVariants, name)))
+      throw Error(`Invalid protocol candidates: ${selection}. Select distinct experiments with protocol_sweep enabled.`);
+    if (opts.workersList.some(w => w > opts.stockMaxWorkers))
+      throw Error('Focused comparisons require a stock control at every worker count');
+    return arms;
+  }
+  if (opts.targetApp === 'lexical') return ['stock', 'millwright', 'stacks', 'repeat-control'];
+  if (cpuSweep) return Object.keys(cpuVariants);
+  if (diagnose) return ['stock', 'millwright', 'four-cpu', 'native-paint', 'two-hosts', 'four-roots', 'direct', 'repeat-control'];
+  return opts.comparePaint ? ['stock', 'native-paint', 'millwright'] : ['stock', 'millwright'];
+}
+
 async function main() {
   const opts = parseCliArgs(process.argv.slice(2));
+  const arms = comparisonArms(opts);
   const lexical = opts.targetApp === 'lexical';
   const lexicalSmoke = lexical && !opts.specFilter;
   if (lexical) {
@@ -1703,9 +1721,6 @@ async function main() {
   suite.ids = manifest.ids;
   const rows = [];
   for (const w of opts.workersList) {
-    const arms = lexical ? ['stock', 'millwright', 'stacks', 'repeat-control'] : cpuSweep ? Object.keys(cpuVariants) : diagnose
-      ? ['stock', 'millwright', 'four-cpu', 'native-paint', 'two-hosts', 'four-roots', 'direct', 'repeat-control']
-      : opts.comparePaint ? ['stock', 'native-paint', 'millwright'] : ['stock', 'millwright'];
     for (const arm of arms) {
       if (arm === 'stock' && w > opts.stockMaxWorkers) continue;
       const row = await runSingleSweepArm({

@@ -1,5 +1,5 @@
 name: Two-Runner OSS Concurrency Capacity Benchmark
-run-name: ${{ inputs.target_app }} / ${{ inputs.millwright_mode }} / W=${{ inputs.workers_list }} / repeat=${{ inputs.repeat_each }}
+run-name: ${{ inputs.target_app }} / ${{ inputs.protocol_candidates || inputs.millwright_mode }} / W=${{ inputs.workers_list }} / repeat=${{ inputs.repeat_each }}
 
 on:
   workflow_dispatch:
@@ -8,6 +8,10 @@ on:
         description: "Compare fresh-context JSON, binary CDP, locator reads and stacks on xyflow"
         type: boolean
         default: false
+      protocol_candidates:
+        description: "Optional protocol_sweep subset in order: one-write,cbor,locator,window,stacks,protocol-combined. Controls included."
+        type: string
+        default: ""
       cpu_sweep:
         description: "Compare CPU variants on two CPUs (required for Lexical; default Lexical filter is Clear)"
         type: boolean
@@ -614,6 +618,20 @@ jobs:
           fi
           echo "Verified end-to-end connectivity from bench-runner to ${TARGET_URL}"
 
+      - name: Check pinned xyflow tests before discovery
+        if: inputs.target_app == 'xyflow'
+        run: &check-xyflow |
+          set -euo pipefail
+          cd /tmp/target-app
+          test "$(git rev-parse HEAD)" = "$XYFLOW_REV"
+          git diff --exit-code "$XYFLOW_REV" -- tests/playwright
+          extra="$(git ls-files --others -- tests/playwright/e2e)"
+          if [[ -n "$extra" ]]; then
+            echo "::error::Unexpected files under tests/playwright/e2e: $extra"
+            exit 1
+          fi
+          echo "Verified xyflow tests, helpers and tracked configuration at $XYFLOW_REV"
+
       - name: Run Stock Playwright vs Millwright concurrency sweep
         env:
           TARGET_APP: ${{ inputs.target_app }}
@@ -624,6 +642,7 @@ jobs:
           COMPARE_PAINT: ${{ inputs.compare_paint }}
           TWO_CPU: ${{ inputs.two_cpu || inputs.cpu_sweep || inputs.protocol_sweep }}
           BENCH_PROTOCOL_SWEEP: ${{ inputs.protocol_sweep }}
+          BENCH_PROTOCOL_CANDIDATES: ${{ inputs.protocol_candidates }}
           BENCH_CPU_SWEEP: ${{ inputs.cpu_sweep }}
           BENCH_DIAGNOSE: ${{ inputs.diagnose }}
           BENCH_PROBE: ${{ inputs.diagnose || inputs.skip_pss || inputs.cpu_trace || inputs.cpu_sweep || inputs.protocol_sweep }}
@@ -663,6 +682,9 @@ jobs:
             --out-dir bench/results/oss-two-runner \
             2>&1 | tee bench/results/oss-two-runner/driver.log
 
+      - name: Verify xyflow tests after the sweep
+        if: always() && inputs.target_app == 'xyflow'
+        run: *check-xyflow
       - name: Verify Lexical tests and configuration remain unchanged
         if: always() && inputs.target_app == 'lexical'
         run: git -C /tmp/target-app diff --exit-code HEAD -- packages/lexical-playground/__tests__ playwright.config.mjs

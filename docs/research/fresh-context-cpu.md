@@ -153,6 +153,19 @@ untraced CPU, test p95 and overlap separate from trace attribution. Compare
 each arm with the two controls on that runner and inspect stock outcomes
 including any failures and skips.
 
+For a shorter comparison, set `protocol_candidates=protocol-combined,stacks`
+with `protocol_sweep=true`. Each runner runs stock and Millwright, the
+selected candidates in order, then Millwright again. Separate comparisons
+can run in parallel. Keep the low-worker stock reference on the same
+machine when measuring capacity.
+
+The workflow checks the pinned xyflow test tree before discovery and after
+the sweep. It fails on changes to tracked files or extra files in `e2e`.
+Both runners use the same separate `mw-bench.config.mjs` for Chromium,
+the remote React example, worker count, zero retries and reporting. The
+test timeout is Playwright's normal 30 seconds. The 58-test selection and
+the full 186-test run use the same upstream assertions and helpers.
+
 ## Stack compatibility beyond xyflow
 
 Stock, the combined stack experiment and two Millwright controls produced
