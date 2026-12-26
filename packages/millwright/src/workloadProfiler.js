@@ -1,0 +1,1209 @@
+'use strict';
+
+// Phase 4: Compatibility & Concurrency-Density Workload Profiler (`millwright profile`).
+//
+// Audits Playwright config + spec files statically for Millwright mode compatibility,
+// optionally runs a lightweight instrumented sample execution to measure whole-tree PSS,
+// per-worker memory footprint, I/O-wait vs CPU ratio, coordinator event-loop lag, HTTP asset
+// cacheability, and test duration skew, then recommends a validated `millwright.config.json`
+// optimized for safe concurrency density (tests/min/GiB) and CI fleet tail elimination.
+
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const { validateAndNormalizeConfig } = require('./configLoader.js');
+
+const CLK_TCK = 100; // Linux USER_HZ
+const SAMPLE_INTERVAL_MS = 200;
+const FIXED_BASELINE_MIB = 160;
+const MIN_MIB_PER_WORKER = 15;
+
+const STANDARD_PW_CONFIGS = [
+  'playwright.config.ts',
+  'playwright.config.mts',
+  'playwright.config.js',
+  'playwright.config.mjs',
+  'playwright.config.cjs',
+];
+
+const EXCLUDED_DIRS = new Set([
+  'node_modules',
+  '.git',
+  'runs',
+  'test-results',
+  'playwright-report',
+  '.next',
+  'dist',
+  'build',
+  'coverage',
+]);
+
+const SPEC_FILE_RE = /\.(spec|test)\.[cm]?[jt]sx?$/i;
+const SETUP_FILE_RE = /\.setup\.[cm]?[jt]sx?$/i;
+
+const NON_PACKABLE_PATTERNS = [
+  { id: 'webauthn', label: 'WebAuthn/Passkeys', re: /\b(VirtualAuthenticator|addVirtualAuthenticator|navigator\.credentials|webauthn)\b/i },
+  { id: 'storageState', label: 'storageState', re: /\bstorageState\s*:|\.\s*storageState\s*\(/ },
+  { id: 'recordVideo', label: 'recordVideo', re: /\brecordVideo\s*:|\bvideo\s*:\s*['"](?:on|retain-on-failure|on-first-retry)['"]/ },
+  { id: 'recordHar', label: 'recordHar', re: /\brecordHar\s*:|\brouteFromHAR\s*\(/ },
+  { id: 'httpCredentials', label: 'httpCredentials', re: /\bhttpCredentials\s*:/ },
+  { id: 'geolocation', label: 'geolocation', re: /\bgeolocation\s*:|\bsetGeolocation\s*\(/ },
+  { id: 'permissions', label: 'permissions', re: /\b(?:grantPermissions|clearPermissions)\s*\(|\bpermissions\s*:\s*\[/ },
+  { id: 'offline', label: 'offline: true', re: /\boffline\s*:\s*true\b|\bsetOffline\s*\(\s*true\s*\)/ },
+  { id: 'extraHTTPHeaders', label: 'extraHTTPHeaders', re: /\bextraHTTPHeaders\s*:|\bsetExtraHTTPHeaders\s*\(/ },
+  { id: 'trace:on', label: "trace: 'on'", re: /\btrace\s*:\s*['"]on['"]/ },
+];
+
+const CLOCK_PATTERNS = [
+  { id: 'totp', re: /\btotp\b/i },
+  { id: 'Date.now', re: /\bDate\.now\s*\(/ },
+  { id: 'performance.now', re: /\bperformance\.now\s*\(/ },
+  { id: 'toBeGreaterThan', re: /\btoBeGreaterThan\s*\(/ },
+];
+
+const PROCESS_ROLES = ['coordinator', 'worker-host', 'browser', 'renderer', 'gpu', 'utility', 'other'];
+
+function parseProfileCliArgs(argv, defaultSampleWorkers = Math.min(4, Math.max(2, os.cpus().length || 2))) {
+  let writeConfigPath = null;
+  let jsonOutput = false;
+  let sampleWorkers = defaultSampleWorkers;
+  let staticOnly = false;
+  const playwrightArgs = [];
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--') {
+      playwrightArgs.push(...argv.slice(i + 1));
+      break;
+    }
+    if (arg === '--json') {
+      jsonOutput = true;
+    } else if (arg === '--static-only') {
+      staticOnly = true;
+    } else if (arg === '--write-config') {
+      const next = argv[i + 1];
+      if (next && !next.startsWith('-') && !SPEC_FILE_RE.test(next)) {
+        writeConfigPath = next;
+        i++;
+      } else {
+        writeConfigPath = 'millwright.config.json';
+      }
+    } else if (arg.startsWith('--write-config=')) {
+      const val = arg.slice('--write-config='.length).trim();
+      writeConfigPath = val || 'millwright.config.json';
+    } else if (arg.startsWith('--sample-workers=')) {
+      const raw = arg.slice('--sample-workers='.length);
+      const parsed = Number(raw);
+      if (!Number.isInteger(parsed) || parsed < 1) {
+        throw new Error(`[millwright] Invalid --sample-workers="${raw}" (expected positive integer)`);
+      }
+      sampleWorkers = parsed;
+    } else if (arg === '--sample-workers') {
+      const raw = argv[++i];
+      const parsed = Number(raw);
+      if (!Number.isInteger(parsed) || parsed < 1) {
+        throw new Error(`[millwright] Invalid --sample-workers="${raw || ''}" (expected positive integer)`);
+      }
+      sampleWorkers = parsed;
+    } else {
+      playwrightArgs.push(arg);
+    }
+  }
+
+  return {
+    writeConfigPath,
+    jsonOutput,
+    sampleWorkers,
+    staticOnly,
+    playwrightArgs,
+  };
+}
+
+function stripCommentLines(source) {
+  return String(source || '')
+    .split('\n')
+    .filter((line) => {
+      const t = line.trimStart();
+      return !t.startsWith('//') && !t.startsWith('*') && !t.startsWith('/*');
+    })
+    .join('\n');
+}
+
+function discoverPlaywrightConfig(cwd, playwrightArgs = []) {
+  let explicit = null;
+  for (let i = 0; i < playwrightArgs.length; i++) {
+    const arg = playwrightArgs[i];
+    if ((arg === '-c' || arg === '--config') && playwrightArgs[i + 1]) {
+      explicit = path.resolve(cwd, playwrightArgs[i + 1]);
+      break;
+    }
+    if (arg.startsWith('--config=')) {
+      explicit = path.resolve(cwd, arg.slice('--config='.length));
+      break;
+    }
+  }
+
+  if (explicit) {
+    if (fs.existsSync(explicit)) {
+      const st = fs.statSync(explicit);
+      if (st.isDirectory()) {
+        for (const name of STANDARD_PW_CONFIGS) {
+          const candidate = path.join(explicit, name);
+          if (fs.existsSync(candidate))
+            return candidate;
+        }
+        return null;
+      }
+      return explicit;
+    }
+    return null;
+  }
+
+  for (const name of STANDARD_PW_CONFIGS) {
+    const candidate = path.join(cwd, name);
+    if (fs.existsSync(candidate))
+      return candidate;
+  }
+  return null;
+}
+
+function resolveScanRoot(cwd, configPath, configSource) {
+  if (!configPath)
+    return cwd;
+  const configDir = path.dirname(configPath);
+  if (!configSource)
+    return configDir;
+
+  const clean = stripCommentLines(configSource);
+  const joinMatch = clean.match(/\btestDir\s*:\s*path\.(?:join|resolve)\s*\(\s*__dirname\s*,\s*['"`]([^'"`]+)['"`]\s*\)/);
+  if (joinMatch) {
+    const resolved = path.resolve(configDir, joinMatch[1]);
+    if (fs.existsSync(resolved))
+      return resolved;
+  }
+  const strMatch = clean.match(/\btestDir\s*:\s*['"`]([^'"`]+)['"`]/);
+  if (strMatch) {
+    const resolved = path.resolve(configDir, strMatch[1]);
+    if (fs.existsSync(resolved))
+      return resolved;
+  }
+  return configDir;
+}
+
+function walkSuiteFiles(rootDir) {
+  const specFiles = [];
+  const setupFiles = [];
+
+  function visit(dir) {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.isDirectory()) {
+        if (EXCLUDED_DIRS.has(ent.name))
+          continue;
+        visit(path.join(dir, ent.name));
+      } else if (ent.isFile()) {
+        const full = path.join(dir, ent.name);
+        if (SPEC_FILE_RE.test(ent.name)) {
+          specFiles.push(full);
+        } else if (SETUP_FILE_RE.test(ent.name)) {
+          setupFiles.push(full);
+        }
+      }
+    }
+  }
+
+  visit(rootDir);
+  specFiles.sort();
+  setupFiles.sort();
+  return { specFiles, setupFiles };
+}
+
+function scanSourceText(source) {
+  const clean = stripCommentLines(source);
+  const processChdir = /\bprocess\.chdir\s*\(/.test(clean);
+  const hasHttps = /https:\/\/[^\s'"`)]+/i.test(clean);
+  const hasHttp = /http:\/\/[^\s'"`)]+/i.test(clean);
+
+  const nonPackableReasons = [];
+  for (const pat of NON_PACKABLE_PATTERNS) {
+    if (pat.re.test(clean))
+      nonPackableReasons.push(pat.id);
+  }
+
+  const clockReasons = [];
+  for (const pat of CLOCK_PATTERNS) {
+    if (pat.re.test(clean))
+      clockReasons.push(pat.id);
+  }
+
+  return {
+    processChdir,
+    hasHttps,
+    hasHttp,
+    nonPackableReasons,
+    clockReasons,
+  };
+}
+
+function auditSuiteCompatibility(cwd = process.cwd(), playwrightArgs = []) {
+  const configPath = discoverPlaywrightConfig(cwd, playwrightArgs);
+  let configSource = '';
+  if (configPath) {
+    try {
+      configSource = fs.readFileSync(configPath, 'utf8');
+    } catch {}
+  }
+
+  const scanRoot = resolveScanRoot(cwd, configPath, configSource);
+  const { specFiles, setupFiles } = walkSuiteFiles(scanRoot);
+
+  const rel = (p) => path.relative(cwd, p) || path.basename(p);
+
+  const configScan = configSource ? scanSourceText(configSource) : {
+    processChdir: false,
+    hasHttps: false,
+    hasHttp: false,
+    nonPackableReasons: [],
+    clockReasons: [],
+  };
+
+  let baseUrlProtocol = 'unknown';
+  if (configSource) {
+    const cleanCfg = stripCommentLines(configSource);
+    const baseMatch = cleanCfg.match(/\bbaseURL\s*:\s*['"`](https?):\/\//i);
+    if (baseMatch) {
+      baseUrlProtocol = baseMatch[1].toLowerCase();
+    }
+  }
+
+  const processChdirFiles = [];
+  const httpsFiles = [];
+  const fileFindings = [];
+  const nonPackableFiles = [];
+  const clockSensitiveFiles = [];
+  const isolateSet = new Set();
+
+  if (configPath && configScan.processChdir)
+    processChdirFiles.push(rel(configPath));
+  if (configPath && configScan.hasHttps)
+    httpsFiles.push(rel(configPath));
+
+  let hasHttpUrls = configScan.hasHttp;
+  let hasHttpsUrls = configScan.hasHttps;
+
+  for (const filePath of [...specFiles, ...setupFiles]) {
+    let src = '';
+    try {
+      src = fs.readFileSync(filePath, 'utf8');
+    } catch {
+      continue;
+    }
+    const scan = scanSourceText(src);
+    const isSpec = SPEC_FILE_RE.test(path.basename(filePath));
+    const relPath = rel(filePath);
+    const baseName = path.basename(filePath);
+
+    if (scan.hasHttp) hasHttpUrls = true;
+    if (scan.hasHttps) {
+      hasHttpsUrls = true;
+      httpsFiles.push(relPath);
+    }
+    if (scan.processChdir) {
+      processChdirFiles.push(relPath);
+    }
+    if (scan.clockReasons.length > 0) {
+      clockSensitiveFiles.push({ file: relPath, basename: baseName, reasons: scan.clockReasons });
+    }
+    if (isSpec) {
+      fileFindings.push({
+        file: relPath,
+        basename: baseName,
+        processChdir: scan.processChdir,
+        hasHttps: scan.hasHttps,
+        hasHttp: scan.hasHttp,
+        nonPackableReasons: scan.nonPackableReasons,
+        clockReasons: scan.clockReasons,
+      });
+      if (scan.nonPackableReasons.length > 0) {
+        nonPackableFiles.push({
+          file: relPath,
+          basename: baseName,
+          reasons: scan.nonPackableReasons,
+        });
+        isolateSet.add(baseName);
+      }
+    }
+  }
+
+  if (baseUrlProtocol === 'unknown') {
+    if (hasHttpUrls && !hasHttpsUrls) baseUrlProtocol = 'http';
+    else if (hasHttpsUrls && !hasHttpUrls) baseUrlProtocol = 'https';
+  }
+
+  const specFilesCount = specFiles.length;
+  const packableFilesCount = Math.max(0, specFilesCount - nonPackableFiles.length);
+  const packableFilePct = specFilesCount > 0
+    ? Math.round((packableFilesCount / specFilesCount) * 100)
+    : 100;
+
+  const configBlocksPacking = baseUrlProtocol === 'https' || configScan.nonPackableReasons.length > 0;
+  const effectivePackablePct = configBlocksPacking ? 0 : packableFilePct;
+  const isolateTests = Array.from(isolateSet).sort();
+  const hasProcessChdir = processChdirFiles.length > 0;
+
+  const notes = [];
+  if (hasProcessChdir) {
+    notes.push(`process.chdir() detected in ${processChdirFiles.join(', ')} — virtual workers disallow CWD mutation; use profile "compat" (workerIsolation: "process").`);
+  } else {
+    notes.push('No process.chdir() calls detected — safe for virtual workers (workerIsolation: "virtual").');
+  }
+  if (hasHttpsUrls || baseUrlProtocol === 'https') {
+    notes.push('HTTPS URLs detected — --asset-cache and --pack-renderers are HTTP-only; HTTPS traffic passes through safely via TCP CONNECT tunnel without breaking.');
+  }
+  if (configScan.nonPackableReasons.length > 0) {
+    notes.push(`Playwright config defines project/global non-packable options (${configScan.nonPackableReasons.join(', ')}) — packed renderers would fall back to native contexts for affected projects.`);
+  }
+  if (isolateTests.length > 0) {
+    notes.push(`Detected ${isolateTests.length} non-packable spec file(s) (${isolateTests.join(', ')}) — auto-populated packRenderers.isolateTests for native context fallback.`);
+  }
+  if (clockSensitiveFiles.length > 0) {
+    const reasons = Array.from(new Set(clockSensitiveFiles.flatMap((f) => f.reasons))).join(', ');
+    notes.push(`Clock/duration assertions detected (${reasons}) in ${clockSensitiveFiles.length} file(s) — keeping timewarp: false by default to preserve real-time/TOTP semantics.`);
+  } else {
+    notes.push('timewarp stays false by default (opt-in only for suites without real-time/TOTP assertions).');
+  }
+
+  return {
+    configPath: configPath ? rel(configPath) : null,
+    scanRoot: rel(scanRoot),
+    specFilesCount,
+    setupFilesCount: setupFiles.length,
+    hasProcessChdir,
+    processChdirFiles,
+    baseUrlProtocol,
+    hasHttpUrls,
+    hasHttpsUrls,
+    httpsFiles,
+    configNonPackableReasons: configScan.nonPackableReasons,
+    fileFindings,
+    nonPackableFiles,
+    isolateTests,
+    packableFilesCount,
+    packableFilePct,
+    effectivePackablePct,
+    clockSensitiveFiles,
+    notes,
+  };
+}
+
+function classifyCmdline(cmd) {
+  const trimmed = String(cmd || '').trim();
+  if (!trimmed) return null;
+  if (trimmed.includes('millwright.mjs')) return 'coordinator';
+  if (trimmed.includes('workerHostEntry.js')) return 'worker-host';
+  if (trimmed.includes('type=renderer')) return 'renderer';
+  if (trimmed.includes('type=gpu-process')) return 'gpu';
+  if (trimmed.includes('type=utility') || trimmed.includes('type=zygote')) return 'utility';
+  if (trimmed.includes('headless') || trimmed.includes('chrome')) return 'browser';
+  return 'other';
+}
+
+class ProcessTreeTracker {
+  constructor(rootPid) {
+    this.rootPid = rootPid;
+    this.pidInfo = new Map();
+    this.knownTreePids = new Set([rootPid]);
+    this.peakPssMiB = 0;
+    this.peakProcs = 0;
+    this.peakRendererProcs = 0;
+    this.peakPssRoleMiB = Object.fromEntries(PROCESS_ROLES.map((r) => [r, 0]));
+    this.sampleCount = 0;
+  }
+
+  sample() {
+    this.sampleCount++;
+    let entries;
+    try {
+      entries = fs.readdirSync('/proc');
+    } catch {
+      return;
+    }
+
+    const children = new Map();
+    const statMap = new Map();
+
+    for (const name of entries) {
+      if (!/^\d+$/.test(name)) continue;
+      const pid = Number(name);
+      try {
+        const st = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const rp = st.lastIndexOf(')');
+        if (rp < 0) continue;
+        const fields = st.slice(rp + 2).split(' ');
+        const ppid = Number(fields[1]);
+        const pgrp = Number(fields[2]);
+        const utime = Number(fields[11]);
+        const stime = Number(fields[12]);
+        const cpuSec = (utime + stime) / CLK_TCK;
+        statMap.set(pid, { ppid, pgrp, cpuSec });
+        if (!children.has(ppid)) children.set(ppid, []);
+        children.get(ppid).push(pid);
+      } catch {
+        // Exited mid-scan
+      }
+    }
+
+    const q = [];
+    const aliveTree = new Set();
+    const enqueue = (p) => {
+      if (statMap.has(p) && !aliveTree.has(p)) {
+        aliveTree.add(p);
+        q.push(p);
+      }
+    };
+
+    enqueue(this.rootPid);
+    for (const p of this.knownTreePids) enqueue(p);
+    for (const [p, st] of statMap.entries()) {
+      if (st.pgrp === this.rootPid) enqueue(p);
+    }
+    while (q.length > 0) {
+      const cur = q.shift();
+      for (const c of children.get(cur) || []) enqueue(c);
+    }
+
+    let totalPssKb = 0;
+    const liveRolePssKb = Object.fromEntries(PROCESS_ROLES.map((r) => [r, 0]));
+    const liveRoleCounts = Object.fromEntries(PROCESS_ROLES.map((r) => [r, 0]));
+
+    for (const pid of aliveTree) {
+      this.knownTreePids.add(pid);
+      let info = this.pidInfo.get(pid);
+      if (!info) {
+        info = { role: null, cpuSec: 0 };
+        this.pidInfo.set(pid, info);
+      }
+      if (info.role === null) {
+        try {
+          const rawCmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
+          const detected = classifyCmdline(rawCmd);
+          if (detected !== null) info.role = detected;
+        } catch {}
+      }
+      const st = statMap.get(pid);
+      if (st && st.cpuSec > info.cpuSec) {
+        info.cpuSec = st.cpuSec;
+      }
+
+      const role = info.role || 'other';
+      liveRoleCounts[role]++;
+
+      let pssKb = 0;
+      try {
+        const rollup = fs.readFileSync(`/proc/${pid}/smaps_rollup`, 'utf8');
+        const m = rollup.match(/^Pss:\s+(\d+)/m);
+        if (m) pssKb = Number(m[1]);
+      } catch {}
+      totalPssKb += pssKb;
+      liveRolePssKb[role] += pssKb;
+    }
+
+    const totalPssMiB = Math.round(totalPssKb / 1024);
+    if (totalPssMiB > this.peakPssMiB) {
+      this.peakPssMiB = totalPssMiB;
+      for (const r of PROCESS_ROLES) {
+        this.peakPssRoleMiB[r] = Math.round(liveRolePssKb[r] / 1024);
+      }
+    }
+    if (aliveTree.size > this.peakProcs) this.peakProcs = aliveTree.size;
+    if (liveRoleCounts.renderer > this.peakRendererProcs) {
+      this.peakRendererProcs = liveRoleCounts.renderer;
+    }
+  }
+
+  finalize() {
+    const cpuByRoleSec = Object.fromEntries(PROCESS_ROLES.map((r) => [r, 0]));
+    for (const info of this.pidInfo.values()) {
+      const role = info.role || 'other';
+      cpuByRoleSec[role] += info.cpuSec;
+    }
+    const coordinatorCpuSec = Number((cpuByRoleSec.coordinator + cpuByRoleSec['worker-host']).toFixed(2));
+    const chromiumCpuSec = Number(
+      (cpuByRoleSec.browser + cpuByRoleSec.renderer + cpuByRoleSec.gpu + cpuByRoleSec.utility).toFixed(2),
+    );
+    const totalCpuSec = Number(Object.values(cpuByRoleSec).reduce((a, b) => a + b, 0).toFixed(2));
+
+    return {
+      sampleCount: this.sampleCount,
+      peakPssMiB: this.peakPssMiB,
+      peakProcs: this.peakProcs,
+      peakRendererProcs: this.peakRendererProcs,
+      peakPssRoleMiB: { ...this.peakPssRoleMiB },
+      coordinatorCpuSec,
+      chromiumCpuSec,
+      totalCpuSec,
+    };
+  }
+}
+
+function percentile(sorted, p) {
+  if (!sorted.length) return 0;
+  const idx = Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * p));
+  return Math.round(sorted[idx]);
+}
+
+function parsePlaywrightJsonReport(rawStdout) {
+  const empty = {
+    parsed: false,
+    testsTotal: 0,
+    testsPassed: 0,
+    testsFailed: 0,
+    testsSkipped: 0,
+    durationsMs: [],
+    sumTestWallMs: 0,
+    p50Ms: 0,
+    p95Ms: 0,
+    maxMs: 0,
+    durationSkew: 1,
+    slowestTests: [],
+  };
+
+  if (!rawStdout || typeof rawStdout !== 'string')
+    return empty;
+
+  let json = null;
+  try {
+    json = JSON.parse(rawStdout);
+  } catch {
+    const configMarker = rawStdout.indexOf('{\n  "config":');
+    const endIdx = rawStdout.lastIndexOf('}');
+    if (configMarker >= 0 && endIdx > configMarker) {
+      try {
+        json = JSON.parse(rawStdout.slice(configMarker, endIdx + 1));
+      } catch {}
+    }
+    if (!json) {
+      const startIdx = rawStdout.indexOf('{');
+      if (startIdx >= 0 && endIdx > startIdx) {
+        try {
+          json = JSON.parse(rawStdout.slice(startIdx, endIdx + 1));
+        } catch {
+          return empty;
+        }
+      }
+    }
+  }
+
+  if (!json || !Array.isArray(json.suites))
+    return empty;
+
+  let testsTotal = 0;
+  let testsPassed = 0;
+  let testsFailed = 0;
+  let testsSkipped = 0;
+  const testRecords = [];
+
+  function walk(suite) {
+    for (const spec of suite.specs || []) {
+      for (const t of spec.tests || []) {
+        testsTotal++;
+        const results = Array.isArray(t.results) ? t.results : [];
+        const finalRes = results[results.length - 1];
+        const status = finalRes?.status || t.status || 'unknown';
+        if (status === 'passed' || status === 'expected') testsPassed++;
+        else if (status === 'skipped') testsSkipped++;
+        else testsFailed++;
+
+        const durationMs = typeof finalRes?.duration === 'number' ? finalRes.duration : 0;
+        testRecords.push({
+          title: spec.title || '',
+          file: spec.file || suite.file || '',
+          durationMs,
+          status,
+        });
+      }
+    }
+    for (const child of suite.suites || []) walk(child);
+  }
+
+  for (const s of json.suites) walk(s);
+
+  const durationsMs = testRecords
+    .filter((r) => r.status !== 'skipped')
+    .map((r) => r.durationMs)
+    .sort((a, b) => a - b);
+
+  const sumTestWallMs = Math.round(durationsMs.reduce((a, b) => a + b, 0));
+  const p50Ms = percentile(durationsMs, 0.5);
+  const p95Ms = percentile(durationsMs, 0.95);
+  const maxMs = durationsMs.length > 0 ? Math.round(durationsMs[durationsMs.length - 1]) : 0;
+  const durationSkew = durationsMs.length > 0
+    ? Number((maxMs / Math.max(1, p50Ms)).toFixed(2))
+    : 1;
+
+  const slowestTests = [...testRecords]
+    .sort((a, b) => b.durationMs - a.durationMs)
+    .slice(0, 3)
+    .map((t) => ({
+      title: t.title,
+      file: t.file,
+      durationMs: Math.round(t.durationMs),
+    }));
+
+  return {
+    parsed: true,
+    testsTotal,
+    testsPassed,
+    testsFailed,
+    testsSkipped,
+    durationsMs,
+    sumTestWallMs,
+    p50Ms,
+    p95Ms,
+    maxMs,
+    durationSkew,
+    slowestTests,
+  };
+}
+
+function stripConflictingSampleArgs(playwrightArgs) {
+  const out = [];
+  let startIdx = 0;
+  if (playwrightArgs[0] === 'test') {
+    startIdx = 1;
+  }
+  for (let i = startIdx; i < playwrightArgs.length; i++) {
+    const arg = playwrightArgs[i];
+    if (arg === '--workers' || arg === '-j' || arg === '--reporter') {
+      i++;
+      continue;
+    }
+    if (arg.startsWith('--workers=') || arg.startsWith('--reporter=')) {
+      continue;
+    }
+    out.push(arg);
+  }
+  return out;
+}
+
+function writeCoordinatorProbeScript(probeScriptPath) {
+  fs.writeFileSync(
+    probeScriptPath,
+    `'use strict';
+if (process.env.MILLWRIGHT_WORKER_HOST_ID !== undefined) return;
+if (!process.argv.some((a) => String(a).includes('millwright.mjs'))) return;
+
+const fs = require('node:fs');
+const { monitorEventLoopDelay } = require('node:perf_hooks');
+const outFile = process.env.MW_PROFILER_PROBE_OUT;
+if (!outFile) return;
+
+const h = monitorEventLoopDelay({ resolution: 10 });
+h.enable();
+const t0 = process.hrtime.bigint();
+const c0 = process.cpuUsage();
+
+process.on('exit', () => {
+  try {
+    h.disable();
+    const c = process.cpuUsage(c0);
+    const wallMs = Number(process.hrtime.bigint() - t0) / 1e6;
+    let assetCacheStats = null;
+    try {
+      const assetCachePath = process.env.MW_PROFILER_ASSET_CACHE_PATH;
+      if (assetCachePath && require.cache[assetCachePath]) {
+        const mod = require.cache[assetCachePath].exports;
+        if (mod && mod.sharedAssetProxy && typeof mod.sharedAssetProxy.stats === 'function') {
+          assetCacheStats = mod.sharedAssetProxy.stats();
+        }
+      }
+    } catch {}
+    fs.writeFileSync(outFile, JSON.stringify({
+      pid: process.pid,
+      wallMs: Math.round(wallMs),
+      userMs: Math.round(c.user / 1000),
+      sysMs: Math.round(c.system / 1000),
+      cpuSec: Number(((c.user + c.system) / 1e6).toFixed(3)),
+      elP50Ms: Number((h.percentile(50) / 1e6).toFixed(2)),
+      elP95Ms: Number((h.percentile(95) / 1e6).toFixed(2)),
+      elP99Ms: Number((h.percentile(99) / 1e6).toFixed(2)),
+      elMaxMs: Number((h.max / 1e6).toFixed(2)),
+      assetCacheStats,
+    }));
+  } catch {}
+});
+`,
+  );
+}
+
+async function runSampleMeasurement({
+  cwd,
+  playwrightArgs,
+  sampleWorkers,
+  workerIsolation,
+  millwrightBin,
+  env = process.env,
+}) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-profiler-'));
+  const probeScriptPath = path.join(tmpDir, 'probe.cjs');
+  const probeOutPath = path.join(tmpDir, 'probe.json');
+  writeCoordinatorProbeScript(probeScriptPath);
+
+  const samplePwArgs = stripConflictingSampleArgs(playwrightArgs);
+  const nodeArgs = [
+    '--require', probeScriptPath,
+    millwrightBin,
+    '--no-config',
+    `--worker-isolation=${workerIsolation}`,
+    '--asset-cache',
+    '--lazy-paint',
+    'test',
+    ...samplePwArgs,
+    `--workers=${sampleWorkers}`,
+    '--reporter=json',
+  ];
+
+  const t0 = process.hrtime.bigint();
+  let stdout = '';
+  let stderr = '';
+  let exitCode = 1;
+  let tracker = null;
+  let interval = null;
+
+  const cleanEnv = {};
+  for (const [k, v] of Object.entries(env || {})) {
+    if (k.startsWith('MILLWRIGHT_') || k === 'TEST_WORKER_INDEX' || k === 'TEST_PARALLEL_INDEX') {
+      continue;
+    }
+    cleanEnv[k] = v;
+  }
+
+  try {
+    const child = spawn(process.execPath, nodeArgs, {
+      cwd,
+      env: {
+        ...cleanEnv,
+        MW_PROFILER_PROBE_OUT: probeOutPath,
+        MW_PROFILER_ASSET_CACHE_PATH: require.resolve('./assetCache.js'),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    tracker = new ProcessTreeTracker(child.pid);
+    tracker.sample();
+    interval = setInterval(() => {
+      tracker.sample();
+    }, SAMPLE_INTERVAL_MS);
+    interval.unref?.();
+
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString();
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+    });
+
+    exitCode = await new Promise((resolve, reject) => {
+      child.on('exit', (code, signal) => resolve(code ?? (signal ? 1 : 0)));
+      child.on('error', reject);
+    });
+  } finally {
+    if (interval) clearInterval(interval);
+    if (tracker) tracker.sample();
+  }
+
+  const wallMs = Number(process.hrtime.bigint() - t0) / 1e6;
+  const wallSec = Number(Math.max(0.01, wallMs / 1000).toFixed(2));
+
+  let probeData = null;
+  try {
+    if (fs.existsSync(probeOutPath)) {
+      probeData = JSON.parse(fs.readFileSync(probeOutPath, 'utf8'));
+    }
+  } catch {}
+
+  try {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  } catch {}
+
+  const procStats = tracker ? tracker.finalize() : {
+    sampleCount: 0,
+    peakPssMiB: 0,
+    peakProcs: 0,
+    peakRendererProcs: 0,
+    peakPssRoleMiB: {},
+    coordinatorCpuSec: 0,
+    chromiumCpuSec: 0,
+    totalCpuSec: 0,
+  };
+
+  const reportStats = parsePlaywrightJsonReport(stdout);
+
+  const coordinatorCpuSec = probeData && typeof probeData.cpuSec === 'number'
+    ? Math.max(probeData.cpuSec, procStats.coordinatorCpuSec)
+    : procStats.coordinatorCpuSec;
+  const chromiumCpuSec = procStats.chromiumCpuSec;
+  const totalCpuSec = Number(Math.max(procStats.totalCpuSec, coordinatorCpuSec + chromiumCpuSec).toFixed(2));
+  const totalCpuMs = Math.round(totalCpuSec * 1000);
+
+  const effectiveConcurrency = Math.max(1, Math.min(sampleWorkers, reportStats.testsTotal || sampleWorkers));
+  const peakPssMiB = procStats.peakPssMiB;
+  const estimatedMiBPerWorker = peakPssMiB > 0
+    ? Math.max(MIN_MIB_PER_WORKER, Math.round((peakPssMiB - FIXED_BASELINE_MIB) / effectiveConcurrency))
+    : 64;
+
+  const testWallToCpuRatio = totalCpuMs > 0
+    ? Number((reportStats.sumTestWallMs / totalCpuMs).toFixed(2))
+    : 0;
+  const ioWaitPct = reportStats.sumTestWallMs > 0
+    ? Math.max(0, Math.min(100, Math.round(((reportStats.sumTestWallMs - totalCpuMs) / reportStats.sumTestWallMs) * 100)))
+    : 0;
+
+  const nodeUtilPct = Number(Math.min(100, (coordinatorCpuSec / Math.max(0.05, wallSec)) * 100).toFixed(1));
+  const elP50Ms = probeData?.elP50Ms ?? 0;
+  const elP95Ms = probeData?.elP95Ms ?? 0;
+  const elP99Ms = probeData?.elP99Ms ?? 0;
+  const elMaxMs = probeData?.elMaxMs ?? 0;
+
+  const testsPerMin = wallSec > 0 ? Number(((reportStats.testsTotal / wallSec) * 60).toFixed(1)) : 0;
+  const peakGiB = Math.max(0.05, peakPssMiB / 1024);
+  const testsPerMinPerGiB = peakPssMiB > 0
+    ? Number((testsPerMin / peakGiB).toFixed(1))
+    : 0;
+
+  const rawCache = probeData?.assetCacheStats || null;
+  let assetCache = null;
+  if (rawCache) {
+    const cacheableTotal = (rawCache.hits || 0) + (rawCache.misses || 0);
+    assetCache = {
+      hits: rawCache.hits || 0,
+      misses: rawCache.misses || 0,
+      bypassed: rawCache.bypassed || 0,
+      tunnels: rawCache.tunnels || 0,
+      entries: rawCache.entries || 0,
+      cachedBytes: rawCache.cachedBytes || 0,
+      bytesSaved: rawCache.bytesSaved || 0,
+      hitRatePct: cacheableTotal > 0 ? Math.round(((rawCache.hits || 0) / cacheableTotal) * 100) : 0,
+    };
+  }
+
+  return {
+    exitCode,
+    sampleWorkers,
+    workerIsolation,
+    wallSec,
+    testsTotal: reportStats.testsTotal,
+    testsPassed: reportStats.testsPassed,
+    testsFailed: reportStats.testsFailed,
+    testsSkipped: reportStats.testsSkipped,
+    p50Ms: reportStats.p50Ms,
+    p95Ms: reportStats.p95Ms,
+    maxMs: reportStats.maxMs,
+    durationSkew: reportStats.durationSkew,
+    slowestTests: reportStats.slowestTests,
+    sumTestWallMs: reportStats.sumTestWallMs,
+    peakPssMiB,
+    peakProcs: procStats.peakProcs,
+    peakRendererProcs: procStats.peakRendererProcs,
+    peakPssRoleMiB: procStats.peakPssRoleMiB,
+    estimatedMiBPerWorker,
+    coordinatorCpuSec: Number(coordinatorCpuSec.toFixed(2)),
+    chromiumCpuSec,
+    totalCpuSec,
+    totalCpuMs,
+    testWallToCpuRatio,
+    ioWaitPct,
+    nodeUtilPct,
+    elP50Ms,
+    elP95Ms,
+    elP99Ms,
+    elMaxMs,
+    testsPerMin,
+    testsPerMinPerGiB,
+    assetCache,
+    stderrSnippet: exitCode !== 0 && stderr ? stderr.trim().slice(-600) : null,
+  };
+}
+
+function buildRecommendations(audit, sample) {
+  const httpEligible = audit.baseUrlProtocol !== 'https' && !(audit.hasHttpsUrls && !audit.hasHttpUrls);
+  const packablePct = audit.effectivePackablePct;
+  const reasons = [];
+
+  let recommendedProfile = 'balanced';
+  if (audit.hasProcessChdir) {
+    recommendedProfile = 'compat';
+    reasons.push('process.chdir() detected — requires OS process isolation ("compat").');
+  } else if (sample) {
+    const isIoBound = sample.ioWaitPct >= 40 || sample.testWallToCpuRatio >= 1.6;
+    const hasHeavyCachedBundles = Boolean(sample.assetCache && sample.assetCache.cachedBytes >= 256 * 1024);
+    const isChromiumHeavy = sample.chromiumCpuSec >= Math.max(0.4, sample.coordinatorCpuSec * 2.5);
+
+    if (httpEligible && packablePct >= 50 && isIoBound) {
+      recommendedProfile = 'io-dense';
+      reasons.push(
+        `HTTP-eligible suite (${packablePct}% packable) with high I/O wait (${sample.ioWaitPct}% I/O wait, ${sample.testWallToCpuRatio}x test-wall/CPU ratio) — packed renderers maximize safe concurrency density.`,
+      );
+    } else if (!isIoBound && (hasHeavyCachedBundles || isChromiumHeavy)) {
+      recommendedProfile = 'spa-heavy';
+      reasons.push(
+        `CPU/JS-bundle-heavy workload (${sample.chromiumCpuSec}s Chromium CPU vs ${sample.coordinatorCpuSec}s Node CPU) — enabling V8 bytecode caching ("spa-heavy").`,
+      );
+    } else {
+      recommendedProfile = 'balanced';
+      if (!httpEligible) {
+        reasons.push('HTTPS target — using "balanced" virtual-worker high-density preset (HTTPS tunnels cleanly; packed renderers are HTTP-only).');
+      } else if (packablePct < 50) {
+        reasons.push(`Packable qualification is ${packablePct}% (due to config/spec context options) — using "balanced" virtual-worker preset.`);
+      } else {
+        reasons.push('Mixed CPU/I/O workload — using "balanced" virtual-worker + asset-cache + lazy-paint preset.');
+      }
+    }
+  } else {
+    recommendedProfile = 'balanced';
+    reasons.push('Static-only audit found no virtual-worker blockers — using "balanced" default (run without --static-only to detect io-dense or spa-heavy density gains).');
+  }
+
+  // Concurrency capacity sizing on 2-vCPU / 8 GiB and 4-vCPU / 16 GiB CI runners (35% RAM headroom)
+  const measuredMiBPerWorker = sample ? sample.estimatedMiBPerWorker : 80;
+  const effectiveMiBPerWorker = recommendedProfile === 'io-dense'
+    ? Math.max(MIN_MIB_PER_WORKER, Math.round(measuredMiBPerWorker * 0.45))
+    : (recommendedProfile === 'compat' ? Math.max(120, Math.round(measuredMiBPerWorker * 1.4)) : measuredMiBPerWorker);
+  const baseMiB = recommendedProfile === 'compat' ? 220 : FIXED_BASELINE_MIB;
+  const ioRatio = sample ? Math.max(1, sample.testWallToCpuRatio) : 1.5;
+
+  function sizeRunner(vcpus, ramGiB) {
+    const usableMiB = ramGiB * 1024 * 0.65; // Leave 35% RAM headroom
+    const ramCap = Math.max(2, Math.floor((usableMiB - baseMiB) / effectiveMiBPerWorker));
+    let cpuCap;
+    if (recommendedProfile === 'compat') {
+      cpuCap = vcpus * 4;
+    } else if (recommendedProfile === 'io-dense') {
+      cpuCap = Math.min(vcpus <= 2 ? 48 : 96, Math.round(vcpus * (ioRatio >= 2.5 ? 24 : 16)));
+    } else {
+      cpuCap = Math.min(vcpus <= 2 ? 16 : 32, Math.round(vcpus * (ioRatio >= 1.8 ? 8 : 4)));
+    }
+    const safeWorkers = Math.max(2, Math.min(ramCap, cpuCap));
+    const rendererLimit = recommendedProfile === 'io-dense'
+      ? Math.max(2, Math.min(8, vcpus * 2))
+      : null;
+
+    // Phase 3C empirical rule: nodeHosts=1 by default (always 1 on 2 vCPUs);
+    // nodeHosts=2 on >=4 vCPUs ONLY when projected high concurrency saturates Node coordinator.
+    let nodeHosts = 1;
+    let projectedNodeUtilPct = null;
+    if (sample && sample.sampleWorkers > 0) {
+      const scale = safeWorkers / sample.sampleWorkers;
+      projectedNodeUtilPct = Number(Math.min(400, sample.nodeUtilPct * Math.min(scale, 6)).toFixed(1));
+      const sustainedSaturation = sample.wallSec >= 3 && (
+        sample.nodeUtilPct >= 75 || (safeWorkers >= 32 && projectedNodeUtilPct >= 75)
+      );
+      if (
+        vcpus >= 4 &&
+        recommendedProfile !== 'compat' &&
+        (sample.elP95Ms >= 25 || sustainedSaturation)
+      ) {
+        nodeHosts = 2;
+      }
+    }
+
+    const estimatedPeakMiB = Math.round(baseMiB + safeWorkers * effectiveMiBPerWorker);
+    let projectedTestsPerMin = null;
+    let projectedTestsPerMinPerGiB = null;
+    if (sample && sample.testsPerMin > 0 && sample.sampleWorkers > 0) {
+      const concurrencyGain = Math.min(safeWorkers / sample.sampleWorkers, recommendedProfile === 'io-dense' ? 8 : 4);
+      projectedTestsPerMin = Number((sample.testsPerMin * concurrencyGain).toFixed(1));
+      projectedTestsPerMinPerGiB = Number((projectedTestsPerMin / Math.max(0.1, estimatedPeakMiB / 1024)).toFixed(1));
+    }
+
+    return {
+      vcpus,
+      ramGiB,
+      usableRamMiB: Math.round(usableMiB),
+      effectiveMiBPerWorker,
+      safeWorkers,
+      nodeHosts,
+      rendererLimit,
+      estimatedPeakMiB,
+      projectedNodeUtilPct,
+      projectedTestsPerMin,
+      projectedTestsPerMinPerGiB,
+    };
+  }
+
+  const runner2vcpu8gib = sizeRunner(2, 8);
+  const runner4vcpu16gib = sizeRunner(4, 16);
+
+  const nodeHostsGuidance = runner4vcpu16gib.nodeHosts > 1
+    ? 'Use nodeHosts: 1 on 2-vCPU runners; set nodeHosts: 2 on >=4-vCPU runners (projected Node coordinator saturation).'
+    : 'Keep nodeHosts: 1 (default) on both 2-vCPU and 4-vCPU runners — coordinator headroom is healthy (Phase 3C empirical guidance).';
+
+  const durationSkew = sample ? sample.durationSkew : null;
+  const maxMs = sample ? sample.maxMs : null;
+  const workStealingRecommended = Boolean(
+    sample && (sample.durationSkew >= 3.0 || sample.maxMs >= 10000),
+  );
+  const fleetSizingGuidance = workStealingRecommended
+    ? `High duration skew detected (${sample.durationSkew}x max/p50; max=${sample.maxMs}ms vs p50=${sample.p50Ms}ms) — static --shard=1/N wastes CI runner minutes waiting on stragglers; use \`millwright coord\` dynamic work-stealing.`
+    : (sample
+      ? `Duration skew is balanced (${sample.durationSkew}x max/p50; max=${sample.maxMs}ms) — single-runner high density or static sharding is efficient; add \`millwright coord\` if suite grows skewed.`
+      : 'Run without --static-only to measure duration skew and evaluate `millwright coord` dynamic work-stealing.');
+
+  // Build validated millwright.config.json object
+  const recommendedConfig = {
+    profile: recommendedProfile,
+  };
+  if (recommendedProfile === 'io-dense') {
+    recommendedConfig.packRenderers = {
+      enabled: true,
+      originMode: 'passthrough',
+      hostInvariantAssets: false,
+      ...(audit.isolateTests.length > 0 ? { isolateTests: [...audit.isolateTests] } : {}),
+    };
+  }
+
+  // Guarantee generated config passes Millwright's strict schema validator!
+  validateAndNormalizeConfig(recommendedConfig, 'recommendedConfig');
+
+  return {
+    recommendedProfile,
+    reasons,
+    runnerSizing: {
+      runner2vcpu8gib,
+      runner4vcpu16gib,
+    },
+    nodeHosts: {
+      defaultRecommended: 1,
+      on4vcpuRecommended: runner4vcpu16gib.nodeHosts,
+      guidance: nodeHostsGuidance,
+    },
+    fleetSizing: {
+      workStealingRecommended,
+      durationSkew,
+      maxMs,
+      guidance: fleetSizingGuidance,
+    },
+    recommendedConfig,
+  };
+}
+
+function formatProfileReport(report) {
+  const { compatibility: c, sample: s, recommendations: r, writtenConfigPath } = report;
+  const lines = [];
+
+  lines.push('=== Millwright Workload Profile ===');
+  lines.push('');
+  lines.push('1. Compatibility Matrix');
+  lines.push(`   Config:               ${c.configPath || '(not found; scanned cwd)'}`);
+  lines.push(`   Specs scanned:        ${c.specFilesCount} spec(s), ${c.setupFilesCount} setup(s) under ${c.scanRoot}`);
+  lines.push(`   Virtual workers:      ${c.hasProcessChdir ? `BLOCKED (process.chdir in ${c.processChdirFiles.join(', ')})` : 'COMPATIBLE (no process.chdir)'}`);
+  lines.push(`   Target protocol:      ${c.baseUrlProtocol}${c.hasHttpsUrls ? ' (HTTPS passes through safely; asset-cache & pack-renderers are HTTP-only)' : ''}`);
+  lines.push(`   Pack qualification:   ${c.packableFilePct}% files packable (${c.packableFilesCount}/${c.specFilesCount}), effective=${c.effectivePackablePct}%`);
+  if (c.configNonPackableReasons.length > 0) {
+    lines.push(`   Config pack blockers: ${c.configNonPackableReasons.join(', ')}`);
+  }
+  if (c.isolateTests.length > 0) {
+    lines.push(`   Auto isolateTests:    [${c.isolateTests.join(', ')}]`);
+  }
+  lines.push(`   Timewarp default:     false (${c.clockSensitiveFiles.length > 0 ? `clock/duration checks in ${c.clockSensitiveFiles.length} file(s)` : 'opt-in only'})`);
+
+  lines.push('');
+  lines.push('2. Measured Concurrency Density & Skew');
+  if (!s) {
+    lines.push('   (skipped — --static-only mode)');
+  } else {
+    lines.push(`   Sample run:           ${s.testsPassed}/${s.testsTotal} passed (${s.testsFailed} failed) in ${s.wallSec}s at ${s.sampleWorkers}w (${s.workerIsolation})`);
+    lines.push(`   Duration & skew:      p50=${s.p50Ms}ms  p95=${s.p95Ms}ms  max=${s.maxMs}ms  skew=${s.durationSkew}x`);
+    lines.push(`   Memory footprint:     peak PSS=${s.peakPssMiB} MiB  (~${s.estimatedMiBPerWorker} MiB/worker, peak procs=${s.peakProcs}, renderers=${s.peakRendererProcs})`);
+    lines.push(`   I/O vs CPU ratio:     ${s.ioWaitPct}% I/O wait (${s.testWallToCpuRatio}x test-wall/CPU; total CPU=${s.totalCpuSec}s: node=${s.coordinatorCpuSec}s, chromium=${s.chromiumCpuSec}s)`);
+    lines.push(`   Node coordinator:     CPU util=${s.nodeUtilPct}%  event-loop p95=${s.elP95Ms}ms  max=${s.elMaxMs}ms`);
+    if (s.assetCache) {
+      lines.push(`   HTTP asset cache:     hits=${s.assetCache.hits} misses=${s.assetCache.misses} hitRate=${s.assetCache.hitRatePct}% saved=${Math.round(s.assetCache.bytesSaved / 1024)} KiB tunnels=${s.assetCache.tunnels}`);
+    }
+    lines.push(`   Concurrency density:  ${s.testsPerMin} tests/min  |  ${s.testsPerMinPerGiB} tests/min/GiB`);
+  }
+
+  lines.push('');
+  lines.push('3. Runner & Fleet Sizing');
+  const r2 = r.runnerSizing.runner2vcpu8gib;
+  const r4 = r.runnerSizing.runner4vcpu16gib;
+  lines.push(`   Recommended profile:  ${r.recommendedProfile}`);
+  for (const reason of r.reasons) {
+    lines.push(`     - ${reason}`);
+  }
+  lines.push(`   2-vCPU / 8 GiB CI:    up to ${r2.safeWorkers} workers, nodeHosts=${r2.nodeHosts}${r2.rendererLimit ? `, rendererLimit=${r2.rendererLimit}` : ''} (~${r2.estimatedPeakMiB} MiB est. peak)`);
+  lines.push(`   4-vCPU / 16 GiB CI:   up to ${r4.safeWorkers} workers, nodeHosts=${r4.nodeHosts}${r4.rendererLimit ? `, rendererLimit=${r4.rendererLimit}` : ''} (~${r4.estimatedPeakMiB} MiB est. peak)`);
+  lines.push(`   Node sharding:        ${r.nodeHosts.guidance}`);
+  lines.push(`   CI Fleet / Sharding:  ${r.fleetSizing.guidance}`);
+
+  lines.push('');
+  lines.push('4. Recommended millwright.config.json');
+  lines.push(JSON.stringify(r.recommendedConfig, null, 2));
+  if (writtenConfigPath) {
+    lines.push(`\nWrote config to: ${writtenConfigPath}`);
+  }
+
+  return lines.join('\n');
+}
+
+// @provenance rule: rule_mw_workload_profiler_audit
+async function runWorkloadProfile({
+  cwd = process.cwd(),
+  playwrightArgs = [],
+  sampleWorkers = Math.min(4, Math.max(2, os.cpus().length || 2)),
+  staticOnly = false,
+  writeConfigPath = null,
+  millwrightBin = path.resolve(__dirname, '../bin/millwright.mjs'),
+  env = process.env,
+} = {}) {
+  const compatibility = auditSuiteCompatibility(cwd, playwrightArgs);
+
+  let sample = null;
+  if (!staticOnly) {
+    const sampleIsolation = compatibility.hasProcessChdir ? 'process' : 'virtual';
+    sample = await runSampleMeasurement({
+      cwd,
+      playwrightArgs,
+      sampleWorkers,
+      workerIsolation: sampleIsolation,
+      millwrightBin,
+      env,
+    });
+  }
+
+  const recommendations = buildRecommendations(compatibility, sample);
+
+  let writtenConfigPath = null;
+  if (writeConfigPath) {
+    const targetPath = path.resolve(cwd, writeConfigPath);
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    fs.writeFileSync(targetPath, JSON.stringify(recommendations.recommendedConfig, null, 2) + '\n', 'utf8');
+    writtenConfigPath = targetPath;
+  }
+
+  return {
+    schemaVersion: 1,
+    timestamp: new Date().toISOString(),
+    mode: staticOnly ? 'static-only' : 'full',
+    compatibility,
+    sample,
+    recommendations,
+    recommendedConfig: recommendations.recommendedConfig,
+    writtenConfigPath,
+  };
+}
+
+module.exports = {
+  parseProfileCliArgs,
+  auditSuiteCompatibility,
+  buildRecommendations,
+  formatProfileReport,
+  runWorkloadProfile,
+};

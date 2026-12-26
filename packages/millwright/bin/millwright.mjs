@@ -37,6 +37,34 @@ async function main() {
     return;
   }
 
+  // Subcommand: `millwright profile [options] [-- <playwright-args...>]` audits suite
+  // compatibility and measures concurrency density + skew to recommend a millwright.config.json
+  if (process.argv[2] === 'profile') {
+    const {
+      parseProfileCliArgs,
+      runWorkloadProfile,
+      formatProfileReport,
+    } = require(path.join(__dirname, '../src/workloadProfiler.js'));
+    const budget = detectResourceBudget();
+    const defaultSampleWorkers = Math.min(4, Math.max(2, Math.floor(budget.effectiveCpus || 2)));
+    const parsed = parseProfileCliArgs(process.argv.slice(3), defaultSampleWorkers);
+    const report = await runWorkloadProfile({
+      cwd: process.cwd(),
+      playwrightArgs: parsed.playwrightArgs,
+      sampleWorkers: parsed.sampleWorkers,
+      staticOnly: parsed.staticOnly,
+      writeConfigPath: parsed.writeConfigPath,
+      millwrightBin: path.join(__dirname, 'millwright.mjs'),
+      env: process.env,
+    });
+    if (parsed.jsonOutput) {
+      process.stdout.write(JSON.stringify(report, null, 2) + '\n');
+    } else {
+      process.stdout.write(formatProfileReport(report) + '\n');
+    }
+    return;
+  }
+
   const {
     workerIsolation,
     nodeHosts,

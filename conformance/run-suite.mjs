@@ -488,6 +488,31 @@ const shardedWitness = spawnSync(
 if (shardedWitness.status !== 0)
   failed = true;
 
+// Verify Phase 4 Named Profiles (--profile=<name>, strict precedence) and Workload Profiler (`millwright profile`)
+console.log('\n=== Millwright Phase 4 Named Profiles & Workload Profiler Witness ===');
+const phase4Run = spawnSync(
+  process.execPath,
+  [
+    millwrightBin,
+    '--no-config',
+    '--worker-isolation=virtual',
+    '--browser-roots=0',
+    'test',
+    '-c', path.join(__dirname, 'playwright-millwright.config.mjs'),
+    'profiles-and-profiler.spec.js',
+    '--workers=1',
+    '--output', path.join(__dirname, 'runs', 'millwright-phase4-profiles'),
+  ],
+  {
+    cwd: __dirname,
+    env: { ...process.env, ...(chromeBin ? { CHROME_BIN: chromeBin } : {}) },
+    stdio: 'inherit',
+    timeout: 90000,
+  },
+);
+if (phase4Run.status !== 0)
+  failed = true;
+
 if (failed) {
   console.error('\nCONFORMANCE FAILED');
   process.exitCode = 1;

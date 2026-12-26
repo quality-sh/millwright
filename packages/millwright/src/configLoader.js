@@ -3,7 +3,7 @@
 // Declarative project configuration loader for Millwright (`millwright.config.*` / `.millwrightrc.json`).
 //
 // Precedence (lowest to highest):
-//   built-in defaults < project config file < MILLWRIGHT_* env vars < explicit CLI flags.
+//   built-in defaults < named profile defaults < project config file < MILLWRIGHT_* env vars < explicit CLI flags.
 //
 // Validates every key and enum up front so typos or invalid origin-routing modes fail fast
 // before launching Chromium or Playwright.
@@ -11,6 +11,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
+const { VALID_PROFILES, resolveProfileDefaults } = require('./profiles.js');
 
 const DEFAULT_CONFIG_FILENAMES = [
   'millwright.config.mjs',
@@ -21,6 +22,7 @@ const DEFAULT_CONFIG_FILENAMES = [
 ];
 
 const VALID_TOP_LEVEL_KEYS = new Set([
+  'profile',
   'workerIsolation',
   'nodeHosts',
   'browserRoots',
@@ -105,6 +107,15 @@ function validateAndNormalizeConfig(raw, sourceLabel = 'config') {
   }
 
   const out = {};
+
+  if ('profile' in raw && raw.profile !== undefined) {
+    if (typeof raw.profile !== 'string' || !VALID_PROFILES.includes(raw.profile)) {
+      throw new Error(
+        `[millwright] Unknown profile "${raw.profile}" in ${sourceLabel} (valid profiles: ${VALID_PROFILES.join(', ')})`,
+      );
+    }
+    out.profile = raw.profile;
+  }
 
   if ('workerIsolation' in raw && raw.workerIsolation !== undefined) {
     if (!['virtual', 'thread', 'process'].includes(raw.workerIsolation))
@@ -303,6 +314,13 @@ function parseCliOverrides(argv) {
       cli.printBudget = true;
     } else if (arg === '--no-config') {
       cli.noConfig = true;
+    } else if (arg.startsWith('--profile=')) {
+      cli.profile = arg.slice('--profile='.length);
+    } else if (arg === '--profile') {
+      if (i + 1 >= argv.length) {
+        throw new Error(`[millwright] Missing value for --profile (valid profiles: ${VALID_PROFILES.join(', ')})`);
+      }
+      cli.profile = argv[++i];
     } else if (arg.startsWith('--millwright-config=')) {
       cli.configPath = arg.split('=').slice(1).join('=');
     } else if (arg === '--millwright-config' && argv[i + 1]) {
@@ -435,26 +453,34 @@ async function resolveMillwrightOptions(argv, env = process.env, cwd = process.c
     }
   }
 
+  // Profile selection precedence: fileCfg.profile < env.MILLWRIGHT_PROFILE < cli.profile
+  if (cli.profile === '') {
+    throw new Error(`[millwright] Unknown profile "" (valid profiles: ${VALID_PROFILES.join(', ')})`);
+  }
+  const envProfile = env.MILLWRIGHT_PROFILE ? String(env.MILLWRIGHT_PROFILE).trim() : undefined;
+  const profile = pick(cli.profile, envProfile, fileCfg.profile, null);
+  const profileCfg = profile ? resolveProfileDefaults(profile) : {};
+  const profilePack = profileCfg.packRenderers || {};
   const filePack = fileCfg.packRenderers || {};
   const fileCoord = fileCfg.coordinator || {};
 
-  // Precedence: defaults < config file < env < explicit CLI flags
-  const workerIsolation = pick(cli.workerIsolation, env.MILLWRIGHT_WORKER_ISOLATION || undefined, fileCfg.workerIsolation, 'virtual');
-  const nodeHosts = pick(cli.nodeHosts, env.MILLWRIGHT_NODE_HOSTS || undefined, fileCfg.nodeHosts, '1');
-  const browserRootsArg = pick(cli.browserRootsArg, env.MILLWRIGHT_BROWSER_ROOTS || undefined, fileCfg.browserRoots, 'auto');
-  const strictIsolation = pick(cli.strictIsolation, parseBoolEnv(env.MILLWRIGHT_STRICT_ISOLATION), fileCfg.strictIsolation, false);
-  const adaptive = pick(cli.adaptive, parseBoolEnv(env.MILLWRIGHT_ADAPTIVE), fileCfg.adaptive, false);
-  const schedVerify = pick(cli.schedVerify, parseBoolEnv(env.MILLWRIGHT_SCHED_VERIFY), fileCfg.schedVerify, adaptive);
-  const assetCache = pick(cli.assetCache, parseBoolEnv(env.MILLWRIGHT_ASSET_CACHE), fileCfg.assetCache, false);
-  const warmContexts = pick(cli.warmContexts, parseBoolEnv(env.MILLWRIGHT_WARM_CONTEXTS), fileCfg.warmContexts, true);
-  const fastHeadless = pick(cli.fastHeadless, parseBoolEnv(env.MILLWRIGHT_FAST_HEADLESS), fileCfg.fastHeadless, false);
-  const lazyPaint = pick(cli.lazyPaint, parseBoolEnv(env.MILLWRIGHT_LAZY_PAINT), fileCfg.lazyPaint, false);
-  const v8CodeCache = pick(cli.v8CodeCache, parseBoolEnv(env.MILLWRIGHT_V8_CODE_CACHE), fileCfg.v8CodeCache, false);
-  const packRenderers = pick(cli.packRenderers, parseBoolEnv(env.MILLWRIGHT_PACK_RENDERERS), filePack.enabled, false);
-  const rendererLimit = pick(cli.rendererLimit, env.MILLWRIGHT_RENDERER_LIMIT || undefined, filePack.rendererLimit, '');
-  const packOriginMode = pick(cli.packOriginMode, env.MILLWRIGHT_PACK_ORIGIN_MODE || undefined, filePack.originMode, 'passthrough');
-  const packHostInvariantAssets = pick(cli.packHostInvariantAssets, parseBoolEnv(env.MILLWRIGHT_PACK_HOST_INVARIANT_ASSETS), filePack.hostInvariantAssets, false);
-  const timewarp = pick(cli.timewarp, env.MILLWRIGHT_TIMEWARP || undefined, fileCfg.timewarp, '');
+  // Precedence: built-in defaults < named profile defaults < config file < env < explicit CLI flags
+  const workerIsolation = pick(cli.workerIsolation, env.MILLWRIGHT_WORKER_ISOLATION || undefined, fileCfg.workerIsolation, profileCfg.workerIsolation, 'virtual');
+  const nodeHosts = pick(cli.nodeHosts, env.MILLWRIGHT_NODE_HOSTS || undefined, fileCfg.nodeHosts, profileCfg.nodeHosts, '1');
+  const browserRootsArg = pick(cli.browserRootsArg, env.MILLWRIGHT_BROWSER_ROOTS || undefined, fileCfg.browserRoots, profileCfg.browserRoots, 'auto');
+  const strictIsolation = pick(cli.strictIsolation, parseBoolEnv(env.MILLWRIGHT_STRICT_ISOLATION), fileCfg.strictIsolation, profileCfg.strictIsolation, false);
+  const adaptive = pick(cli.adaptive, parseBoolEnv(env.MILLWRIGHT_ADAPTIVE), fileCfg.adaptive, profileCfg.adaptive, false);
+  const schedVerify = pick(cli.schedVerify, parseBoolEnv(env.MILLWRIGHT_SCHED_VERIFY), fileCfg.schedVerify, profileCfg.schedVerify, adaptive);
+  const assetCache = pick(cli.assetCache, parseBoolEnv(env.MILLWRIGHT_ASSET_CACHE), fileCfg.assetCache, profileCfg.assetCache, false);
+  const warmContexts = pick(cli.warmContexts, parseBoolEnv(env.MILLWRIGHT_WARM_CONTEXTS), fileCfg.warmContexts, profileCfg.warmContexts, true);
+  const fastHeadless = pick(cli.fastHeadless, parseBoolEnv(env.MILLWRIGHT_FAST_HEADLESS), fileCfg.fastHeadless, profileCfg.fastHeadless, false);
+  const lazyPaint = pick(cli.lazyPaint, parseBoolEnv(env.MILLWRIGHT_LAZY_PAINT), fileCfg.lazyPaint, profileCfg.lazyPaint, false);
+  const v8CodeCache = pick(cli.v8CodeCache, parseBoolEnv(env.MILLWRIGHT_V8_CODE_CACHE), fileCfg.v8CodeCache, profileCfg.v8CodeCache, false);
+  const packRenderers = pick(cli.packRenderers, parseBoolEnv(env.MILLWRIGHT_PACK_RENDERERS), filePack.enabled, profilePack.enabled, false);
+  const rendererLimit = pick(cli.rendererLimit, env.MILLWRIGHT_RENDERER_LIMIT || undefined, filePack.rendererLimit, profilePack.rendererLimit, '');
+  const packOriginMode = pick(cli.packOriginMode, env.MILLWRIGHT_PACK_ORIGIN_MODE || undefined, filePack.originMode, profilePack.originMode, 'passthrough');
+  const packHostInvariantAssets = pick(cli.packHostInvariantAssets, parseBoolEnv(env.MILLWRIGHT_PACK_HOST_INVARIANT_ASSETS), filePack.hostInvariantAssets, profilePack.hostInvariantAssets, false);
+  const timewarp = pick(cli.timewarp, env.MILLWRIGHT_TIMEWARP || undefined, fileCfg.timewarp, profileCfg.timewarp, '');
   const coordinatorUrl = pick(cli.coordinatorUrl, env.MILLWRIGHT_COORDINATOR_URL || undefined, fileCoord.url, '');
   const runId = pick(cli.runId, env.MILLWRIGHT_RUN_ID || undefined, fileCoord.runId, '');
   const runnerId = pick(cli.runnerId, env.MILLWRIGHT_RUNNER_ID || undefined, fileCoord.runnerId, '');
@@ -478,12 +504,15 @@ async function resolveMillwrightOptions(argv, env = process.env, cwd = process.c
   const packConfig = {
     originMode: packOriginMode,
     hostInvariantAssets: Boolean(packHostInvariantAssets),
-    origins: filePack.origins || {},
-    isolateTests: filePack.isolateTests || [],
+    origins: { ...(profilePack.origins || {}), ...(filePack.origins || {}) },
+    isolateTests: filePack.isolateTests !== undefined
+      ? filePack.isolateTests
+      : (profilePack.isolateTests || []),
   };
 
   return {
     configPath,
+    profile,
     workerIsolation,
     nodeHosts: String(nodeHosts),
     browserRootsArg,
