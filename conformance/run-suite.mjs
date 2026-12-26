@@ -242,6 +242,33 @@ const v8CodeCacheRun = spawnSync(
 if (v8CodeCacheRun.status !== 0)
   failed = true;
 
+// Verify Phase 3A zero-fork --pack-renderers packs 8 concurrent isolated tests into <= 2 Chromium Renderers
+console.log('\n=== Millwright Phase 3A --pack-renderers Multi-Test Renderer Packing Witness ===');
+const packRenderersRun = spawnSync(
+  process.execPath,
+  [
+    millwrightBin,
+    '--worker-isolation=virtual',
+    '--pack-renderers',
+    '--renderer-limit=2',
+    '--asset-cache',
+    '--lazy-paint',
+    'test',
+    '-c', path.join(__dirname, 'millwright.config.mjs'),
+    'pack-renderers.spec.mjs',
+    '--workers=8',
+    '--output', path.join(__dirname, 'runs', 'millwright-pack-renderers'),
+  ],
+  {
+    cwd: __dirname,
+    env: { ...process.env, ...(chromeBin ? { CHROME_BIN: chromeBin } : {}) },
+    stdio: 'inherit',
+    timeout: 30000,
+  },
+);
+if (packRenderersRun.status !== 0)
+  failed = true;
+
 // Verify pooled browser crash auto-respawn in an isolated 1-root run
 console.log('\n=== Millwright Pooled Browser Crash Auto-Respawn Witness ===');
 const crashRecoveryRun = spawnSync(

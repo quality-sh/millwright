@@ -296,9 +296,10 @@ test('journey-${i}', async ({ page }) => {
   const allResults = [];
 
   const onlyAdaptive = process.env.MW_ONLY_ADAPTIVE === '1';
+  const onlyPacked = process.env.MW_ONLY_PACKED === '1';
 
   // 1. Stock Playwright sweep
-  if (!onlyAdaptive) {
+  if (!onlyAdaptive && !onlyPacked) {
     for (const w of [4, 8, 16, 24]) {
       const testCount = Math.max(48, w * 2);
       writeSuite(tmpDir, testCount);
@@ -353,7 +354,7 @@ test('journey-${i}', async ({ page }) => {
   }
 
   // 3. Millwright --adaptive at --workers=64 (verifies Rust AIMD holds throughput knee with 0 timeouts)
-  {
+  if (!onlyPacked) {
     const w = 64;
     const roots = 3;
     const testCount = 128;
@@ -380,6 +381,38 @@ test('journey-${i}', async ({ page }) => {
     });
     allResults.push(r);
     printRow(r, assetFetches);
+  }
+
+  // 4. Phase 3A: Millwright --pack-renderers + --asset-cache + --lazy-paint sweep (16w -> 64w)
+  if (!onlyAdaptive) {
+    for (const [w, limit, adaptive] of [[16, 2, false], [32, 2, false], [48, 2, false], [64, 4, false], [64, 2, true]]) {
+      const testCount = Math.max(48, w * 2);
+      writeSuite(tmpDir, testCount);
+      assetFetches = 0;
+      const args = [
+        '-c', CPU_SET,
+        process.execPath, millwrightBin,
+        '--worker-isolation=virtual',
+        '--pack-renderers',
+        `--renderer-limit=${limit}`,
+        '--asset-cache',
+        '--lazy-paint',
+      ];
+      if (adaptive) args.push('--adaptive');
+      args.push('test', '-c', 'playwright.config.mjs', `--workers=${w}`);
+      const r = await runArm({
+        label: `mw-pack-r${limit}-${w}w${adaptive ? '-adp' : ''}`,
+        cmd: 'taskset',
+        args,
+        cwd: tmpDir,
+        env: baseEnv,
+        testCount,
+        workers: w,
+      });
+      allResults.push(r);
+      printRow(r, assetFetches);
+      if (r.abortedReason) break;
+    }
   }
 
   console.log('\n=== Peak PSS Role Breakdown (MiB / proc count) ===');

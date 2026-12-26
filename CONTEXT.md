@@ -61,3 +61,7 @@ _Avoid_: No-paint fork, Millwright Chromium, pre-paint cut
 **Bytecode-Cache Mode**:
 An opt-in Millwright mode (`--v8-code-cache`) on stock headless Chromium that keeps a slot-scoped RAM profile so native V8 script bytecode persists across sequential tests on that slot while clearing cookies, web storage, IndexedDB, CacheStorage, permissions, routes, and open pages between tests.
 _Avoid_: Persistent profile reuse, shared browser profile
+
+**Packed-Renderer Mode**:
+An opt-in Millwright mode (`--pack-renderers`) on stock Chromium that packs concurrent tests onto a fixed pool of warm Chromium renderer processes while isolating each test on its own synthetic loopback origin rewritten transparently by Millwright's local HTTP proxy.
+_Avoid_: Single-process Chromium, shared origin mode

@@ -24,6 +24,8 @@ function parseArgs(argv) {
   let fastHeadless = process.env.MILLWRIGHT_FAST_HEADLESS === '1';
   let lazyPaint = process.env.MILLWRIGHT_LAZY_PAINT === '1';
   let v8CodeCache = process.env.MILLWRIGHT_V8_CODE_CACHE === '1';
+  let packRenderers = process.env.MILLWRIGHT_PACK_RENDERERS === '1';
+  let rendererLimit = process.env.MILLWRIGHT_RENDERER_LIMIT || '';
   let coordinatorUrl = process.env.MILLWRIGHT_COORDINATOR_URL || '';
   let runId = process.env.MILLWRIGHT_RUN_ID || '';
   let runnerId = process.env.MILLWRIGHT_RUNNER_ID || '';
@@ -61,6 +63,14 @@ function parseArgs(argv) {
       v8CodeCache = true;
     } else if (arg === '--no-v8-code-cache') {
       v8CodeCache = false;
+    } else if (arg === '--pack-renderers') {
+      packRenderers = true;
+    } else if (arg === '--no-pack-renderers') {
+      packRenderers = false;
+    } else if (arg.startsWith('--renderer-limit=')) {
+      rendererLimit = arg.split('=')[1];
+    } else if (arg === '--renderer-limit' && argv[i + 1]) {
+      rendererLimit = argv[++i];
     } else if (arg === '--wait-for-reclaim') {
       waitForReclaim = true;
     } else if (arg.startsWith('--coordinator-url=')) {
@@ -107,6 +117,8 @@ function parseArgs(argv) {
     fastHeadless,
     lazyPaint,
     v8CodeCache,
+    packRenderers,
+    rendererLimit,
     coordinatorUrl,
     runId,
     runnerId,
@@ -151,6 +163,8 @@ async function main() {
     fastHeadless,
     lazyPaint,
     v8CodeCache,
+    packRenderers,
+    rendererLimit,
     coordinatorUrl,
     runId,
     runnerId,
@@ -171,7 +185,7 @@ async function main() {
   let rootCount = 0;
   if (isTestCmd && !process.env.PW_TEST_CONNECT_WS_ENDPOINT) {
     if (browserRootsArg === 'auto') {
-      rootCount = v8CodeCache ? 1 : budget.recommendedRoots;
+      rootCount = (v8CodeCache || packRenderers) ? 1 : budget.recommendedRoots;
     } else {
       rootCount = Number(browserRootsArg);
       if (!Number.isInteger(rootCount) || rootCount < 0)
@@ -196,6 +210,9 @@ async function main() {
     process.env.MILLWRIGHT_FAST_HEADLESS = fastHeadless ? '1' : '0';
     process.env.MILLWRIGHT_LAZY_PAINT = lazyPaint ? '1' : '0';
     process.env.MILLWRIGHT_V8_CODE_CACHE = v8CodeCache ? '1' : '0';
+    process.env.MILLWRIGHT_PACK_RENDERERS = packRenderers ? '1' : '0';
+    if (rendererLimit)
+      process.env.MILLWRIGHT_RENDERER_LIMIT = String(rendererLimit);
     if (adaptive)
       process.env.MILLWRIGHT_ADAPTIVE = '1';
     if (schedVerify)
@@ -244,6 +261,8 @@ async function main() {
     MILLWRIGHT_STRICT_ISOLATION: strictIsolation ? '1' : '0',
     MILLWRIGHT_LAZY_PAINT: lazyPaint ? '1' : '0',
     MILLWRIGHT_V8_CODE_CACHE: v8CodeCache ? '1' : '0',
+    MILLWRIGHT_PACK_RENDERERS: packRenderers ? '1' : '0',
+    ...(rendererLimit ? { MILLWRIGHT_RENDERER_LIMIT: String(rendererLimit) } : {}),
     ...(adaptive ? { MILLWRIGHT_ADAPTIVE: '1' } : {}),
     ...(schedVerify ? { MILLWRIGHT_SCHED_VERIFY: '1' } : {}),
     ...(coordinatorUrl ? { MILLWRIGHT_COORDINATOR_URL: coordinatorUrl } : {}),

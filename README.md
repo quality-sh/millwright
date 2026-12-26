@@ -10,6 +10,7 @@ High-density, drop-in Playwright v1.62.1 CI runner targeting constrained Linux C
 - **Strict RFC-9111 Loopback HTTP Asset Proxy (`--asset-cache`):** Zero-base64 native TCP loopback proxy (`127.0.0.1:0`) that deduplicates strictly RFC-9111 shared-cacheable (`Cache-Control: immutable` or positive `max-age`/`s-maxage`, never caching unmarked/private/`Set-Cookie`/`Vary: Cookie` responses) static assets across isolated contexts, tunnels HTTPS `CONNECT` untouched (zero TLS MITM), and yields cleanly to `page.route()`.
 - **Zero-Fork Stock-Chromium Lazy Paint (`--lazy-paint`):** Drives stock `chrome-headless-shell` with `--enable-begin-frame-control` + `--run-all-compositor-stages-before-draw` and per-browser serialized, damage-adaptive `HeadlessExperimental.beginFrame({ noDisplayUpdates: true })`, cutting >90% of Skia tile rasterization and 100% of `SoftwareRenderer::DoDrawQuad` during test interactions while turning full display paint on automatically for screenshots, screencasts, and PDFs (bit-for-bit PNG parity).
 - **Zero-Fork V8 Bytecode Cache (`--v8-code-cache`):** Uses slot-scoped RAM profiles (`/dev/shm`) so native Chromium `Code Cache/js/` bytecode persists across sequential tests on each slot while wiping cookies, web storage, IndexedDB, CacheStorage, permissions, custom routes, and open pages between tests. Best at moderate worker counts (2–8 workers) on JS-heavy SPAs.
+- **Zero-Fork Single-Renderer Multi-Test Packing (`--pack-renderers --renderer-limit=K`):** Packs 16–64+ concurrent isolated HTTP tests onto a small fixed pool of `K` warm Chromium Renderer OS processes (`--disable-site-isolation-trials --renderer-process-limit=K`) using RFC 6761 synthetic loopback origins (`http://t<id>.mw.localhost:<port>`) transparently rewritten by Millwright's loopback proxy (`Host`, `Origin`, `Referer`, `Location`, host-only `Set-Cookie`, canonical asset cache key, `page.url()`, `toHaveURL()`, and per-test `context.route()`/`pages()`/`cookies()`). Stacks with `--lazy-paint` and `--asset-cache` to reach **518.6 tests/min (`3.33×` Stock) at 64 concurrent workers in 1,737 MiB (`10` OS procs) on 2 vCPUs**.
 - **Verified Rust Scheduler, AIMD & Dynamic Cross-Runner Work-Stealing ([`crates/millwright-scheduler`](crates/millwright-scheduler/)):**
   - Single zero-dependency Rust binary (`millwright-sched`, packaged via npm `optionalDependencies` `@millwright/sched-*`).
   - Core scheduler verified by exhaustive BFS (**33,813 states / 37,626 edges**, **0 violations** across 12 safety invariants), mutation testing (**8/8 single-fault mutants caught**), and **2,000-seed DST** (`68,409` steps, `7,736` rejected stale completions).
@@ -31,6 +32,7 @@ npm run build:rust
 npx millwright test
 npx millwright --adaptive --asset-cache --browser-roots=2 test
 npx millwright --lazy-paint test
+npx millwright --pack-renderers --asset-cache --lazy-paint test
 npx millwright --v8-code-cache --lazy-paint test
 npx millwright --fast-headless test
 npx millwright --worker-isolation=process test

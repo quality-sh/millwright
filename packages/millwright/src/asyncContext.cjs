@@ -60,9 +60,19 @@ function launchOptionsSignature(launchOptions) {
 
 async function applyMillwrightChromiumLaunchOptions(launchOptions) {
   const effectiveOpts = { ...(launchOptions || {}) };
-  if (process.env.MILLWRIGHT_ASSET_CACHE === '1' && !effectiveOpts.proxy) {
+  if ((process.env.MILLWRIGHT_ASSET_CACHE === '1' || process.env.MILLWRIGHT_PACK_RENDERERS === '1') && !effectiveOpts.proxy) {
     const proxyUrl = await sharedAssetProxy.ensureStarted();
     effectiveOpts.proxy = { server: proxyUrl };
+  }
+  if (process.env.MILLWRIGHT_PACK_RENDERERS === '1') {
+    const os = require('node:os');
+    const args = Array.isArray(effectiveOpts.args) ? [...effectiveOpts.args] : [];
+    if (!args.includes('--disable-site-isolation-trials'))
+      args.push('--disable-site-isolation-trials');
+    const limit = Math.max(1, Number(process.env.MILLWRIGHT_RENDERER_LIMIT || Math.min(4, Math.max(2, os.cpus().length))));
+    const filtered = args.filter(a => !String(a).startsWith('--renderer-process-limit='));
+    filtered.push(`--renderer-process-limit=${limit}`);
+    effectiveOpts.args = filtered;
   }
   if (process.env.MILLWRIGHT_FAST_HEADLESS === '1') {
     const existingArgs = Array.isArray(effectiveOpts.args) ? [...effectiveOpts.args] : [];
