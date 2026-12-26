@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 
-// @provenance verification: rule_mw_timewarp_clock_scale (examples)
+// @provenance verification: examples
+// @provenance rule: rule_mw_timewarp_clock_scale
 test('Phase 3B --timewarp accelerates JS debounces, CSS transitions, and monotonic clocks without firing long watchdogs', async ({ page }) => {
   await page.setContent(`<!doctype html>
     <html>

@@ -80,7 +80,7 @@ async function runWorkStealWitness() {
       spawnRunner(
         [
           millwrightBin, '--worker-isolation=virtual', '--browser-roots=0',
-          'test', '-c', cfgPath, 'work-steal-skewed.spec.mjs',
+          'test', '-c', cfgPath, 'work-steal-skewed.spec.js',
           '--workers=1', `--shard=${shardIdx}/3`,
           '--output', path.join(tmpDir, `static-out-${shardIdx}`),
         ],
@@ -100,7 +100,7 @@ async function runWorkStealWitness() {
         [
           millwrightBin, '--worker-isolation=virtual', '--browser-roots=0',
           '--coordinator-url', coordUrl, '--run-id', 'witness-run-1', '--runner-id', rid, '--auth-token', authToken,
-          'test', '-c', cfgPath, 'work-steal-skewed.spec.mjs',
+          'test', '-c', cfgPath, 'work-steal-skewed.spec.js',
           '--workers=1',
           '--output', path.join(tmpDir, `ws1-out-${rid}`),
         ],
@@ -134,7 +134,7 @@ async function runWorkStealWitness() {
         [
           millwrightBin, '--worker-isolation=virtual', '--browser-roots=0',
           '--coordinator-url', coordUrl, '--run-id', 'witness-run-2', '--runner-id', rid, '--auth-token', authToken,
-          'test', '-c', cfgPath, 'work-steal-skewed.spec.mjs',
+          'test', '-c', cfgPath, 'work-steal-skewed.spec.js',
           '--workers=1',
           '--reporter=blob',
           '--output', path.join(tmpDir, `ws2-out-${rid}`),

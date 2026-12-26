@@ -126,7 +126,8 @@ async function getStrictHostServer() {
 
 test.describe.configure({ mode: 'parallel' });
 
-// @provenance verification: rule_mw_pack_renderers_origin_isolation (examples)
+// @provenance verification: examples
+// @provenance rule: rule_mw_pack_renderers_origin_isolation
 for (let i = 0; i < 16; i++) {
   test(`packed-slot-${i}: isolated origin, cookies, storage, routes, and <= 2 renderers`, async ({ context, page }) => {
     const { baseUrl, port, getAssetFetches } = await getSharedTestServer();
@@ -218,6 +219,8 @@ for (let i = 0; i < 16; i++) {
   });
 }
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_pack_renderers_origin_routing
 test('packed-router-strategy2: strict Host allowlist (403) + JSON body absolute URL auto-promotes cleanly', async ({ page }) => {
   const { baseUrl } = await getStrictHostServer();
   await page.goto(`${baseUrl}/`, { waitUntil: 'load' });

@@ -14,7 +14,7 @@ const path = require('node:path');
 const { Worker } = require('node:worker_threads');
 
 // Apply in-memory Provenance patches BEFORE any Playwright module is loaded.
-require('./patchLoader.cjs');
+require('./patchLoader.js');
 // Pre-load @playwright/test through our patched Module._compile so Playwright's
 // ESM loader hook later reuses the already-patched cached module instances.
 require('@playwright/test');
@@ -23,7 +23,7 @@ const {
   workerStorage,
   VirtualWorkerExitError,
   installProcessHooks,
-} = require('./asyncContext.cjs');
+} = require('./asyncContext.js');
 
 if (!globalThis.__MILLWRIGHT_COORDINATOR_INSTALLED__) {
   globalThis.__MILLWRIGHT_COORDINATOR_INSTALLED__ = true;
@@ -39,8 +39,8 @@ if (!globalThis.__MILLWRIGHT_COORDINATOR_INSTALLED__) {
     }
   })();
 
-  const workerThreadEntryPath = path.join(__dirname, 'workerThreadEntry.cjs');
-  const patchLoaderPath = path.join(__dirname, 'patchLoader.cjs');
+  const workerThreadEntryPath = path.join(__dirname, 'workerThreadEntry.js');
+  const patchLoaderPath = path.join(__dirname, 'patchLoader.js');
 
   if (isolationMode === 'virtual') {
     installProcessHooks();

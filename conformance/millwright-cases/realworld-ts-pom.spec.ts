@@ -107,7 +107,7 @@ test('process.chdir() fails loudly in virtual isolation instead of corrupting si
 // @provenance verification: examples
 // @provenance rule: rule_mw_pool_launch_key
 async function verifyLaunchOptionsSignature() {
-  const { launchOptionsSignature } = await import('../../packages/millwright/src/asyncContext.cjs');
+  const { launchOptionsSignature } = await import('../../packages/millwright/src/asyncContext.js');
   const sigA = launchOptionsSignature({ headless: true, args: ['--foo'], tracesDir: '/tmp/w0', artifactsDir: '/tmp/a0' });
   const sigB = launchOptionsSignature({ headless: true, args: ['--foo'], tracesDir: '/tmp/w1', artifactsDir: '/tmp/a1' });
   const sigC = launchOptionsSignature({ headless: true, args: ['--bar'], tracesDir: '/tmp/w0', artifactsDir: '/tmp/a0' });

@@ -11,7 +11,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
 
 // Apply Millwright's in-memory Tier-1 security & defect patches before loading Playwright
-require(path.join(__dirname, '../src/patchLoader.cjs'));
+require(path.join(__dirname, '../src/patchLoader.js'));
 
 function parseArgs(argv) {
   let workerIsolation = process.env.MILLWRIGHT_WORKER_ISOLATION || 'virtual';
@@ -140,7 +140,7 @@ function parseArgs(argv) {
 async function main() {
   // Subcommand: `millwright coord [args...]` launches the Rust work-stealing HTTP coordinator
   if (process.argv[2] === 'coord') {
-    const { resolveSchedBinary } = require(path.join(__dirname, '../src/schedulerBridge.cjs'));
+    const { resolveSchedBinary } = require(path.join(__dirname, '../src/schedulerBridge.js'));
     const bin = resolveSchedBinary();
     if (!bin) {
       throw new Error('[millwright] millwright-sched binary not found; build with `cargo build --release --bin millwright-sched` or install platform package');
@@ -204,7 +204,7 @@ async function main() {
 
   const playwrightPkgDir = path.dirname(require.resolve('@playwright/test/package.json'));
   const playwrightCli = path.join(playwrightPkgDir, 'cli.js');
-  const runtimeBootstrapPath = path.join(__dirname, '../src/runtimeBootstrap.cjs');
+  const runtimeBootstrapPath = path.join(__dirname, '../src/runtimeBootstrap.js');
   const chromeBin = resolveChromiumExecutable();
   const pwArgs = passthrough.length === 0 ? ['test'] : passthrough;
 
@@ -248,7 +248,7 @@ async function main() {
   }
 
   // 'thread' and 'process' modes: launch pooled loopback BrowserServer roots + spawn coordinator
-  const { sharedAssetProxy } = require(path.join(__dirname, '../src/assetCache.cjs'));
+  const { sharedAssetProxy } = require(path.join(__dirname, '../src/assetCache.js'));
   let proxyUrl = null;
   if (assetCache && rootCount > 0) {
     proxyUrl = await sharedAssetProxy.ensureStarted();

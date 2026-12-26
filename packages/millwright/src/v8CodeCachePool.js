@@ -27,7 +27,7 @@ const {
   workerStorage,
   launchOptionsSignature,
   applyMillwrightChromiumLaunchOptions,
-} = require('./asyncContext.cjs');
+} = require('./asyncContext.js');
 
 const DISQUALIFYING_CONTEXT_KEYS = new Set([
   'recordVideo',

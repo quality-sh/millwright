@@ -40,7 +40,7 @@ const engines = [
     name: 'millwright-virtual',
     buildCommand: (spec, args, outputDir) => [
       millwrightBin, '--worker-isolation=virtual',
-      spec === 'context.spec.mjs' ? '--browser-roots=1' : '--browser-roots=0',
+      spec === 'context.spec.js' ? '--browser-roots=1' : '--browser-roots=0',
       'test', '-c', path.join(__dirname, 'playwright.config.mjs'),
       spec, ...args, '--output', outputDir,
     ],
@@ -49,7 +49,7 @@ const engines = [
     name: 'millwright-process',
     buildCommand: (spec, args, outputDir) => [
       millwrightBin, '--worker-isolation=process',
-      spec === 'context.spec.mjs' ? '--browser-roots=1' : '--browser-roots=0',
+      spec === 'context.spec.js' ? '--browser-roots=1' : '--browser-roots=0',
       'test', '-c', path.join(__dirname, 'playwright.config.mjs'),
       spec, ...args, '--output', outputDir,
     ],
@@ -68,7 +68,7 @@ for (const engine of engines) {
     const tracePath = path.join(dir, `${name}.jsonl`);
     writeFileSync(tracePath, '');
     const outputDir = path.join(dir, 'artifacts', name);
-    const cmdArgs = engine.buildCommand(`${name}.spec.mjs`, args, outputDir);
+    const cmdArgs = engine.buildCommand(`${name}.spec.js`, args, outputDir);
     const proc = spawnSync(process.execPath, cmdArgs, {
       cwd: __dirname,
       env: {
@@ -119,10 +119,10 @@ const bwRun = spawnSync(
     '--asset-cache',
     'test',
     '-c', path.join(__dirname, 'millwright.config.mjs'),
-    'defects.spec.mjs',
-    'security.spec.mjs',
-    'virtual-isolation.spec.mjs',
-    'asset-cache.spec.mjs',
+    'defects.spec.js',
+    'security.spec.js',
+    'virtual-isolation.spec.js',
+    'asset-cache.spec.js',
     'realworld-ts-pom.spec.ts',
     '--output', path.join(__dirname, 'runs', 'millwright-improvements'),
   ],
@@ -146,7 +146,7 @@ const defect4Run = spawnSync(
     '--browser-roots=0',
     'test',
     '-c', path.join(__dirname, 'millwright.config.mjs'),
-    'defect4-aftereach-skip.spec.mjs',
+    'defect4-aftereach-skip.spec.js',
     '--reporter=json',
     '--output', path.join(__dirname, 'runs', 'millwright-defect4'),
   ],
@@ -180,7 +180,7 @@ const fastHeadlessRun = spawnSync(
     '--fast-headless',
     'test',
     '-c', path.join(__dirname, 'millwright.config.mjs'),
-    'fast-headless.spec.mjs',
+    'fast-headless.spec.js',
     '--output', path.join(__dirname, 'runs', 'millwright-fast-headless'),
   ],
   {
@@ -204,7 +204,7 @@ const lazyPaintRun = spawnSync(
     '--lazy-paint',
     'test',
     '-c', path.join(__dirname, 'millwright.config.mjs'),
-    'chromium-capture-parity.spec.mjs',
+    'chromium-capture-parity.spec.js',
     '--output', path.join(__dirname, 'runs', 'millwright-lazy-paint'),
   ],
   {
@@ -228,7 +228,7 @@ const v8CodeCacheRun = spawnSync(
     '--lazy-paint',
     'test',
     '-c', path.join(__dirname, 'millwright.config.mjs'),
-    'v8-code-cache.spec.mjs',
+    'v8-code-cache.spec.js',
     '--workers=1',
     '--output', path.join(__dirname, 'runs', 'millwright-v8-code-cache'),
   ],
@@ -255,7 +255,7 @@ const packRenderersRun = spawnSync(
     '--lazy-paint',
     'test',
     '-c', path.join(__dirname, 'millwright.config.mjs'),
-    'pack-renderers.spec.mjs',
+    'pack-renderers.spec.js',
     '--workers=8',
     '--output', path.join(__dirname, 'runs', 'millwright-pack-renderers'),
   ],
@@ -280,7 +280,7 @@ const timewarpRun = spawnSync(
     '--timewarp=10',
     'test',
     '-c', path.join(__dirname, 'millwright.config.mjs'),
-    'timewarp.spec.mjs',
+    'timewarp.spec.js',
     '--workers=1',
     '--output', path.join(__dirname, 'runs', 'millwright-timewarp'),
   ],
@@ -304,7 +304,7 @@ const crashRecoveryRun = spawnSync(
     '--browser-roots=1',
     'test',
     '-c', path.join(__dirname, 'millwright.config.mjs'),
-    'browser-crash-recovery.spec.mjs',
+    'browser-crash-recovery.spec.js',
     '--workers=1',
     '--output', path.join(__dirname, 'runs', 'millwright-crash-recovery'),
   ],
@@ -328,7 +328,7 @@ const artifactsRun = spawnSync(
     '--browser-roots=1',
     'test',
     '-c', path.join(__dirname, 'millwright.config.mjs'),
-    'artifacts-isolation.spec.mjs',
+    'artifacts-isolation.spec.js',
     '--workers=2',
     '--reporter=json',
     '--output', path.join(__dirname, 'runs', 'millwright-artifacts'),
@@ -378,7 +378,7 @@ if (!artifactsOk)
 console.log('\n=== Millwright Rust Dynamic Cross-Runner Work-Stealing Witness ===');
 const wsWitness = spawnSync(
   process.execPath,
-  [path.join(__dirname, 'work-steal-witness.mjs')],
+  [path.join(__dirname, 'work-steal-witness.js')],
   {
     cwd: repoRoot,
     env: { ...process.env, ...(chromeBin ? { CHROME_BIN: chromeBin } : {}) },

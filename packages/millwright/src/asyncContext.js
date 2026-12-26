@@ -4,7 +4,7 @@
 // Millwright's single-isolate virtual worker engine (--worker-isolation=virtual).
 
 const { AsyncLocalStorage } = require('node:async_hooks');
-const { sharedAssetProxy } = require('./assetCache.cjs');
+const { sharedAssetProxy } = require('./assetCache.js');
 
 const workerStorage = new AsyncLocalStorage();
 
@@ -58,12 +58,39 @@ function launchOptionsSignature(launchOptions) {
   return JSON.stringify(clean);
 }
 
-async function applyMillwrightChromiumLaunchOptions(launchOptions) {
-  const effectiveOpts = { ...(launchOptions || {}) };
+// @provenance rule: rule_mw_proxy_route_precedence
+async function applyAssetProxyLaunchOption(effectiveOpts) {
   if ((process.env.MILLWRIGHT_ASSET_CACHE === '1' || process.env.MILLWRIGHT_PACK_RENDERERS === '1') && !effectiveOpts.proxy) {
     const proxyUrl = await sharedAssetProxy.ensureStarted();
     effectiveOpts.proxy = { server: proxyUrl };
   }
+}
+
+// @provenance rule: rule_mw_fast_headless_media_parity
+function applyFastHeadlessLaunchArgs(effectiveOpts) {
+  if (process.env.MILLWRIGHT_FAST_HEADLESS !== '1')
+    return;
+  const existingArgs = Array.isArray(effectiveOpts.args) ? [...effectiveOpts.args] : [];
+  // Verified by docs/research/chromium-spikes/stock-chromium-tuning.md + real GHA ubuntu-latest:
+  // Merge Playwright's 4 hover/pointer blink settings with imagesEnabled=false
+  // (-31.5% wall time, -35.3% steady PSS, preserves hover/pointer media queries & WebGL).
+  // NOTE: --in-process-gpu is intentionally omitted because SwANGLE EGL fails in-process on headless GHA VMs.
+  const mergedBlink = '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4,imagesEnabled=false';
+  const filteredArgs = existingArgs.filter(a => !String(a).startsWith('--blink-settings='));
+  filteredArgs.push(mergedBlink);
+  effectiveOpts.args = filteredArgs;
+  const existingIgnore = Array.isArray(effectiveOpts.ignoreDefaultArgs) ? [...effectiveOpts.ignoreDefaultArgs] : [];
+  if (effectiveOpts.ignoreDefaultArgs !== true) {
+    const defaultBlink = '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4';
+    if (!existingIgnore.includes(defaultBlink))
+      existingIgnore.push(defaultBlink);
+    effectiveOpts.ignoreDefaultArgs = existingIgnore;
+  }
+}
+
+async function applyMillwrightChromiumLaunchOptions(launchOptions) {
+  const effectiveOpts = { ...(launchOptions || {}) };
+  await applyAssetProxyLaunchOption(effectiveOpts);
   if (process.env.MILLWRIGHT_PACK_RENDERERS === '1') {
     const os = require('node:os');
     const args = Array.isArray(effectiveOpts.args) ? [...effectiveOpts.args] : [];
@@ -74,24 +101,7 @@ async function applyMillwrightChromiumLaunchOptions(launchOptions) {
     filtered.push(`--renderer-process-limit=${limit}`);
     effectiveOpts.args = filtered;
   }
-  if (process.env.MILLWRIGHT_FAST_HEADLESS === '1') {
-    const existingArgs = Array.isArray(effectiveOpts.args) ? [...effectiveOpts.args] : [];
-    // Verified by docs/research/chromium-spikes/stock-chromium-tuning.md + real GHA ubuntu-latest:
-    // Merge Playwright's 4 hover/pointer blink settings with imagesEnabled=false
-    // (-31.5% wall time, -35.3% steady PSS, preserves hover/pointer media queries & WebGL).
-    // NOTE: --in-process-gpu is intentionally omitted because SwANGLE EGL fails in-process on headless GHA VMs.
-    const mergedBlink = '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4,imagesEnabled=false';
-    const filteredArgs = existingArgs.filter(a => !String(a).startsWith('--blink-settings='));
-    filteredArgs.push(mergedBlink);
-    effectiveOpts.args = filteredArgs;
-    const existingIgnore = Array.isArray(effectiveOpts.ignoreDefaultArgs) ? [...effectiveOpts.ignoreDefaultArgs] : [];
-    if (effectiveOpts.ignoreDefaultArgs !== true) {
-      const defaultBlink = '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4';
-      if (!existingIgnore.includes(defaultBlink))
-        existingIgnore.push(defaultBlink);
-      effectiveOpts.ignoreDefaultArgs = existingIgnore;
-    }
-  }
+  applyFastHeadlessLaunchArgs(effectiveOpts);
 
   const fs = require('node:fs');
   if (process.env.MILLWRIGHT_LAZY_PAINT === '1' && effectiveOpts.headless !== false) {

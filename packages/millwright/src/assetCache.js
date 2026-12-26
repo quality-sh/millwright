@@ -22,7 +22,7 @@
 
 const http = require('node:http');
 const net = require('node:net');
-const { SyntheticOriginRouter, MAX_REWRITE_BODY_BYTES } = require('./syntheticOriginRouter.cjs');
+const { SyntheticOriginRouter, MAX_REWRITE_BODY_BYTES } = require('./syntheticOriginRouter.js');
 
 const MAX_ENTRY_BYTES = 10 * 1024 * 1024; // 10 MiB per asset
 const MAX_TOTAL_BYTES = 128 * 1024 * 1024; // 128 MiB bounded LRU

@@ -137,7 +137,7 @@ test('asset-cache: strict RFC-9111 loopback HTTP proxy deduplicates immutable as
 // @provenance verification: examples
 // @provenance rule: rule_mw_proxy_rfc9111_cacheability
 async function verifyRfc9111PolicyGuards() {
-  const { isEligibleRequest, isCacheableResponse } = await import('../../packages/millwright/src/assetCache.cjs');
+  const { isEligibleRequest, isCacheableResponse } = await import('../../packages/millwright/src/assetCache.js');
 
   // Request guards
   expect(isEligibleRequest('GET', 'http://127.0.0.1:3000/app.js', {})).toBe(true);
@@ -174,7 +174,7 @@ test('asset-cache: RFC-9111 policy evaluator rejects unsafe cache combinations',
 // @provenance rule: rule_mw_proxy_loopback_bind
 // @provenance rule: rule_mw_proxy_https_passthrough
 async function verifyProxyLoopbackBindAndConnectTunnel() {
-  const { SharedAssetProxy } = await import('../../packages/millwright/src/assetCache.cjs');
+  const { SharedAssetProxy } = await import('../../packages/millwright/src/assetCache.js');
   const proxy = new SharedAssetProxy();
   const echoTcp = net.createServer((sock) => {
     sock.once('data', (buf) => {

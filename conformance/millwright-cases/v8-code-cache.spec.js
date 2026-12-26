@@ -3,7 +3,8 @@ import http from 'node:http';
 import path from 'node:path';
 import { test, expect } from '@playwright/test';
 
-// @provenance verification: rule_mw_chromium_shared_v8_cache (examples)
+// @provenance verification: examples
+// @provenance rule: rule_mw_chromium_shared_v8_cache
 test.describe.serial('Zero-fork --v8-code-cache slot reuse and strict isolation', () => {
   let server;
   let baseUrl;

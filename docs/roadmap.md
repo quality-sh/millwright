@@ -16,6 +16,7 @@
 - **3B. Opt-In Deterministic Clock Acceleration (`--timewarp` — `Done`):** Shipped `--timewarp[=factor]` (default `10×`) combining Chromium CDP `Animation.setPlaybackRate` with a lockstep monotonic JS timer/`Date`/`performance.now` scale script (respecting a 15 s watchdog ceiling so long session timers do not fire prematurely).
 - **3C. Fleet & Transport Scaling (`Next`):** Native Rust CDP transport evaluation (removing Node single-thread CDP/JSON overhead at 64+ tabs) and Firecracker microVM CoW snapshots for bare-metal KVM fleets.
 
-## Phase 4 — Workload Profiles & Suite Profiler (`Last`)
-- **Named Profiles (`--profile=<name>`):** Thin, overridable CLI flag presets (`balanced`, `io-dense`, `spa-heavy`, `compat`) tailored to different suite workload shapes once core modes are built.
-- **Workload Profiler (`millwright profile`):** Runs a suite or sample with lightweight instrumentation to measure I/O-vs-CPU ratio, cacheable JS/CSS volume, per-worker PSS breakdown, and test duration skew, then recommends a profile and concurrency settings.
+## Phase 4 — Config File, Workload Profiles & Suite Profiler (`Last`)
+- **Project Configuration File (`millwright.config.*` / `.millwrightrc.json`):** Declarative repo-level configuration for Millwright defaults (worker isolation, browser pool, asset cache, lazy-paint, V8 code cache, renderer packing, timewarp, adaptive gates) with clean CLI flag overrides so CI workflows do not have to repeat long flag chains.
+- **Named Profiles (`--profile=<name>`):** Thin, overridable CLI and config flag presets (`balanced`, `io-dense`, `spa-heavy`, `compat`) tailored to different suite workload shapes once core modes are built.
+- **Workload Profiler (`millwright profile`):** Runs a suite or sample with lightweight instrumentation to measure I/O-vs-CPU ratio, cacheable JS/CSS volume, per-worker PSS breakdown, and test duration skew, then recommends a config/profile and concurrency settings.

@@ -17,8 +17,8 @@
 //   `trace`, `recordVideo`, `recordHar`, `storageState`, `https://` baseURL, or custom
 //   context-level permission/header/proxy overrides.
 
-const { sharedAssetProxy } = require('./assetCache.cjs');
-const { workerStorage, sharedBrowserPool } = require('./asyncContext.cjs');
+const { sharedAssetProxy } = require('./assetCache.js');
+const { workerStorage, sharedBrowserPool } = require('./asyncContext.js');
 
 const DISQUALIFYING_KEYS = new Set([
   'recordVideo',

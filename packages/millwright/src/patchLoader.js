@@ -11,14 +11,14 @@ const fs = require('node:fs');
 const Module = require('node:module');
 const path = require('node:path');
 
-const asyncContextPath = path.join(__dirname, 'asyncContext.cjs');
-const schedulerBridgePath = path.join(__dirname, 'schedulerBridge.cjs');
-const warmPoolPath = path.join(__dirname, 'warmPool.cjs');
-const v8CodeCachePoolPath = path.join(__dirname, 'v8CodeCachePool.cjs');
-const packedRendererPoolPath = path.join(__dirname, 'packedRendererPool.cjs');
-const workStealClientPath = path.join(__dirname, 'workStealClient.cjs');
-const lazyPaintDriverPath = path.join(__dirname, 'lazyPaintDriver.cjs');
-const timewarpPath = path.join(__dirname, 'timewarp.cjs');
+const asyncContextPath = path.join(__dirname, 'asyncContext.js');
+const schedulerBridgePath = path.join(__dirname, 'schedulerBridge.js');
+const warmPoolPath = path.join(__dirname, 'warmPool.js');
+const v8CodeCachePoolPath = path.join(__dirname, 'v8CodeCachePool.js');
+const packedRendererPoolPath = path.join(__dirname, 'packedRendererPool.js');
+const workStealClientPath = path.join(__dirname, 'workStealClient.js');
+const lazyPaintDriverPath = path.join(__dirname, 'lazyPaintDriver.js');
+const timewarpPath = path.join(__dirname, 'timewarp.js');
 
 if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__ = true;

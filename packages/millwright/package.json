@@ -1,7 +1,7 @@
 {
   "name": "millwright",
   "version": "0.1.0",
-  "description": "High-density, drop-in Playwright v1.62.1 CI runner with virtual workers, pooled hardened Chromium roots, strict RFC-9111 asset caching, and a formally verified Rust scheduler",
+  "description": "High-density, drop-in Playwright v1.62.1 CI runner with virtual workers, pooled hardened Chromium roots, strict RFC-9111 asset caching, and a model-checked Rust scheduler",
   "license": "Apache-2.0",
   "type": "module",
   "bin": {

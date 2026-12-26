@@ -5,8 +5,8 @@
 // zero cookie/storage/visited-link leakage) — we only overlap the ~22ms Chromium context/page
 // creation latency asynchronously with the previous test's execution.
 
-const { workerStorage, sharedBrowserPool } = require('./asyncContext.cjs');
-const { getTimewarpInitScript } = require('./timewarp.cjs');
+const { workerStorage, sharedBrowserPool } = require('./asyncContext.js');
+const { getTimewarpInitScript } = require('./timewarp.js');
 
 const DISQUALIFYING_KEYS = new Set([
   'recordVideo',

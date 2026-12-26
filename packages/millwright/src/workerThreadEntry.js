@@ -11,11 +11,11 @@ const { EventEmitter } = require('node:events');
 const { parentPort, workerData } = require('node:worker_threads');
 
 if (!parentPort) {
-  throw new Error('[millwright] workerThreadEntry.cjs must be executed inside worker_threads.Worker');
+  throw new Error('[millwright] workerThreadEntry.js must be executed inside worker_threads.Worker');
 }
 
 // 1. Install Millwright's in-memory Provenance patches inside this V8 isolate BEFORE loading Playwright.
-require('./patchLoader.cjs');
+require('./patchLoader.js');
 
 // 2. Make POSIX signal listener calls safe inside worker_threads (Node throws ERR_WORKER_UNSUPPORTED_OPERATION on process.on('SIGINT')).
 const SIGNAL_EVENTS = new Set([
