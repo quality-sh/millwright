@@ -651,6 +651,7 @@ jobs:
           if [[ "$TARGET_APP" == lexical ]]; then
             driver+=(bench/lexical-relay.mjs)
           fi
+          mkdir -p bench/results/oss-two-runner
           "${driver[@]}" bench/oss-concurrency-bench.mjs \
             --target-app "$TARGET_APP" \
             --app-dir /tmp/target-app \
@@ -659,7 +660,8 @@ jobs:
             --workers "$WORKERS_LIST" \
             --millwright-mode "$MILLWRIGHT_MODE" \
             --spec-filter "$SPEC_FILTER" \
-            --out-dir bench/results/oss-two-runner
+            --out-dir bench/results/oss-two-runner \
+            2>&1 | tee bench/results/oss-two-runner/driver.log
 
       - name: Verify Lexical tests and configuration remain unchanged
         if: always() && inputs.target_app == 'lexical'

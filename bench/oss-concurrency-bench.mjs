@@ -1770,6 +1770,7 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error('[oss-concurrency-bench] FATAL:', err?.stack || err);
-  process.exit(1);
+  // Node fetch keeps DNS, socket and TLS failures in Error.cause.
+  console.error('[oss-concurrency-bench] FATAL:', err);
+  process.exitCode = 1;
 });

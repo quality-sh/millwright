@@ -17,6 +17,19 @@ test('diagnostics reject a missing CPU budget before running the suite', async (
   /Diagnostic comparisons require/);
 });
 
+test('an unreachable host reports the underlying error before discovery', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-unreachable-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const origin = http.createServer(req => req.socket.destroy());
+  await new Promise(resolve => origin.listen(0, '127.0.0.1', resolve));
+  t.after(() => origin.close());
+  await assert.rejects(promisify(execFile)(process.execPath, [
+    fileURLToPath(new URL('./oss-concurrency-bench.mjs', import.meta.url)),
+    '--target-app', 'xyflow', '--app-dir', dir, '--out-dir', path.join(dir, 'reports'),
+    '--target-url', `http://127.0.0.1:${origin.address().port}`,
+  ]), { code: 1, stderr: /UND_ERR_SOCKET|ECONNRESET/ });
+});
+
 test('counts overlap by elapsed time including gaps, but not touching endpoints', async () => {
   const { measureOverlap } = await import('./overlap.mjs');
   // Two slots busy for 3 ms, one for 6 ms, neither for 1 ms.
