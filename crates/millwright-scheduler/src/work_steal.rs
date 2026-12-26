@@ -620,7 +620,7 @@ mod tests {
         let mut total_completed = 0u64;
 
         for seed in 1..=500u64 {
-            let mut rng = XorShift64(seed * 0x9E37_79B9_7F4A_7C15 + 7);
+            let mut rng = XorShift64(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(7));
             let ttl = 200 + (rng.range(4) as u64) * 100;
             let mut coord = WorkStealCoordinator::new(ttl);
 

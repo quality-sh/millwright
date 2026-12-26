@@ -14,6 +14,7 @@ const path = require('node:path');
 const asyncContextPath = path.join(__dirname, 'asyncContext.cjs');
 const schedulerBridgePath = path.join(__dirname, 'schedulerBridge.cjs');
 const warmPoolPath = path.join(__dirname, 'warmPool.cjs');
+const v8CodeCachePoolPath = path.join(__dirname, 'v8CodeCachePool.cjs');
 const workStealClientPath = path.join(__dirname, 'workStealClient.cjs');
 const lazyPaintDriverPath = path.join(__dirname, 'lazyPaintDriver.cjs');
 
@@ -306,6 +307,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
     const prelude = [
       `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});`,
       `const { warmContextPool: __bwWarmPool } = require(${JSON.stringify(warmPoolPath)});`,
+      `const { v8CodeCachePool: __bwV8Pool } = require(${JSON.stringify(v8CodeCachePoolPath)});`,
       `function __bwIsOwnTest(testInfo) {`,
       `  const s = __bwAsyncCtx.workerStorage.getStore();`,
       `  if (!s) return true;`,
@@ -514,8 +516,9 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       ].join('\n'),
     );
 
-    // 3. Pre-warmed ephemeral BrowserContext pool with full _combinedContextOptions key,
-    // trace bypass, owner tagging, and transparent pooled browser crash recovery.
+    // 3. Zero-fork V8 bytecode cache persistent slot pool (--v8-code-cache) OR pre-warmed
+    // ephemeral BrowserContext pool with full _combinedContextOptions key, trace bypass,
+    // owner tagging, and transparent pooled browser crash recovery.
     source = replaceExact(
       source,
       'virtual-warm-context-and-asset-cache',
@@ -530,11 +533,27 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '      const __bwFullOpts = { ..._combinedContextOptions, ...videoOptions, ...options };',
         '      const __bwTraceActive = !!testInfo._tracing.traceOptions();',
         '      const __bwWantsWarmPage = !captureVideo && !__bwTraceActive && !!__bwStoreCtx?.testUsesPage && !options;',
-        '      const context = (__bwStoreCtx && !captureVideo && !__bwTraceActive)',
-        '        ? await __bwWarmPool.takeOrCreate(__bwLiveBrowser, __bwFullOpts, __bwWantsWarmPage)',
-        '        : await __bwLiveBrowser.newContext({ ...videoOptions, ...options });',
+        '      let __bwV8Slot = null;',
+        '      if (__bwV8Pool.isEnabled() && __bwWantsWarmPage && __bwStoreCtx?.browserAcquireArgs) {',
+        '        const __a = __bwStoreCtx.browserAcquireArgs;',
+        '        __bwV8Slot = await __bwV8Pool.acquire(__a.playwright, __a.browserName, testInfo.parallelIndex, __a.launchOptions, __bwFullOpts, captureVideo, __bwTraceActive);',
+        '      }',
+        '      const context = __bwV8Slot',
+        '        ? __bwV8Slot.context',
+        '        : (__bwStoreCtx && !captureVideo && !__bwTraceActive)',
+        '          ? await __bwWarmPool.takeOrCreate(__bwLiveBrowser, __bwFullOpts, __bwWantsWarmPage)',
+        '          : await __bwLiveBrowser.newContext({ ...videoOptions, ...options });',
         '      if (__bwStoreCtx && !context.__bwOwnerTestInfo) context.__bwOwnerTestInfo = testInfo;',
       ].join('\n'),
+    );
+
+    // 3b. Fire instrumentation before releasing a --v8-code-cache slot so failure screenshots
+    // and error-context ARIA snapshots capture the live page before CDP state wipe.
+    source = replaceExact(
+      source,
+      'v8-code-cache-before-close-artifacts',
+      '        const closeReason = testInfo.status === "timedOut" ? "Test timeout of " + testInfo.timeout + "ms exceeded." : "Test ended.";\n        await context.close({ reason: closeReason });',
+      '        const closeReason = testInfo.status === "timedOut" ? "Test timeout of " + testInfo.timeout + "ms exceeded." : "Test ended.";\n        if (context.__bwV8Slot) {\n          const __mwPw = __bwStoreCtx?.browserAcquireArgs?.playwright;\n          if (__mwPw?._instrumentation?.runBeforeCloseBrowserContext) {\n            await __mwPw._instrumentation.runBeforeCloseBrowserContext(context).catch(() => {});\n          }\n        }\n        await context.close({ reason: closeReason });',
     );
 
     // 4. Consume pre-warmed untouched blank page in page fixture (saves ~20ms newPage cold latency)
@@ -732,6 +751,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       `const { schedulerBridge: __bwSched } = require(${JSON.stringify(schedulerBridgePath)});`,
       `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});`,
       `const { warmContextPool: __bwWarmPool } = require(${JSON.stringify(warmPoolPath)});`,
+      `const { v8CodeCachePool: __bwV8Pool } = require(${JSON.stringify(v8CodeCachePoolPath)});`,
       `const { workStealClient: __bwWs } = require(${JSON.stringify(workStealClientPath)});`,
     ].join('\n') + '\n';
 
@@ -779,6 +799,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '    } finally {',
         '      if (__bwWs.isEnabled()) __bwWs.stopHeartbeat();',
         '      await __bwWarmPool.drainAll().catch(() => {});',
+        '      await __bwV8Pool.closeAll().catch(() => {});',
         '      await __bwAsyncCtx.sharedBrowserPool.closeAll().catch(() => {});',
         '    }',
       ].join('\n'),

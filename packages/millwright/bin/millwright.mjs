@@ -23,6 +23,7 @@ function parseArgs(argv) {
   let warmContexts = process.env.MILLWRIGHT_WARM_CONTEXTS !== '0';
   let fastHeadless = process.env.MILLWRIGHT_FAST_HEADLESS === '1';
   let lazyPaint = process.env.MILLWRIGHT_LAZY_PAINT === '1';
+  let v8CodeCache = process.env.MILLWRIGHT_V8_CODE_CACHE === '1';
   let coordinatorUrl = process.env.MILLWRIGHT_COORDINATOR_URL || '';
   let runId = process.env.MILLWRIGHT_RUN_ID || '';
   let runnerId = process.env.MILLWRIGHT_RUNNER_ID || '';
@@ -56,6 +57,10 @@ function parseArgs(argv) {
       lazyPaint = true;
     } else if (arg === '--no-lazy-paint') {
       lazyPaint = false;
+    } else if (arg === '--v8-code-cache') {
+      v8CodeCache = true;
+    } else if (arg === '--no-v8-code-cache') {
+      v8CodeCache = false;
     } else if (arg === '--wait-for-reclaim') {
       waitForReclaim = true;
     } else if (arg.startsWith('--coordinator-url=')) {
@@ -101,6 +106,7 @@ function parseArgs(argv) {
     warmContexts,
     fastHeadless,
     lazyPaint,
+    v8CodeCache,
     coordinatorUrl,
     runId,
     runnerId,
@@ -144,6 +150,7 @@ async function main() {
     warmContexts,
     fastHeadless,
     lazyPaint,
+    v8CodeCache,
     coordinatorUrl,
     runId,
     runnerId,
@@ -164,7 +171,7 @@ async function main() {
   let rootCount = 0;
   if (isTestCmd && !process.env.PW_TEST_CONNECT_WS_ENDPOINT) {
     if (browserRootsArg === 'auto') {
-      rootCount = budget.recommendedRoots;
+      rootCount = v8CodeCache ? 1 : budget.recommendedRoots;
     } else {
       rootCount = Number(browserRootsArg);
       if (!Number.isInteger(rootCount) || rootCount < 0)
@@ -188,6 +195,7 @@ async function main() {
     process.env.MILLWRIGHT_WARM_CONTEXTS = warmContexts ? '1' : '0';
     process.env.MILLWRIGHT_FAST_HEADLESS = fastHeadless ? '1' : '0';
     process.env.MILLWRIGHT_LAZY_PAINT = lazyPaint ? '1' : '0';
+    process.env.MILLWRIGHT_V8_CODE_CACHE = v8CodeCache ? '1' : '0';
     if (adaptive)
       process.env.MILLWRIGHT_ADAPTIVE = '1';
     if (schedVerify)
@@ -235,6 +243,7 @@ async function main() {
     MILLWRIGHT_BROWSER_ENDPOINTS: JSON.stringify(endpoints),
     MILLWRIGHT_STRICT_ISOLATION: strictIsolation ? '1' : '0',
     MILLWRIGHT_LAZY_PAINT: lazyPaint ? '1' : '0',
+    MILLWRIGHT_V8_CODE_CACHE: v8CodeCache ? '1' : '0',
     ...(adaptive ? { MILLWRIGHT_ADAPTIVE: '1' } : {}),
     ...(schedVerify ? { MILLWRIGHT_SCHED_VERIFY: '1' } : {}),
     ...(coordinatorUrl ? { MILLWRIGHT_COORDINATOR_URL: coordinatorUrl } : {}),

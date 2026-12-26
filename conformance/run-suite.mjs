@@ -217,6 +217,31 @@ const lazyPaintRun = spawnSync(
 if (lazyPaintRun.status !== 0)
   failed = true;
 
+// Verify zero-fork --v8-code-cache populates native Chromium Code Cache/js while keeping tests 100% isolated
+console.log('\n=== Millwright Zero-Fork --v8-code-cache Isolation & Bytecode Cache Witness ===');
+const v8CodeCacheRun = spawnSync(
+  process.execPath,
+  [
+    millwrightBin,
+    '--worker-isolation=virtual',
+    '--v8-code-cache',
+    '--lazy-paint',
+    'test',
+    '-c', path.join(__dirname, 'millwright.config.mjs'),
+    'v8-code-cache.spec.mjs',
+    '--workers=1',
+    '--output', path.join(__dirname, 'runs', 'millwright-v8-code-cache'),
+  ],
+  {
+    cwd: __dirname,
+    env: { ...process.env, ...(chromeBin ? { CHROME_BIN: chromeBin } : {}) },
+    stdio: 'inherit',
+    timeout: 30000,
+  },
+);
+if (v8CodeCacheRun.status !== 0)
+  failed = true;
+
 // Verify pooled browser crash auto-respawn in an isolated 1-root run
 console.log('\n=== Millwright Pooled Browser Crash Auto-Respawn Witness ===');
 const crashRecoveryRun = spawnSync(

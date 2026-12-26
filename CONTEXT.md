@@ -57,3 +57,7 @@ _Avoid_: Rust coordinator, lease broker
 **Lazy-Paint Mode**:
 An opt-in Millwright mode on stock headless Chromium that pulses serialized `noDisplayUpdates` begin-frame ticks during normal test steps and enables full display paint on demand for screenshots, screencasts, and PDFs.
 _Avoid_: No-paint fork, Millwright Chromium, pre-paint cut
+
+**Bytecode-Cache Mode**:
+An opt-in Millwright mode (`--v8-code-cache`) on stock headless Chromium that keeps a slot-scoped RAM profile so native V8 script bytecode persists across sequential tests on that slot while clearing cookies, web storage, IndexedDB, CacheStorage, permissions, routes, and open pages between tests.
+_Avoid_: Persistent profile reuse, shared browser profile
