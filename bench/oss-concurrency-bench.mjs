@@ -38,8 +38,19 @@ const probe = process.env.BENCH_PROBE === 'true';
 const diagnose = process.env.BENCH_DIAGNOSE === 'true';
 const skipPss = process.env.BENCH_SKIP_PSS === 'true';
 const cpuTrace = process.env.BENCH_CPU_TRACE === 'true';
-const cpuSweep = process.env.BENCH_CPU_SWEEP === 'true';
-const cpuVariants = {
+const protocolSweep = process.env.BENCH_PROTOCOL_SWEEP === 'true';
+const cpuSweep = protocolSweep || process.env.BENCH_CPU_SWEEP === 'true';
+const cpuVariants = protocolSweep ? {
+  stock: {},
+  millwright: {},
+  'one-write': { pipe: 'one-write' },
+  cbor: { pipe: 'cbor' },
+  locator: { locator: true },
+  window: { overlap: true },
+  stacks: { stacks: true, race: true },
+  'protocol-combined': { pipe: 'cbor', locator: true, stacks: true, race: true },
+  'repeat-control': {},
+} : {
   stock: {},
   millwright: {},
   'step-stacks': { stacks: true },
@@ -516,6 +527,7 @@ function buildCleanEnv(adapter, chromeBin, extra = {}) {
   for (const [k, v] of Object.entries(process.env)) {
     if (
       k.startsWith('MILLWRIGHT_') ||
+      k === 'BENCH_PIPE' || k === 'BENCH_LOCATOR' || k === 'BENCH_WINDOW' ||
       k === 'TEST_WORKER_INDEX' ||
       k === 'TEST_PARALLEL_INDEX' ||
       k === 'PLAYWRIGHT_JSON_OUTPUT_FILE' ||
@@ -1085,6 +1097,8 @@ async function runSingleSweepArm({
     ];
   }
 
+  if (variant.pipe || variant.locator || variant.overlap)
+    nodeArgs.unshift('--require', path.join(__dirname, 'protocol-experiment.cjs'));
   const traceDir = path.join(outDir, `cpu-${safeArm}-w${workers}`);
   if (cpuTrace) {
     if (!chromeBin) throw new Error('CPU tracing requires a Chromium executable');
@@ -1107,6 +1121,9 @@ async function runSingleSweepArm({
     cwd: adapter.testCwd,
     env: buildCleanEnv(adapter, chromeBin, {
       PLAYWRIGHT_JSON_OUTPUT_FILE: jsonReportPath,
+      ...(variant.pipe ? { BENCH_PIPE: variant.pipe } : {}),
+      ...(variant.locator ? { BENCH_LOCATOR: '1' } : {}),
+      ...(variant.overlap ? { BENCH_WINDOW: '1' } : {}),
       ...(variant.stacks ? { MILLWRIGHT_EXPERIMENT_STEP_STACKS: '1' } : {}),
       ...(variant.race ? { MILLWRIGHT_EXPERIMENT_RACE_STACKS: '1' } : {}),
       ...(variant.noStream ? { MILLWRIGHT_EXPERIMENT_NO_STREAM: '1' } : {}),
@@ -1209,6 +1226,10 @@ async function runSingleSweepArm({
   if (timedOut) reasons.push(`timeout>${perRunTimeoutSec}s`);
   if (signal) reasons.push(`signal=${signal}`);
   if (exitCode !== 0) reasons.push(`exit=${exitCode}`);
+  if (variant.pipe === 'one-write' && !stderrBuf.includes('[protocol] single write')) reasons.push('missing-single-write');
+  if (variant.pipe === 'cbor' && !stderrBuf.includes('[protocol] binary reply')) reasons.push('missing-binary-reply');
+  if (variant.locator && !stderrBuf.includes('[protocol] locator read')) reasons.push('missing-locator-read');
+  if (variant.overlap && !stderrBuf.includes('[protocol] window overlap')) reasons.push('missing-window-overlap');
   if (probe && diagnostics.coordinator?.tests.length !== expected) reasons.push('missing-step-data');
   if (diagnose && diagnostics.coordinator?.cpus !== (pin ? 2 : 4)) reasons.push('cpu-affinity-mismatch');
   if (!parsed.parsed) reasons.push('json-parse-failed');
@@ -1477,7 +1498,8 @@ function buildMarkdownSummary(payload) {
   // Full sweep table
   lines.push('### Concurrency Sweep Results');
   if (meta.cpuTrace) lines.push('CPU profiling enabled. Use the traces for attribution, not capacity or timing comparisons.');
-  if (meta.cpuSweep) lines.push('CPU comparison: stacks combines step and race optimizations; no-stream disables Chromium script streaming. Combined uses both with persistent V8 slots. Repeat-control repeats baseline Millwright.');
+  if (meta.protocolSweep) lines.push('Protocol comparison: one-write JSON, binary CDP, locator result reads, window lookup overlap, stacks and binary + locator + stacks. Repeat-control repeats baseline Millwright. All use fresh contexts.');
+  else if (meta.cpuSweep) lines.push('CPU comparison: stacks combines step and race optimizations; no-stream disables Chromium script streaming. Combined uses both with persistent V8 slots. Repeat-control repeats baseline Millwright.');
   if (meta.skipPss) lines.push('Timing run: process memory sampling disabled. No memory or density estimates.');
   if (diagnose) lines.push('All test processes use two CPUs except four-cpu. Each diagnostic changes one setting from millwright. Direct bypasses the asset proxy; repeat-control repeats millwright.');
   lines.push('W = requested / peak / time-weighted mean overlapping tests, including waits. Mean spans first start to last finish. Capacity and MiB/W use peak overlap.');
@@ -1577,6 +1599,8 @@ function buildMarkdownSummary(payload) {
 async function main() {
   const opts = parseCliArgs(process.argv.slice(2));
   const runner = getRunnerHardware();
+  if (protocolSweep && (opts.targetApp !== 'xyflow' || process.env.BENCH_CPU_SWEEP === 'true'))
+    throw new Error('Protocol sweep requires xyflow and cannot run with the original CPU sweep');
   if (cpuSweep && (!probe || !skipPss || diagnose || opts.comparePaint || opts.millwrightMode !== 'default-virtual'))
     throw new Error('CPU sweep requires timing probes, default-virtual and no other comparisons');
   if (diagnose && (!probe || opts.millwrightMode !== 'default-virtual' || !process.env.BENCH_CGROUP))
@@ -1674,7 +1698,7 @@ async function main() {
       });
       rows.push(row);
       fs.appendFileSync(path.join(opts.outDir, 'progress.jsonl'), `${JSON.stringify(row)}\n`);
-      await sleep(COOLDOWN_MS);
+      if (!protocolSweep) await sleep(COOLDOWN_MS);
     }
   }
 
@@ -1693,6 +1717,7 @@ async function main() {
       skipPss,
       cpuTrace,
       cpuSweep,
+      protocolSweep,
       ...(cpuSweep ? { cpuVariants } : {}),
       millwrightMode: opts.millwrightMode,
       millwrightFlags: MILLWRIGHT_MODES[opts.millwrightMode].flags,

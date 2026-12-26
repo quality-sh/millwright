@@ -4,6 +4,10 @@ run-name: ${{ inputs.target_app }} / ${{ inputs.millwright_mode }} / W=${{ input
 on:
   workflow_dispatch:
     inputs:
+      protocol_sweep:
+        description: "Compare fresh-context JSON, binary CDP, locator reads and stacks on xyflow"
+        type: boolean
+        default: false
       cpu_sweep:
         description: "Compare stack processing, script streaming and V8 cache reuse on two CPUs"
         type: boolean
@@ -555,11 +559,12 @@ jobs:
           REPEAT_EACH: ${{ inputs.repeat_each }}
           STOCK_MAX_WORKERS: ${{ inputs.stock_max_workers }}
           COMPARE_PAINT: ${{ inputs.compare_paint }}
-          TWO_CPU: ${{ inputs.two_cpu || inputs.cpu_sweep }}
+          TWO_CPU: ${{ inputs.two_cpu || inputs.cpu_sweep || inputs.protocol_sweep }}
+          BENCH_PROTOCOL_SWEEP: ${{ inputs.protocol_sweep }}
           BENCH_CPU_SWEEP: ${{ inputs.cpu_sweep }}
           BENCH_DIAGNOSE: ${{ inputs.diagnose }}
-          BENCH_PROBE: ${{ inputs.diagnose || inputs.skip_pss || inputs.cpu_trace || inputs.cpu_sweep }}
-          BENCH_SKIP_PSS: ${{ inputs.skip_pss || inputs.cpu_trace || inputs.cpu_sweep }}
+          BENCH_PROBE: ${{ inputs.diagnose || inputs.skip_pss || inputs.cpu_trace || inputs.cpu_sweep || inputs.protocol_sweep }}
+          BENCH_SKIP_PSS: ${{ inputs.skip_pss || inputs.cpu_trace || inputs.cpu_sweep || inputs.protocol_sweep }}
           BENCH_CPU_TRACE: ${{ inputs.cpu_trace }}
           SPEC_FILTER: ${{ inputs.spec_filter }}
           MILLWRIGHT_MODE: ${{ inputs.millwright_mode }}

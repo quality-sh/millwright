@@ -130,6 +130,29 @@ the same command stream, verify diagnostics and traces, and check p95
 and CPU per test on real workloads before deciding. The binary protocol
 does not eliminate locator calls, script injection or actionability checks.
 
+## Fresh-context xyflow experiment
+
+Use `protocol_sweep=true` in the two-runner workflow with `target_app=xyflow`.
+This runs stock, Millwright, single-write JSON, native CBOR, locator reads,
+window lookup overlap, stack processing, CBOR + locator reads + stacks,
+then Millwright again. Only the selected benchmark processes load
+`bench/protocol-experiment.cjs`. The binary codec is a diagnostic subset
+for the pinned browser. No runner default changes.
+
+The locator arm reads the temporary result's own properties once, including
+the node reference and its preview. Public handles still get their normal
+preview. The window arm starts the same window lookup and waits for it
+before viewport setup, allowing independent page setup to proceed. It
+excludes popups, persistent contexts, headed mode and video. In six local
+pairs with 288 fresh contexts, median CPU fell 3.1%, but one pair regressed
+7.8%. Test it separately from the combined changes.
+
+The harness rejects a candidate row if the expected pipe or locator code
+never ran, or if the overlap arm never started a window lookup. Keep
+untraced CPU, test p95 and overlap separate from trace attribution. Compare
+each arm with the two controls on that runner and inspect stock outcomes
+including any failures and skips.
+
 ## Stack compatibility beyond xyflow
 
 Stock, the combined stack experiment and two Millwright controls produced

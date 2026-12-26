@@ -118,7 +118,8 @@ test('ESM failures keep stock TypeScript locations across virtual worker restart
 
 // @provenance verification: examples
 // @provenance rule: rule_mw_step_locations
-test('CPU comparisons preserve boxed and API step locations and CDP payloads', async (t) => {
+for (const protocol of [false, true])
+test(`${protocol ? 'Protocol' : 'CPU'} comparisons preserve boxed and API step locations and CDP payloads`, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-cpu-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const specs = path.join(dir, 'tests/playwright/e2e');
@@ -142,10 +143,12 @@ test('CPU comparisons preserve boxed and API step locations and CDP payloads', a
     '--target-app', 'xyflow', '--app-dir', dir,
     '--target-url', `http://127.0.0.1:${origin.address().port}`,
     '--workers', '1', '--no-profile', '--out-dir', 'reports', '--spec-filter', 'ALL',
-  ], { cwd: dir, env: { ...process.env, BENCH_CPU_SWEEP: 'true', BENCH_PROBE: 'true',
+  ], { cwd: dir, env: { ...process.env, BENCH_CPU_SWEEP: String(!protocol), BENCH_PROTOCOL_SWEEP: String(protocol), BENCH_PROBE: 'true',
     BENCH_SKIP_PSS: 'true', GITHUB_STEP_SUMMARY: '' } });
   const { rows } = JSON.parse(fs.readFileSync(path.join(dir, 'reports/results.json')));
-  assert.deepEqual(rows.map(r => r.arm), [
+  assert.deepEqual(rows.map(r => r.arm), protocol ? [
+    'stock', 'millwright', 'one-write', 'cbor', 'locator', 'window', 'stacks', 'protocol-combined', 'repeat-control',
+  ] : [
     'stock', 'millwright', 'step-stacks', 'stacks', 'no-stream', 'v8-cache', 'v8-no-stream', 'combined', 'repeat-control',
   ]);
   const locations = row => row.diagnostics.coordinator.tests[0].steps
@@ -154,6 +157,12 @@ test('CPU comparisons preserve boxed and API step locations and CDP payloads', a
   for (const row of rows) {
     assert.ok(row.strictPass);
     assert.deepEqual(locations(row), locations(rows[0]), row.arm);
+    if (protocol) {
+      const log = fs.readFileSync(path.join(dir, `reports/run-${row.arm}-w1.log`), 'utf8');
+      assert.equal(log.includes('[protocol] binary reply'), ['cbor', 'protocol-combined'].includes(row.arm));
+      assert.equal(log.includes('[protocol] locator read'), ['locator', 'protocol-combined'].includes(row.arm));
+      assert.equal(log.includes('[protocol] window overlap'), row.arm === 'window');
+    }
   }
 });
 
