@@ -1,20 +1,28 @@
 'use strict';
 
-// Clean, general Synthetic-Origin Router for Millwright's --pack-renderers mode.
+// Explicit, declarative Synthetic-Origin Router for Millwright's --pack-renderers mode.
 //
-// Combines two complementary strategies per target HTTP origin (e.g. http://localhost:3000):
-// 1. Strategy #1 ('passthrough-host', default):
-//    Routes `http://t<id>.localhost:<port>` to the target host while preserving
-//    `Host: t<id>.localhost:<port>` and `Origin`. Apps that honor the request Host
-//    automatically emit matching redirects, JSON payloads, emails, CORS, and WebAuthn
-//    origins with zero body rewriting.
-// 2. Strategy #2 ('rewrite-origin', automatic fallback):
-//    Triggered automatically for an origin if the server rejects `t<id>.localhost`
-//    (HTTP 400/403/421) OR ignores Host and still emits `http://localhost:<port>` in a
-//    `Location` header or dynamic text/HTML/JSON response body. Forwards the real `Host`,
-//    strips `Domain=` on `Set-Cookie`, rewrites `Location` / `Access-Control-Allow-Origin`,
-//    and performs a fast Buffer.indexOf check + rewrite on small dynamic text/HTML/JSON
-//    responses only (never touching binary assets or cached static files).
+// Separates three distinct concepts for every packed HTTP origin:
+//   - browserOrigin:     the synthetic loopback origin Chromium sees (e.g. http://t1-o0.localhost:3000)
+//   - applicationOrigin: the original application origin (e.g. http://localhost:3000)
+//   - upstream:          the actual network destination ({ hostname, port, host })
+//
+// Two explicit, declared routing modes (configured via millwright.config.* or --pack-origin-mode;
+// NEVER silently switched mid-run on HTTP 403/400 responses):
+//
+// 1. 'passthrough' (default):
+//    Forwards `Host: <browserHost>` and `Origin` unchanged, strips `Domain=` on `Set-Cookie`
+//    so cookies remain strictly host-only, and performs ZERO response-body rewriting or
+//    automatic retries. Cache entries stay slot-scoped unless `hostInvariantAssets: true` is
+//    explicitly declared for the origin.
+//
+// 2. 'rewrite' (explicit opt-in):
+//    Forwards the real application `Host`, `Origin`, and `Referer`; strips `Domain=` on
+//    `Set-Cookie`; rewrites `Location`, `Access-Control-Allow-Origin`, and small dynamic
+//    HTML/JSON/text response bodies back to `browserOrigin`. Because upstream always receives
+//    the real `Host`, public RFC 9111 static assets safely share cache entries per `applicationOrigin`.
+
+const { parsePackConfigFromEnv } = require('./configLoader.js');
 
 const MAX_REWRITE_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB ceiling for dynamic text inspection
 
@@ -49,11 +57,40 @@ function isStaticAssetPath(pathname) {
 
 // @provenance rule: rule_mw_pack_renderers_origin_routing
 class SyntheticOriginRouter {
-  constructor() {
-    // syntheticHostLower -> rec
+  constructor(initialConfig = null) {
+    // syntheticHostLower -> route record
     this._bySyntheticHost = new Map();
-    // realOrigin -> 'passthrough-host' | 'rewrite-origin'
-    this._originMode = new Map();
+    // Explicit override passed via configure(); if null, reads live env policy
+    this._explicitConfig = initialConfig || null;
+    // Diagnostic counter: origins in 'passthrough' mode that emitted applicationOrigin in Location
+    this._passthroughMismatches = new Map();
+  }
+
+  configure(packConfig) {
+    this._explicitConfig = packConfig || null;
+    // Refresh policy flags on already-registered routes
+    for (const rec of this._bySyntheticHost.values()) {
+      const policy = this.getOriginPolicy(rec.realOrigin);
+      rec.mode = policy.mode;
+      rec.hostInvariantAssets = policy.hostInvariantAssets;
+    }
+  }
+
+  _activeConfig() {
+    return this._explicitConfig || parsePackConfigFromEnv(process.env);
+  }
+
+  getOriginPolicy(applicationOrigin) {
+    const cfg = this._activeConfig();
+    const override = cfg.origins && cfg.origins[applicationOrigin];
+    const mode = (override && override.mode) || cfg.originMode || 'passthrough';
+    const hostInvariantAssets = override && typeof override.hostInvariantAssets === 'boolean'
+      ? override.hostInvariantAssets
+      : Boolean(cfg.hostInvariantAssets);
+    return {
+      mode: mode === 'rewrite' ? 'rewrite' : 'passthrough',
+      hostInvariantAssets,
+    };
   }
 
   register(syntheticHost, realHost) {
@@ -67,7 +104,13 @@ class SyntheticOriginRouter {
     const realPort = u.port ? Number(u.port) : 80;
     const realOrigin = u.origin;
     const syntheticOrigin = `http://${synKey}`;
+    const policy = this.getOriginPolicy(realOrigin);
     const rec = {
+      // Explicit 3-value origin model
+      browserOrigin: syntheticOrigin,
+      applicationOrigin: realOrigin,
+      upstream: { hostname: realHostname, port: realPort, host: u.host },
+      // Backwards-compatible aliases
       syntheticHost: synKey,
       syntheticOrigin,
       realHostname,
@@ -75,11 +118,10 @@ class SyntheticOriginRouter {
       realHost: u.host,
       realOrigin,
       realOriginBuf: Buffer.from(realOrigin, 'utf8'),
+      mode: policy.mode,
+      hostInvariantAssets: policy.hostInvariantAssets,
     };
     this._bySyntheticHost.set(synKey, rec);
-    if (!this._originMode.has(realOrigin)) {
-      this._originMode.set(realOrigin, 'passthrough-host');
-    }
     return rec;
   }
 
@@ -93,60 +135,77 @@ class SyntheticOriginRouter {
     return this._bySyntheticHost.get(String(hostHeader).toLowerCase()) || null;
   }
 
-  getMode(realOrigin) {
-    return this._originMode.get(realOrigin) || 'passthrough-host';
+  getMode(applicationOrigin) {
+    return this.getOriginPolicy(applicationOrigin).mode;
   }
 
-  promoteToRewrite(realOrigin) {
-    this._originMode.set(realOrigin, 'rewrite-origin');
+  // Compute safe cache key URL:
+  // - In 'rewrite' mode, upstream always receives the real Host -> safe to share per applicationOrigin.
+  // - In 'passthrough' mode, share per applicationOrigin ONLY if hostInvariantAssets is explicitly true;
+  //   otherwise keep cache key slot-scoped (parsed.href) so host-dependent assets without Vary: Host never bleed.
+  getCacheKeyUrl(parsed, syn) {
+    if (!syn)
+      return parsed.href;
+    const policy = this.getOriginPolicy(syn.realOrigin);
+    if (policy.mode === 'rewrite' || policy.hostInvariantAssets) {
+      return `${syn.realOrigin}${parsed.pathname}${parsed.search}`;
+    }
+    return parsed.href;
   }
 
-  // Prepare outbound upstream headers according to the origin's current strategy (#1 or #2)
+  // Prepare outbound upstream headers according to the origin's declared mode ('passthrough' | 'rewrite')
   prepareUpstreamHeaders(syn, cleanReqHeaders, pathname) {
-    const mode = this.getMode(syn.realOrigin);
+    const policy = this.getOriginPolicy(syn.realOrigin);
+    const mode = policy.mode;
     const out = { ...cleanReqHeaders };
-    if (mode === 'rewrite-origin') {
+    if (mode === 'rewrite') {
       out.host = syn.realHost;
       if (out.origin === syn.syntheticOrigin)
         out.origin = syn.realOrigin;
       if (typeof out.referer === 'string' && out.referer.startsWith(syn.syntheticOrigin))
         out.referer = syn.realOrigin + out.referer.slice(syn.syntheticOrigin.length);
+      // On dynamic requests in rewrite mode, request identity encoding so text/HTML/JSON URLs
+      // can be rewritten cleanly without gzip decode/re-encode overhead.
+      if (!isStaticAssetPath(pathname)) {
+        delete out['accept-encoding'];
+      }
     } else {
-      // Strategy #1: preserve synthetic Host & Origin so Host-aware frameworks stay in-origin
+      // Explicit 'passthrough' mode: preserve synthetic Host, Origin, and Accept-Encoding untouched
       out.host = syn.syntheticHost;
-    }
-    // On dynamic loopback requests (non-static), request identity encoding so we can detect
-    // or rewrite emitted realOrigin URLs in HTML/JSON without gzip decode/re-encode overhead.
-    if (!isStaticAssetPath(pathname)) {
-      delete out['accept-encoding'];
     }
     return { headers: out, mode };
   }
 
-  // Returns true if a Strategy #1 response looks like a Host-allowlist rejection that should
-  // be retried transparently under Strategy #2 ('rewrite-origin').
-  shouldRetryWithRealHost(mode, status, method) {
-    if (mode !== 'passthrough-host')
-      return false;
-    if (status !== 400 && status !== 403 && status !== 421)
-      return false;
-    // Safe to retry idempotent methods automatically
-    return method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
+  _recordPassthroughMismatch(applicationOrigin) {
+    this._passthroughMismatches.set(
+      applicationOrigin,
+      (this._passthroughMismatches.get(applicationOrigin) || 0) + 1,
+    );
+  }
+
+  getDiagnostics() {
+    return {
+      passthroughOriginMismatches: Object.fromEntries(this._passthroughMismatches.entries()),
+    };
   }
 
   rewriteResponseHeadersObj(headers, syn) {
     if (!syn || !headers)
       return headers;
+    const mode = this.getOriginPolicy(syn.realOrigin).mode;
     const out = { ...headers };
     if (out['set-cookie']) {
       out['set-cookie'] = stripCookieDomain(out['set-cookie']);
     }
-    if (typeof out.location === 'string' && out.location.startsWith(syn.realOrigin)) {
-      this.promoteToRewrite(syn.realOrigin);
-      out.location = syn.syntheticOrigin + out.location.slice(syn.realOrigin.length);
-    }
-    if (typeof out['access-control-allow-origin'] === 'string' && out['access-control-allow-origin'].trim() === syn.realOrigin) {
-      out['access-control-allow-origin'] = syn.syntheticOrigin;
+    if (mode === 'rewrite') {
+      if (typeof out.location === 'string' && out.location.startsWith(syn.realOrigin)) {
+        out.location = syn.syntheticOrigin + out.location.slice(syn.realOrigin.length);
+      }
+      if (typeof out['access-control-allow-origin'] === 'string' && out['access-control-allow-origin'].trim() === syn.realOrigin) {
+        out['access-control-allow-origin'] = syn.syntheticOrigin;
+      }
+    } else if (typeof out.location === 'string' && out.location.startsWith(syn.realOrigin)) {
+      this._recordPassthroughMismatch(syn.realOrigin);
     }
     return out;
   }
@@ -154,6 +213,7 @@ class SyntheticOriginRouter {
   rewriteResponseRawHeaders(rawHeaders, syn) {
     if (!syn || !Array.isArray(rawHeaders))
       return rawHeaders;
+    const mode = this.getOriginPolicy(syn.realOrigin).mode;
     const out = [];
     for (let i = 0; i < rawHeaders.length; i += 2) {
       const name = rawHeaders[i];
@@ -161,11 +221,14 @@ class SyntheticOriginRouter {
       let val = rawHeaders[i + 1];
       if (lower === 'set-cookie') {
         val = stripCookieDomain(val);
+      } else if (mode === 'rewrite') {
+        if (lower === 'location' && typeof val === 'string' && val.startsWith(syn.realOrigin)) {
+          val = syn.syntheticOrigin + val.slice(syn.realOrigin.length);
+        } else if (lower === 'access-control-allow-origin' && typeof val === 'string' && val.trim() === syn.realOrigin) {
+          val = syn.syntheticOrigin;
+        }
       } else if (lower === 'location' && typeof val === 'string' && val.startsWith(syn.realOrigin)) {
-        this.promoteToRewrite(syn.realOrigin);
-        val = syn.syntheticOrigin + val.slice(syn.realOrigin.length);
-      } else if (lower === 'access-control-allow-origin' && typeof val === 'string' && val.trim() === syn.realOrigin) {
-        val = syn.syntheticOrigin;
+        this._recordPassthroughMismatch(syn.realOrigin);
       }
       out.push(name, val);
     }
@@ -174,6 +237,9 @@ class SyntheticOriginRouter {
 
   shouldInspectBody(syn, status, resHeaders, isCacheable, pathname) {
     if (!syn || isCacheable || isStaticAssetPath(pathname))
+      return false;
+    // Only inspect/rewrite dynamic response bodies when 'rewrite' mode is explicitly declared
+    if (this.getOriginPolicy(syn.realOrigin).mode !== 'rewrite')
       return false;
     if (status === 204 || status === 304)
       return false;
@@ -190,23 +256,24 @@ class SyntheticOriginRouter {
     return true;
   }
 
-  // Fast-path Buffer scan: zero string allocation when realOrigin is absent.
-  // When present, promotes the origin to 'rewrite-origin' and rewrites all occurrences.
+  // Fast Buffer.indexOf check + rewrite for dynamic text/HTML/JSON in explicit 'rewrite' mode
   rewriteDynamicBody(bodyBuf, syn) {
     if (!syn || !bodyBuf || bodyBuf.length === 0)
       return { body: bodyBuf, changed: false };
     if (bodyBuf.indexOf(syn.realOriginBuf) === -1)
       return { body: bodyBuf, changed: false };
-    this.promoteToRewrite(syn.realOrigin);
     const text = bodyBuf.toString('utf8');
     const replaced = text.split(syn.realOrigin).join(syn.syntheticOrigin);
+    if (replaced === text)
+      return { body: bodyBuf, changed: false };
     return { body: Buffer.from(replaced, 'utf8'), changed: true };
   }
 }
 
 module.exports = {
   SyntheticOriginRouter,
+  MAX_REWRITE_BODY_BYTES,
   stripCookieDomain,
   isRewritableContentType,
-  MAX_REWRITE_BODY_BYTES,
+  isStaticAssetPath,
 };

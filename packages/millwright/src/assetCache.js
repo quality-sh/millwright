@@ -357,6 +357,14 @@ class SharedAssetProxy {
     this._router.unregister(syntheticHost);
   }
 
+  configurePackRouter(packConfig) {
+    this._router.configure(packConfig);
+  }
+
+  getRouterDiagnostics() {
+    return this._router.getDiagnostics();
+  }
+
   stats() {
     return {
       hits: this.hits,
@@ -520,19 +528,22 @@ class SharedAssetProxy {
       return;
     }
 
-    // Canonicalize cache URL to the real origin so all packed synthetic origins share cached immutable assets
-    const canonicalUrl = syn ? `${syn.realOrigin}${parsed.pathname}${parsed.search}` : parsed.href;
+    // Compute safe cache key URL:
+    // - In explicit 'rewrite' mode or when hostInvariantAssets: true, share across synthetic aliases.
+    // - In default 'passthrough' mode without hostInvariantAssets, keep cache slot-scoped so
+    //   host-dependent assets without Vary: Host can never leak across tests.
+    const cacheKeyUrl = this._router.getCacheKeyUrl(parsed, syn);
     const cacheEnabled = process.env.MILLWRIGHT_ASSET_CACHE === '1' || !syn;
-    const eligible = cacheEnabled && isEligibleRequest(clientReq.method, canonicalUrl, clientReq.headers);
+    const eligible = cacheEnabled && isEligibleRequest(clientReq.method, cacheKeyUrl, clientReq.headers);
 
     if (!eligible) {
       this.bypassed++;
-      this._streamForward(parsed, canonicalUrl, targetHost, targetPort, clientReq, clientRes, false, null, syn);
+      this._streamForward(parsed, cacheKeyUrl, targetHost, targetPort, clientReq, clientRes, false, null, syn);
       return;
     }
 
     // 1. Fast path: zero-base64 in-memory cache hit
-    const cached = this._lookup(canonicalUrl, clientReq.headers);
+    const cached = this._lookup(cacheKeyUrl, clientReq.headers);
     if (cached) {
       clientRes.writeHead(cached.status, cached.statusMessage, this._router.rewriteResponseHeadersObj(cached.headers, syn));
       clientRes.end(cached.body);
@@ -541,7 +552,7 @@ class SharedAssetProxy {
 
     // 2. Coalesce concurrent unauthenticated cold fetches to prevent thundering herd
     const canCoalesce = !clientReq.headers.cookie;
-    const inflightKey = `${canonicalUrl}\0ae=${String(clientReq.headers['accept-encoding'] || '').toLowerCase()}`;
+    const inflightKey = `${cacheKeyUrl}\0ae=${String(clientReq.headers['accept-encoding'] || '').toLowerCase()}`;
     if (canCoalesce && this._inflight.has(inflightKey)) {
       this._inflight.get(inflightKey).then((entry) => {
         if (clientRes.writableEnded || clientRes.destroyed)
@@ -554,7 +565,7 @@ class SharedAssetProxy {
           return;
         }
         // In-flight request turned out non-cacheable (or failed): forward independently
-        this._streamForward(parsed, canonicalUrl, targetHost, targetPort, clientReq, clientRes, false, null, syn);
+        this._streamForward(parsed, cacheKeyUrl, targetHost, targetPort, clientReq, clientRes, false, null, syn);
       });
       return;
     }
@@ -575,17 +586,15 @@ class SharedAssetProxy {
       };
     }
 
-    this._streamForward(parsed, canonicalUrl, targetHost, targetPort, clientReq, clientRes, true, resolveInflight, syn);
+    this._streamForward(parsed, cacheKeyUrl, targetHost, targetPort, clientReq, clientRes, true, resolveInflight, syn);
   }
 
-  _streamForward(parsed, canonicalUrl, targetHost, targetPort, clientReq, clientRes, tryCache, resolveInflight, syn, retried = false) {
+  _streamForward(parsed, canonicalUrl, targetHost, targetPort, clientReq, clientRes, tryCache, resolveInflight, syn) {
     const baseReqHeaders = stripHopByHopHeaders(clientReq.headers);
     let reqHeaders;
-    let routeMode = null;
     if (syn) {
       const prepared = this._router.prepareUpstreamHeaders(syn, baseReqHeaders, parsed.pathname);
       reqHeaders = prepared.headers;
-      routeMode = prepared.mode;
     } else {
       reqHeaders = baseReqHeaders;
       reqHeaders.host = parsed.host;
@@ -603,15 +612,6 @@ class SharedAssetProxy {
       (upstreamRes) => {
         const status = upstreamRes.statusCode || 502;
         const statusMessage = upstreamRes.statusMessage;
-
-        // Strategy #1 -> #2 automatic fallback: if upstream rejects synthetic Host on an idempotent
-        // request (400/403/421), promote origin to 'rewrite-origin' and retry cleanly once.
-        if (syn && !retried && this._router.shouldRetryWithRealHost(routeMode, status, clientReq.method)) {
-          this._router.promoteToRewrite(syn.realOrigin);
-          upstreamRes.resume();
-          this._streamForward(parsed, canonicalUrl, targetHost, targetPort, clientReq, clientRes, tryCache, resolveInflight, syn, true);
-          return;
-        }
 
         const policy = tryCache ? evaluateCacheableResponse(status, upstreamRes.headers, clientReq.headers) : null;
         const contentLength = parseNonNegativeInt(String(upstreamRes.headers['content-length'] || ''));

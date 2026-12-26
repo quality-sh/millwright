@@ -12,7 +12,7 @@ const repoRoot = path.resolve(__dirname, '..');
 const require = createRequire(import.meta.url);
 const playwrightCli = path.join(path.dirname(require.resolve('@playwright/test/package.json')), 'cli.js');
 const millwrightBin = path.join(repoRoot, 'packages/millwright/bin/millwright.mjs');
-const cfgPath = path.join(__dirname, 'millwright.config.mjs');
+const cfgPath = path.join(__dirname, 'playwright-millwright.config.mjs');
 
 function spawnRunner(args, env) {
   return new Promise((resolve, reject) => {

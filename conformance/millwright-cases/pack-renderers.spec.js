@@ -3,14 +3,16 @@ import http from 'node:http';
 import { test, expect } from '@playwright/test';
 
 // Phase 3A Witness: Zero-Fork Single-Renderer Multi-Test Packing (--pack-renderers)
-// with the two-strategy SyntheticOriginRouter (#1 passthrough-host -> #2 rewrite-origin fallback).
+// with the explicit declarative SyntheticOriginRouter contract.
 //
-// Verifies across 16 tests / 8 concurrent workers packed into <= 2 Chromium Renderer OS processes:
-// 1. Strategy #1 (Host-preserving): server honors `Host: t<id>.localhost:<port>`, wildcard Set-Cookie
-//    Domain attributes are stripped, redirects stay in-origin, page.url()/toHaveURL() match real URL,
-//    per-test storage/cookies/routes/pages stay 100% isolated, and canonical --asset-cache deduplicates.
-// 2. Strategy #2 (Automatic fallback): strict server rejecting unknown Host with 403 AND emitting
-//    real origin URLs inside dynamic JSON response bodies transparently promotes to rewrite-origin.
+// Verifies across 16 parallel tests / 8 workers packed into <= 2 Chromium Renderer OS processes:
+// 1. Explicit 'passthrough' mode (default): preserves `Host: t<slot>-o<idx>.localhost:<port>`
+//    end-to-end, strips wildcard Set-Cookie Domain attributes, keeps storage/cookies/routes/pages
+//    100% isolated, and shares immutable assets when --pack-host-invariant-assets is declared.
+// 2. 1-to-1 per-origin alias bijection: two distinct hostnames on the SAME port (`127.0.0.1:<port>`
+//    and `localhost:<port>`) receive distinct aliases (`t<slot>-o0` vs `t<slot>-o1`) with isolated storage.
+// 3. Zero silent 403 retry: a genuine HTTP 403 response hits upstream exactly once and does not
+//    mutate routing mode.
 
 function countChildRenderers(rootPid) {
   const pids = fs.readdirSync('/proc').filter(d => /^\d+$/.test(d)).map(Number);
@@ -41,6 +43,7 @@ async function getSharedTestServer() {
   if (!globalThis.__MW_PACK_WITNESS_SRV__) {
     globalThis.__MW_PACK_WITNESS_SRV__ = (async () => {
       let assetFetches = 0;
+      let forbiddenHits = 0;
       const srv = http.createServer((req, res) => {
         const u = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
         if (u.pathname === '/shared.js') {
@@ -50,6 +53,12 @@ async function getSharedTestServer() {
             'Cache-Control': 'public, max-age=31536000, immutable',
           });
           res.end('window.__sharedAssetLoaded = true;');
+          return;
+        }
+        if (u.pathname === '/admin-forbidden') {
+          forbiddenHits++;
+          res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ error: 'forbidden', hits: forbiddenHits, host: req.headers.host }));
           return;
         }
         if (u.pathname === '/redirect') {
@@ -79,49 +88,16 @@ async function getSharedTestServer() {
       await new Promise(r => srv.listen(0, '127.0.0.1', r));
       srv.unref();
       const port = srv.address().port;
-      return { srv, port, baseUrl: `http://127.0.0.1:${port}`, getAssetFetches: () => assetFetches };
+      return {
+        srv,
+        port,
+        baseUrl: `http://127.0.0.1:${port}`,
+        getAssetFetches: () => assetFetches,
+        getForbiddenHits: () => forbiddenHits,
+      };
     })();
   }
   return await globalThis.__MW_PACK_WITNESS_SRV__;
-}
-
-async function getStrictHostServer() {
-  if (!globalThis.__MW_PACK_STRICT_SRV__) {
-    globalThis.__MW_PACK_STRICT_SRV__ = (async () => {
-      let port = 0;
-      const srv = http.createServer((req, res) => {
-        const expectedHost = `127.0.0.1:${port}`;
-        if (req.headers.host !== expectedHost) {
-          res.writeHead(403, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
-          res.end(`Invalid Host: ${req.headers.host}`);
-          return;
-        }
-        const u = new URL(req.url, `http://${expectedHost}`);
-        if (u.pathname === '/api/next') {
-          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-          res.end(JSON.stringify({ redirectTo: `http://${expectedHost}/landed` }));
-          return;
-        }
-        if (u.pathname === '/landed') {
-          res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
-          res.end('<!doctype html><html><body><div id="landed">strict-ok</div></body></html>');
-          return;
-        }
-        res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
-        res.end(`<!doctype html><html><body><button id="go">Go</button><script>
-          document.getElementById('go').addEventListener('click', async () => {
-            const data = await (await fetch('/api/next')).json();
-            window.location.href = data.redirectTo;
-          });
-        </script></body></html>`);
-      });
-      await new Promise(r => srv.listen(0, '127.0.0.1', r));
-      srv.unref();
-      port = srv.address().port;
-      return { srv, port, baseUrl: `http://127.0.0.1:${port}` };
-    })();
-  }
-  return await globalThis.__MW_PACK_STRICT_SRV__;
 }
 
 test.describe.configure({ mode: 'parallel' });
@@ -210,21 +186,48 @@ for (let i = 0; i < 16; i++) {
     expect(state.idbVal).toBe(`idb_${i}`);
     expect(state.cacheVal).toBe(`cache_${i}`);
     expect(state.mocked).toBe(`mock-${i}`);
-    // Strategy #1 preserves synthetic Host & Origin end-to-end when server accepts it
-    expect(state.echo.host).toMatch(new RegExp(`^t\\d+\\.localhost:${port}$`));
+    // Explicit passthrough mode preserves 1-to-1 per-origin synthetic Host & Origin end-to-end
+    expect(state.echo.host).toMatch(new RegExp(`^t\\d+-o\\d+\\.localhost:${port}$`));
     expect(state.echo.origin).toBe(`http://${state.echo.host}`);
     expect(state.echo.cookie).toBe(`srv_cookie=val_${i}; client_c=c_${i}`);
-    // Canonicalized --asset-cache deduplicates /shared.js across all 16 synthetic origins
+    // With --pack-host-invariant-assets declared, --asset-cache deduplicates /shared.js across slots
     expect(getAssetFetches()).toBeLessThanOrEqual(8);
   });
 }
 
 // @provenance verification: examples
 // @provenance rule: rule_mw_pack_renderers_origin_routing
-test('packed-router-strategy2: strict Host allowlist (403) + JSON body absolute URL auto-promotes cleanly', async ({ page }) => {
-  const { baseUrl } = await getStrictHostServer();
-  await page.goto(`${baseUrl}/`, { waitUntil: 'load' });
-  await page.click('#go');
-  await expect(page).toHaveURL(`${baseUrl}/landed`);
-  await expect(page.locator('#landed')).toHaveText('strict-ok');
+test('packed-multi-origin-and-403-fidelity: distinct same-port aliases and zero silent 403 retry', async ({ context, page }) => {
+  const { port, getForbiddenHits } = await getSharedTestServer();
+  expect(context.__bwPackedSession).toBeTruthy();
+
+  // Origin A: 127.0.0.1:<port>
+  await page.goto(`http://127.0.0.1:${port}/app`, { waitUntil: 'load' });
+  const originA = await page.evaluate(async () => {
+    localStorage.setItem('which', 'origin-A');
+    const echo = await (await fetch('/api/echo')).json();
+    const res = await fetch('/admin-forbidden');
+    const body = await res.json();
+    return { host: echo.host, status: res.status, body };
+  });
+
+  // Genuine 403 must reach upstream EXACTLY once (never silently retried or mutated to rewrite mode)
+  expect(originA.status).toBe(403);
+  expect(originA.body.error).toBe('forbidden');
+  expect(getForbiddenHits()).toBe(1);
+  expect(originA.host).toMatch(new RegExp(`^t\\d+-o0\\.localhost:${port}$`));
+
+  // Origin B: localhost:<port> (different hostname on the EXACT SAME port)
+  await page.goto(`http://localhost:${port}/app`, { waitUntil: 'load' });
+  const originB = await page.evaluate(async () => {
+    const existing = localStorage.getItem('which');
+    localStorage.setItem('which', 'origin-B');
+    const echo = await (await fetch('/api/echo')).json();
+    return { existing, host: echo.host };
+  });
+
+  // Must get a distinct alias (t<slot>-o1) and MUST NOT see Origin A's localStorage!
+  expect(originB.existing).toBeNull();
+  expect(originB.host).toMatch(new RegExp(`^t\\d+-o1\\.localhost:${port}$`));
+  expect(originB.host).not.toBe(originA.host);
 });

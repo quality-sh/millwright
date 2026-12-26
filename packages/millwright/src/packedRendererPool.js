@@ -19,6 +19,7 @@
 
 const { sharedAssetProxy } = require('./assetCache.js');
 const { workerStorage, sharedBrowserPool } = require('./asyncContext.js');
+const { parsePackConfigFromEnv } = require('./configLoader.js');
 
 const DISQUALIFYING_KEYS = new Set([
   'recordVideo',
@@ -31,26 +32,76 @@ const DISQUALIFYING_KEYS = new Set([
   'geolocation',
 ]);
 
-function canPackContext(browserName, options, captureVideo, traceActive) {
+function matchesIsolatePattern(pattern, targetText) {
+  if (!targetText)
+    return false;
+  if (typeof pattern === 'string') {
+    if (pattern.includes('*')) {
+      const escaped = pattern
+        .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+        .replace(/\*\*/g, '.*')
+        .replace(/\*/g, '[^/]*');
+      return new RegExp(escaped, 'i').test(targetText);
+    }
+    return targetText.toLowerCase().includes(pattern.toLowerCase());
+  }
+  if (pattern && typeof pattern === 'object' && typeof pattern.__re === 'string') {
+    try {
+      return new RegExp(pattern.__re, pattern.flags || '').test(targetText);
+    } catch {
+      return false;
+    }
+  }
+  if (pattern instanceof RegExp)
+    return pattern.test(targetText);
+  return false;
+}
+
+function isTestExplicitlyIsolated(testInfo, packConfig) {
+  const patterns = packConfig && Array.isArray(packConfig.isolateTests) ? packConfig.isolateTests : [];
+  if (patterns.length === 0 || !testInfo)
+    return false;
+  const filePath = String(testInfo.file || '').replace(/\\/g, '/');
+  const fullTitle = Array.isArray(testInfo.titlePath)
+    ? testInfo.titlePath.join(' › ')
+    : String(testInfo.title || '');
+  for (const pat of patterns) {
+    if (matchesIsolatePattern(pat, filePath) || matchesIsolatePattern(pat, fullTitle))
+      return true;
+  }
+  return false;
+}
+
+function evaluatePackEligibility(browserName, options, captureVideo, traceActive, testInfo, packConfig = parsePackConfigFromEnv(process.env)) {
   if (process.env.MILLWRIGHT_PACK_RENDERERS !== '1')
-    return false;
-  if (browserName !== 'chromium' || captureVideo || traceActive)
-    return false;
+    return { eligible: false, reason: 'disabled' };
+  if (isTestExplicitlyIsolated(testInfo, packConfig))
+    return { eligible: false, reason: 'isolateTests' };
+  if (browserName !== 'chromium')
+    return { eligible: false, reason: `browser:${browserName}` };
+  if (captureVideo)
+    return { eligible: false, reason: 'recordVideo' };
+  if (traceActive)
+    return { eligible: false, reason: 'trace' };
   if (options && typeof options === 'object') {
     for (const key of Object.keys(options)) {
       if (DISQUALIFYING_KEYS.has(key) && options[key] !== undefined && options[key] !== null)
-        return false;
+        return { eligible: false, reason: `option:${key}` };
     }
     if (options.offline === true)
-      return false;
+      return { eligible: false, reason: 'option:offline' };
     if (Array.isArray(options.permissions) && options.permissions.length > 0)
-      return false;
+      return { eligible: false, reason: 'option:permissions' };
     if (options.extraHTTPHeaders && Object.keys(options.extraHTTPHeaders).length > 0)
-      return false;
+      return { eligible: false, reason: 'option:extraHTTPHeaders' };
     if (options.baseURL && typeof options.baseURL === 'string' && !options.baseURL.startsWith('http://'))
-      return false;
+      return { eligible: false, reason: 'non-http-baseURL' };
   }
-  return true;
+  return { eligible: true, reason: null };
+}
+
+function canPackContext(browserName, options, captureVideo, traceActive, testInfo) {
+  return evaluatePackEligibility(browserName, options, captureVideo, traceActive, testInfo).eligible;
 }
 
 function sharedBucketSignature(options) {
@@ -82,7 +133,10 @@ class PackedContextSession {
     this.baseURL = baseURL || null;
     this.testInfo = testInfo || null;
     this.ownedPages = new Set();
-    // realOrigin -> { syntheticOrigin, syntheticHost, realHost }
+    // Monotonic per-slot origin counter so multiple real origins on the same port
+    // (e.g. http://localhost:3000 and http://127.0.0.1:3000) get distinct 1-to-1 aliases.
+    this._originSeq = 0;
+    // realOrigin -> { syntheticOrigin, syntheticHost, realHost, realOrigin }
     this.realToSyn = new Map();
     // syntheticOrigin -> realOrigin
     this.synToReal = new Map();
@@ -106,14 +160,15 @@ class PackedContextSession {
     }
     if (parsed.protocol !== 'http:')
       return rawUrl;
-    if (/^t\d+\.localhost$/i.test(parsed.hostname))
+    if (/^t\d+(?:-o\d+)?\.localhost$/i.test(parsed.hostname))
       return parsed.href;
 
     const realOrigin = parsed.origin;
     let rec = this.realToSyn.get(realOrigin);
     if (!rec) {
+      const originIdx = this._originSeq++;
       const portSuffix = parsed.port ? `:${parsed.port}` : '';
-      const syntheticHost = `t${this.slotId}.localhost${portSuffix}`;
+      const syntheticHost = `t${this.slotId}-o${originIdx}.localhost${portSuffix}`;
       const syntheticOrigin = `http://${syntheticHost}`;
       rec = { syntheticOrigin, syntheticHost, realHost: parsed.host, realOrigin };
       this.realToSyn.set(realOrigin, rec);
@@ -413,6 +468,7 @@ class PackedRendererPool {
     this._sharedContexts = new WeakMap();
     this._allContexts = new Set();
     this._seq = 0;
+    this._stats = { packed: 0, isolated: 0, reasons: new Map() };
 
     sharedBrowserPool.onDisconnect((browser) => {
       this._sharedContexts.delete(browser);
@@ -421,6 +477,20 @@ class PackedRendererPool {
 
   isEnabled() {
     return process.env.MILLWRIGHT_PACK_RENDERERS === '1';
+  }
+
+  _recordFallback(reason) {
+    this._stats.isolated++;
+    this._stats.reasons.set(reason, (this._stats.reasons.get(reason) || 0) + 1);
+  }
+
+  getStats() {
+    return {
+      packed: this._stats.packed,
+      isolated: this._stats.isolated,
+      reasons: Object.fromEntries(this._stats.reasons.entries()),
+      router: sharedAssetProxy.getRouterDiagnostics(),
+    };
   }
 
   async _getSharedContext(browser, bucketSig, sharedOpts) {
@@ -446,14 +516,22 @@ class PackedRendererPool {
   }
 
   async acquire(browser, browserName, combinedContextOptions, captureVideo, traceActive, testInfo) {
-    if (!canPackContext(browserName, combinedContextOptions, captureVideo, traceActive))
+    const check = evaluatePackEligibility(browserName, combinedContextOptions, captureVideo, traceActive, testInfo);
+    if (!check.eligible) {
+      if (check.reason !== 'disabled')
+        this._recordFallback(check.reason);
       return null;
-    if (!browser || !browser.isConnected?.())
+    }
+    if (!browser || !browser.isConnected?.()) {
+      this._recordFallback('browser-disconnected');
       return null;
+    }
 
     const bucketSig = sharedBucketSignature(combinedContextOptions);
-    if (!bucketSig)
+    if (!bucketSig) {
+      this._recordFallback('unhashable-options');
       return null;
+    }
 
     await sharedAssetProxy.ensureStarted();
     const sharedOpts = { ...(combinedContextOptions || {}) };
@@ -462,11 +540,24 @@ class PackedRendererPool {
 
     const sharedContext = await this._getSharedContext(browser, bucketSig, sharedOpts);
     const slotId = ++this._seq;
+    this._stats.packed++;
     const session = new PackedContextSession(slotId, sharedContext, testBaseURL, testInfo);
     return createPackedContextFacade(session);
   }
 
   async closeAll() {
+    const total = this._stats.packed + this._stats.isolated;
+    const routerDiag = sharedAssetProxy.getRouterDiagnostics();
+    const mismatchEntries = Object.entries(routerDiag.passthroughOriginMismatches || {});
+    if (this.isEnabled() && total > 0 && (this._stats.isolated > 0 || mismatchEntries.length > 0)) {
+      const reasonParts = Array.from(this._stats.reasons.entries()).map(([k, v]) => `${k}=${v}`).join(', ');
+      const suffix = reasonParts ? ` (${reasonParts})` : '';
+      console.error(`[millwright] pack-renderers: ${this._stats.packed}/${total} packed, ${this._stats.isolated}/${total} native-isolated${suffix}`);
+      if (mismatchEntries.length > 0) {
+        const list = mismatchEntries.map(([orig, count]) => `${orig} (${count}x)`).join(', ');
+        console.error(`[millwright] pack-renderers warning: passthrough origin(s) emitted real-origin Location headers: ${list}. Configure packRenderers.originMode: "rewrite" or add matching tests to packRenderers.isolateTests.`);
+      }
+    }
     const list = Array.from(this._allContexts);
     this._allContexts.clear();
     await Promise.all(list.map(c => c.close().catch(() => {})));
@@ -479,4 +570,5 @@ module.exports = {
   PackedRendererPool,
   packedRendererPool,
   canPackContext,
+  evaluatePackEligibility,
 };

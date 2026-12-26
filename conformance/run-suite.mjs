@@ -118,7 +118,7 @@ const bwRun = spawnSync(
     '--browser-roots=2',
     '--asset-cache',
     'test',
-    '-c', path.join(__dirname, 'millwright.config.mjs'),
+    '-c', path.join(__dirname, 'playwright-millwright.config.mjs'),
     'defects.spec.js',
     'security.spec.js',
     'virtual-isolation.spec.js',
@@ -145,7 +145,7 @@ const defect4Run = spawnSync(
     '--worker-isolation=virtual',
     '--browser-roots=0',
     'test',
-    '-c', path.join(__dirname, 'millwright.config.mjs'),
+    '-c', path.join(__dirname, 'playwright-millwright.config.mjs'),
     'defect4-aftereach-skip.spec.js',
     '--reporter=json',
     '--output', path.join(__dirname, 'runs', 'millwright-defect4'),
@@ -179,7 +179,7 @@ const fastHeadlessRun = spawnSync(
     '--browser-roots=1',
     '--fast-headless',
     'test',
-    '-c', path.join(__dirname, 'millwright.config.mjs'),
+    '-c', path.join(__dirname, 'playwright-millwright.config.mjs'),
     'fast-headless.spec.js',
     '--output', path.join(__dirname, 'runs', 'millwright-fast-headless'),
   ],
@@ -203,7 +203,7 @@ const lazyPaintRun = spawnSync(
     '--browser-roots=1',
     '--lazy-paint',
     'test',
-    '-c', path.join(__dirname, 'millwright.config.mjs'),
+    '-c', path.join(__dirname, 'playwright-millwright.config.mjs'),
     'chromium-capture-parity.spec.js',
     '--output', path.join(__dirname, 'runs', 'millwright-lazy-paint'),
   ],
@@ -227,7 +227,7 @@ const v8CodeCacheRun = spawnSync(
     '--v8-code-cache',
     '--lazy-paint',
     'test',
-    '-c', path.join(__dirname, 'millwright.config.mjs'),
+    '-c', path.join(__dirname, 'playwright-millwright.config.mjs'),
     'v8-code-cache.spec.js',
     '--workers=1',
     '--output', path.join(__dirname, 'runs', 'millwright-v8-code-cache'),
@@ -248,13 +248,16 @@ const packRenderersRun = spawnSync(
   process.execPath,
   [
     millwrightBin,
+    '--no-config',
     '--worker-isolation=virtual',
     '--pack-renderers',
+    '--pack-origin-mode=passthrough',
+    '--pack-host-invariant-assets',
     '--renderer-limit=2',
     '--asset-cache',
     '--lazy-paint',
     'test',
-    '-c', path.join(__dirname, 'millwright.config.mjs'),
+    '-c', path.join(__dirname, 'playwright-millwright.config.mjs'),
     'pack-renderers.spec.js',
     '--workers=8',
     '--output', path.join(__dirname, 'runs', 'millwright-pack-renderers'),
@@ -269,6 +272,44 @@ const packRenderersRun = spawnSync(
 if (packRenderersRun.status !== 0)
   failed = true;
 
+// Verify declarative millwright.config.json, explicit rewrite mode, host-dependent cache isolation,
+// and declarative isolateTests native-context fallback
+console.log('\n=== Millwright Declarative Config & Origin Contract Witness ===');
+const cfgWitnessDir = path.join(__dirname, 'runs', 'millwright-config-contract');
+mkdirSync(cfgWitnessDir, { recursive: true });
+const cfgWitnessFile = path.join(cfgWitnessDir, 'millwright.config.json');
+writeFileSync(cfgWitnessFile, JSON.stringify({
+  workerIsolation: 'virtual',
+  assetCache: true,
+  lazyPaint: true,
+  packRenderers: {
+    enabled: true,
+    rendererLimit: 2,
+    originMode: 'rewrite',
+    isolateTests: ['native-isolated-passkey'],
+  },
+}, null, 2) + '\n');
+const configContractRun = spawnSync(
+  process.execPath,
+  [
+    millwrightBin,
+    '--millwright-config', cfgWitnessFile,
+    'test',
+    '-c', path.join(__dirname, 'playwright-millwright.config.mjs'),
+    'config-and-origin-contract.spec.js',
+    '--workers=2',
+    '--output', cfgWitnessDir,
+  ],
+  {
+    cwd: __dirname,
+    env: { ...process.env, ...(chromeBin ? { CHROME_BIN: chromeBin } : {}) },
+    stdio: 'inherit',
+    timeout: 30000,
+  },
+);
+if (configContractRun.status !== 0)
+  failed = true;
+
 // Verify Phase 3B opt-in --timewarp accelerates JS debounces, CSS transitions, and monotonic clocks
 console.log('\n=== Millwright Phase 3B --timewarp Clock & Animation Acceleration Witness ===');
 const timewarpRun = spawnSync(
@@ -279,7 +320,7 @@ const timewarpRun = spawnSync(
     '--browser-roots=1',
     '--timewarp=10',
     'test',
-    '-c', path.join(__dirname, 'millwright.config.mjs'),
+    '-c', path.join(__dirname, 'playwright-millwright.config.mjs'),
     'timewarp.spec.js',
     '--workers=1',
     '--output', path.join(__dirname, 'runs', 'millwright-timewarp'),
@@ -303,7 +344,7 @@ const crashRecoveryRun = spawnSync(
     '--worker-isolation=virtual',
     '--browser-roots=1',
     'test',
-    '-c', path.join(__dirname, 'millwright.config.mjs'),
+    '-c', path.join(__dirname, 'playwright-millwright.config.mjs'),
     'browser-crash-recovery.spec.js',
     '--workers=1',
     '--output', path.join(__dirname, 'runs', 'millwright-crash-recovery'),
@@ -327,7 +368,7 @@ const artifactsRun = spawnSync(
     '--worker-isolation=virtual',
     '--browser-roots=1',
     'test',
-    '-c', path.join(__dirname, 'millwright.config.mjs'),
+    '-c', path.join(__dirname, 'playwright-millwright.config.mjs'),
     'artifacts-isolation.spec.js',
     '--workers=2',
     '--reporter=json',
