@@ -33,19 +33,31 @@ export async function verifyBuild(local, build) {
     const page = await browser.newPage();
     const errors = [];
     const checks = [];
+    const missing = new Set();
     page.on('pageerror', error => errors.push(error.stack || error.message));
-    page.on('requestfailed', req => errors.push(`${req.url()} ${req.failure()?.errorText}`));
+    page.on('requestfailed', req => {
+      // Chromium also reports ERR_ABORTED after a script's HTTP 404.
+      if (!missing.has(req)) errors.push(`${req.url()} ${req.failure()?.errorText}`);
+    });
     page.on('response', response => {
       const url = new URL(response.url());
       if (url.origin !== local.origin) return;
+      if (response.status() === 404) missing.add(response.request());
       checks.push(compare(response, url.pathname).catch(error => `${url.pathname}: ${error.message}`));
     });
     async function compare(response, pathname) {
       const file = pathname === '/' ? 'index.html' : pathname.slice(1);
-      const [expected, actual] = await Promise.all([
-        readFile(path.join(build, file)), response.body(),
-      ]);
-      if (response.status() === 200 && expected.equals(actual)) return;
+      const expected = await readFile(path.join(build, file)).catch(error => {
+        if (error.code === 'ENOENT' && response.status() === 404 && pathname !== '/') return null;
+        throw error;
+      });
+      if (!expected) {
+        console.log(`[setup] ${pathname} absent from host build, HTTP 404`);
+        return;
+      }
+      if (response.status() !== 200) return `${pathname} HTTP ${response.status()}`;
+      const actual = await response.body();
+      if (expected.equals(actual)) return;
       let at = 0;
       while (at < actual.length && actual[at] === expected[at]) at++;
       return `${pathname} HTTP ${response.status()} ${response.headers()['content-type']} ` +
@@ -57,7 +69,7 @@ export async function verifyBuild(local, build) {
     const differences = (await Promise.all(checks)).filter(Boolean);
     if (differences.length || errors.length)
       throw Error(`Playground preflight failed:\n${[...differences, ...errors].join('\n')}`);
-    return checks.length;
+    return checks.length - missing.size;
   } finally {
     await browser.close();
   }

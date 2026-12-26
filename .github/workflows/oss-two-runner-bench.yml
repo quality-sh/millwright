@@ -282,14 +282,23 @@ jobs:
               }
             } catch {}
 
-            // SPA fallback for client-side routes
-            serveFile(req, res, indexHtmlPath, true);
+            // Only navigations can fall back to the SPA shell. Returning HTML
+            // for a missing script makes Chromium parse it as JavaScript.
+            const dest = req.headers['sec-fetch-dest'];
+            const document = dest ? ['document', 'iframe', 'frame'].includes(dest)
+              : req.headers.accept?.includes('text/html');
+            if (document && ['GET', 'HEAD'].includes(req.method)) {
+              serveFile(req, res, indexHtmlPath, true);
+              return;
+            }
+            res.writeHead(404, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
+            res.end('Not Found');
           });
 
           server.keepAliveTimeout = 65_000;
           server.headersTimeout = 66_000;
           server.listen(port, '127.0.0.1', () => {
-            console.log(`[mw-static-server] Serving ${rootDir} on http://127.0.0.1:${port}`);
+            console.log(`[mw-static-server] Serving ${rootDir} on http://127.0.0.1:${server.address().port}`);
           });
           EOF
 

@@ -33,3 +33,21 @@ test('Chromium checks the relayed build and identifies changed or substituted sc
   body = index;
   await assert.rejects(verifyBuild(local, build), /editor\.js.*byte 0[\s\S]*Unexpected token/);
 });
+
+test('preflight distinguishes a missing build asset from a 404 for an absent optional script', async t => {
+  const build = await fs.mkdtemp(path.join(os.tmpdir(), 'mw-absent-'));
+  t.after(() => fs.rm(build, { recursive: true, force: true }));
+  const index = '<script src="/extra.js"></script>';
+  await fs.writeFile(path.join(build, 'index.html'), index);
+  const host = http.createServer((req, res) => {
+    if (req.url === '/') res.writeHead(200, { 'Content-Type': 'text/html' }).end(index);
+    else res.writeHead(404).end();
+  });
+  host.listen(0, '127.0.0.1');
+  await once(host, 'listening');
+  t.after(() => host.close());
+  const local = new URL(`http://127.0.0.1:${host.address().port}/`);
+  assert.equal(await verifyBuild(local, build), 1);
+  await fs.writeFile(path.join(build, 'extra.js'), 'window.x = 1');
+  await assert.rejects(verifyBuild(local, build), /extra\.js HTTP 404/);
+});
