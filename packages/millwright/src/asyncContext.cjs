@@ -95,12 +95,16 @@ async function applyMillwrightChromiumLaunchOptions(launchOptions) {
 
   const fs = require('node:fs');
   if (process.env.MILLWRIGHT_LAZY_PAINT === '1' && effectiveOpts.headless !== false) {
-    // Zero-fork stock chrome-headless-shell lazy paint via HeadlessExperimental.beginFrame({ noDisplayUpdates: true })
+    // Zero-fork stock chrome-headless-shell lazy paint via HeadlessExperimental.beginFrame({ noDisplayUpdates: true }).
+    // --disable-threaded-animation keeps @keyframes opacity/transform animations on Blink's main thread so
+    // animationend / Radix UI / Tailwind exit animations still fire reliably with noDisplayUpdates: true.
     const args = Array.isArray(effectiveOpts.args) ? [...effectiveOpts.args] : [];
     if (!args.includes('--enable-begin-frame-control'))
       args.push('--enable-begin-frame-control');
     if (!args.includes('--run-all-compositor-stages-before-draw'))
       args.push('--run-all-compositor-stages-before-draw');
+    if (!args.includes('--disable-threaded-animation'))
+      args.push('--disable-threaded-animation');
     effectiveOpts.args = args;
   }
   if (!effectiveOpts.executablePath && process.env.CHROME_BIN && fs.existsSync(process.env.CHROME_BIN)) {

@@ -40,11 +40,14 @@ test('chromium capture parity: layout, transformed hit-test, ARIA, screenshot, a
         color: #000;
         border: 0;
       }
+      @keyframes mwFadeOut { from { opacity: 1; } to { opacity: 0; } }
+      #fade-box.closing { animation: mwFadeOut 80ms linear forwards; }
     </style><script src="/bundle.js"></script></head>
     <body>
       <main id="stage">
         <button id="action-btn" type="button">Submit Order</button>
         <div id="status" role="status">idle</div>
+        <div id="fade-box">menu</div>
       </main>
     </body></html>`);
   });
@@ -77,6 +80,15 @@ test('chromium capture parity: layout, transformed hit-test, ARIA, screenshot, a
         await btn.click();
         await expect(page.getByRole('status')).toHaveText('clicked-1');
 
+        // 2b. CSS @keyframes opacity animationend must still fire under --lazy-paint (Radix/Tailwind exit animations)
+        const animEnded = await page.evaluate(() => new Promise((resolve) => {
+          const el = document.getElementById('fade-box');
+          const timer = setTimeout(() => resolve(false), 1500);
+          el.addEventListener('animationend', () => { clearTimeout(timer); resolve(true); }, { once: true });
+          el.classList.add('closing');
+        }));
+        expect(animEnded).toBe(true);
+
         // 3. On-demand full-page PNG screenshot capture
         const png = await page.screenshot();
         expect(png.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe(true);
@@ -94,6 +106,7 @@ test('chromium capture parity: layout, transformed hit-test, ARIA, screenshot, a
       }
     }
   } finally {
+    server.closeAllConnections?.();
     await new Promise(resolve => server.close(resolve));
   }
 });

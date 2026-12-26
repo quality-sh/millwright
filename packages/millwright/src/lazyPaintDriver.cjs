@@ -114,8 +114,10 @@ function getBrowserScheduler(client) {
   const key = client._connection || client;
   let sched = browserSchedulers.get(key);
   if (!sched) {
-    const activeMs = Math.max(8, Number(process.env.MILLWRIGHT_LAZY_PAINT_INTERVAL_MS || 12));
-    const idleMs = Math.max(activeMs * 4, Number(process.env.MILLWRIGHT_LAZY_PAINT_IDLE_MS || 120));
+    // Keep idle cadence fast (32ms ~ 30Hz) so Playwright's 2-rAF click stability checks
+    // and framework hydration never stall waiting for an external BeginFrame tick.
+    const activeMs = Math.max(8, Number(process.env.MILLWRIGHT_LAZY_PAINT_INTERVAL_MS || 10));
+    const idleMs = Math.max(activeMs, Number(process.env.MILLWRIGHT_LAZY_PAINT_IDLE_MS || 32));
     sched = new BrowserBeginFrameScheduler(activeMs, idleMs);
     browserSchedulers.set(key, sched);
   }
@@ -146,8 +148,8 @@ class LazyPaintDriver {
   _isDue(now, activeMs, idleMs) {
     if (this._paintDemand > 0)
       return (now - this._lastFrameAt) >= activeMs;
-    const recentlyActive = (now - this._lastActivityAt) < 160;
-    const interval = (recentlyActive || this._idleStreak < 3) ? activeMs : idleMs;
+    const recentlyActive = (now - this._lastActivityAt) < 500;
+    const interval = (recentlyActive || this._idleStreak < 5) ? activeMs : idleMs;
     return (now - this._lastFrameAt) >= interval;
   }
 
@@ -186,6 +188,20 @@ class LazyPaintDriver {
         }
         return orig(method, params);
       };
+    }
+    // Also wake immediately on browser-pushed navigation/network/DOM events so hydration
+    // and requestAnimationFrame ticks never wait on idle backoff after server responses.
+    if (typeof this._client.on === 'function') {
+      const wake = () => this.noteActivity();
+      for (const evt of [
+        'Page.frameNavigated',
+        'Page.domContentEventFired',
+        'Page.loadEventFired',
+        'Network.loadingFinished',
+        'Runtime.executionContextCreated',
+      ]) {
+        this._client.on(evt, wake);
+      }
     }
     const sendFn = this._origSend || this._client.send.bind(this._client);
     sendFn('HeadlessExperimental.enable').then(() => {

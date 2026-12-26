@@ -106,14 +106,14 @@ class PackedContextSession {
     }
     if (parsed.protocol !== 'http:')
       return rawUrl;
-    if (parsed.hostname.endsWith('.mw.localhost'))
+    if (/^t\d+\.localhost$/i.test(parsed.hostname))
       return parsed.href;
 
     const realOrigin = parsed.origin;
     let rec = this.realToSyn.get(realOrigin);
     if (!rec) {
       const portSuffix = parsed.port ? `:${parsed.port}` : '';
-      const syntheticHost = `t${this.slotId}.mw.localhost${portSuffix}`;
+      const syntheticHost = `t${this.slotId}.localhost${portSuffix}`;
       const syntheticOrigin = `http://${syntheticHost}`;
       rec = { syntheticOrigin, syntheticHost, realHost: parsed.host, realOrigin };
       this.realToSyn.set(realOrigin, rec);
@@ -134,6 +134,51 @@ class PackedContextSession {
     return rawUrl;
   }
 
+  _wrapUrlAccessor(obj) {
+    if (!obj || typeof obj.url !== 'function' || obj.__mwUrlWrapped)
+      return obj;
+    obj.__mwUrlWrapped = true;
+    const orig = obj.url.bind(obj);
+    obj.url = () => this.toRealUrl(orig());
+    return obj;
+  }
+
+  _wrapFrame(frame) {
+    if (!frame || frame.__mwPackedWrapped)
+      return frame;
+    frame.__mwPackedWrapped = true;
+    const origFrameUrl = frame.url.bind(frame);
+    frame.url = () => this.toRealUrl(origFrameUrl());
+    const origFrameGoto = frame.goto.bind(frame);
+    frame.goto = async (url, options) => {
+      const resp = await origFrameGoto(this.toSyntheticUrl(url), options);
+      return this._wrapUrlAccessor(resp);
+    };
+    if (typeof frame._expect === 'function') {
+      const origExpect = frame._expect.bind(frame);
+      frame._expect = async (expression, options) => {
+        if (expression === 'to.have.url' && options && Array.isArray(options.expectedText)) {
+          const mapped = {
+            ...options,
+            expectedText: options.expectedText.map((item) => {
+              if (item && typeof item.string === 'string') {
+                return { ...item, string: this.toSyntheticUrl(item.string) };
+              }
+              return item;
+            }),
+          };
+          const res = await origExpect(expression, mapped);
+          if (res && typeof res.received === 'string') {
+            return { ...res, received: this.toRealUrl(res.received) };
+          }
+          return res;
+        }
+        return await origExpect(expression, options);
+      };
+    }
+    return frame;
+  }
+
   wrapPage(page) {
     if (!page || page.__mwPackedSession === this)
       return page;
@@ -146,13 +191,16 @@ class PackedContextSession {
     const origGoto = page.goto.bind(page);
     page.goto = async (url, options) => {
       const resp = await origGoto(this.toSyntheticUrl(url), options);
-      if (resp && typeof resp.url === 'function' && !resp.__mwUrlWrapped) {
-        resp.__mwUrlWrapped = true;
-        const origRespUrl = resp.url.bind(resp);
-        resp.url = () => this.toRealUrl(origRespUrl());
-      }
-      return resp;
+      return this._wrapUrlAccessor(resp);
     };
+
+    if (typeof page.waitForURL === 'function') {
+      const origWaitForURL = page.waitForURL.bind(page);
+      page.waitForURL = (url, options) => {
+        const mapped = typeof url === 'string' ? this.toSyntheticUrl(url) : url;
+        return origWaitForURL(mapped, options);
+      };
+    }
 
     // Ensure page.context() returns the test-scoped PackedContextFacade, never raw sharedContext
     if (this.facade) {
@@ -162,37 +210,13 @@ class PackedContextSession {
     const origUrl = page.url.bind(page);
     page.url = () => this.toRealUrl(origUrl());
 
-    const mainFrame = page.mainFrame();
-    if (mainFrame && !mainFrame.__mwPackedWrapped) {
-      mainFrame.__mwPackedWrapped = true;
-      const origFrameUrl = mainFrame.url.bind(mainFrame);
-      mainFrame.url = () => this.toRealUrl(origFrameUrl());
-      const origFrameGoto = mainFrame.goto.bind(mainFrame);
-      mainFrame.goto = (url, options) => origFrameGoto(this.toSyntheticUrl(url), options);
-
-      if (typeof mainFrame._expect === 'function') {
-        const origExpect = mainFrame._expect.bind(mainFrame);
-        mainFrame._expect = async (expression, options) => {
-          if (expression === 'to.have.url' && options && Array.isArray(options.expectedText)) {
-            const mapped = {
-              ...options,
-              expectedText: options.expectedText.map((item) => {
-                if (item && typeof item.string === 'string') {
-                  return { ...item, string: this.toSyntheticUrl(item.string) };
-                }
-                return item;
-              }),
-            };
-            const res = await origExpect(expression, mapped);
-            if (res && typeof res.received === 'string') {
-              return { ...res, received: this.toRealUrl(res.received) };
-            }
-            return res;
-          }
-          return await origExpect(expression, options);
-        };
-      }
-    }
+    this._wrapFrame(page.mainFrame());
+    page.on('frameattached', (f) => this._wrapFrame(f));
+    page.on('request', (req) => this._wrapUrlAccessor(req));
+    page.on('response', (res) => {
+      this._wrapUrlAccessor(res);
+      try { this._wrapUrlAccessor(res.request()); } catch {}
+    });
 
     // Apply any context-level timeouts synchronously; routes & init scripts are awaited in newPage()
     if (this.defaultTimeout !== undefined)
@@ -206,8 +230,13 @@ class PackedContextSession {
   async newPage() {
     const page = await workerStorage.exit(() => this.sharedContext.newPage());
     this.wrapPage(page);
-    for (const s of this.initScripts) {
-      await page.addInitScript(s.script, s.arg).catch(() => {});
+    if (this.initScripts.length > 0) {
+      for (const s of this.initScripts) {
+        await page.addInitScript(s.script, s.arg).catch(() => {});
+      }
+      // Execute registered context init scripts on the initial about:blank document so
+      // tests using page.setContent() without page.goto() see them identically to stock Playwright.
+      await page.goto('about:blank').catch(() => {});
     }
     for (const r of this.routes) {
       await page.route(r.url, r.handler, r.options).catch(() => {});

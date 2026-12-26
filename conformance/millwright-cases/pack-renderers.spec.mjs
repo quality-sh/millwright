@@ -2,10 +2,15 @@ import fs from 'node:fs';
 import http from 'node:http';
 import { test, expect } from '@playwright/test';
 
-// Phase 3A Witness: Zero-Fork Single-Renderer Multi-Test Packing (--pack-renderers).
-// Runs 8 concurrent tests in parallel packed into <= 2 Chromium Renderer OS processes,
-// verifying transparent URL/redirect/Host/Origin parity, wildcard Set-Cookie stripping,
-// per-test context.route()/pages()/cookies()/storage isolation, and canonical asset caching.
+// Phase 3A Witness: Zero-Fork Single-Renderer Multi-Test Packing (--pack-renderers)
+// with the two-strategy SyntheticOriginRouter (#1 passthrough-host -> #2 rewrite-origin fallback).
+//
+// Verifies across 16 tests / 8 concurrent workers packed into <= 2 Chromium Renderer OS processes:
+// 1. Strategy #1 (Host-preserving): server honors `Host: t<id>.localhost:<port>`, wildcard Set-Cookie
+//    Domain attributes are stripped, redirects stay in-origin, page.url()/toHaveURL() match real URL,
+//    per-test storage/cookies/routes/pages stay 100% isolated, and canonical --asset-cache deduplicates.
+// 2. Strategy #2 (Automatic fallback): strict server rejecting unknown Host with 403 AND emitting
+//    real origin URLs inside dynamic JSON response bodies transparently promotes to rewrite-origin.
 
 function countChildRenderers(rootPid) {
   const pids = fs.readdirSync('/proc').filter(d => /^\d+$/.test(d)).map(Number);
@@ -32,7 +37,6 @@ function countChildRenderers(rootPid) {
   return renderers;
 }
 
-// Single shared HTTP server hosted in this virtual-worker Node process (shared via globalThis)
 async function getSharedTestServer() {
   if (!globalThis.__MW_PACK_WITNESS_SRV__) {
     globalThis.__MW_PACK_WITNESS_SRV__ = (async () => {
@@ -50,11 +54,11 @@ async function getSharedTestServer() {
         }
         if (u.pathname === '/redirect') {
           const id = u.searchParams.get('id') || 'x';
-          const realHost = req.headers.host;
+          const reqHost = req.headers.host;
           res.writeHead(302, {
-            'Location': `http://${realHost}/app?id=${id}`,
+            'Location': `http://${reqHost}/app?id=${id}`,
             // Deliberately emit a wildcard Domain attribute to verify proxy strips it
-            'Set-Cookie': `srv_cookie=val_${id}; Domain=.mw.localhost; Path=/`,
+            'Set-Cookie': `srv_cookie=val_${id}; Domain=.localhost; Path=/`,
             'Cache-Control': 'no-store',
           });
           res.end();
@@ -81,6 +85,45 @@ async function getSharedTestServer() {
   return await globalThis.__MW_PACK_WITNESS_SRV__;
 }
 
+async function getStrictHostServer() {
+  if (!globalThis.__MW_PACK_STRICT_SRV__) {
+    globalThis.__MW_PACK_STRICT_SRV__ = (async () => {
+      let port = 0;
+      const srv = http.createServer((req, res) => {
+        const expectedHost = `127.0.0.1:${port}`;
+        if (req.headers.host !== expectedHost) {
+          res.writeHead(403, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
+          res.end(`Invalid Host: ${req.headers.host}`);
+          return;
+        }
+        const u = new URL(req.url, `http://${expectedHost}`);
+        if (u.pathname === '/api/next') {
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ redirectTo: `http://${expectedHost}/landed` }));
+          return;
+        }
+        if (u.pathname === '/landed') {
+          res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
+          res.end('<!doctype html><html><body><div id="landed">strict-ok</div></body></html>');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
+        res.end(`<!doctype html><html><body><button id="go">Go</button><script>
+          document.getElementById('go').addEventListener('click', async () => {
+            const data = await (await fetch('/api/next')).json();
+            window.location.href = data.redirectTo;
+          });
+        </script></body></html>`);
+      });
+      await new Promise(r => srv.listen(0, '127.0.0.1', r));
+      srv.unref();
+      port = srv.address().port;
+      return { srv, port, baseUrl: `http://127.0.0.1:${port}` };
+    })();
+  }
+  return await globalThis.__MW_PACK_STRICT_SRV__;
+}
+
 test.describe.configure({ mode: 'parallel' });
 
 // @provenance verification: rule_mw_pack_renderers_origin_isolation (examples)
@@ -89,7 +132,7 @@ for (let i = 0; i < 16; i++) {
     const { baseUrl, port, getAssetFetches } = await getSharedTestServer();
     expect(context.__bwPackedSession).toBeTruthy();
 
-    // Navigate via 302 redirect that sets a wildcard Domain=.mw.localhost cookie
+    // Navigate via 302 redirect that sets a wildcard Domain=.localhost cookie
     await page.goto(`${baseUrl}/redirect?id=${i}`, { waitUntil: 'load' });
 
     // Per-test context.route() must stay isolated strictly to this worker's page
@@ -132,7 +175,7 @@ for (let i = 0; i < 16; i++) {
     expect(rendererCount).toBeGreaterThanOrEqual(1);
     expect(rendererCount).toBeLessThanOrEqual(2);
 
-    // Verify server saw real Host/Origin + ONLY this worker's cookie, and storage is 100% intact
+    // Verify server saw matching Host/Origin + ONLY this worker's cookie, and storage is 100% intact
     const state = await page.evaluate(async () => {
       const echo = await (await fetch('/api/echo', { method: 'POST' })).json();
       const mocked = await (await fetch('/mocked')).text();
@@ -166,12 +209,19 @@ for (let i = 0; i < 16; i++) {
     expect(state.idbVal).toBe(`idb_${i}`);
     expect(state.cacheVal).toBe(`cache_${i}`);
     expect(state.mocked).toBe(`mock-${i}`);
-    expect(state.echo.host).toBe(`127.0.0.1:${port}`);
-    expect(state.echo.origin).toBe(baseUrl);
+    // Strategy #1 preserves synthetic Host & Origin end-to-end when server accepts it
+    expect(state.echo.host).toMatch(new RegExp(`^t\\d+\\.localhost:${port}$`));
+    expect(state.echo.origin).toBe(`http://${state.echo.host}`);
     expect(state.echo.cookie).toBe(`srv_cookie=val_${i}; client_c=c_${i}`);
     // Canonicalized --asset-cache deduplicates /shared.js across all 16 synthetic origins
-    // (Wave 1's 8 simultaneous authenticated requests prime the cache; Wave 2's 8 brand-new
-    // synthetic origins hit the canonical cache with zero additional origin fetches).
     expect(getAssetFetches()).toBeLessThanOrEqual(8);
   });
 }
+
+test('packed-router-strategy2: strict Host allowlist (403) + JSON body absolute URL auto-promotes cleanly', async ({ page }) => {
+  const { baseUrl } = await getStrictHostServer();
+  await page.goto(`${baseUrl}/`, { waitUntil: 'load' });
+  await page.click('#go');
+  await expect(page).toHaveURL(`${baseUrl}/landed`);
+  await expect(page.locator('#landed')).toHaveText('strict-ok');
+});

@@ -22,6 +22,7 @@
 
 const http = require('node:http');
 const net = require('node:net');
+const { SyntheticOriginRouter, MAX_REWRITE_BODY_BYTES } = require('./syntheticOriginRouter.cjs');
 
 const MAX_ENTRY_BYTES = 10 * 1024 * 1024; // 10 MiB per asset
 const MAX_TOTAL_BYTES = 128 * 1024 * 1024; // 128 MiB bounded LRU
@@ -204,26 +205,6 @@ function stripHopByHopRawHeaders(rawHeaders, extraDrop = []) {
   return out;
 }
 
-function rewriteSyntheticRawHeaders(rawHeaders, syn) {
-  if (!syn || !Array.isArray(rawHeaders))
-    return rawHeaders;
-  const out = [];
-  for (let i = 0; i < rawHeaders.length; i += 2) {
-    const name = rawHeaders[i];
-    const lower = String(name).toLowerCase();
-    let val = rawHeaders[i + 1];
-    if (lower === 'set-cookie') {
-      val = stripCookieDomain(val);
-    } else if (lower === 'location' && typeof val === 'string' && val.startsWith(syn.realOrigin)) {
-      val = syn.syntheticOrigin + val.slice(syn.realOrigin.length);
-    } else if (lower === 'access-control-allow-origin' && typeof val === 'string' && val.trim() === syn.realOrigin) {
-      val = syn.syntheticOrigin;
-    }
-    out.push(name, val);
-  }
-  return out;
-}
-
 function stripHopByHopHeaders(headers, extraDrop = []) {
   const drop = new Set(HOP_BY_HOP_HEADERS);
   for (const h of extraDrop)
@@ -276,29 +257,6 @@ function parseConnectTarget(authority) {
   return { host, port };
 }
 
-function stripCookieDomain(setCookieHeader) {
-  const stripOne = (val) => String(val).replace(/;\s*domain\s*=\s*[^;]*/gi, '');
-  if (Array.isArray(setCookieHeader))
-    return setCookieHeader.map(stripOne);
-  return stripOne(setCookieHeader);
-}
-
-function rewriteSyntheticResponseHeaders(headers, syn) {
-  if (!syn)
-    return headers;
-  const out = { ...headers };
-  if (out['set-cookie']) {
-    out['set-cookie'] = stripCookieDomain(out['set-cookie']);
-  }
-  if (typeof out.location === 'string' && out.location.startsWith(syn.realOrigin)) {
-    out.location = syn.syntheticOrigin + out.location.slice(syn.realOrigin.length);
-  }
-  if (typeof out['access-control-allow-origin'] === 'string' && out['access-control-allow-origin'].trim() === syn.realOrigin) {
-    out['access-control-allow-origin'] = syn.syntheticOrigin;
-  }
-  return out;
-}
-
 class SharedAssetProxy {
   constructor(maxBytes = MAX_TOTAL_BYTES) {
     this._maxBytes = maxBytes;
@@ -308,8 +266,8 @@ class SharedAssetProxy {
     this._entries = new Map();
     // Deduplicate concurrent unauthenticated cold fetches: url -> Promise<entry | null>
     this._inflight = new Map();
-    // Phase 3A synthetic-origin map: syntheticHostLower -> { realHostname, realPort, realHost, realOrigin, syntheticOrigin }
-    this._syntheticOrigins = new Map();
+    // Phase 3A Synthetic-Origin Router (#1 passthrough-host -> #2 rewrite-origin fallback)
+    this._router = new SyntheticOriginRouter();
     this._server = null;
     this._port = 0;
     this._startPromise = null;
@@ -392,25 +350,11 @@ class SharedAssetProxy {
   }
 
   registerSyntheticOrigin(syntheticHost, realHost) {
-    const synKey = String(syntheticHost || '').toLowerCase();
-    if (!synKey || !realHost)
-      return;
-    const u = new URL(`http://${realHost}`);
-    const realHostname = u.hostname.startsWith('[') && u.hostname.endsWith(']')
-      ? u.hostname.slice(1, -1)
-      : u.hostname;
-    const realPort = u.port ? Number(u.port) : 80;
-    this._syntheticOrigins.set(synKey, {
-      realHostname,
-      realPort,
-      realHost: u.host,
-      realOrigin: u.origin,
-      syntheticOrigin: `http://${synKey}`,
-    });
+    this._router.register(syntheticHost, realHost);
   }
 
   unregisterSyntheticOrigin(syntheticHost) {
-    this._syntheticOrigins.delete(String(syntheticHost || '').toLowerCase());
+    this._router.unregister(syntheticHost);
   }
 
   stats() {
@@ -563,7 +507,7 @@ class SharedAssetProxy {
       return;
     }
 
-    const syn = this._syntheticOrigins.get(parsed.host.toLowerCase()) || null;
+    const syn = this._router.resolve(parsed.host);
     const targetHost = syn
       ? syn.realHostname
       : (parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')
@@ -590,7 +534,7 @@ class SharedAssetProxy {
     // 1. Fast path: zero-base64 in-memory cache hit
     const cached = this._lookup(canonicalUrl, clientReq.headers);
     if (cached) {
-      clientRes.writeHead(cached.status, cached.statusMessage, rewriteSyntheticResponseHeaders(cached.headers, syn));
+      clientRes.writeHead(cached.status, cached.statusMessage, this._router.rewriteResponseHeadersObj(cached.headers, syn));
       clientRes.end(cached.body);
       return;
     }
@@ -605,7 +549,7 @@ class SharedAssetProxy {
         if (entry && Date.now() < entry.expiresAt) {
           this.hits++;
           this.bytesSaved += entry.size;
-          clientRes.writeHead(entry.status, entry.statusMessage, rewriteSyntheticResponseHeaders(entry.headers, syn));
+          clientRes.writeHead(entry.status, entry.statusMessage, this._router.rewriteResponseHeadersObj(entry.headers, syn));
           clientRes.end(entry.body);
           return;
         }
@@ -634,14 +578,17 @@ class SharedAssetProxy {
     this._streamForward(parsed, canonicalUrl, targetHost, targetPort, clientReq, clientRes, true, resolveInflight, syn);
   }
 
-  _streamForward(parsed, canonicalUrl, targetHost, targetPort, clientReq, clientRes, tryCache, resolveInflight, syn) {
-    const reqHeaders = stripHopByHopHeaders(clientReq.headers);
-    reqHeaders.host = syn ? syn.realHost : parsed.host;
+  _streamForward(parsed, canonicalUrl, targetHost, targetPort, clientReq, clientRes, tryCache, resolveInflight, syn, retried = false) {
+    const baseReqHeaders = stripHopByHopHeaders(clientReq.headers);
+    let reqHeaders;
+    let routeMode = null;
     if (syn) {
-      if (reqHeaders.origin === syn.syntheticOrigin)
-        reqHeaders.origin = syn.realOrigin;
-      if (typeof reqHeaders.referer === 'string' && reqHeaders.referer.startsWith(syn.syntheticOrigin))
-        reqHeaders.referer = syn.realOrigin + reqHeaders.referer.slice(syn.syntheticOrigin.length);
+      const prepared = this._router.prepareUpstreamHeaders(syn, baseReqHeaders, parsed.pathname);
+      reqHeaders = prepared.headers;
+      routeMode = prepared.mode;
+    } else {
+      reqHeaders = baseReqHeaders;
+      reqHeaders.host = parsed.host;
     }
 
     const upstreamReq = http.request(
@@ -656,6 +603,16 @@ class SharedAssetProxy {
       (upstreamRes) => {
         const status = upstreamRes.statusCode || 502;
         const statusMessage = upstreamRes.statusMessage;
+
+        // Strategy #1 -> #2 automatic fallback: if upstream rejects synthetic Host on an idempotent
+        // request (400/403/421), promote origin to 'rewrite-origin' and retry cleanly once.
+        if (syn && !retried && this._router.shouldRetryWithRealHost(routeMode, status, clientReq.method)) {
+          this._router.promoteToRewrite(syn.realOrigin);
+          upstreamRes.resume();
+          this._streamForward(parsed, canonicalUrl, targetHost, targetPort, clientReq, clientRes, tryCache, resolveInflight, syn, true);
+          return;
+        }
+
         const policy = tryCache ? evaluateCacheableResponse(status, upstreamRes.headers, clientReq.headers) : null;
         const contentLength = parseNonNegativeInt(String(upstreamRes.headers['content-length'] || ''));
         const tooLarge = contentLength !== null && contentLength > MAX_ENTRY_BYTES;
@@ -664,9 +621,62 @@ class SharedAssetProxy {
           // Immediately unblock any coalesced waiters so non-cacheable HTML/API never stalls
           if (resolveInflight) resolveInflight(null);
           if (tryCache) this.bypassed++;
+
+          // Dynamic HTML/JSON origin rewrite for packed-renderer synthetic origins
+          if (this._router.shouldInspectBody(syn, status, upstreamRes.headers, false, parsed.pathname)) {
+            const chunks = [];
+            let total = 0;
+            let overflowed = false;
+            const rawBase = Array.isArray(upstreamRes.rawHeaders) && upstreamRes.rawHeaders.length > 0
+              ? this._router.rewriteResponseRawHeaders(stripHopByHopRawHeaders(upstreamRes.rawHeaders), syn)
+              : null;
+            const objBase = this._router.rewriteResponseHeadersObj(stripHopByHopHeaders(upstreamRes.headers), syn);
+
+            upstreamRes.on('data', (chunk) => {
+              if (overflowed) {
+                clientRes.write(chunk);
+                return;
+              }
+              total += chunk.length;
+              if (total > MAX_REWRITE_BODY_BYTES) {
+                overflowed = true;
+                if (!clientRes.headersSent)
+                  clientRes.writeHead(status, statusMessage, rawBase || objBase);
+                for (const c of chunks) clientRes.write(c);
+                chunks.length = 0;
+                clientRes.write(chunk);
+                return;
+              }
+              chunks.push(chunk);
+            });
+            upstreamRes.on('end', () => {
+              if (overflowed) {
+                clientRes.end();
+                return;
+              }
+              const rawBody = Buffer.concat(chunks, total);
+              const { body, changed } = this._router.rewriteDynamicBody(rawBody, syn);
+              if (!clientRes.writableEnded && !clientRes.destroyed) {
+                if (!clientRes.headersSent) {
+                  if (changed) {
+                    const updatedHeaders = { ...objBase, 'content-length': String(body.length) };
+                    clientRes.writeHead(status, statusMessage, updatedHeaders);
+                  } else {
+                    clientRes.writeHead(status, statusMessage, rawBase || objBase);
+                  }
+                }
+                clientRes.end(body);
+              }
+            });
+            upstreamRes.on('error', () => {
+              if (!clientRes.destroyed) clientRes.destroy();
+            });
+            return;
+          }
+
           const outHeaders = Array.isArray(upstreamRes.rawHeaders) && upstreamRes.rawHeaders.length > 0
-            ? rewriteSyntheticRawHeaders(stripHopByHopRawHeaders(upstreamRes.rawHeaders), syn)
-            : rewriteSyntheticResponseHeaders(stripHopByHopHeaders(upstreamRes.headers), syn);
+            ? this._router.rewriteResponseRawHeaders(stripHopByHopRawHeaders(upstreamRes.rawHeaders), syn)
+            : this._router.rewriteResponseHeadersObj(stripHopByHopHeaders(upstreamRes.headers), syn);
           if (!clientRes.headersSent)
             clientRes.writeHead(status, statusMessage, outHeaders);
           upstreamRes.pipe(clientRes);
@@ -688,8 +698,8 @@ class SharedAssetProxy {
             overflowed = true;
             if (resolveInflight) resolveInflight(null);
             const outHeaders = Array.isArray(upstreamRes.rawHeaders) && upstreamRes.rawHeaders.length > 0
-              ? rewriteSyntheticRawHeaders(stripHopByHopRawHeaders(upstreamRes.rawHeaders), syn)
-              : rewriteSyntheticResponseHeaders(stripHopByHopHeaders(upstreamRes.headers), syn);
+              ? this._router.rewriteResponseRawHeaders(stripHopByHopRawHeaders(upstreamRes.rawHeaders), syn)
+              : this._router.rewriteResponseHeadersObj(stripHopByHopHeaders(upstreamRes.headers), syn);
             if (!clientRes.headersSent)
               clientRes.writeHead(status, statusMessage, outHeaders);
             for (const c of chunks)
@@ -711,7 +721,7 @@ class SharedAssetProxy {
           if (resolveInflight) resolveInflight(entry);
           if (!clientRes.writableEnded && !clientRes.destroyed) {
             const rawOut = entry ? entry.headers : stripHopByHopHeaders(upstreamRes.headers);
-            const outHeaders = rewriteSyntheticResponseHeaders(rawOut, syn);
+            const outHeaders = this._router.rewriteResponseHeadersObj(rawOut, syn);
             if (!clientRes.headersSent)
               clientRes.writeHead(status, statusMessage, outHeaders);
             clientRes.end(body);
