@@ -22,6 +22,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { measureOverlap } from './overlap.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -186,9 +187,19 @@ function getGitHeadInfo(dir) {
   return { sha, branch };
 }
 
+function benchStat(file) {
+  const dir = process.env.BENCH_CGROUP;
+  return dir ? fs.readFileSync(path.join(dir, file), 'utf8').trim() : null;
+}
+
+function cpuUsec() {
+  const stat = benchStat('cpu.stat');
+  return stat ? Number(stat.match(/^usage_usec (\d+)/m)[1]) : null;
+}
+
 function getRunnerHardware() {
-  const cpus = os.cpus()?.length || 1;
-  const totalMemGiB = round(os.totalmem() / (1024 ** 3), 2);
+  const cpus = os.availableParallelism();
+  const totalMemGiB = round(Number(benchStat('memory.max') ?? os.totalmem()) / (1024 ** 3), 2);
   let memAvailableGiB = null;
   try {
     const meminfo = fs.readFileSync('/proc/meminfo', 'utf8');
@@ -197,6 +208,8 @@ function getRunnerHardware() {
   } catch {}
   return {
     platform: `${os.platform()}/${os.arch()}`,
+    hostVcpus: os.cpus().length,
+    hostMemGiB: round(os.totalmem() / (1024 ** 3), 2),
     nodeVersion: process.version,
     vcpus: cpus,
     totalMemGiB,
@@ -217,8 +230,7 @@ function getAppAdapter(targetApp, appDir, targetUrl) {
         baseURL: `${targetUrl}/`,
         testTimeoutMs: 30_000,
         viewport: { width: 1280, height: 720 },
-        // Exclude upstream react-wiring.spec.ts (test.fail() that unexpectedly passes on React 19 in stock Playwright too)
-        testIgnore: ['**/react-wiring.spec.ts'],
+        testIgnore: [],
         defaultExcludePatterns: [/screenshot/i, /visual/i, /react-wiring/i],
         extraEnv: { FRAMEWORK: 'react' },
         playwrightPkgJsonPaths: [
@@ -575,7 +587,7 @@ function parsePlaywrightJsonReport(jsonFilePath, fallbackStdout = '') {
 
   const topLevelErrors = Array.isArray(json.errors) ? json.errors : [];
   const seenKeys = new Map();
-  const events = [];
+  const intervals = [];
   let invalidOutcomes = 0;
   const byFile = {};
   const sampleFailures = [];
@@ -594,7 +606,7 @@ function parsePlaywrightJsonReport(jsonFilePath, fallbackStdout = '') {
         finalRes?.errors?.length || !Number.isFinite(start) ||
         !Number.isFinite(finalRes?.duration) || durationMs < 0) invalidOutcomes++;
     if (Number.isFinite(start) && durationMs > 0) {
-      events.push([start, 1], [start + durationMs, -1]);
+      intervals.push([start, start + durationMs]);
     }
     if (!seenKeys.has(key)) {
       seenKeys.set(key, { file, title, status, durationMs, outcome: testObj.status || status, finalRes });
@@ -639,10 +651,6 @@ function parsePlaywrightJsonReport(jsonFilePath, fallbackStdout = '') {
   }
 
   durationsMs.sort((a, b) => a - b);
-  // Half-open intervals: a test ending at t does not overlap one starting at t.
-  events.sort(([a, da], [b, db]) => a - b || da - db);
-  let active = 0, peakActive = 0;
-  for (const [, delta] of events) peakActive = Math.max(peakActive, active += delta);
   const sum = durationsMs.reduce((a, b) => a + b, 0);
 
   return {
@@ -650,7 +658,7 @@ function parsePlaywrightJsonReport(jsonFilePath, fallbackStdout = '') {
     ids: [...seenKeys.keys()].sort(),
     stats: json.stats,
     invalidOutcomes,
-    peakActive,
+    ...measureOverlap(intervals),
     topLevelErrors,
     uniqueTotal: seenKeys.size,
     uniquePassed,
@@ -766,7 +774,7 @@ function discoverSuiteSubset(adapter, chromeBin, opts, outDir) {
   const fullList = listTests(adapter, chromeBin, [], outDir, 'full');
   const allFiles = Object.entries(fullList.byFile)
     .map(([file, count]) => ({ file, count }))
-    .filter(({ file }) => !adapter.defaultExcludePatterns.some((re) => re.test(file)))
+    .filter(({ file }) => opts.specFilter.toUpperCase() === 'ALL' || !adapter.defaultExcludePatterns.some((re) => re.test(file)))
     .sort((a, b) => a.file.localeCompare(b.file));
 
   const totalAvailableTests = allFiles.reduce((acc, f) => acc + f.count, 0);
@@ -1030,6 +1038,7 @@ async function runSingleSweepArm({
   }
 
   const originBefore = await fetchOriginStats(targetUrl);
+  const cpuBefore = cpuUsec();
   const t0 = process.hrtime.bigint();
   let timedOut = false;
   let exitCode = null;
@@ -1081,6 +1090,7 @@ async function runSingleSweepArm({
   try { process.kill(-child.pid, 'SIGKILL'); } catch {}
 
   const wallSec = round(Number(process.hrtime.bigint() - t0) / 1e9, 2);
+  const meanCpuCores = cpuBefore === null ? null : round((cpuUsec() - cpuBefore) / 1e6 / wallSec, 2);
   const originAfter = await fetchOriginStats(targetUrl);
   const originAssetFetches =
     originBefore && originAfter
@@ -1130,6 +1140,11 @@ async function runSingleSweepArm({
     armLabel: arm === 'millwright' ? MILLWRIGHT_MODES[millwrightMode].label : arm,
     workers,
     peakActive: parsed.peakActive ?? 0,
+    meanActive: parsed.meanActive ?? null,
+    medianActive: parsed.medianActive ?? null,
+    peakMs: parsed.peakMs ?? null,
+    spanMs: parsed.spanMs ?? null,
+    meanCpuCores,
     strictPass,
     failureReason: reasons.join(', ') || null,
     exitCode,
@@ -1358,7 +1373,7 @@ function buildMarkdownSummary(payload) {
 
   // Full sweep table
   lines.push('### Concurrency Sweep Results');
-  lines.push('W = requested workers / peak overlapping tests (from Playwright timestamps). Capacity and MiB/W use observed overlap.');
+  lines.push('W = requested / peak / time-weighted mean overlapping tests, including waits. Mean spans first start to last finish. Capacity and MiB/W use peak overlap.');
   if (headlines.stockBaseline) {
     lines.push(
       `Starvation baseline: Stock \`W=${headlines.stockBaseline.workers}\` (\`p50=${headlines.stockBaseline.p50Ms} ms\`, \`p95=${headlines.stockBaseline.p95Ms} ms\`).`,
@@ -1380,7 +1395,7 @@ function buildMarkdownSummary(payload) {
 
     const originCol = r.originAssetFetches !== null ? String(r.originAssetFetches) : '—';
     lines.push(
-      `| ${r.armLabel} | ${r.workers}/${r.peakActive} | ${statusBadge} | ${r.uniquePassed}/${r.expectedTests} | ${r.wallSec.toFixed(2)} | ${r.testsPerMin.toFixed(1)} | ${r.testsPerMinPerGiB.toFixed(1)} | ${r.p50Ms} | ${r.p95Ms} | ${formatRatio(r.p95Ratio)} | ${r.peakPssMiB} | ${r.mibPerWorker.toFixed(1)} | ${r.peakProcs} | ${r.peakRenderers} | ${originCol} |`,
+      `| ${r.armLabel} | ${r.workers}/${r.peakActive}/${r.meanActive ?? '—'} | ${statusBadge} | ${r.uniquePassed}/${r.expectedTests} | ${r.wallSec.toFixed(2)} | ${r.testsPerMin.toFixed(1)} | ${r.testsPerMinPerGiB.toFixed(1)} | ${r.p50Ms} | ${r.p95Ms} | ${formatRatio(r.p95Ratio)} | ${r.peakPssMiB} | ${r.mibPerWorker.toFixed(1)} | ${r.peakProcs} | ${r.peakRenderers} | ${originCol} |`,
     );
   }
   lines.push('');
@@ -1454,6 +1469,9 @@ function buildMarkdownSummary(payload) {
 
 async function main() {
   const opts = parseCliArgs(process.argv.slice(2));
+  const runner = getRunnerHardware();
+  if (process.env.BENCH_CGROUP && (runner.vcpus !== 2 || runner.totalMemGiB !== 8))
+    throw new Error(`Unexpected benchmark limits: ${JSON.stringify(runner)}`);
   fs.mkdirSync(opts.outDir, { recursive: true });
 
   if (!fs.existsSync(opts.appDir)) {
@@ -1565,7 +1583,7 @@ async function main() {
       pinnedPlaywrightVersion: pinInfo.pinnedVersion,
       chromeBin,
       patchedFiles,
-      runner: getRunnerHardware(),
+      runner,
     },
     suite,
     headlines,
