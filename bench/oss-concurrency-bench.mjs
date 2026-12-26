@@ -36,6 +36,7 @@ const COOLDOWN_MS = 1500;
 const COMFORTABLE_P95_RATIO = 2.0;
 const probe = process.env.BENCH_PROBE === 'true';
 const diagnose = process.env.BENCH_DIAGNOSE === 'true';
+const skipPss = process.env.BENCH_SKIP_PSS === 'true';
 const clockTicks = probe ? Number(spawnSync('getconf', ['CLK_TCK'], { encoding: 'utf8' }).stdout) : 0;
 
 const MILLWRIGHT_MODES = {
@@ -939,6 +940,8 @@ class ProcessTreeTracker {
         this.cpuSamples.set(`${pid}:${start}`, { role, ticks });
       }
 
+      // Reading smaps_rollup walks page tables and can consume a full CPU.
+      if (skipPss) continue;
       let pssKb = 0;
       let rssKb = 0;
       try {
@@ -989,13 +992,13 @@ class ProcessTreeTracker {
   summary() {
     return {
       samples: this.samples,
-      peakPssMiB: this.peakPssMiB,
-      peakRssMiB: this.peakRssMiB,
+      peakPssMiB: skipPss ? null : this.peakPssMiB,
+      peakRssMiB: skipPss ? null : this.peakRssMiB,
       peakProcs: this.peakProcs,
       peakRenderers: this.peakRenderers,
       peakBrowsers: this.peakBrowsers,
       peakNodeProcs: this.peakNodeProcs,
-      peakRolePssMiB: { ...this.peakRolePssMiB },
+      peakRolePssMiB: skipPss ? null : { ...this.peakRolePssMiB },
     };
   }
 }
@@ -1198,8 +1201,8 @@ async function runSingleSweepArm({
   const strictPass = reasons.length === 0;
   const testsPerMin = strictPass && wallSec > 0 ? round((parsed.uniquePassed / wallSec) * 60, 1) : 0;
   const peakGiB = mem.peakPssMiB > 0 ? mem.peakPssMiB / 1024 : 0;
-  const testsPerMinPerGiB = strictPass && peakGiB > 0 ? round(testsPerMin / peakGiB, 1) : 0;
-  const mibPerWorker = parsed.peakActive ? round(mem.peakPssMiB / parsed.peakActive, 1) : 0;
+  const testsPerMinPerGiB = strictPass && peakGiB > 0 ? round(testsPerMin / peakGiB, 1) : null;
+  const mibPerWorker = parsed.peakActive && peakGiB > 0 ? round(mem.peakPssMiB / parsed.peakActive, 1) : null;
 
   const row = {
     arm,
@@ -1246,7 +1249,8 @@ async function runSingleSweepArm({
 
   console.log(
     `[bench] arm=${arm} W=${workers} pass=${strictPass} (${parsed.uniquePassed}/${expected}) wall=${wallSec}s ` +
-      `p50=${parsed.p50Ms}ms p95=${parsed.p95Ms}ms pss=${mem.peakPssMiB}MiB (${mibPerWorker}MiB/W) ` +
+      `p50=${parsed.p50Ms}ms p95=${parsed.p95Ms}ms ` +
+      (skipPss ? 'pss=off ' : `pss=${mem.peakPssMiB}MiB (${mibPerWorker ?? '—'}MiB/W) `) +
       `procs=${mem.peakProcs} renderers=${mem.peakRenderers}` +
       (originAssetFetches !== null ? ` originAssets=${originAssetFetches}` : '') +
       (reasons.length ? ` REASON=[${reasons.join(', ')}]` : ''),
@@ -1321,13 +1325,14 @@ function computeStarvationAndHeadlines(rows) {
 
   const summarizeArm = (armRows) => {
     const passed = armRows.filter((r) => r.strictPass);
+    const measured = passed.filter(r => r.mibPerWorker !== null);
     const comfortable = armRows.filter((r) => r.comfortable);
     return {
       maxPassW: passed.length ? Math.max(...passed.map((r) => r.peakActive)) : 0,
       maxComfortableW: comfortable.length ? Math.max(...comfortable.map((r) => r.peakActive)) : 0,
       peakTestsPerMin: passed.length ? Math.max(...passed.map((r) => r.testsPerMin)) : 0,
-      peakTestsPerMinPerGiB: passed.length ? Math.max(...passed.map((r) => r.testsPerMinPerGiB)) : 0,
-      minMiBPerWorker: passed.length ? Math.min(...passed.map((r) => r.mibPerWorker)) : null,
+      peakTestsPerMinPerGiB: measured.length ? Math.max(...measured.map((r) => r.testsPerMinPerGiB)) : null,
+      minMiBPerWorker: measured.length ? Math.min(...measured.map((r) => r.mibPerWorker)) : null,
       bestPassRow: passed.length
         ? passed.reduce((best, cur) => (cur.testsPerMin > best.testsPerMin ? cur : best), passed[0])
         : null,
@@ -1431,15 +1436,16 @@ function buildMarkdownSummary(payload) {
     const sc = headlines.sharedComparison;
     lines.push(
       `> **Head-to-Head at highest shared passing concurrency (\`W=${sc.workers}\`):** ` +
-        `Peak PSS **${sc.stockPssMiB} MiB → ${sc.mwPssMiB} MiB** (${sc.pssReductionPct !== null ? `${sc.pssReductionPct > 0 ? '-' : '+'}${Math.abs(sc.pssReductionPct)}%` : 'n/a'}), ` +
+        (sc.pssReductionPct === null ? '' : `Peak PSS **${sc.stockPssMiB} MiB → ${sc.mwPssMiB} MiB** (${sc.pssReductionPct > 0 ? '-' : '+'}${Math.abs(sc.pssReductionPct)}%), `) +
         `Peak OS Procs **${sc.stockProcs} → ${sc.mwProcs}**, Peak Renderers **${sc.stockRenderers} → ${sc.mwRenderers}**, ` +
-        `Wall Speedup **${sc.wallSpeedupX}×**, Concurrency Density **${sc.densityGainX}×**.`,
+        `Wall Speedup **${formatRatio(sc.wallSpeedupX)}**, Concurrency Density **${formatRatio(sc.densityGainX)}**.`,
     );
     lines.push('');
   }
 
   // Full sweep table
   lines.push('### Concurrency Sweep Results');
+  if (meta.skipPss) lines.push('Timing run: process memory sampling disabled. No memory or density estimates.');
   if (diagnose) lines.push('All test processes use two CPUs except four-cpu. Each diagnostic changes one setting from millwright. Direct bypasses the asset proxy; repeat-control repeats millwright.');
   lines.push('W = requested / peak / time-weighted mean overlapping tests, including waits. Mean spans first start to last finish. Capacity and MiB/W use peak overlap.');
   if (headlines.stockBaseline) {
@@ -1463,7 +1469,7 @@ function buildMarkdownSummary(payload) {
 
     const originCol = r.originAssetFetches !== null ? String(r.originAssetFetches) : '—';
     lines.push(
-      `| ${r.armLabel} | ${r.workers}/${r.peakActive}/${r.meanActive ?? '—'} | ${statusBadge} | ${r.uniquePassed}/${r.expectedTests} | ${r.wallSec.toFixed(2)} | ${r.testsPerMin.toFixed(1)} | ${r.testsPerMinPerGiB.toFixed(1)} | ${r.p50Ms} | ${r.p95Ms} | ${formatRatio(r.p95Ratio)} | ${r.peakPssMiB} | ${r.mibPerWorker.toFixed(1)} | ${r.peakProcs} | ${r.peakRenderers} | ${originCol} |`,
+      `| ${r.armLabel} | ${r.workers}/${r.peakActive}/${r.meanActive ?? '—'} | ${statusBadge} | ${r.uniquePassed}/${r.expectedTests} | ${r.wallSec.toFixed(2)} | ${r.testsPerMin.toFixed(1)} | ${r.testsPerMinPerGiB?.toFixed(1) ?? '—'} | ${r.p50Ms} | ${r.p95Ms} | ${formatRatio(r.p95Ratio)} | ${r.peakPssMiB ?? '—'} | ${r.mibPerWorker?.toFixed(1) ?? '—'} | ${r.peakProcs} | ${r.peakRenderers} | ${originCol} |`,
     );
   }
   lines.push('');
@@ -1649,6 +1655,7 @@ async function main() {
       workersList: opts.workersList,
       stockMaxWorkers: opts.stockMaxWorkers,
       comparePaint: opts.comparePaint,
+      skipPss,
       millwrightMode: opts.millwrightMode,
       millwrightFlags: MILLWRIGHT_MODES[opts.millwrightMode].flags,
       originalPlaywrightVersions,

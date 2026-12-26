@@ -43,7 +43,7 @@ test('ALL includes upstream exclusions and captures each repeat from both runner
     '--target-app', 'xyflow', '--app-dir', dir,
     '--target-url', `http://127.0.0.1:${probe.address().port}`,
     '--workers', '2', '--no-profile', '--out-dir', 'reports', '--spec-filter', 'ALL',
-  ], { cwd: dir, env: { ...process.env, REPEAT_EACH: '2', COMPARE_PAINT: 'true', BENCH_PROBE: 'true', GITHUB_STEP_SUMMARY: '' } });
+  ], { cwd: dir, env: { ...process.env, REPEAT_EACH: '2', COMPARE_PAINT: 'true', BENCH_PROBE: 'true', BENCH_SKIP_PSS: 'true', GITHUB_STEP_SUMMARY: '' } });
   const { rows } = JSON.parse(fs.readFileSync(path.join(dir, 'reports/results.json')));
   assert.deepEqual(rows.map(r => [r.arm, r.strictPass, r.uniquePassed]), [
     ['stock', true, 4], ['native-paint', true, 4], ['millwright', true, 4],
@@ -52,6 +52,9 @@ test('ALL includes upstream exclusions and captures each repeat from both runner
     assert.ok(row.peakActive >= 1 && row.peakActive <= 2);
     assert.ok(row.meanActive > 0 && row.meanActive <= row.peakActive);
     assert.ok(row.diagnostics.nodeCpuSec > 0);
+    assert.equal(row.peakPssMiB, null);
+    assert.equal(row.mibPerWorker, null);
+    assert.equal(row.testsPerMinPerGiB, null);
     assert.ok(row.diagnostics.originMs.some(ms => ms > 0));
     assert.ok(row.diagnostics.coordinator.loopP95Ms > 0);
     assert.equal(row.diagnostics.coordinator.tests.length, 4);

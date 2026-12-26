@@ -4,6 +4,10 @@ run-name: ${{ inputs.target_app }} / ${{ inputs.millwright_mode }} / W=${{ input
 on:
   workflow_dispatch:
     inputs:
+      skip_pss:
+        description: "Measure timing and CPU without scanning process memory"
+        type: boolean
+        default: false
       diagnose:
         description: "Profile 2 CPUs against 4, native paint, two Node hosts, four browser roots and direct HTTPS"
         type: boolean
@@ -545,7 +549,8 @@ jobs:
           COMPARE_PAINT: ${{ inputs.compare_paint }}
           TWO_CPU: ${{ inputs.two_cpu }}
           BENCH_DIAGNOSE: ${{ inputs.diagnose }}
-          BENCH_PROBE: ${{ inputs.diagnose }}
+          BENCH_PROBE: ${{ inputs.diagnose || inputs.skip_pss }}
+          BENCH_SKIP_PSS: ${{ inputs.skip_pss }}
           SPEC_FILTER: ${{ inputs.spec_filter }}
           MILLWRIGHT_MODE: ${{ inputs.millwright_mode }}
         run: |
