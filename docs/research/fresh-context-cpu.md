@@ -227,6 +227,12 @@ The locator probe reduced commands from 79 to 73 for three click/read
 pairs, but neither that change nor window overlap showed enough CPU savings
 to justify a production patch.
 
+The [focused follow-up](https://github.com/quality-sh/millwright/actions/runs/52027067225)
+ran combined before stacks at seven workers. Both pinned-source checks
+passed. All five configurations passed the same 58 tests. CPU fell 5.3%
+for combined and 4.5% for stacks versus the mean of the controls. The
+single worker setting does not give a low-concurrency reference.
+
 ## Stack compatibility beyond xyflow
 
 Stock, the combined stack experiment and two Millwright controls produced
@@ -251,6 +257,29 @@ Chromium and Playwright. It keeps the 150 s test, 10 s action and 30 s
 navigation timeouts and upstream 50 ms slow motion. All four configurations
 must fetch assets from the host and pass the same discovered tests. A
 one-test smoke run says nothing about throughput or capacity.
+
+The [five-file comparison](https://github.com/quality-sh/millwright/actions/runs/52027067201)
+ran `Clear`, `ClearFormatting`, `TextFormatting`, `Toolbar` and `History`
+at four workers. All four configurations passed 31/31 with identical
+reported step categories, titles and locations by execution ID. Git
+confirmed that the tests and upstream configuration were unchanged.
+The startup check matched 17 responses against the build. Earlier runs
+failed during editor startup with `Unexpected token '<'`. The static host
+had returned the HTML shell for missing scripts. A synthetic page reproduced
+that error. The host now limits SPA fallback to document requests.
+
+Stacks used 3.6% less workload CPU and 13.1% less sampled Node CPU than
+the mean of the two Millwright controls in this one comparison. The two
+controls differed by 3.3% of their mean workload CPU. Stock fetched 601
+assets from the host and each Millwright configuration fetched 26 through
+the HTTP relay with asset caching enabled. Do not attribute the difference
+from stock to stacks alone.
+
+Do not use this run for capacity. In each JSON report, the start time
+plus duration of `Multiline selection format ignores new lines` extended
+381–482 ms past the next test's start on the same worker, including 416 ms
+on stock. This gave a spurious peak of five at four workers. The xyflow
+subset reports above had no overlapping intervals on the same worker.
 
 Epic Stack still needs a dynamic host and consistent database and mock
 state between fixtures and application.
