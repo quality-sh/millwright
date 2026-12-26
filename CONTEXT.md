@@ -59,7 +59,7 @@ An opt-in Millwright mode on stock headless Chromium that pulses serialized `noD
 _Avoid_: No-paint fork, Millwright Chromium, pre-paint cut
 
 **Bytecode-Cache Mode**:
-An opt-in Millwright mode (`--v8-code-cache`) on stock headless Chromium that keeps a slot-scoped RAM profile so native V8 script bytecode persists across sequential tests on that slot while clearing cookies, web storage, IndexedDB, CacheStorage, permissions, routes, and open pages between tests.
+An experimental Millwright mode (`--v8-code-cache`) that uses a RAM profile per slot. The reset clears Chromium's HTTP cache as well as site storage. On Chromium 151.0.7922.34, the slot stayed warm but the next test did not reuse compiled code.
 _Avoid_: Persistent profile reuse, shared browser profile
 
 **Packed-Renderer Mode**:

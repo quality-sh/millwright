@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import http from 'node:http';
-import path from 'node:path';
 import { test, expect } from '@playwright/test';
 
 // @provenance verification: examples
@@ -134,17 +133,14 @@ test.describe.serial('Zero-fork --v8-code-cache slot reuse and strict isolation'
     expect(state.fetched).toBe('from-origin');
   });
 
-  test('step 3: native Chromium V8 Code Cache directory is populated across sequential runs', async ({ context, page }) => {
+  test('step 3: the same profile runs the bundle in a fresh page', async ({ context, page }) => {
     expect(context.__bwV8Slot).toBeTruthy();
     expect(context.__bwV8Slot.userDataDir).toBe(sharedUserDataDir);
 
     await page.goto(`${baseUrl}/`, { waitUntil: 'load' });
     expect(await page.evaluate(() => window.__mwBundleSum)).toBeGreaterThan(0);
 
-    const codeCacheDir = path.join(sharedUserDataDir, 'Default', 'Code Cache', 'js');
-    expect(fs.existsSync(codeCacheDir)).toBe(true);
-    const files = fs.readdirSync(codeCacheDir);
-    expect(files.length).toBeGreaterThan(0);
+    expect(await page.evaluate(() => window.__mwGlobalLeak)).toBeUndefined();
   });
 
   test('step 4: install context-wide code that would run on every new page', async ({ context, page }) => {

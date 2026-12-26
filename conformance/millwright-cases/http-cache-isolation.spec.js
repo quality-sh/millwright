@@ -1,0 +1,50 @@
+import http from 'node:http';
+import { test, expect } from '@playwright/test';
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_http_cache_isolation
+// @provenance rule: rule_mw_proxy_static_assets
+test.describe.serial('HTTP cache isolation between tests', () => {
+  let server, url, slot;
+  let value = 'A';
+  let requests = 0;
+
+  test.beforeAll(async () => {
+    server = http.createServer((req, res) => {
+      if (req.url === '/value') {
+        ++requests;
+        res.writeHead(200, { 'Content-Type': 'text/plain', 'Cache-Control': 'public, max-age=3600' });
+        res.end(value);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
+      res.end('<!doctype html><title>Cache test</title>');
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    url = `http://127.0.0.1:${server.address().port}/`;
+  });
+
+  test.afterAll(async () => {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+
+  test('a browser can cache A during one test', async ({ context, page }) => {
+    slot = context.__bwV8Slot;
+    if (process.env.MILLWRIGHT_V8_CODE_CACHE === '1')
+      expect(slot).toBeTruthy();
+    await page.goto(url);
+    expect(await page.evaluate(async () => (await fetch('/value')).text())).toBe('A');
+    value = 'B';
+    expect(await page.evaluate(async () => (await fetch('/value')).text())).toBe('A');
+    expect(requests).toBe(1);
+  });
+
+  test('the next test must fetch B at the same URL', async ({ context, page }) => {
+    if (slot)
+      expect(context.__bwV8Slot === slot).toBe(true);
+    await page.goto(url);
+    expect(await page.evaluate(async () => (await fetch('/value')).text())).toBe('B');
+    expect(requests).toBe(2);
+  });
+});

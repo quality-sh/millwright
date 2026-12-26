@@ -3,20 +3,19 @@
 // Zero-Fork Stock-Chromium V8 Bytecode Cache Pool (--v8-code-cache).
 //
 // Uses slot-scoped persistent Chromium contexts backed by RAM tmpfs (/dev/shm when writable,
-// falling back to os.tmpdir()) so Chromium's native V8 GeneratedCodeCache (Default/Code Cache/js/)
-// stays hot across sequential tests on the same worker slot without any C++ browser fork.
+// falling back to os.tmpdir()). A reused profile does not guarantee bytecode reuse.
 //
-// Between tests on a slot, Millwright performs a full state wipe while keeping Code Cache/js/ intact:
+// Between tests on a slot, Millwright resets browser state:
 // - Opens a fresh untouched about:blank anchor page and closes every page touched by the prior test.
 // - Clears all cookies via Playwright + CDP Network.clearBrowserCookies.
+// - Clears Chromium's HTTP response cache; CacheStorage is a separate store.
 // - Clears localStorage, sessionStorage, IndexedDB, CacheStorage, WebSQL, ServiceWorkers,
 //   shared storage, and interest groups for every origin touched during the test via
 //   CDP Storage.clearDataForOrigin.
 // - Clears permissions, unroutes custom handlers, and resets context overrides.
 //
-// Trade-off: launchPersistentContext runs one Chromium process per concurrent slot, so this
-// opt-in mode delivers its biggest speedup (up to ~1.8x-3x on heavy JS bundles) at moderate
-// worker counts (2-8 workers) on JS-heavy SPAs.
+// launchPersistentContext adds one Chromium browser per slot. On the pinned
+// shell, clearing the HTTP cache also removed the observed bytecode benefit.
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -257,8 +256,7 @@ class V8CodeCachePool {
       context.__bwWarmPage = anchorPage;
     }
 
-    // Intercept context.close() so ending a test wipes & recycles the slot instead of
-    // terminating the persistent Chromium process and losing Default/Code Cache/js/.
+    // Keep the Chromium process only if the slot can be reset.
     context.close = async () => {
       await this.release(slot);
     };
@@ -296,6 +294,7 @@ class V8CodeCachePool {
     }
   }
 
+  // @provenance rule: rule_mw_http_cache_isolation
   async release(slot) {
     if (!slot || !slot.leased)
       return;
@@ -333,7 +332,8 @@ class V8CodeCachePool {
           await p.close();
       }
 
-      // Wipe browser cookies + per-origin storage via CDP while keeping Code Cache/js/ warm
+      // CacheStorage does not include the browser's HTTP response cache.
+      // Each persistent slot has its own browser, so this cannot evict a sibling's responses.
       const cdp = await workerStorage.exit(() => ctx.newCDPSession(freshBlank));
       try {
         await cdp.send('Network.clearBrowserCookies');
@@ -343,6 +343,7 @@ class V8CodeCachePool {
             storageTypes: CLEARABLE_STORAGE_TYPES,
           });
         }
+        await cdp.send('Network.clearBrowserCache');
       } finally {
         await cdp.detach();
       }

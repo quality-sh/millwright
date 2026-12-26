@@ -39,6 +39,19 @@ function runChild(args, options = {}) {
 }
 
 // @provenance verification: examples
+// @provenance rule: rule_mw_workload_profiler_audit
+test('profiler: CPU load and asset bytes do not establish V8 bytecode reuse', async () => {
+  const { buildRecommendations } = await import('../../packages/millwright/src/workloadProfiler.js');
+  const report = buildRecommendations({ targetProtocol: 'https', effectivePackablePct: 0 }, {
+    chromiumCpuSec: 10, coordinatorCpuSec: 1, assetCache: { cachedBytes: 1024 * 1024 },
+    ioWaitPct: 0, testWallToCpuRatio: 1, estimatedMiBPerWorker: 80,
+    durationSkew: 1, maxMs: 100, p50Ms: 100,
+  });
+  expect(report.recommendedProfile).toBe('balanced');
+  expect(report.recommendedConfig.profile).toBe('balanced');
+});
+
+// @provenance verification: examples
 // @provenance rule: rule_mw_profile_preset_precedence
 test('named-profiles: 4 presets, strict precedence (defaults < profile < config < env < CLI), nested packRenderers merge, fail-fast on unknown', async () => {
   const { VALID_PROFILES, resolveProfileDefaults } = await import('../../packages/millwright/src/profiles.js');

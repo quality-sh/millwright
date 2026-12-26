@@ -122,6 +122,10 @@ unexpected pass and two skips. At 32 workers Millwright also timed out in
 
 ## CPU experiments: stack work, pipe writes and persistent profiles
 
+**Correction:** the persistent profiles below retained HTTP responses between
+tests. Exclude those rows from performance recommendations and bytecode
+savings estimates. See [HTTP cache isolation](#http-cache-isolation).
+
 Two [290-execution](https://github.com/quality-sh/millwright/actions/runs/51964068077)
 and [232-execution](https://github.com/quality-sh/millwright/actions/runs/51964068017)
 sweeps at `da0ead2` compared each change against Millwright on the same
@@ -193,3 +197,50 @@ event listeners and storage writes during `pagehide` could survive a reset.
 Close old pages before clearing storage. Retire a slot with persistent code,
 changed listeners or incomplete cleanup. Use a fresh directory on retirement.
 Results above describe their linked revisions, before this last cleanup change.
+
+## HTTP cache isolation
+
+Dot reported that a reused slot could serve A after the server changed the
+same URL to B. We reproduced this on `488b619` with Playwright 1.62.1 and
+Chrome Headless Shell 151.0.7922.34 (revision 1234). Stock returned B in 3/3
+runs. A reused slot returned stale A in 3/3. `CacheStorage` and Chromium's
+HTTP response cache are different stores.
+
+`conformance/millwright-cases/http-cache-isolation.spec.js` checks that the
+first test still gets A twice from one origin request, even after the server
+changes the response. The next test must get B from a second request.
+With `--v8-code-cache`, it must also use the same slot. After old pages close,
+the reset now awaits `Network.clearBrowserCache` and retires the slot on
+failure. The separate `--asset-cache` proxy also served stale A for a public
+`fetch()` with `max-age=3600`. It now checks the destination before lookup
+or request coalescing. If the destination is absent, only recognized static
+asset paths qualify. The corrected slot and the combined settings each
+returned B in 3/3 runs.
+
+**No cross-test bytecode benefit survived this reset in the probe.** For
+each row, seven fresh pages loaded the same immutable script on one slot.
+The control opened those pages within one lease. The other arm released
+and reacquired the actual Millwright slot between pages. A control made
+one script request, and a reset arm made seven. Counts are completed
+`V8.CompileDeserialize` events, not files, bytes or profile hits.
+
+| Script | Streaming | One lease | Reset between pages |
+|---|---|---:|---:|
+| Classic | On | 5 | 0 |
+| Classic | Off | 5 | 0 |
+| ES module | On | 0 | 0 |
+| ES module | Off | 5 | 0 |
+
+Run with `CHROME_BIN` pointing to the pinned headless shell:
+
+```sh
+node bench/v8-cache-consumption.mjs
+MILLWRIGHT_EXPERIMENT_NO_STREAM=1 node bench/v8-cache-consumption.mjs
+```
+
+The [earlier streaming-off trace](https://github.com/quality-sh/millwright/actions/runs/52012880107)
+showed 46 accepted cached modules in 58 loads at six workers. That experiment
+kept old HTTP responses, so it cannot establish an isolated speedup. The
+profiler now recommends `balanced` rather than inferring bytecode reuse from
+Chromium CPU time or the size of cached assets. `spa-heavy` remains available
+for explicit experiments.

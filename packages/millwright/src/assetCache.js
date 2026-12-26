@@ -8,7 +8,7 @@
 //
 // Isolation & correctness guarantees:
 // 1. HTTPS CONNECT requests are tunneled untouched at TCP level (never MITMs TLS).
-// 2. Only HTTP GET 200 responses with EXPLICIT RFC-9111 shared-cache headers are cached:
+// 2. Only static HTTP GET 200 responses with EXPLICIT RFC-9111 shared-cache headers are cached:
 //    - Must contain Cache-Control with `immutable` OR positive `s-maxage`/`max-age`.
 //    - Unmarked responses (no Cache-Control) are NEVER cached.
 //    - `private`, `no-store`, `no-cache`, `must-revalidate`, `proxy-revalidate` are NEVER cached.
@@ -76,12 +76,21 @@ function parseNonNegativeInt(val) {
   return Number.isSafeInteger(n) && n >= 0 ? n : null;
 }
 
+const ASSET_DESTINATIONS = new Set(['script', 'style', 'font', 'image', 'audio', 'video', 'track']);
+const ASSET_PATH = /\.(?:m?js|css|woff2?|ttf|otf|png|jpe?g|webp|gif|ico|svg|avif)$/i;
+
+// @provenance rule: rule_mw_proxy_static_assets
 function isEligibleRequest(method, url, headers) {
   if (method !== 'GET')
     return false;
   if (!url || !url.startsWith('http://'))
     return false;
   if (!headers)
+    return false;
+  // Fetch and XHR have destination "empty", even for URLs ending in .js.
+  // Plain HTTP can omit Fetch Metadata. Restrict that fallback to asset paths.
+  const destination = headers['sec-fetch-dest'];
+  if (destination !== undefined ? !ASSET_DESTINATIONS.has(destination) : !ASSET_PATH.test(url.split(/[?#]/, 1)[0]))
     return false;
   if (headers.authorization || headers.range || headers['if-none-match'] || headers['if-modified-since'])
     return false;

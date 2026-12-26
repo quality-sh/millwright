@@ -1531,9 +1531,8 @@ function buildRecommendations(audit, sample) {
         );
       }
     } else if (!isIoBound && (hasHeavyCachedBundles || isChromiumHeavy)) {
-      recommendedProfile = 'spa-heavy';
       reasons.push(
-        `CPU/JS-bundle-heavy workload (${sample.chromiumCpuSec}s Chromium CPU vs ${sample.coordinatorCpuSec}s Node CPU) — enabling V8 bytecode caching ("spa-heavy").`,
+        `Using "balanced" (${sample.chromiumCpuSec}s Chromium CPU vs ${sample.coordinatorCpuSec}s Node CPU). CPU use and asset size do not show that V8 can reuse bytecode after the HTTP cache reset.`,
       );
     } else {
       recommendedProfile = 'balanced';
@@ -1547,7 +1546,7 @@ function buildRecommendations(audit, sample) {
     }
   } else {
     recommendedProfile = 'balanced';
-    reasons.push('Static-only audit found no virtual-worker blockers — using "balanced" default (run without --static-only to detect io-dense or spa-heavy density gains).');
+    reasons.push('Static-only audit found no virtual-worker blockers — using "balanced" default (run without --static-only to measure I/O wait).');
   }
 
   // Concurrency capacity sizing on 2-vCPU / 8 GiB and 4-vCPU / 16 GiB CI runners (35% RAM headroom)

@@ -9,7 +9,7 @@
 
 ## Phase 2 — Zero-Fork Stock-Chromium Engine Optimizations (`Done`)
 - **Lazy-Paint Mode (`--lazy-paint`):** Serialized, damage-adaptive `HeadlessExperimental.beginFrame({ noDisplayUpdates: true })` on stock `chrome-headless-shell` with on-demand display updates for screenshots, screencasts, and PDFs (bit-for-bit PNG parity).
-- **Bytecode-Cache Mode (`--v8-code-cache`):** Slot-scoped `/dev/shm` persistent profiles preserving native Chromium `Code Cache/js/` bytecode across sequential tests with full CDP/Playwright state wipe between tests.
+- **Bytecode-Cache Mode (`--v8-code-cache`, experimental):** Slot-scoped RAM profiles. [HTTP isolation](research/xyflow-cpu.md#http-cache-isolation) removed the observed bytecode benefit. Require evidence of code consumption with fresh responses before recommending this mode.
 
 ## Phase 3 — Breaking the Renderer, Clock & Transport Ceilings (`Done`)
 - **3A. Zero-Fork Single-Renderer Multi-Test Packing & Declarative Config (`Done`):** Shipped opt-in `--pack-renderers` + `--renderer-limit=K` with a declarative project config (`millwright.config.*` / `.millwrightrc.json`, strict `defaults < config < env < CLI` precedence, fail-fast schema validation) and an explicit origin-routing contract: 1-to-1 per-origin synthetic loopback aliases (`t<slot>-o<idx>.localhost`), explicit `passthrough` vs `rewrite` modes (zero silent `403` retries), safe slot-scoped asset caching in `passthrough` unless `hostInvariantAssets: true` is declared, and declarative `isolateTests` native-context fallback with density reporting. On our synthetic 1.5s API-wait SPA fixture, reached **518.6 tests/min at 64w on 2 vCPUs** (`1,737 MiB`, `10` OS procs) and **846.1 tests/min at 192w / `512/512` pass at 256w on 4 vCPUs**.

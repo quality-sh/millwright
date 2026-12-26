@@ -123,6 +123,7 @@ const bwRun = spawnSync(
     'security.spec.js',
     'virtual-isolation.spec.js',
     'asset-cache.spec.js',
+    'http-cache-isolation.spec.js',
     'realworld-ts-pom.spec.ts',
     '--output', path.join(__dirname, 'runs', 'millwright-improvements'),
   ],
@@ -217,8 +218,8 @@ const lazyPaintRun = spawnSync(
 if (lazyPaintRun.status !== 0)
   failed = true;
 
-// Verify zero-fork --v8-code-cache populates native Chromium Code Cache/js while keeping tests 100% isolated
-console.log('\n=== Millwright Zero-Fork --v8-code-cache Isolation & Bytecode Cache Witness ===');
+// Bytecode consumption is measured separately in bench/v8-cache-consumption.mjs.
+console.log('\n=== Millwright --v8-code-cache isolation ===');
 const v8CodeCacheRun = spawnSync(
   process.execPath,
   [
@@ -229,6 +230,7 @@ const v8CodeCacheRun = spawnSync(
     'test',
     '-c', path.join(__dirname, 'playwright-millwright.config.mjs'),
     'v8-code-cache.spec.js',
+    'http-cache-isolation.spec.js',
     '--workers=1',
     '--output', path.join(__dirname, 'runs', 'millwright-v8-code-cache'),
   ],

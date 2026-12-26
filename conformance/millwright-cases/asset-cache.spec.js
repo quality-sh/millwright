@@ -136,11 +136,16 @@ test('asset-cache: strict RFC-9111 loopback HTTP proxy deduplicates immutable as
 
 // @provenance verification: examples
 // @provenance rule: rule_mw_proxy_rfc9111_cacheability
+// @provenance rule: rule_mw_proxy_static_assets
 async function verifyRfc9111PolicyGuards() {
   const { isEligibleRequest, isCacheableResponse } = await import('../../packages/millwright/src/assetCache.js');
 
   // Request guards
   expect(isEligibleRequest('GET', 'http://127.0.0.1:3000/app.js', {})).toBe(true);
+  expect(isEligibleRequest('GET', 'http://127.0.0.1:3000/app.js', { 'sec-fetch-dest': 'empty' })).toBe(false);
+  expect(isEligibleRequest('GET', 'http://127.0.0.1:3000/value', {})).toBe(false);
+  expect(isEligibleRequest('GET', 'http://127.0.0.1:3000/value', { 'sec-fetch-dest': 'document' })).toBe(false);
+  expect(isEligibleRequest('GET', 'http://127.0.0.1:3000/resource', { 'sec-fetch-dest': 'script' })).toBe(true);
   expect(isEligibleRequest('POST', 'http://127.0.0.1:3000/app.js', {})).toBe(false);
   expect(isEligibleRequest('GET', 'https://example.com/app.js', {})).toBe(false);
   expect(isEligibleRequest('GET', 'http://127.0.0.1:3000/app.js', { authorization: 'Bearer tok' })).toBe(false);
