@@ -1,0 +1,39 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+test('relative output paths capture each repeat from both runners', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-report-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const specs = path.join(dir, 'tests/playwright/e2e');
+  fs.mkdirSync(specs, { recursive: true });
+  fs.writeFileSync(path.join(specs, 'sample.spec.js'), `
+    const { test } = require('@playwright/test');
+    test('one', async () => {});
+    test('two', async () => {});
+  `);
+  const probe = http.createServer((_, res) => res.end('{"assetRequests":0}'));
+  await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve));
+  t.after(() => probe.close());
+  await promisify(execFile)(process.execPath, [
+    fileURLToPath(new URL('./oss-concurrency-bench.mjs', import.meta.url)),
+    '--target-app', 'xyflow', '--app-dir', dir,
+    '--target-url', `http://127.0.0.1:${probe.address().port}`,
+    '--workers', '2', '--no-profile', '--out-dir', 'reports',
+  ], { cwd: dir, env: { ...process.env, REPEAT_EACH: '2', COMPARE_PAINT: 'true', GITHUB_STEP_SUMMARY: '' } });
+  const { rows } = JSON.parse(fs.readFileSync(path.join(dir, 'reports/results.json')));
+  assert.deepEqual(rows.map(r => [r.arm, r.strictPass, r.uniquePassed]), [
+    ['stock', true, 4], ['native-paint', true, 4], ['millwright', true, 4],
+  ]);
+  for (const row of rows) {
+    assert.ok(row.peakActive >= 1 && row.peakActive <= 2);
+    const log = fs.readFileSync(path.join(dir, `reports/run-${row.arm}-w2.log`), 'utf8');
+    assert.equal(log.includes('--lazy-paint'), row.arm === 'millwright');
+  }
+});

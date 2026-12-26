@@ -70,6 +70,9 @@ function parseCliArgs(argv) {
     targetUrl: process.env.TARGET_URL || '',
     tunnelMode: process.env.TUNNEL_MODE || 'bore',
     workersRaw: process.env.WORKERS_LIST || '4,8,16,32',
+    repeatEach: Number(process.env.REPEAT_EACH || 1),
+    stockMaxWorkers: Number(process.env.STOCK_MAX_WORKERS || 256),
+    comparePaint: process.env.COMPARE_PAINT === 'true',
     millwrightMode: process.env.MILLWRIGHT_MODE || 'default-virtual',
     specFilter: (process.env.SPEC_FILTER || '').trim(),
     maxDefaultTests: Number(process.env.MAX_DEFAULT_TESTS ?? '56'),
@@ -139,14 +142,14 @@ function parseCliArgs(argv) {
     );
   }
 
-  const workersList = opts.workersRaw
-    .split(',')
-    .map((s) => Number(s.trim()))
-    .filter((n) => Number.isInteger(n) && n >= 1 && n <= 256);
-  if (workersList.length === 0) {
-    throw new Error(`Invalid --workers "${opts.workersRaw}": provide comma-separated positive integers`);
+  const workersList = opts.workersRaw.split(',').map(Number);
+  if ([...workersList, opts.stockMaxWorkers, opts.repeatEach].some(n => !Number.isInteger(n) || n < 1 || n > 256)) {
+    throw new Error('Workers, stock limit and repetitions must be integers from 1 to 256');
   }
   opts.workersList = Array.from(new Set(workersList)).sort((a, b) => a - b);
+  if (opts.workersList[0] > opts.stockMaxWorkers) throw new Error('Include a stock baseline in the sweep');
+  // Playwright runs in the upstream workspace, not the benchmark driver's cwd.
+  opts.outDir = path.resolve(opts.outDir);
   opts.targetUrl = opts.targetUrl.replace(/\/+$/, '');
   return opts;
 }
@@ -507,6 +510,7 @@ function walkPlaywrightSuites(suites, parentTitles = [], visitor) {
       const file = spec.file || suite.file || '';
       for (const testObj of spec.tests || []) {
         visitor({
+          id: spec.id,
           file,
           suiteTitles: nextTitles,
           title: spec.title || '',
@@ -571,16 +575,27 @@ function parsePlaywrightJsonReport(jsonFilePath, fallbackStdout = '') {
 
   const topLevelErrors = Array.isArray(json.errors) ? json.errors : [];
   const seenKeys = new Map();
+  const events = [];
+  let invalidOutcomes = 0;
   const byFile = {};
   const sampleFailures = [];
 
-  walkPlaywrightSuites(json.suites, [], ({ file, suiteTitles, title, projectName, testObj }) => {
-    const key = `${file}::${suiteTitles.join(' > ')}::${title}::${projectName}`;
+  walkPlaywrightSuites(json.suites, [], ({ id, file, title, testObj }) => {
+    // Playwright assigns a separate ID to each repeat, even for identical titles.
+    const key = id;
     const results = Array.isArray(testObj.results) ? testObj.results : [];
     const finalRes = results[results.length - 1] || null;
     const status = finalRes?.status || testObj.status || 'unknown';
     const durationMs = typeof finalRes?.duration === 'number' ? finalRes.duration : 0;
 
+    const start = Date.parse(finalRes?.startTime);
+    if (!key || seenKeys.has(key) || results.length !== 1 || finalRes?.retry !== 0 ||
+        testObj.status !== 'expected' || testObj.expectedStatus !== 'passed' ||
+        finalRes?.errors?.length || !Number.isFinite(start) ||
+        !Number.isFinite(finalRes?.duration) || durationMs < 0) invalidOutcomes++;
+    if (Number.isFinite(start) && durationMs > 0) {
+      events.push([start, 1], [start + durationMs, -1]);
+    }
     if (!seenKeys.has(key)) {
       seenKeys.set(key, { file, title, status, durationMs, outcome: testObj.status || status, finalRes });
       byFile[file] = (byFile[file] || 0) + 1;
@@ -597,7 +612,7 @@ function parsePlaywrightJsonReport(jsonFilePath, fallbackStdout = '') {
 
   for (const entry of seenKeys.values()) {
     if (entry.outcome === 'flaky') flaky++;
-    if (entry.status === 'passed' || entry.status === 'expected') {
+    if (entry.status === 'passed') {
       uniquePassed++;
       durationsMs.push(entry.durationMs);
     } else if (entry.status === 'skipped') {
@@ -624,10 +639,18 @@ function parsePlaywrightJsonReport(jsonFilePath, fallbackStdout = '') {
   }
 
   durationsMs.sort((a, b) => a - b);
+  // Half-open intervals: a test ending at t does not overlap one starting at t.
+  events.sort(([a, da], [b, db]) => a - b || da - db);
+  let active = 0, peakActive = 0;
+  for (const [, delta] of events) peakActive = Math.max(peakActive, active += delta);
   const sum = durationsMs.reduce((a, b) => a + b, 0);
 
   return {
     parsed: true,
+    ids: [...seenKeys.keys()].sort(),
+    stats: json.stats,
+    invalidOutcomes,
+    peakActive,
     topLevelErrors,
     uniqueTotal: seenKeys.size,
     uniquePassed,
@@ -998,7 +1021,7 @@ async function runSingleSweepArm({
     nodeArgs = [
       MILLWRIGHT_BIN,
       '--no-config',
-      ...mwCfg.flags,
+      ...mwCfg.flags.filter(flag => arm !== 'native-paint' || flag !== '--lazy-paint'),
       'test',
       '-c', adapter.configPath,
       `--workers=${workers}`,
@@ -1070,15 +1093,22 @@ async function runSingleSweepArm({
     'utf8',
   );
 
-  const parsed = parsePlaywrightJsonReport(jsonReportPath, stdoutBuf);
+  const parsed = parsePlaywrightJsonReport(jsonReportPath);
   const mem = tracker.summary();
 
-  const expected = suite.expectedUniqueTests;
+  const expected = suite.expectedUniqueTests * suite.repeatEach;
   const reasons = [];
   if (timedOut) reasons.push(`timeout>${perRunTimeoutSec}s`);
   if (signal) reasons.push(`signal=${signal}`);
   if (exitCode !== 0) reasons.push(`exit=${exitCode}`);
   if (!parsed.parsed) reasons.push('json-parse-failed');
+  if (parsed.parsed) {
+    if (parsed.invalidOutcomes) reasons.push(`invalidOutcomes=${parsed.invalidOutcomes}`);
+    if (parsed.ids.length !== expected || parsed.ids.some((id, i) => id !== suite.ids[i])) reasons.push('test-id-mismatch');
+    const stats = parsed.stats;
+    if (stats?.expected !== expected || stats.skipped !== 0 || stats.flaky !== 0 || stats.unexpected !== 0)
+      reasons.push('stats-mismatch');
+  }
   if (parsed.topLevelErrors.length > 0) reasons.push(`topErrors=${parsed.topLevelErrors.length}`);
   if (parsed.timedOutTests > 0) reasons.push(`timedOutTests=${parsed.timedOutTests}`);
   if (parsed.interrupted > 0) reasons.push(`interrupted=${parsed.interrupted}`);
@@ -1093,12 +1123,13 @@ async function runSingleSweepArm({
   const testsPerMin = strictPass && wallSec > 0 ? round((parsed.uniquePassed / wallSec) * 60, 1) : 0;
   const peakGiB = mem.peakPssMiB > 0 ? mem.peakPssMiB / 1024 : 0;
   const testsPerMinPerGiB = strictPass && peakGiB > 0 ? round(testsPerMin / peakGiB, 1) : 0;
-  const mibPerWorker = mem.peakPssMiB > 0 ? round(mem.peakPssMiB / workers, 1) : 0;
+  const mibPerWorker = parsed.peakActive ? round(mem.peakPssMiB / parsed.peakActive, 1) : 0;
 
   const row = {
     arm,
-    armLabel: arm === 'stock' ? 'stock' : MILLWRIGHT_MODES[millwrightMode].label,
+    armLabel: arm === 'millwright' ? MILLWRIGHT_MODES[millwrightMode].label : arm,
     workers,
+    peakActive: parsed.peakActive ?? 0,
     strictPass,
     failureReason: reasons.join(', ') || null,
     exitCode,
@@ -1195,7 +1226,6 @@ function computeStarvationAndHeadlines(rows) {
 
   const stockBaseline =
     stockRows.find((r) => r.strictPass) ||
-    stockRows.find((r) => r.p95Ms > 0) ||
     null;
 
   const baseP50 = stockBaseline?.p50Ms || 0;
@@ -1204,15 +1234,15 @@ function computeStarvationAndHeadlines(rows) {
   for (const r of rows) {
     r.p50Ratio = baseP50 > 0 && r.p50Ms > 0 ? round(r.p50Ms / baseP50, 2) : null;
     r.p95Ratio = baseP95 > 0 && r.p95Ms > 0 ? round(r.p95Ms / baseP95, 2) : null;
-    r.comfortable = Boolean(r.strictPass && (r.p95Ratio === null || r.p95Ratio <= COMFORTABLE_P95_RATIO));
+    r.comfortable = r.strictPass && baseP95 > 0 && r.p95Ms > 0 && r.p95Ms <= baseP95 * COMFORTABLE_P95_RATIO;
   }
 
   const summarizeArm = (armRows) => {
     const passed = armRows.filter((r) => r.strictPass);
     const comfortable = armRows.filter((r) => r.comfortable);
     return {
-      maxPassW: passed.length ? Math.max(...passed.map((r) => r.workers)) : 0,
-      maxComfortableW: comfortable.length ? Math.max(...comfortable.map((r) => r.workers)) : 0,
+      maxPassW: passed.length ? Math.max(...passed.map((r) => r.peakActive)) : 0,
+      maxComfortableW: comfortable.length ? Math.max(...comfortable.map((r) => r.peakActive)) : 0,
       peakTestsPerMin: passed.length ? Math.max(...passed.map((r) => r.testsPerMin)) : 0,
       peakTestsPerMinPerGiB: passed.length ? Math.max(...passed.map((r) => r.testsPerMinPerGiB)) : 0,
       minMiBPerWorker: passed.length ? Math.min(...passed.map((r) => r.mibPerWorker)) : null,
@@ -1272,7 +1302,7 @@ function buildMarkdownSummary(payload) {
   lines.push('');
   lines.push(
     `- **Target App:** \`${meta.targetApp}\` (\`${meta.repoUrl}\` @ \`${meta.appGit.sha}\`)` +
-      ` | **Suite:** ${suite.filterDescription} (**${suite.expectedUniqueTests}** unique tests)`,
+      ` | **Suite:** ${suite.filterDescription} (${suite.expectedUniqueTests} unique tests × ${suite.repeatEach} repetitions)`,
   );
   lines.push(
     `- **Topology:** Dedicated App Host (Job 1) ➔ \`${meta.tunnelMode}\` tunnel (\`${meta.targetUrlProtocol.toUpperCase()}\`) ➔ Dedicated Bench Runner (Job 2: \`${meta.runner.vcpus} vCPU / ${meta.runner.totalMemGiB} GiB RAM\`, Node \`${meta.runner.nodeVersion}\`)`,
@@ -1328,6 +1358,7 @@ function buildMarkdownSummary(payload) {
 
   // Full sweep table
   lines.push('### Concurrency Sweep Results');
+  lines.push('W = requested workers / peak overlapping tests (from Playwright timestamps). Capacity and MiB/W use observed overlap.');
   if (headlines.stockBaseline) {
     lines.push(
       `Starvation baseline: Stock \`W=${headlines.stockBaseline.workers}\` (\`p50=${headlines.stockBaseline.p50Ms} ms\`, \`p95=${headlines.stockBaseline.p95Ms} ms\`).`,
@@ -1344,12 +1375,12 @@ function buildMarkdownSummary(payload) {
   for (const r of rows) {
     let statusBadge;
     if (r.strictPass && r.comfortable) statusBadge = 'PASS (comfy)';
-    else if (r.strictPass) statusBadge = 'PASS (starved)';
+    else if (r.strictPass) statusBadge = r.p95Ratio === null ? 'PASS (no baseline)' : 'PASS (starved)';
     else statusBadge = `FAIL (${r.failureReason || 'err'})`;
 
     const originCol = r.originAssetFetches !== null ? String(r.originAssetFetches) : '—';
     lines.push(
-      `| ${r.armLabel} | ${r.workers} | ${statusBadge} | ${r.uniquePassed}/${r.expectedTests} | ${r.wallSec.toFixed(2)} | ${r.testsPerMin.toFixed(1)} | ${r.testsPerMinPerGiB.toFixed(1)} | ${r.p50Ms} | ${r.p95Ms} | ${formatRatio(r.p95Ratio)} | ${r.peakPssMiB} | ${r.mibPerWorker.toFixed(1)} | ${r.peakProcs} | ${r.peakRenderers} | ${originCol} |`,
+      `| ${r.armLabel} | ${r.workers}/${r.peakActive} | ${statusBadge} | ${r.uniquePassed}/${r.expectedTests} | ${r.wallSec.toFixed(2)} | ${r.testsPerMin.toFixed(1)} | ${r.testsPerMinPerGiB.toFixed(1)} | ${r.p50Ms} | ${r.p95Ms} | ${formatRatio(r.p95Ratio)} | ${r.peakPssMiB} | ${r.mibPerWorker.toFixed(1)} | ${r.peakProcs} | ${r.peakRenderers} | ${originCol} |`,
     );
   }
   lines.push('');
@@ -1492,35 +1523,28 @@ async function main() {
   }
 
   // Sweep Stock Playwright vs Millwright across workersList
+  suite.repeatEach = opts.repeatEach;
+  suite.pwArgs.unshift(`--repeat-each=${opts.repeatEach}`);
+  const manifest = listTests(adapter, chromeBin, suite.pwArgs, opts.outDir, 'executions');
+  if (!manifest.ids?.length || manifest.ids.length !== suite.expectedUniqueTests * opts.repeatEach)
+    throw new Error('Playwright did not list a distinct ID for each expected execution');
+  suite.ids = manifest.ids;
   const rows = [];
   for (const w of opts.workersList) {
-    const stockRow = await runSingleSweepArm({
-      arm: 'stock',
-      workers: w,
-      adapter,
-      chromeBin,
-      suite,
-      millwrightMode: opts.millwrightMode,
-      perRunTimeoutSec: opts.perRunTimeoutSec,
-      outDir: opts.outDir,
-      targetUrl: opts.targetUrl,
-    });
-    rows.push(stockRow);
-    await sleep(COOLDOWN_MS);
-
-    const mwRow = await runSingleSweepArm({
-      arm: 'millwright',
-      workers: w,
-      adapter,
-      chromeBin,
-      suite,
-      millwrightMode: opts.millwrightMode,
-      perRunTimeoutSec: opts.perRunTimeoutSec,
-      outDir: opts.outDir,
-      targetUrl: opts.targetUrl,
-    });
-    rows.push(mwRow);
-    await sleep(COOLDOWN_MS);
+    const arms = opts.comparePaint ? ['stock', 'native-paint', 'millwright'] : ['stock', 'millwright'];
+    for (const arm of arms) {
+      if (arm === 'stock' && w > opts.stockMaxWorkers) continue;
+      const row = await runSingleSweepArm({
+        arm, workers: w, adapter, chromeBin, suite,
+        millwrightMode: opts.millwrightMode,
+        perRunTimeoutSec: opts.perRunTimeoutSec,
+        outDir: opts.outDir,
+        targetUrl: opts.targetUrl,
+      });
+      rows.push(row);
+      fs.appendFileSync(path.join(opts.outDir, 'progress.jsonl'), `${JSON.stringify(row)}\n`);
+      await sleep(COOLDOWN_MS);
+    }
   }
 
   const headlines = computeStarvationAndHeadlines(rows);
@@ -1533,6 +1557,8 @@ async function main() {
       tunnelMode: opts.tunnelMode,
       targetUrlProtocol: new URL(opts.targetUrl).protocol.replace(':', ''),
       workersList: opts.workersList,
+      stockMaxWorkers: opts.stockMaxWorkers,
+      comparePaint: opts.comparePaint,
       millwrightMode: opts.millwrightMode,
       millwrightFlags: MILLWRIGHT_MODES[opts.millwrightMode].flags,
       originalPlaywrightVersions,
@@ -1561,6 +1587,7 @@ async function main() {
     console.log(`[bench] Appended Markdown summary to ${opts.summaryFile}`);
   }
   console.log(`[bench] Wrote raw results JSON to ${resultsJsonPath}`);
+  if (rows.some(row => !row.strictPass)) process.exitCode = 1;
 }
 
 main().catch((err) => {

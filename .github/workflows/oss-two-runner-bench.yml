@@ -1,4 +1,5 @@
 name: Two-Runner OSS Concurrency Capacity Benchmark
+run-name: ${{ inputs.target_app }} / ${{ inputs.millwright_mode }} / W=${{ inputs.workers_list }} / repeat=${{ inputs.repeat_each }}
 
 on:
   workflow_dispatch:
@@ -22,6 +23,18 @@ on:
         description: "Comma-separated concurrency sweep levels (e.g. 4,8,16,32 or 4,8,16,32,64)"
         type: string
         default: "4,8,16,32"
+      repeat_each:
+        description: "Playwright repetitions per test, fixed across all worker counts"
+        type: string
+        default: "1"
+      stock_max_workers:
+        description: "Highest requested stock concurrency (use a lower ceiling for memory-limited hosts)"
+        type: string
+        default: "256"
+      compare_paint:
+        description: "Also run the identical Millwright configuration without lazy paint"
+        type: boolean
+        default: false
       spec_filter:
         description: "Optional spec filter (paths, 'grep:<pattern>', 'ALL', or empty for representative subset)"
         type: string
@@ -41,11 +54,14 @@ permissions:
   contents: read
   actions: read
 
+env:
+  XYFLOW_REV: 69efc8ec49fd8521326898377a568ece0870da7b
+
 jobs:
   app-host:
     name: App Host (${{ inputs.target_app }} / ${{ inputs.tunnel_mode }})
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 55
     steps:
       - uses: actions/setup-node@v4
         with:
@@ -61,8 +77,10 @@ jobs:
 
           case "$TARGET_APP" in
             xyflow)
-              git clone --depth=1 https://github.com/xyflow/xyflow.git /tmp/target-app
+              git init /tmp/target-app
               cd /tmp/target-app
+              git fetch --depth=1 https://github.com/xyflow/xyflow.git "$XYFLOW_REV"
+              git checkout --detach FETCH_HEAD
               corepack enable
               pnpm install --frozen-lockfile || pnpm install --no-frozen-lockfile
               pnpm --filter=react-examples... build
@@ -347,16 +365,16 @@ jobs:
           path: /tmp/tunnel-handoff/url.txt
           retention-days: 1
 
-      - name: Wait for bench-runner completion (18-minute max safety valve)
+      - name: Wait for bench-runner completion (48-minute limit)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           APP_PID="$(cat /tmp/app-server.pid)"
           TUNNEL_PID="$(cat /tmp/tunnel.pid)"
-          DEADLINE=$(( $(date +%s) + 1080 ))
+          DEADLINE=$(( $(date +%s) + 2880 ))
 
-          echo "Keeping app-host alive for bench-runner (run_id=${GITHUB_RUN_ID}, deadline=+18m)..."
+          echo "Keeping app-host alive for bench-runner (run_id=${GITHUB_RUN_ID}, deadline=+48m)..."
           while [ "$(date +%s)" -lt "$DEADLINE" ]; do
             if ! kill -0 "$APP_PID" 2>/dev/null; then
               echo "::error::App server (PID ${APP_PID}) exited unexpectedly"
@@ -382,7 +400,7 @@ jobs:
             sleep 15
           done
 
-          echo "::warning::Reached 18-minute safety timeout while waiting for bench-runner; shutting down app-host cleanly."
+          echo "::warning::Reached 48-minute safety timeout while waiting for bench-runner; shutting down app-host cleanly."
           curl -fsS http://127.0.0.1:3000/__mw_stats || true
           echo ""
 
@@ -398,7 +416,7 @@ jobs:
   bench-runner:
     name: Bench Runner (${{ inputs.target_app }} / ${{ inputs.millwright_mode }})
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 48
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -430,8 +448,10 @@ jobs:
 
           case "$TARGET_APP" in
             xyflow)
-              git clone --depth=1 https://github.com/xyflow/xyflow.git /tmp/target-app
+              git init /tmp/target-app
               cd /tmp/target-app
+              git fetch --depth=1 https://github.com/xyflow/xyflow.git "$XYFLOW_REV"
+              git checkout --detach FETCH_HEAD
               corepack enable
               pnpm install --frozen-lockfile --ignore-scripts \
                 || pnpm install --no-frozen-lockfile --ignore-scripts
@@ -512,6 +532,9 @@ jobs:
           TARGET_APP: ${{ inputs.target_app }}
           TUNNEL_MODE: ${{ inputs.tunnel_mode }}
           WORKERS_LIST: ${{ inputs.workers_list }}
+          REPEAT_EACH: ${{ inputs.repeat_each }}
+          STOCK_MAX_WORKERS: ${{ inputs.stock_max_workers }}
+          COMPARE_PAINT: ${{ inputs.compare_paint }}
           SPEC_FILTER: ${{ inputs.spec_filter }}
           MILLWRIGHT_MODE: ${{ inputs.millwright_mode }}
         run: |
