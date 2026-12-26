@@ -1,0 +1,79 @@
+# xyflow: where the two-CPU runner spends time
+
+For this workload, use **six workers** as the starting point. CPU time per
+test changes little once the CPUs are busy. More tests share the same CPUs
+and wait longer for each operation. A high count of tests in flight does
+not imply high throughput.
+
+## Controlled comparisons
+
+Tests and the static app ran on separate public GitHub Actions machines.
+The test machine had four vCPUs. In the capacity runs, affinity and a cgroup
+limited the whole benchmark to two CPUs, 8 GiB and no swap. For the CPU
+comparison, each test process tree had an affinity of two or four CPUs,
+verified by the reporter. The monitor could use four CPUs in that comparison.
+The same HTTPS tunnel served all configurations within a run. Both runners
+used Playwright 1.62.1 and the same Chromium headless shell. xyflow at
+`69efc8ec49fd8521326898377a568ece0870da7b` originally requested `^1.65.1`.
+The test files were unchanged. No retries.
+
+[Click-connect comparison](https://github.com/quality-sh/millwright/actions/runs/51956618259):
+nine tests repeated twelve times. All rows below passed 108/108.
+Overlap includes waits, from the first test start to the last finish.
+
+| CPUs | Workers | Mean overlap | Median test | p95 test | Suite | CPU ms/test¹ |
+|---:|---:|---:|---:|---:|---:|---:|
+| 2 | 8 | 7.51 | 1.54 s | 2.15 s | 23.67 s | 418 |
+| 2 | 58 | 53.19 | 10.83 s | 19.60 s | 24.16 s | 432 |
+| 4 | 58 | 53.32 | 7.60 s | 13.24 s | 16.80 s | 434 |
+| 2 | 58 (repeat control) | 53.27 | 10.79 s | 20.03 s | 24.29 s | 437 |
+
+¹ Approximate cgroup CPU time minus monitor process CPU time, divided by
+executions. Includes startup and teardown. Role totals use the last observed
+`/proc/<pid>/stat` user and system ticks for each process. They miss work
+after its last sample and processes that start and stop between samples.
+
+At 58 workers, two CPUs supplied about 46.7 CPU-seconds after subtracting
+the monitor. Renderers used 26.05 s, Node 10.25 s, browser roots 5.19 s,
+helpers 2.30 s and the GPU process 0.66 s. About 2.2 s was unattributed.
+At least one task waited for CPU during 81% of the run. Memory pressure was
+zero. Median origin probe time was 99 ms, versus 106 ms at eight workers.
+This probe measures a small request, not total browser network time.
+
+Two Node hosts reduced coordinator event-loop p95 from 68 to 13 ms, but
+suite time rose to 25.55 s. Four browser roots took 25.09 s; bypassing
+the proxy took 23.99 s. Normal paint took 26.30 s and missed one drag.
+In the [broader 116-execution comparison](https://github.com/quality-sh/millwright/actions/runs/51956618339)
+at 32 workers, all modes passed. Four CPUs reduced p95 from 14.39 to 9.80 s.
+Normal paint reduced p95 to 12.49 s but raised suite time from 25.02 to
+27.17 s. Frame scheduling can affect tail latency even when CPU is the
+main limit on throughput.
+
+## Capacity, without process memory scans
+
+[58 tests × 5](https://github.com/quality-sh/millwright/actions/runs/51957467735).
+The threshold was twice stock's two-worker p95 (954 ms), or 1,908 ms.
+Each row below passed all 290 executions.
+
+| Workers | Mean overlap | p95 | Tests/min | Mean CPUs including monitor |
+|---:|---:|---:|---:|---:|
+| 4 | 3.88 | 1,092 ms | 331 | 1.85 |
+| 5 | 4.84 | 1,309 ms | 334 | 1.95 |
+| 6 | 5.79 | 1,573 ms | 340 | 1.96 |
+| 7 | 6.79 | 2,184 ms | 310 | 1.97 |
+| 8 | 7.75 | 2,381 ms | 315 | 1.98 |
+| 24 | 23.18 | 10,129 ms | 308 | 1.97 |
+
+At 32 workers one run passed 289/290; a [second sweep](https://github.com/quality-sh/millwright/actions/runs/51957467877)
+passed 290/290 at 32, 287/290 at 40, 283/290 at 58 and 32/290 at 256.
+The last row peaked at 256 and averaged 216 in flight. It is not usable
+capacity. These counts are for the subset, not the full 186-test suite.
+
+## Measurement limits
+
+The [first diagnostic](https://github.com/quality-sh/millwright/actions/runs/51951587115)
+spent 19.3 CPU-seconds in the monitor at 58 workers. Reading `smaps_rollup`
+for every process every 150 ms also delayed the monitor's network probes.
+Use `skip_pss=true` for timing. Monitor CPU fell to 0.68 s in the new run.
+Use a separate run for memory density. Do not combine those measurements
+as if they came from a single trial. `cpu_trace=true` is for attribution only.
