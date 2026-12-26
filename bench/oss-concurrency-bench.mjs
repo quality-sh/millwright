@@ -642,6 +642,41 @@ function parsePlaywrightJsonReport(jsonFilePath, fallbackStdout = '') {
   };
 }
 
+function parsePlainTextListOutput(stdout) {
+  const byFile = new Map();
+  let uniqueTotal = 0;
+  const seen = new Set();
+  for (const rawLine of String(stdout || '').split('\n')) {
+    const m = rawLine.match(/^\s*(?:\[[^\]]+\]\s*[›>]\s*)?(.+?):(\d+):(\d+)\s*[›>]\s*(.+)$/);
+    if (!m) continue;
+    const file = m[1].trim();
+    const key = `${file}:${m[2]}:${m[3]}:${m[4].trim()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    uniqueTotal++;
+    const cur = byFile.get(file) || { total: 0, passed: 0, failed: 0, skipped: 0, timedOut: 0 };
+    cur.total++;
+    byFile.set(file, cur);
+  }
+  return {
+    parsed: uniqueTotal > 0,
+    uniqueTotal,
+    byFile,
+    passed: 0,
+    failed: 0,
+    skipped: 0,
+    timedOutTests: 0,
+    interrupted: 0,
+    flaky: 0,
+    durationsMs: [],
+    p50Ms: 0,
+    p95Ms: 0,
+    maxMs: 0,
+    meanMs: 0,
+    sampleFailures: [],
+  };
+}
+
 function listTests(adapter, chromeBin, extraPwArgs, outDir, label) {
   const listJsonPath = path.join(outDir, `list-${label}.json`);
   try { fs.unlinkSync(listJsonPath); } catch {}
@@ -666,10 +701,14 @@ function listTests(adapter, chromeBin, extraPwArgs, outDir, label) {
     );
   }
   const parsed = parsePlaywrightJsonReport(listJsonPath, res.stdout);
-  if (!parsed.parsed || parsed.uniqueTotal === 0) {
-    throw new Error(`Playwright --list (${label}) discovered 0 tests. Output:\n${(res.stdout || '').slice(-1500)}`);
+  if (parsed.parsed && parsed.uniqueTotal > 0) {
+    return parsed;
   }
-  return parsed;
+  const textParsed = parsePlainTextListOutput(res.stdout);
+  if (textParsed.parsed && textParsed.uniqueTotal > 0) {
+    return textParsed;
+  }
+  throw new Error(`Playwright --list (${label}) discovered 0 tests. Output:\n${(res.stdout || '').slice(-1500)}`);
 }
 
 function toExactPlaywrightFileFilter(fileRelFromTestDir) {
