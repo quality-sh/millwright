@@ -166,6 +166,67 @@ the remote React example, worker count, zero retries and reporting. The
 test timeout is Playwright's normal 30 seconds. The 58-test selection and
 the full 186-test run use the same upstream assertions and helpers.
 
+### Results at `25fe033`
+
+The [timing run](https://github.com/quality-sh/millwright/actions/runs/52023592213)
+used six workers and five repetitions. The [capacity run](https://github.com/quality-sh/millwright/actions/runs/52023592180)
+used two, six and seven workers and three repetitions each. The two
+machines each had a two-CPU limit, 8 GiB of memory and no swap. Both ran
+xyflow `69efc8e`, Playwright 1.62.1 and headless shell 1234. No PSS scans
+or CPU tracing ran during timing.
+
+All 36 rows passed: **7,308 of 7,308 executions**, including stock and
+the controls. Each row had the discovered execution IDs. The protocol
+markers matched the requested operations. Differences in counts of
+reported steps occurred only at the `expectToStay` assertion and the
+`getTransform` read in `utils.ts`. The upstream helper repeats its checks
+until a wall-clock deadline. In a separate synthetic diagnostic, both the
+combined and window configurations matched Millwright on 61 reporter
+events and 24 stack-bearing trace entries, including four intended failures.
+
+Each cell is the median of four percentage changes. For each worker count
+and run, compare with the mean of the two Millwright controls on that
+machine. CPU covers the benchmark cgroup less monitor CPU. The Node and
+renderer columns are samples and can miss short-lived processes. Overlap
+is the time-weighted mean number of active tests, including waits.
+
+| Candidate | CPU | Node | Renderer | Test p95 | Tests/min | Overlap |
+|---|---:|---:|---:|---:|---:|---:|
+| Single-write JSON | −0.8% | −0.7% | −1.1% | +0.9% | +0.7% | 0.0% |
+| CBOR | −3.1% | −0.6% | −2.0% | 0.0% | +2.6% | −0.3% |
+| Locator read | −0.5% | +0.3% | −1.8% | −1.1% | +1.3% | −0.1% |
+| Window overlap | −0.6% | −0.2% | −1.2% | +1.0% | +1.5% | −0.1% |
+| Stacks | −4.6% | −20.3% | −1.1% | −6.6% | +3.5% | +1.3% |
+| CBOR + locator + stacks | −6.1% | −16.7% | −1.8% | −5.8% | +6.0% | +1.1% |
+
+CBOR used less CPU than single-write JSON in all four comparisons
+(median −2.4%). The combined configuration used 2.1% less CPU than
+stacks alone, but its median paired p95 was 1.0% higher. Against stock,
+combined used 30.8% less CPU and completed 42.2% more tests per minute.
+The four settings come from only two runners with a fixed candidate order.
+The two Millwright controls differed by up to 4.5% of their mean CPU.
+
+The capacity runner measured a stock p95 of 1,103 ms at two workers,
+giving a limit of 2,206 ms. At seven workers, combined sustained 6.86
+overlapping tests (median and peak seven), 1,921 ms p95 and 311.5 tests
+per minute. Both Millwright controls and stock also met the limit at seven
+on this machine. This does not establish a higher capacity than the
+controls. Start at six on this workload and measure on the target runner.
+
+The [full suite](https://github.com/quality-sh/millwright/actions/runs/52023592214)
+had the same per-ID outcomes for all nine configurations at six and twelve
+workers. Each had 183 expected outcomes, one unexpected pass
+(`react-wiring.spec.ts:35`) and two skips (`keyboard.spec.ts:285` and
+`viewport.spec.ts:73`). None of the 18 rows qualified as a strict pass.
+The combined CPU changes were −5.0% and −4.0%, respectively. Keep these
+3,348 scheduled executions separate from the passing subset.
+
+Prioritize the stack changes for cross-application validation. Leave CBOR
+in the benchmark until the codec and diagnostics cover more workloads.
+The locator probe reduced commands from 79 to 73 for three click/read
+pairs, but neither that change nor window overlap showed enough CPU savings
+to justify a production patch.
+
 ## Stack compatibility beyond xyflow
 
 Stock, the combined stack experiment and two Millwright controls produced
