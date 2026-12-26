@@ -1,4 +1,6 @@
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 
 // Real-world dogfood server started & stopped automatically by Playwright `webServer`.
 const port = Number(process.env.DOGFOOD_PORT || 41793);
@@ -89,5 +91,11 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(port, '127.0.0.1', () => {
+  if (process.env.DOGFOOD_TMP_DIR) {
+    try {
+      fs.mkdirSync(process.env.DOGFOOD_TMP_DIR, { recursive: true });
+      fs.appendFileSync(path.join(process.env.DOGFOOD_TMP_DIR, 'webserver.marker'), `listening:${process.pid}:${port}\n`);
+    } catch {}
+  }
   console.log(`dogfood-server listening on http://127.0.0.1:${port}`);
 });

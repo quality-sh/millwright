@@ -39,6 +39,7 @@ async function main() {
 
   const {
     workerIsolation,
+    nodeHosts,
     browserRootsArg,
     strictIsolation,
     adaptive,
@@ -93,7 +94,12 @@ async function main() {
   // shared browser roots (saves extra wrapper Node process, WebSocket proxy, and N*142 MiB V8 isolates!)
   if (workerIsolation === 'virtual') {
     process.env.MILLWRIGHT_WORKER_ISOLATION = 'virtual';
+    process.env.MILLWRIGHT_NODE_HOSTS = String(nodeHosts);
     process.env.MILLWRIGHT_SHARED_BROWSER_ROOTS = String(rootCount);
+    if (browserRootsArg !== 'auto')
+      process.env.MILLWRIGHT_EXPLICIT_BROWSER_ROOTS = String(rootCount);
+    else
+      delete process.env.MILLWRIGHT_EXPLICIT_BROWSER_ROOTS;
     process.env.MILLWRIGHT_STRICT_ISOLATION = strictIsolation ? '1' : '0';
     process.env.MILLWRIGHT_ASSET_CACHE = assetCache ? '1' : '0';
     process.env.MILLWRIGHT_WARM_CONTEXTS = warmContexts ? '1' : '0';

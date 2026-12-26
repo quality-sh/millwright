@@ -19,6 +19,7 @@ const packedRendererPoolPath = path.join(__dirname, 'packedRendererPool.js');
 const workStealClientPath = path.join(__dirname, 'workStealClient.js');
 const lazyPaintDriverPath = path.join(__dirname, 'lazyPaintDriver.js');
 const timewarpPath = path.join(__dirname, 'timewarp.js');
+const workerHostPoolPath = path.join(__dirname, 'workerHostPool.js');
 
 if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__ = true;
@@ -773,6 +774,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       `const { v8CodeCachePool: __bwV8Pool } = require(${JSON.stringify(v8CodeCachePoolPath)});`,
       `const { packedRendererPool: __bwPackedPool } = require(${JSON.stringify(packedRendererPoolPath)});`,
       `const { workStealClient: __bwWs } = require(${JSON.stringify(workStealClientPath)});`,
+      `const { workerHostPool: __bwHostPool } = require(${JSON.stringify(workerHostPoolPath)});`,
     ].join('\n') + '\n';
 
     // Hook Dispatcher.run to initialize Rust AIMD + optional cross-runner work-stealing + clean pool shutdown
@@ -795,6 +797,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '    await this._finished;',
       ].join('\n'),
       [
+        '    await __bwHostPool.prepare(this._testRun.config.config.workers);',
         '    __bwSched.init(this._testRun.config.config.workers, () => this._scheduleJob());',
         '    if (__bwWs.isEnabled()) {',
         '      await __bwWs.register(testGroups, this._testRun.config.config.rootDir, this._ignoreMaxFailures ? 0 : this._testRun.config.config.maxFailures);',
@@ -806,6 +809,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '        this._updateCounterForWorkerHash(group.workerHash, 1);',
         '    }',
         '    this._isStopped = false;',
+        '    this._bwStopPromise = null;',
         '    this._workerSlots = [];',
         '    if (!this._ignoreMaxFailures && this._testRun.hasReachedMaxFailures())',
         '      void this.stop();',
@@ -818,11 +822,44 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '      await this._finished;',
         '    } finally {',
         '      if (__bwWs.isEnabled()) __bwWs.stopHeartbeat();',
-        '      await __bwWarmPool.drainAll().catch(() => {});',
-        '      await __bwPackedPool.closeAll().catch(() => {});',
-        '      await __bwV8Pool.closeAll().catch(() => {});',
-        '      await __bwAsyncCtx.sharedBrowserPool.closeAll().catch(() => {});',
         '    }',
+      ].join('\n'),
+    );
+
+    // Tear down worker-host pool and browser pools inside Dispatcher.stop() AFTER all workers
+    // have gracefully closed (so __env_produced__ and worker-scoped fixture teardown complete first).
+    source = replaceExact(
+      source,
+      'sched-dispatcher-stop-teardown',
+      [
+        '  async stop() {',
+        '    if (this._isStopped)',
+        '      return;',
+        '    this._isStopped = true;',
+        '    await Promise.all(this._workerSlots.map(({ worker }) => worker?.stop()));',
+        '    this._checkFinished();',
+        '  }',
+      ].join('\n'),
+      [
+        '  async stop() {',
+        '    if (this._isStopped)',
+        '      return this._bwStopPromise;',
+        '    this._isStopped = true;',
+        '    this._bwStopPromise = (async () => {',
+        '      try {',
+        '        await Promise.all(this._workerSlots.map(({ worker }) => worker?.stop()));',
+        '      } finally {',
+        '        if (__bwWs.isEnabled()) __bwWs.stopHeartbeat();',
+        '        await __bwHostPool.shutdownAll().catch(() => {});',
+        '        await __bwWarmPool.drainAll().catch(() => {});',
+        '        await __bwPackedPool.closeAll().catch(() => {});',
+        '        await __bwV8Pool.closeAll().catch(() => {});',
+        '        await __bwAsyncCtx.sharedBrowserPool.closeAll().catch(() => {});',
+        '        this._checkFinished();',
+        '      }',
+        '    })();',
+        '    return this._bwStopPromise;',
+        '  }',
       ].join('\n'),
     );
 

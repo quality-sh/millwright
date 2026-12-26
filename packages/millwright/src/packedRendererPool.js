@@ -125,6 +125,15 @@ function sharedBucketSignature(options) {
   }
 }
 
+// @provenance rule: rule_mw_sharded_syn_origin_isolation
+function buildSyntheticHostName(slotId, originIdx, portSuffix) {
+  const bridge = globalThis.__MILLWRIGHT_HOST_BRIDGE__;
+  if (bridge) {
+    return `h${bridge.hostId}g${bridge.hostGen}-t${slotId}-o${originIdx}.localhost${portSuffix}`;
+  }
+  return `t${slotId}-o${originIdx}.localhost${portSuffix}`;
+}
+
 class PackedContextSession {
   constructor(slotId, sharedContext, baseURL, testInfo) {
     this.slotId = slotId;
@@ -160,7 +169,7 @@ class PackedContextSession {
     }
     if (parsed.protocol !== 'http:')
       return rawUrl;
-    if (/^t\d+(?:-o\d+)?\.localhost$/i.test(parsed.hostname))
+    if (/^(?:h\d+g\d+-)?t\d+(?:-o\d+)?\.localhost$/i.test(parsed.hostname))
       return parsed.href;
 
     const realOrigin = parsed.origin;
@@ -168,14 +177,38 @@ class PackedContextSession {
     if (!rec) {
       const originIdx = this._originSeq++;
       const portSuffix = parsed.port ? `:${parsed.port}` : '';
-      const syntheticHost = `t${this.slotId}-o${originIdx}.localhost${portSuffix}`;
+      const syntheticHost = buildSyntheticHostName(this.slotId, originIdx, portSuffix);
       const syntheticOrigin = `http://${syntheticHost}`;
-      rec = { syntheticOrigin, syntheticHost, realHost: parsed.host, realOrigin };
+      const bridge = globalThis.__MILLWRIGHT_HOST_BRIDGE__;
+      let readyPromise = null;
+      if (bridge) {
+        readyPromise = bridge.registerSyntheticOriginAsync(syntheticHost, parsed.host);
+      } else {
+        sharedAssetProxy.registerSyntheticOrigin(syntheticHost, parsed.host);
+      }
+      rec = { syntheticOrigin, syntheticHost, realHost: parsed.host, realOrigin, readyPromise };
       this.realToSyn.set(realOrigin, rec);
       this.synToReal.set(syntheticOrigin, realOrigin);
-      sharedAssetProxy.registerSyntheticOrigin(syntheticHost, parsed.host);
     }
     return `${rec.syntheticOrigin}${parsed.pathname}${parsed.search}${parsed.hash}`;
+  }
+
+  async ensureSyntheticUrl(rawUrl) {
+    const mapped = this.toSyntheticUrl(rawUrl);
+    if (typeof rawUrl !== 'string' || !rawUrl)
+      return mapped;
+    let parsed;
+    try {
+      parsed = this.baseURL ? new URL(rawUrl, this.baseURL) : new URL(rawUrl);
+    } catch {
+      return mapped;
+    }
+    const rec = this.realToSyn.get(parsed.origin);
+    if (rec && rec.readyPromise) {
+      await rec.readyPromise;
+      rec.readyPromise = null;
+    }
+    return mapped;
   }
 
   toRealUrl(rawUrl) {
@@ -206,7 +239,7 @@ class PackedContextSession {
     frame.url = () => this.toRealUrl(origFrameUrl());
     const origFrameGoto = frame.goto.bind(frame);
     frame.goto = async (url, options) => {
-      const resp = await origFrameGoto(this.toSyntheticUrl(url), options);
+      const resp = await origFrameGoto(await this.ensureSyntheticUrl(url), options);
       return this._wrapUrlAccessor(resp);
     };
     if (typeof frame._expect === 'function') {
@@ -245,7 +278,7 @@ class PackedContextSession {
 
     const origGoto = page.goto.bind(page);
     page.goto = async (url, options) => {
-      const resp = await origGoto(this.toSyntheticUrl(url), options);
+      const resp = await origGoto(await this.ensureSyntheticUrl(url), options);
       return this._wrapUrlAccessor(resp);
     };
 
@@ -333,8 +366,10 @@ class PackedContextSession {
       }
     }
 
+    const bridge = globalThis.__MILLWRIGHT_HOST_BRIDGE__;
     for (const rec of this.realToSyn.values()) {
-      sharedAssetProxy.unregisterSyntheticOrigin(rec.syntheticHost);
+      if (bridge) bridge.unregisterSyntheticOrigin(rec.syntheticHost);
+      else sharedAssetProxy.unregisterSyntheticOrigin(rec.syntheticHost);
     }
     this.realToSyn.clear();
     this.synToReal.clear();
@@ -533,7 +568,9 @@ class PackedRendererPool {
       return null;
     }
 
-    await sharedAssetProxy.ensureStarted();
+    if (!process.env.MILLWRIGHT_SHARED_PROXY_URL) {
+      await sharedAssetProxy.ensureStarted();
+    }
     const sharedOpts = { ...(combinedContextOptions || {}) };
     const testBaseURL = sharedOpts.baseURL || null;
     delete sharedOpts.baseURL;
@@ -542,20 +579,25 @@ class PackedRendererPool {
     const slotId = ++this._seq;
     this._stats.packed++;
     const session = new PackedContextSession(slotId, sharedContext, testBaseURL, testInfo);
+    if (testBaseURL && testBaseURL.startsWith('http://')) {
+      await session.ensureSyntheticUrl(testBaseURL);
+    }
     return createPackedContextFacade(session);
   }
 
   async closeAll() {
-    const total = this._stats.packed + this._stats.isolated;
-    const routerDiag = sharedAssetProxy.getRouterDiagnostics();
-    const mismatchEntries = Object.entries(routerDiag.passthroughOriginMismatches || {});
-    if (this.isEnabled() && total > 0 && (this._stats.isolated > 0 || mismatchEntries.length > 0)) {
-      const reasonParts = Array.from(this._stats.reasons.entries()).map(([k, v]) => `${k}=${v}`).join(', ');
-      const suffix = reasonParts ? ` (${reasonParts})` : '';
-      console.error(`[millwright] pack-renderers: ${this._stats.packed}/${total} packed, ${this._stats.isolated}/${total} native-isolated${suffix}`);
-      if (mismatchEntries.length > 0) {
-        const list = mismatchEntries.map(([orig, count]) => `${orig} (${count}x)`).join(', ');
-        console.error(`[millwright] pack-renderers warning: passthrough origin(s) emitted real-origin Location headers: ${list}. Configure packRenderers.originMode: "rewrite" or add matching tests to packRenderers.isolateTests.`);
+    if (!globalThis.__MILLWRIGHT_HOST_BRIDGE__) {
+      const total = this._stats.packed + this._stats.isolated;
+      const routerDiag = sharedAssetProxy.getRouterDiagnostics();
+      const mismatchEntries = Object.entries(routerDiag.passthroughOriginMismatches || {});
+      if (this.isEnabled() && total > 0 && (this._stats.isolated > 0 || mismatchEntries.length > 0)) {
+        const reasonParts = Array.from(this._stats.reasons.entries()).map(([k, v]) => `${k}=${v}`).join(', ');
+        const suffix = reasonParts ? ` (${reasonParts})` : '';
+        console.error(`[millwright] pack-renderers: ${this._stats.packed}/${total} packed, ${this._stats.isolated}/${total} native-isolated${suffix}`);
+        if (mismatchEntries.length > 0) {
+          const list = mismatchEntries.map(([orig, count]) => `${orig} (${count}x)`).join(', ');
+          console.error(`[millwright] pack-renderers warning: passthrough origin(s) emitted real-origin Location headers: ${list}. Configure packRenderers.originMode: "rewrite" or add matching tests to packRenderers.isolateTests.`);
+        }
       }
     }
     const list = Array.from(this._allContexts);

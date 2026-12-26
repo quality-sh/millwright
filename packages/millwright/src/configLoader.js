@@ -22,6 +22,7 @@ const DEFAULT_CONFIG_FILENAMES = [
 
 const VALID_TOP_LEVEL_KEYS = new Set([
   'workerIsolation',
+  'nodeHosts',
   'browserRoots',
   'strictIsolation',
   'adaptive',
@@ -109,6 +110,16 @@ function validateAndNormalizeConfig(raw, sourceLabel = 'config') {
     if (!['virtual', 'thread', 'process'].includes(raw.workerIsolation))
       throw new Error(`[millwright] Invalid workerIsolation="${raw.workerIsolation}" in ${sourceLabel}`);
     out.workerIsolation = raw.workerIsolation;
+  }
+
+  if ('nodeHosts' in raw && raw.nodeHosts !== undefined) {
+    if (raw.nodeHosts === 'auto') {
+      out.nodeHosts = 'auto';
+    } else if (Number.isInteger(raw.nodeHosts) && raw.nodeHosts >= 1 && raw.nodeHosts <= 32) {
+      out.nodeHosts = String(raw.nodeHosts);
+    } else {
+      throw new Error(`[millwright] Invalid nodeHosts="${raw.nodeHosts}" in ${sourceLabel} (expected "auto" or integer 1..32)`);
+    }
   }
 
   if ('browserRoots' in raw && raw.browserRoots !== undefined) {
@@ -371,6 +382,10 @@ function parseCliOverrides(argv) {
       cli.workerIsolation = arg.split('=')[1];
     } else if (arg === '--worker-isolation' && argv[i + 1]) {
       cli.workerIsolation = argv[++i];
+    } else if (arg.startsWith('--node-hosts=')) {
+      cli.nodeHosts = arg.split('=')[1];
+    } else if (arg === '--node-hosts' && argv[i + 1]) {
+      cli.nodeHosts = argv[++i];
     } else if (arg.startsWith('--browser-roots=')) {
       cli.browserRootsArg = arg.split('=')[1];
     } else if (arg === '--browser-roots' && argv[i + 1]) {
@@ -425,6 +440,7 @@ async function resolveMillwrightOptions(argv, env = process.env, cwd = process.c
 
   // Precedence: defaults < config file < env < explicit CLI flags
   const workerIsolation = pick(cli.workerIsolation, env.MILLWRIGHT_WORKER_ISOLATION || undefined, fileCfg.workerIsolation, 'virtual');
+  const nodeHosts = pick(cli.nodeHosts, env.MILLWRIGHT_NODE_HOSTS || undefined, fileCfg.nodeHosts, '1');
   const browserRootsArg = pick(cli.browserRootsArg, env.MILLWRIGHT_BROWSER_ROOTS || undefined, fileCfg.browserRoots, 'auto');
   const strictIsolation = pick(cli.strictIsolation, parseBoolEnv(env.MILLWRIGHT_STRICT_ISOLATION), fileCfg.strictIsolation, false);
   const adaptive = pick(cli.adaptive, parseBoolEnv(env.MILLWRIGHT_ADAPTIVE), fileCfg.adaptive, false);
@@ -449,6 +465,12 @@ async function resolveMillwrightOptions(argv, env = process.env, cwd = process.c
   if (!['virtual', 'thread', 'process'].includes(workerIsolation)) {
     throw new Error(`Invalid --worker-isolation="${workerIsolation}" (expected "virtual", "thread", or "process")`);
   }
+  if (nodeHosts !== 'auto') {
+    const parsedHosts = Number(nodeHosts);
+    if (!Number.isInteger(parsedHosts) || parsedHosts < 1 || parsedHosts > 32) {
+      throw new Error(`Invalid --node-hosts="${nodeHosts}" (expected "auto" or integer 1..32)`);
+    }
+  }
   if (!['passthrough', 'rewrite'].includes(packOriginMode)) {
     throw new Error(`Invalid --pack-origin-mode="${packOriginMode}" (expected "passthrough" or "rewrite")`);
   }
@@ -463,6 +485,7 @@ async function resolveMillwrightOptions(argv, env = process.env, cwd = process.c
   return {
     configPath,
     workerIsolation,
+    nodeHosts: String(nodeHosts),
     browserRootsArg,
     strictIsolation,
     adaptive,

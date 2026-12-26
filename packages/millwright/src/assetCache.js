@@ -271,12 +271,7 @@ class SharedAssetProxy {
     this._server = null;
     this._port = 0;
     this._startPromise = null;
-    this._agent = new http.Agent({
-      keepAlive: true,
-      maxSockets: 512,
-      maxFreeSockets: 64,
-      keepAliveMsecs: 15000,
-    });
+    this._agent = this._createAgent();
     this._activeSockets = new Set();
 
     this.hits = 0;
@@ -382,12 +377,25 @@ class SharedAssetProxy {
     return this._port ? `http://127.0.0.1:${this._port}` : null;
   }
 
+  _createAgent() {
+    return new http.Agent({
+      keepAlive: true,
+      maxSockets: 512,
+      maxFreeSockets: 64,
+      keepAliveMsecs: 15000,
+    });
+  }
+
   // @provenance rule: rule_mw_proxy_loopback_bind
   async ensureStarted() {
     if (this._port)
       return this.url();
     if (this._startPromise)
       return this._startPromise;
+
+    if (!this._agent) {
+      this._agent = this._createAgent();
+    }
 
     this._startPromise = new Promise((resolve, reject) => {
       const server = http.createServer((clientReq, clientRes) => {
@@ -428,7 +436,10 @@ class SharedAssetProxy {
     this._port = 0;
     const server = this._server;
     this._server = null;
-    this._agent.destroy();
+    if (this._agent) {
+      this._agent.destroy();
+      this._agent = null;
+    }
     for (const s of this._activeSockets) {
       try { s.destroy(); } catch {}
     }

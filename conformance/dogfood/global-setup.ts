@@ -7,5 +7,5 @@ export default async function globalSetup() {
     throw new Error('DOGFOOD_TMP_DIR not set');
   fs.mkdirSync(dir, { recursive: true });
   process.env.DOGFOOD_GLOBAL_TAG = 'global-setup-ok';
-  fs.writeFileSync(path.join(dir, 'global-setup.marker'), 'started\n');
+  fs.appendFileSync(path.join(dir, 'global-setup.marker'), `started:${process.pid}\n`);
 }

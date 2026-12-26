@@ -5,5 +5,5 @@ export default async function globalTeardown() {
   const dir = process.env.DOGFOOD_TMP_DIR;
   if (!dir)
     return;
-  fs.writeFileSync(path.join(dir, 'global-teardown.marker'), 'finished\n');
+  fs.appendFileSync(path.join(dir, 'global-teardown.marker'), `finished:${process.pid}\n`);
 }

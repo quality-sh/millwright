@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { test, expect } from '@playwright/test';
 
 test.describe.configure({ mode: 'parallel' });
@@ -7,6 +8,17 @@ test.describe.configure({ mode: 'parallel' });
 async function verifyDashboardSessionAndProducedEnv(page: import('@playwright/test').Page) {
   expect(process.env.DOGFOOD_GLOBAL_TAG).toBe('global-setup-ok');
   expect(process.env.DOGFOOD_SETUP_ENV).toBe('from-setup-project');
+
+  if (process.env.DOGFOOD_HOST_LOG) {
+    fs.appendFileSync(process.env.DOGFOOD_HOST_LOG, JSON.stringify({
+      pid: process.pid,
+      coordPid: process.env.MILLWRIGHT_COORD_PID ? Number(process.env.MILLWRIGHT_COORD_PID) : null,
+      hostId: process.env.MILLWRIGHT_WORKER_HOST_ID ?? null,
+      hostGen: process.env.MILLWRIGHT_WORKER_HOST_GEN ?? null,
+      globalTag: process.env.DOGFOOD_GLOBAL_TAG,
+      setupEnv: process.env.DOGFOOD_SETUP_ENV,
+    }) + '\n');
+  }
 
   await page.goto('/dashboard');
   await expect(page.locator('#user')).toHaveText('alice');

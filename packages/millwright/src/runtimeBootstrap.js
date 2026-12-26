@@ -24,6 +24,7 @@ const {
   VirtualWorkerExitError,
   installProcessHooks,
 } = require('./asyncContext.js');
+const { workerHostPool } = require('./workerHostPool.js');
 
 if (!globalThis.__MILLWRIGHT_COORDINATOR_INSTALLED__) {
   globalThis.__MILLWRIGHT_COORDINATOR_INSTALLED__ = true;
@@ -48,6 +49,7 @@ if (!globalThis.__MILLWRIGHT_COORDINATOR_INSTALLED__) {
 
   const virtualWorkersByPid = new Map();
   let nextSyntheticPid = -1000001;
+  workerHostPool.attachVirtualRegistry(virtualWorkersByPid, () => nextSyntheticPid--);
 
   const origProcessKill = process.kill.bind(process);
   process.kill = function millwrightProcessKill(pid, signal) {
@@ -302,6 +304,8 @@ if (!globalThis.__MILLWRIGHT_COORDINATOR_INSTALLED__) {
 
     if (isWorkerEntry && isolationMode === 'virtual') {
       const options = Array.isArray(argsOrOptions) ? (maybeOptions || {}) : (argsOrOptions || {});
+      if (workerHostPool.isSharded())
+        return workerHostPool.spawnVirtualWorker(modulePath, options);
       return new AsyncVirtualWorkerProcess(modulePath, options);
     }
 

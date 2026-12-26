@@ -471,6 +471,23 @@ if (dogfoodRun.status !== 0 || !dogfoodMarkersOk) {
   console.log('  dogfood full-stack witness (TS config + webServer + globalSetup/Teardown + setup->chromium storageState + producedEnv + asset-cache): PASS');
 }
 
+// Verify Phase 3C Option B M x K Hybrid Multi-Isolate Node Sharding (--node-hosts=2):
+// single-coordinator ownership, unique h{id}g{gen} synthetic-origin isolation + cross-host asset-cache,
+// and SIGKILL host crash containment with /dev/shm V8 cache sweep and zero orphan processes.
+console.log('\n=== Millwright Phase 3C Option B Hybrid Multi-Isolate Sharding Witness (--node-hosts=2) ===');
+const shardedWitness = spawnSync(
+  process.execPath,
+  [path.join(__dirname, 'sharded-hosts-witness.js')],
+  {
+    cwd: repoRoot,
+    env: { ...process.env, ...(chromeBin ? { CHROME_BIN: chromeBin } : {}) },
+    stdio: 'inherit',
+    timeout: 90000,
+  },
+);
+if (shardedWitness.status !== 0)
+  failed = true;
+
 if (failed) {
   console.error('\nCONFORMANCE FAILED');
   process.exitCode = 1;

@@ -197,9 +197,11 @@ class V8CodeCachePool {
     this._ensureExitCleanup();
     const baseDir = resolveTmpfsBaseDir();
     const hash = crypto.createHash('sha1').update(key).digest('hex').slice(0, 12);
-    const userDataDir = path.join(baseDir, `millwright-v8cc-${process.pid}-${slotId}-${hash}`);
+    const coordTag = process.env.MILLWRIGHT_COORD_PID ? `${process.env.MILLWRIGHT_COORD_PID}-` : '';
+    const userDataDir = path.join(baseDir, `millwright-v8cc-${coordTag}${process.pid}-${slotId}-${hash}`);
     fs.mkdirSync(userDataDir, { recursive: true, mode: 0o700 });
     this._createdDirs.add(userDataDir);
+    globalThis.__MILLWRIGHT_HOST_BRIDGE__?.notifyV8DirAdd(userDataDir);
 
     const effectiveLaunch = await applyMillwrightChromiumLaunchOptions(launchOptions);
     const mergedOpts = {
@@ -359,6 +361,7 @@ class V8CodeCachePool {
     if (!dir)
       return;
     this._createdDirs.delete(dir);
+    globalThis.__MILLWRIGHT_HOST_BRIDGE__?.notifyV8DirDel(dir);
     try {
       fs.rmSync(dir, { recursive: true, force: true });
     } catch {
