@@ -37,6 +37,7 @@ const COMFORTABLE_P95_RATIO = 2.0;
 const probe = process.env.BENCH_PROBE === 'true';
 const diagnose = process.env.BENCH_DIAGNOSE === 'true';
 const skipPss = process.env.BENCH_SKIP_PSS === 'true';
+const cpuTrace = process.env.BENCH_CPU_TRACE === 'true';
 const clockTicks = probe ? Number(spawnSync('getconf', ['CLK_TCK'], { encoding: 'utf8' }).stdout) : 0;
 
 const MILLWRIGHT_MODES = {
@@ -1070,6 +1071,12 @@ async function runSingleSweepArm({
     ];
   }
 
+  const traceDir = path.join(outDir, `cpu-${safeArm}-w${workers}`);
+  if (cpuTrace) {
+    if (!chromeBin) throw new Error('CPU tracing requires a Chromium executable');
+    fs.mkdirSync(traceDir, { recursive: true });
+    nodeArgs.unshift('--cpu-prof', `--cpu-prof-dir=${traceDir}`);
+  }
   const originBefore = await fetchOriginStats(targetUrl);
   const stalls = probe ? pressure() : null;
   const samplerStart = process.cpuUsage();
@@ -1086,6 +1093,11 @@ async function runSingleSweepArm({
     cwd: adapter.testCwd,
     env: buildCleanEnv(adapter, chromeBin, {
       PLAYWRIGHT_JSON_OUTPUT_FILE: jsonReportPath,
+      ...(cpuTrace ? {
+        CHROME_BIN: path.join(__dirname, 'trace-chromium.sh'),
+        BENCH_CHROMIUM: chromeBin,
+        BENCH_TRACE_DIR: traceDir,
+      } : {}),
       ...(probe ? { BENCH_STEPS: stepsPath } : {}),
     }),
     detached: true,
@@ -1445,6 +1457,7 @@ function buildMarkdownSummary(payload) {
 
   // Full sweep table
   lines.push('### Concurrency Sweep Results');
+  if (meta.cpuTrace) lines.push('CPU profiling enabled. Use the traces for attribution, not capacity or timing comparisons.');
   if (meta.skipPss) lines.push('Timing run: process memory sampling disabled. No memory or density estimates.');
   if (diagnose) lines.push('All test processes use two CPUs except four-cpu. Each diagnostic changes one setting from millwright. Direct bypasses the asset proxy; repeat-control repeats millwright.');
   lines.push('W = requested / peak / time-weighted mean overlapping tests, including waits. Mean spans first start to last finish. Capacity and MiB/W use peak overlap.');
@@ -1656,6 +1669,7 @@ async function main() {
       stockMaxWorkers: opts.stockMaxWorkers,
       comparePaint: opts.comparePaint,
       skipPss,
+      cpuTrace,
       millwrightMode: opts.millwrightMode,
       millwrightFlags: MILLWRIGHT_MODES[opts.millwrightMode].flags,
       originalPlaywrightVersions,

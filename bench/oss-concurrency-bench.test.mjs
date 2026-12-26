@@ -32,7 +32,10 @@ test('ALL includes upstream exclusions and captures each repeat from both runner
   fs.mkdirSync(specs, { recursive: true });
   fs.writeFileSync(path.join(specs, 'react-wiring.spec.ts'), `
     const { test } = require('@playwright/test');
-    test('one', async () => {});
+    test('one', async ({ page }) => {
+      await page.setContent('<button>Click</button>');
+      await page.locator('button').click();
+    });
     test('two', async () => {});
   `);
   const probe = http.createServer((_, res) => res.end('{"assetRequests":0}'));
@@ -43,7 +46,7 @@ test('ALL includes upstream exclusions and captures each repeat from both runner
     '--target-app', 'xyflow', '--app-dir', dir,
     '--target-url', `http://127.0.0.1:${probe.address().port}`,
     '--workers', '2', '--no-profile', '--out-dir', 'reports', '--spec-filter', 'ALL',
-  ], { cwd: dir, env: { ...process.env, REPEAT_EACH: '2', COMPARE_PAINT: 'true', BENCH_PROBE: 'true', BENCH_SKIP_PSS: 'true', GITHUB_STEP_SUMMARY: '' } });
+  ], { cwd: dir, env: { ...process.env, REPEAT_EACH: '2', COMPARE_PAINT: 'true', BENCH_PROBE: 'true', BENCH_SKIP_PSS: 'true', BENCH_CPU_TRACE: 'true', GITHUB_STEP_SUMMARY: '' } });
   const { rows } = JSON.parse(fs.readFileSync(path.join(dir, 'reports/results.json')));
   assert.deepEqual(rows.map(r => [r.arm, r.strictPass, r.uniquePassed]), [
     ['stock', true, 4], ['native-paint', true, 4], ['millwright', true, 4],
@@ -55,6 +58,13 @@ test('ALL includes upstream exclusions and captures each repeat from both runner
     assert.equal(row.peakPssMiB, null);
     assert.equal(row.mibPerWorker, null);
     assert.equal(row.testsPerMinPerGiB, null);
+    const traces = path.join(dir, 'reports', `cpu-${row.arm}-w2`);
+    assert.ok(fs.existsSync(traces), `missing CPU traces for ${row.arm}`);
+    const files = fs.readdirSync(traces);
+    assert.ok(files.some(name => name.endsWith('.cpuprofile')));
+    const events = files.filter(name => name.endsWith('.json')).flatMap(name =>
+      JSON.parse(fs.readFileSync(path.join(traces, name))).traceEvents);
+    assert.ok(events.some(e => e.name === 'Layout' && e.tdur > 0));
     assert.ok(row.diagnostics.originMs.some(ms => ms > 0));
     assert.ok(row.diagnostics.coordinator.loopP95Ms > 0);
     assert.equal(row.diagnostics.coordinator.tests.length, 4);

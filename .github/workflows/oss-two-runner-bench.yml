@@ -4,6 +4,10 @@ run-name: ${{ inputs.target_app }} / ${{ inputs.millwright_mode }} / W=${{ input
 on:
   workflow_dispatch:
     inputs:
+      cpu_trace:
+        description: "Collect Chromium thread CPU traces and Node coordinator profiles (small workloads only)"
+        type: boolean
+        default: false
       skip_pss:
         description: "Measure timing and CPU without scanning process memory"
         type: boolean
@@ -549,8 +553,9 @@ jobs:
           COMPARE_PAINT: ${{ inputs.compare_paint }}
           TWO_CPU: ${{ inputs.two_cpu }}
           BENCH_DIAGNOSE: ${{ inputs.diagnose }}
-          BENCH_PROBE: ${{ inputs.diagnose || inputs.skip_pss }}
-          BENCH_SKIP_PSS: ${{ inputs.skip_pss }}
+          BENCH_PROBE: ${{ inputs.diagnose || inputs.skip_pss || inputs.cpu_trace }}
+          BENCH_SKIP_PSS: ${{ inputs.skip_pss || inputs.cpu_trace }}
+          BENCH_CPU_TRACE: ${{ inputs.cpu_trace }}
           SPEC_FILTER: ${{ inputs.spec_filter }}
           MILLWRIGHT_MODE: ${{ inputs.millwright_mode }}
         run: |
