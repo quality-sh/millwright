@@ -77,3 +77,45 @@ for every process every 150 ms also delayed the monitor's network probes.
 Use `skip_pss=true` for timing. Monitor CPU fell to 0.68 s in the new run.
 Use a separate run for memory density. Do not combine those measurements
 as if they came from a single trial. `cpu_trace=true` is for attribution only.
+
+## What the renderer and Node do
+
+[Chromium trace, click-connect](https://github.com/quality-sh/millwright/actions/runs/51960428660):
+63/63 passed at 8 and 58 workers. At 58, the renderer traces contained
+18.41 CPU-seconds. Counts below use completed events with thread timestamps
+and thread durations (`tts`, `tdur`), charging nested time once to the
+innermost event on each thread. Times are CPU time, not elapsed time.
+
+| Renderer event | Self CPU seconds | Share of traced renderer CPU |
+|---|---:|---:|
+| `v8.evaluateModule` (63 calls) | 3.80 | 20.6% |
+| `FunctionCall` | 3.59 | 19.5% |
+| `v8.parseOnBackgroundParsing` | 3.07 | 16.7% |
+| `Receive mojo message` | 2.66 | 14.5% |
+
+These are the largest events, not an exhaustive breakdown. Message handling
+includes work without a more specific trace label. Module evaluation and
+background parsing alone took about 109 CPU-ms per test. A compiled code
+cache could avoid some parsing; it cannot skip executing the module in each
+fresh page. The trace does not measure the savings of a cache.
+
+[Chromium trace, 58 different tests](https://github.com/quality-sh/millwright/actions/runs/51960428864):
+58 module evaluations at both 6 and 16 workers. At 16, module evaluation
+and background parsing took 6.86 of 18.43 renderer CPU-seconds. Style and
+layout events took about 4%, painting and rasterization 1.3%, and compositor
+events 2.8%. With normal paint the latter two categories rose to 3.8% and
+6.9%, respectively. These groupings use trace names and categories, not a
+complete accounting of native instructions. Tracing itself adds work,
+especially in Chromium's tracing service.
+
+In the Node V8 profile at 58 workers, 1,728 of 5,998 active samples included
+stack capture or formatting, often in Playwright step and fixture handling.
+811 samples were in `writeUtf8String` under `_rawSend`. Active samples
+exclude `(idle)` and `(program)`; these fractions are not whole-machine CPU
+shares. At six workers in the broader suite, the same counts were 1,858
+and 890 of 6,073 active samples.
+
+[Full suite after the focus fix](https://github.com/quality-sh/millwright/actions/runs/51959440240):
+outcomes matched stock at 2, 4, 6, 8, 12 and 16 workers, including the
+unexpected pass and two skips. At 32 workers Millwright also timed out in
+`controls.spec.ts:76`. Outcome parity is not a strict pass.
