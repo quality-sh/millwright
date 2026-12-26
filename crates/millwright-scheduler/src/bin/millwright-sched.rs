@@ -14,16 +14,20 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use millwright_scheduler::aimd::{
-    read_linux_memory_ratio, AimdConfig, AimdController, ResourceSample,
+    allowed_cpu_count, read_linux_memory_ratio, AimdAction, AimdConfig, AimdController,
+    LinuxCpuSampler, ResourceSample,
 };
 use millwright_scheduler::work_steal::{ClaimDecision, GroupSpec, WorkStealCoordinator};
 
 struct LiveMonitor {
     max_workers: usize,
     aimd: AimdController,
+    cpu_sampler: LinuxCpuSampler,
+    last_shed_at: Option<Instant>,
+    last_increase_at: Option<Instant>,
     active_slots: BTreeMap<usize, (String, u32)>,
     seen_workers: BTreeSet<u32>,
     max_worker_seen: Option<u32>,
@@ -35,9 +39,23 @@ struct LiveMonitor {
 
 impl LiveMonitor {
     fn new(max_workers: usize) -> Self {
+        let max_w = max_workers.max(1);
+        let cpus = allowed_cpu_count().max(1);
+        let initial_w = max_w.min((cpus * 8).max(4));
+        let mut cfg = AimdConfig::for_max_workers(max_w);
+        cfg.initial_workers = initial_w;
+        // On real CI runners, 95-100% CPU utilization with healthy test latency is desirable
+        // saturation, not congestion. Let memory pressure (mem_hold/mem_shed) and observed
+        // queuing delay (lat_hold=1.8x / lat_shed=2.5x) drive shedding so I/O-bound suites
+        // hold right at peak throughput instead of throttling down to 40% CPU.
+        cfg.cpu_hold = 0.995;
+        cfg.cpu_shed = 1.05;
         Self {
-            max_workers: max_workers.max(1),
-            aimd: AimdController::new(AimdConfig::for_max_workers(max_workers)),
+            max_workers: max_w,
+            aimd: AimdController::new(cfg),
+            cpu_sampler: LinuxCpuSampler::new(),
+            last_shed_at: None,
+            last_increase_at: None,
             active_slots: BTreeMap::new(),
             seen_workers: BTreeSet::new(),
             max_worker_seen: None,
@@ -77,7 +95,7 @@ impl LiveMonitor {
         Ok(())
     }
 
-    fn on_complete(&mut self, slot: usize, duration_ms: f64, cpu_ratio: f64) -> (usize, f64, f64) {
+    fn on_complete(&mut self, slot: usize, duration_ms: f64, cpu_ratio: f64) -> (usize, f64, f64, f64) {
         self.completions += 1;
         // Sample active slot saturation BEFORE removing the completing slot so steady-state
         // full-concurrency completions can trigger additive recovery (+1).
@@ -85,12 +103,45 @@ impl LiveMonitor {
         self.active_slots.remove(&slot);
         self.aimd.record_latency_ms(duration_ms);
         let mem_ratio = read_linux_memory_ratio();
+        let effective_cpu = if cpu_ratio > 0.0 {
+            cpu_ratio
+        } else {
+            self.cpu_sampler.sample()
+        };
+        let now = Instant::now();
+        let shed_cooling_down = self
+            .last_shed_at
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(1500));
+        let inc_cooling_down = self
+            .last_increase_at
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(120));
+
+        // Prevent simultaneous burst completions from collapsing target_workers to 1 in 50ms:
+        // during shed cooldown, hold instead of repeatedly halving while in-flight jobs drain.
+        let lat_ratio = self.aimd.latency_ratio();
+        let would_shed = mem_ratio >= 0.78 || lat_ratio >= 2.5;
+        let would_hold = mem_ratio >= 0.65 || lat_ratio >= 1.8;
+
+        if (would_shed && shed_cooling_down) || (!would_shed && !would_hold && inc_cooling_down) {
+            return (self.aimd.target_workers(), mem_ratio, effective_cpu, lat_ratio);
+        }
+
         let decision = self.aimd.step(ResourceSample {
             mem_ratio,
-            cpu_ratio,
+            cpu_ratio: effective_cpu,
             active_slots: active_before_complete,
         });
-        (decision.target_workers, decision.mem_ratio, decision.latency_ratio)
+        match decision.action {
+            AimdAction::Shed => self.last_shed_at = Some(now),
+            AimdAction::Increase => self.last_increase_at = Some(now),
+            AimdAction::Hold => {}
+        }
+        (
+            decision.target_workers,
+            decision.mem_ratio,
+            decision.cpu_ratio,
+            decision.latency_ratio,
+        )
     }
 
     fn on_stop(&mut self) {
@@ -862,11 +913,11 @@ fn run_stdio_coprocess() {
                 let slot = extract_num(trimmed, "slot").unwrap_or(0.0) as usize;
                 let duration_ms = extract_num(trimmed, "duration_ms").unwrap_or(0.0);
                 let cpu_ratio = extract_num(trimmed, "cpu_ratio").unwrap_or(0.0);
-                let (target, mem, lat_ratio) = monitor.on_complete(slot, duration_ms, cpu_ratio);
+                let (target, mem, cpu, lat_ratio) = monitor.on_complete(slot, duration_ms, cpu_ratio);
                 let _ = writeln!(
                     out,
-                    "{{\"ok\":true,\"target_workers\":{},\"mem_ratio\":{:.4},\"latency_ratio\":{:.3}}}",
-                    target, mem, lat_ratio
+                    "{{\"ok\":true,\"target_workers\":{},\"mem_ratio\":{:.4},\"cpu_ratio\":{:.4},\"latency_ratio\":{:.3}}}",
+                    target, mem, cpu, lat_ratio
                 );
             }
             "stop" => {

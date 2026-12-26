@@ -7,7 +7,7 @@
 //! - Latency gate (p95 / baseline_p95): hold >= 1.8, multiplicative shed >= 2.5
 //! - Additive increase (+1) only when all 3 gates are green and slots are saturated.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -175,6 +175,138 @@ impl AimdController {
     }
 }
 
+/// Parse a Linux CPU list string like `"0-1"`, `"0,2,4-7"` into sorted CPU IDs.
+pub fn parse_cpu_list(spec: &str) -> Vec<usize> {
+    let mut ids = BTreeSet::new();
+    for part in spec.trim().split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = p.split_once('-') {
+            if let (Ok(start), Ok(end)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
+                if start <= end && (end - start) < 4096 {
+                    for id in start..=end {
+                        ids.insert(id);
+                    }
+                }
+            }
+        } else if let Ok(id) = p.parse::<usize>() {
+            ids.insert(id);
+        }
+    }
+    ids.into_iter().collect()
+}
+
+/// Read the CPU IDs allowed for this process from `/proc/self/status` (`Cpus_allowed_list`),
+/// respecting `taskset` and Linux cpuset cgroups.
+pub fn allowed_cpu_ids() -> Vec<usize> {
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Cpus_allowed_list:") {
+                let ids = parse_cpu_list(rest);
+                if !ids.is_empty() {
+                    return ids;
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+pub fn allowed_cpu_count() -> usize {
+    let ids = allowed_cpu_ids();
+    if !ids.is_empty() {
+        return ids.len();
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+}
+
+/// Affinity-aware Linux `/proc/stat` CPU utilization sampler.
+/// Only aggregates CPUs in `Cpus_allowed_list` so `taskset` and container cpusets are accurate.
+#[derive(Debug, Clone)]
+pub struct LinuxCpuSampler {
+    allowed: BTreeSet<usize>,
+    last_busy: u64,
+    last_total: u64,
+    has_prev: bool,
+    last_ratio: f64,
+}
+
+impl LinuxCpuSampler {
+    pub fn new() -> Self {
+        let allowed: BTreeSet<usize> = allowed_cpu_ids().into_iter().collect();
+        let mut s = Self {
+            allowed,
+            last_busy: 0,
+            last_total: 0,
+            has_prev: false,
+            last_ratio: 0.0,
+        };
+        let _ = s.sample();
+        s
+    }
+
+    fn read_counters(&self) -> Option<(u64, u64)> {
+        let stat = fs::read_to_string("/proc/stat").ok()?;
+        let mut busy = 0u64;
+        let mut total = 0u64;
+        let mut matched = false;
+        for line in stat.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(label) = parts.next() else { continue };
+            if !label.starts_with("cpu") {
+                continue;
+            }
+            let suffix = &label[3..];
+            if self.allowed.is_empty() {
+                if !suffix.is_empty() {
+                    continue;
+                }
+            } else {
+                let Ok(cpu_id) = suffix.parse::<usize>() else { continue };
+                if !self.allowed.contains(&cpu_id) {
+                    continue;
+                }
+            }
+            let vals: Vec<u64> = parts.filter_map(|v| v.parse::<u64>().ok()).collect();
+            if vals.len() < 4 {
+                continue;
+            }
+            let idle = vals[3] + vals.get(4).copied().unwrap_or(0);
+            let sum: u64 = vals.iter().copied().sum();
+            busy = busy.saturating_add(sum.saturating_sub(idle));
+            total = total.saturating_add(sum);
+            matched = true;
+        }
+        if matched { Some((busy, total)) } else { None }
+    }
+
+    pub fn sample(&mut self) -> f64 {
+        let Some((busy, total)) = self.read_counters() else {
+            return self.last_ratio;
+        };
+        if !self.has_prev {
+            self.last_busy = busy;
+            self.last_total = total;
+            self.has_prev = true;
+            return 0.0;
+        }
+        let d_total = total.saturating_sub(self.last_total);
+        let d_busy = busy.saturating_sub(self.last_busy);
+        // Ignore ultra-short intervals (< 20 jiffies ~ 200ms across 1 core) to avoid jitter
+        if d_total < 20 {
+            return self.last_ratio;
+        }
+        self.last_busy = busy;
+        self.last_total = total;
+        self.last_ratio = (d_busy as f64 / d_total as f64).clamp(0.0, 1.0);
+        self.last_ratio
+    }
+}
+
 /// Read current Linux cgroup v2 memory ratio (`memory.current / memory.max`), falling back
 /// to `/proc/meminfo` (`(MemTotal - MemAvailable) / MemTotal`).
 pub fn read_linux_memory_ratio() -> f64 {
@@ -299,6 +431,13 @@ mod tests {
             active_slots: 1,
         });
         assert_eq!(d3.target_workers, 1);
+    }
+
+    #[test]
+    fn parse_cpu_list_handles_ranges_and_singles() {
+        assert_eq!(parse_cpu_list("0-1\n"), vec![0, 1]);
+        assert_eq!(parse_cpu_list("0,2,4-6"), vec![0, 2, 4, 5, 6]);
+        assert_eq!(parse_cpu_list(""), Vec::<usize>::new());
     }
 
     #[test]

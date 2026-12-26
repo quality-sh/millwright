@@ -69,6 +69,34 @@ function resolveSchedBinary() {
   return null;
 }
 
+function detectAllowedCpuCount() {
+  if (process.platform === 'linux') {
+    try {
+      const status = fs.readFileSync('/proc/self/status', 'utf8');
+      const m = status.match(/^Cpus_allowed_list:\s*(.+)$/m);
+      if (m) {
+        let count = 0;
+        for (const part of m[1].trim().split(',')) {
+          const p = part.trim();
+          if (!p) continue;
+          const dash = p.indexOf('-');
+          if (dash > 0) {
+            const a = Number(p.slice(0, dash));
+            const b = Number(p.slice(dash + 1));
+            if (Number.isInteger(a) && Number.isInteger(b) && b >= a)
+              count += (b - a + 1);
+          } else if (/^\d+$/.test(p)) {
+            count += 1;
+          }
+        }
+        if (count > 0)
+          return count;
+      }
+    } catch {}
+  }
+  return Math.max(1, os.cpus().length);
+}
+
 class SchedulerBridge {
   constructor() {
     this._enabled =
@@ -102,7 +130,9 @@ class SchedulerBridge {
     if (!this._enabled)
       return;
     this._maxWorkers = Math.max(1, Number(maxWorkers) || 1);
-    this._targetWorkers = this._maxWorkers;
+    this._targetWorkers = this._adaptive
+      ? Math.min(this._maxWorkers, Math.max(4, detectAllowedCpuCount() * 8))
+      : this._maxWorkers;
     this._onTargetIncreased = onTargetIncreased || null;
 
     if (!this._proc) {
@@ -131,7 +161,10 @@ class SchedulerBridge {
             const prev = this._targetWorkers;
             this._targetWorkers = msg.target_workers;
             if (this._adaptive && this._targetWorkers > prev && this._onTargetIncreased) {
-              this._onTargetIncreased();
+              const delta = this._targetWorkers - prev;
+              for (let i = 0; i < delta; i++) {
+                this._onTargetIncreased();
+              }
             }
           }
           if (msg.dispatches !== undefined && process.env.MILLWRIGHT_SCHED_STATS === '1') {
