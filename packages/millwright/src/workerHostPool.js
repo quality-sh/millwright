@@ -435,11 +435,7 @@ class WorkerHostPool {
     try {
       fs.rmSync(dir, { recursive: true, force: true, maxRetries: retryCount, retryDelay: 50 });
     } catch {}
-    if (!fs.existsSync(dir)) {
-      this._allTrackedV8Dirs.delete(dir);
-      return true;
-    }
-    return false;
+    return !fs.existsSync(dir);
   }
 
   // @provenance rule: rule_mw_sharded_crash_containment
@@ -459,7 +455,8 @@ class WorkerHostPool {
     slot.syntheticHosts.clear();
 
     // 2. Sweep any /dev/shm V8 code-cache directories left behind if host crashed/SIGKILLed.
-    //    If a Chromium child is still winding down on pipe EOF, keep dir tracked and retry shortly.
+    //    Keep even a successfully removed path until shutdown: Chromium may
+    //    recreate Default/Cache/Cache_Data/index-dir when its pipe closes.
     const leftoverDirs = [];
     for (const dir of slot.v8Dirs) {
       if (!this._sweepV8Dir(dir, 5)) {
@@ -523,7 +520,8 @@ class WorkerHostPool {
     // child was still closing when _handleHostExit first fired
     if (this._allTrackedV8Dirs.size > 0) {
       for (const dir of Array.from(this._allTrackedV8Dirs)) {
-        this._sweepV8Dir(dir, 10);
+        if (this._sweepV8Dir(dir, 10))
+          this._allTrackedV8Dirs.delete(dir);
       }
     }
 

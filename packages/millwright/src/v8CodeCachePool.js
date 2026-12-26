@@ -18,7 +18,6 @@
 // opt-in mode delivers its biggest speedup (up to ~1.8x-3x on heavy JS bundles) at moderate
 // worker counts (2-8 workers) on JS-heavy SPAs.
 
-const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -196,10 +195,9 @@ class V8CodeCachePool {
 
     this._ensureExitCleanup();
     const baseDir = resolveTmpfsBaseDir();
-    const hash = crypto.createHash('sha1').update(key).digest('hex').slice(0, 12);
     const coordTag = process.env.MILLWRIGHT_COORD_PID ? `${process.env.MILLWRIGHT_COORD_PID}-` : '';
-    const userDataDir = path.join(baseDir, `millwright-v8cc-${coordTag}${process.pid}-${slotId}-${hash}`);
-    fs.mkdirSync(userDataDir, { recursive: true, mode: 0o700 });
+    // Never reopen a retired profile, even if removal failed.
+    const userDataDir = fs.mkdtempSync(path.join(baseDir, `millwright-v8cc-${coordTag}${process.pid}-${slotId}-`));
     this._createdDirs.add(userDataDir);
     globalThis.__MILLWRIGHT_HOST_BRIDGE__?.notifyV8DirAdd(userDataDir);
 
@@ -272,9 +270,30 @@ class V8CodeCachePool {
         this._slots.delete(key);
     });
 
+    slot.listeners = new Map(context.eventNames().map(name => [name, context.rawListeners(name)]));
     this._slots.set(key, slot);
     this.misses++;
     return slot;
+  }
+
+  _listenersChanged(slot) {
+    const events = slot.context.eventNames();
+    return events.length !== slot.listeners.size || events.some(name => {
+      const before = slot.listeners.get(name);
+      const after = slot.context.rawListeners(name);
+      return !before || before.length !== after.length || before.some((fn, i) => fn !== after[i]);
+    });
+  }
+
+  async _retire(slot) {
+    slot.alive = false;
+    try {
+      await slot.realClose();
+    } finally {
+      if (this._slots.get(slot.key) === slot)
+        this._slots.delete(slot.key);
+      this._removeDir(slot.userDataDir);
+    }
   }
 
   async release(slot) {
@@ -287,92 +306,72 @@ class V8CodeCachePool {
     if (!slot.alive)
       return;
 
-    const doRelease = async () => {
-      if (slot.retireOnRelease) {
-        slot.alive = false;
-        try {
-          await slot.realClose();
-        } finally {
-          if (this._slots.get(slot.key) === slot)
-            this._slots.delete(slot.key);
-          this._removeDir(slot.userDataDir);
-        }
-        return;
-      }
+    const reset = async () => {
       const ctx = slot.context;
       const oldPages = ctx.pages();
 
       // Collect every origin visited across pages and cookies before clearing
       for (const p of oldPages) {
-        try {
-          recordOriginFromUrl(p.url(), slot.origins);
-          for (const f of p.frames()) {
-            recordOriginFromUrl(f.url(), slot.origins);
-          }
-        } catch {}
+        recordOriginFromUrl(p.url(), slot.origins);
+        for (const f of p.frames())
+          recordOriginFromUrl(f.url(), slot.origins);
       }
-      try {
-        const cookies = await ctx.cookies();
-        for (const c of cookies) {
-          if (c && c.domain) {
-            const host = c.domain.replace(/^\./, '');
-            if (host) {
-              slot.origins.add(`http://${host}`);
-              slot.origins.add(`https://${host}`);
-            }
-          }
+      for (const c of await ctx.cookies()) {
+        const host = c.domain?.replace(/^\./, '');
+        if (host) {
+          slot.origins.add(`http://${host}`);
+          slot.origins.add(`https://${host}`);
         }
-      } catch {}
+      }
 
       // Open a brand-new untouched anchor page first so Chromium keeps the persistent
       // context alive when all test pages are closed.
-      let freshBlank = null;
-      try {
-        freshBlank = await workerStorage.exit(() => ctx.newPage());
-      } catch {
-        slot.alive = false;
-        return;
+      const freshBlank = await workerStorage.exit(() => ctx.newPage());
+      // pagehide handlers can still write storage while the old pages close.
+      for (const p of oldPages) {
+        if (!p.isClosed())
+          await p.close();
       }
 
       // Wipe browser cookies + per-origin storage via CDP while keeping Code Cache/js/ warm
-      let cdp = null;
+      const cdp = await workerStorage.exit(() => ctx.newCDPSession(freshBlank));
       try {
-        cdp = await workerStorage.exit(() => ctx.newCDPSession(freshBlank));
-        await cdp.send('Network.clearBrowserCookies').catch(() => {});
-        const originsList = Array.from(slot.origins);
-        for (const origin of originsList) {
+        await cdp.send('Network.clearBrowserCookies');
+        for (const origin of slot.origins) {
           await cdp.send('Storage.clearDataForOrigin', {
             origin,
             storageTypes: CLEARABLE_STORAGE_TYPES,
-          }).catch(() => {});
+          });
         }
-      } catch {
-        // Fallback cleanup continues below
       } finally {
-        if (cdp)
-          await cdp.detach().catch(() => {});
-      }
-
-      // Close every page touched by the finished test so no JS heap/DOM/listeners survive
-      for (const p of oldPages) {
-        if (p !== freshBlank && !p.isClosed()) {
-          await p.close().catch(() => {});
-        }
+        await cdp.detach();
       }
 
       // Reset Playwright-level context state
-      await ctx.unrouteAll({ behavior: 'ignoreErrors' }).catch(() => {});
-      await ctx.clearCookies().catch(() => {});
-      await ctx.clearPermissions().catch(() => {});
+      await ctx.unrouteAll({ behavior: 'ignoreErrors' });
+      await ctx.clearCookies();
+      await ctx.clearPermissions();
       const defaults = slot.defaultContextOptions || {};
-      await ctx.setExtraHTTPHeaders(defaults.extraHTTPHeaders || {}).catch(() => {});
-      await ctx.setGeolocation(defaults.geolocation ?? null).catch(() => {});
-      await ctx.setOffline(Boolean(defaults.offline)).catch(() => {});
+      await ctx.setExtraHTTPHeaders(defaults.extraHTTPHeaders || {});
+      await ctx.setGeolocation(defaults.geolocation ?? null);
+      await ctx.setOffline(Boolean(defaults.offline));
 
+      if (freshBlank.isClosed() || ctx.pages().length !== 1 || freshBlank.url() !== 'about:blank')
+        throw new Error('Expected one untouched blank page after cleanup');
       slot.origins.clear();
-      slot.anchorPage = freshBlank && !freshBlank.isClosed() ? freshBlank : null;
+      slot.anchorPage = freshBlank;
     };
 
+    const doRelease = async () => {
+      if (slot.retireOnRelease || this._listenersChanged(slot))
+        return this._retire(slot);
+      try {
+        await reset();
+      } catch (error) {
+        console.warn(`[millwright] Discarding V8 slot after cleanup failed: ${error.message}`);
+        return this._retire(slot);
+      }
+    };
     slot.releasePromise = doRelease().finally(() => {
       slot.releasePromise = null;
     });
@@ -382,13 +381,14 @@ class V8CodeCachePool {
   _removeDir(dir) {
     if (!dir)
       return;
-    this._createdDirs.delete(dir);
-    globalThis.__MILLWRIGHT_HOST_BRIDGE__?.notifyV8DirDel(dir);
     try {
       fs.rmSync(dir, { recursive: true, force: true });
     } catch {
-      // Ignore cleanup errors
+      // Leave the path registered for shutdown cleanup.
+      return;
     }
+    this._createdDirs.delete(dir);
+    globalThis.__MILLWRIGHT_HOST_BRIDGE__?.notifyV8DirDel(dir);
   }
 
   async closeAll() {

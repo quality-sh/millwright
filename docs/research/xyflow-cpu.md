@@ -119,3 +119,77 @@ and 890 of 6,073 active samples.
 outcomes matched stock at 2, 4, 6, 8, 12 and 16 workers, including the
 unexpected pass and two skips. At 32 workers Millwright also timed out in
 `controls.spec.ts:76`. Outcome parity is not a strict pass.
+
+## CPU experiments: stack work, pipe writes and persistent profiles
+
+Two [290-execution](https://github.com/quality-sh/millwright/actions/runs/51964068077)
+and [232-execution](https://github.com/quality-sh/millwright/actions/runs/51964068017)
+sweeps at `da0ead2` compared each change against Millwright on the same
+two CPUs. Each worker count had a baseline before and after the experiments.
+For each metric, divide the result by the mean of its two controls, then
+take the median percentage change across the six comparisons (4/6/8 and
+6/7/10 workers). Negative values mean less time. All 47 rows passed strict
+validation: 12,296 executions, including stock and controls. These are
+observed changes, not confidence bounds. For example, at eight workers the
+controls used 157.0 and 144.2 CPU-seconds. A single comparison can mislead.
+
+| Change | Sampled Node CPU | Workload CPU | Wall time | Test p95 |
+|---|---:|---:|---:|---:|
+| Skip redundant step stacks | −15.3% | −2.4% | −2.5% | −3.2% |
+| Send each CDP message and delimiter in one write | −1.5% | −0.3% | −0.4% | +0.2% |
+| Both | −16.0% | −3.5% | −3.7% | −4.3% |
+| Persistent V8 profiles | +8.3% | +3.9% | +3.8% | −1.5% |
+| Both plus persistent profiles | −3.8% | +2.5% | +1.7% | −0.7% |
+
+At six workers in the 290-execution sweep, step stacks used 144.1 CPU-seconds
+(497 ms/test) versus 150.4 and 160.4 for the controls and 197.9 for stock.
+Mean overlap was 5.88, median latency 1,418 ms, p95 2,221 ms and throughput
+234.7 tests/min. The 232-execution sweep at six workers showed only a 0.7%
+workload CPU reduction. These comparisons do not establish a higher
+comfortable concurrency limit. The two-worker reference from the earlier
+capacity sweep does not transfer to a different machine.
+
+In two full-suite comparisons, [before](https://github.com/quality-sh/millwright/actions/runs/51964068070)
+and [after](https://github.com/quality-sh/millwright/actions/runs/51964566915)
+retiring profiles with context-wide code, all 32 rows matched stock:
+183 expected, one unexpected pass (`react-wiring.spec.ts:35`), two skips
+(`keyboard.spec.ts:285`, `viewport.spec.ts:73`). None passed strict validation.
+The step change reduced sampled Node CPU in all four full-suite comparisons
+(median 12.8%). The pipe change had no consistent benefit and was removed.
+
+### Why the existing cache missed
+
+At six workers in the 290-execution sweep, the cache reused 284 slots,
+reduced asset requests from 580 to 12, and increased peak browser roots
+from two to seven. In the separate [116-execution trace](https://github.com/quality-sh/millwright/actions/runs/51964068083),
+each of six persistent profiles produced module bytecode. All 116 module
+compilations still used script streaming. Background parsing used 4.35
+CPU-seconds versus 4.37 for baseline and 4.26 for repeat control. Module
+evaluation used 5.20 versus 5.22 and 5.06. A populated cache directory and
+a slot hit do not prove that Chromium consumed bytecode.
+
+A local headless-shell probe loaded the same immutable external script in
+seven fresh pages on one persistent profile. With normal streaming, classic
+scripts showed five `V8.CompileDeserialize` events after two cold loads,
+but ES modules showed none and parsed seven times. Disabling `ScriptStreaming`
+in Playwright's feature list gave five deserializations for modules too.
+This held with and without the storage reset. A nonpersistent context did
+not show module deserialization in either configuration. This probe tests a
+mechanism, not overall CPU savings. Bytecode still runs in a new JS realm;
+skipping module execution would also skip its observable side effects.
+
+### Compatibility checks
+
+`node --test bench/oss-concurrency-bench.test.js` compares step locations
+and data transfer, plus intentional boxed, API and fixture failures with
+stock JSON and trace stacks. The tests found two existing problems:
+virtual dispatcher frames displaced a boxed call site, and a per-worker ESM
+URL missed the original TypeScript source map. Keep the distinct imports
+for isolation and use the original URL for map lookup. The optimization
+keeps stack capture for boxing and inferred public locations.
+
+The V8 isolation checks also found that context scripts, exposed functions,
+event listeners and storage writes during `pagehide` could survive a reset.
+Close old pages before clearing storage. Retire a slot with persistent code,
+changed listeners or incomplete cleanup. Use a fresh directory on retirement.
+Results above describe their linked revisions, before this last cleanup change.

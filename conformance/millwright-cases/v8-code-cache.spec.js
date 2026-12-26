@@ -160,4 +160,41 @@ test.describe.serial('Zero-fork --v8-code-cache slot reuse and strict isolation'
     expect(await page.evaluate(() => [typeof window.fromPreviousTest, typeof window.previousCallback]))
       .toEqual(['undefined', 'undefined']);
   });
+
+  test('step 6: write storage while the page closes', async ({ page }) => {
+    await page.goto(baseUrl);
+    await page.evaluate(() => {
+      window.addEventListener('pagehide', () => localStorage.setItem('late', 'previous test'));
+    });
+  });
+
+  test('step 7: the storage reset includes writes from pagehide', async ({ page }) => {
+    await page.goto(baseUrl);
+    expect(await page.evaluate(() => localStorage.getItem('late'))).toBeNull();
+  });
+
+  let observedPages = 0;
+  test('step 8: observe pages for this test only', async ({ context, page }) => {
+    context.on('page', () => ++observedPages);
+    await page.goto(baseUrl);
+    await context.newPage();
+    expect(observedPages).toBe(1);
+  });
+
+  test('step 9: the previous listener cannot see the next test', async ({ context, page }) => {
+    await page.goto(baseUrl);
+    await context.newPage();
+    expect(observedPages).toBe(1);
+  });
+
+  test('step 10: simulate loss of the cleanup session', async ({ context, page }) => {
+    await page.goto(baseUrl);
+    await page.evaluate(() => localStorage.setItem('dirty', 'yes'));
+    context.newCDPSession = async () => { throw new Error('cleanup session unavailable'); };
+  });
+
+  test('step 11: a failed cleanup cannot return a dirty profile', async ({ page }) => {
+    await page.goto(baseUrl);
+    expect(await page.evaluate(() => localStorage.getItem('dirty'))).toBeNull();
+  });
 });
