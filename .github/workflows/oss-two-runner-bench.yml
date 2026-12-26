@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       cpu_sweep:
-        description: "Compare step stacks, single pipe writes, V8 slots and combined settings on two CPUs"
+        description: "Compare stack processing, script streaming and V8 cache reuse on two CPUs"
         type: boolean
         default: false
       cpu_trace:

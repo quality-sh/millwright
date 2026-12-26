@@ -6,7 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
+import { promisify, stripVTControlCharacters } from 'node:util';
+import { resolveChromiumExecutable } from '../packages/millwright/src/browserPool.mjs';
 
 test('diagnostics reject a missing CPU budget before running the suite', async () => {
   await assert.rejects(promisify(execFile)(process.execPath, [
@@ -25,6 +26,98 @@ test('counts overlap by elapsed time including gaps, but not touching endpoints'
   });
 });
 
+test('scope races only format a captured stack on close and retain the original caller', async () => {
+  const { stdout } = await promisify(execFile)(process.execPath, ['-e', `
+    require('./packages/millwright/src/patchLoader.js');
+    const { LongStandingScope } = require('playwright-core/lib/coreBundle').iso;
+    const scope = new LongStandingScope();
+    const NativeError = Error;
+    let reads = 0;
+    global.Error = class extends NativeError {
+      constructor(...args) {
+        super(...args);
+        const { get } = Object.getOwnPropertyDescriptor(this, 'stack');
+        Object.defineProperty(this, 'stack', {
+          configurable: true, get() { reads++; return get.call(this); },
+          set(value) { Object.defineProperty(this, 'stack', { value, writable: true }); }
+        });
+      }
+    };
+    async function userCall() { await scope.race(new Promise(() => {})); }
+    (async () => {
+      await scope.race(Promise.resolve());
+      const pending = userCall().catch(e => e.stack);
+      const beforeClose = reads;
+      global.Error = NativeError;
+      scope.close(new Error('target closed'));
+      const stack = await pending;
+      const closed = await scope.race(new Promise(() => {})).catch(e => e.stack);
+      const safe = await scope.safeRace(new Promise(() => {}), 'fallback');
+      console.log(JSON.stringify({beforeClose, stack, closed, safe}));
+    })();
+  `], { cwd: fileURLToPath(new URL('../', import.meta.url)), env: { ...process.env, MILLWRIGHT_EXPERIMENT_RACE_STACKS: '1' } });
+  const result = JSON.parse(stdout);
+  assert.match(result.stack, /target closed[\s\S]*userCall/);
+  assert.match(result.closed, /target closed[\s\S]*LongStandingScope\.race/);
+  assert.equal(result.safe, 'fallback');
+  assert.equal(result.beforeClose, 0);
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_step_locations
+// @provenance rule: rule_mw_error_locations
+test('ESM failures keep stock TypeScript locations across virtual worker restarts', async (t) => {
+  const root = fileURLToPath(new URL('../', import.meta.url));
+  const cwd = fs.mkdtempSync(path.join(root, 'bench', 'esm-errors-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(cwd, 'playwright.config.cjs'), `
+    module.exports = { retries: 0, workers: 1, reporter: 'json',
+      use: { trace: 'on', launchOptions: { executablePath: process.env.CHROME_BIN } } };
+  `);
+  fs.writeFileSync(path.join(cwd, 'failure.spec.ts'), `
+    import { test, expect } from '@playwright/test';
+    async function checkout() {
+      await test.step('checkout', async () => {
+        expect('pending').toBe('paid');
+      }, { box: true });
+    }
+    test('boxed', async () => {
+      await checkout();
+    });
+    test('API', async ({ page }) => {
+      await page.setContent('<input type=checkbox>');
+      await page.locator('input').fill('invalid');
+    });
+    test.extend<{ foo: string }>({
+      foo: async ({}, use) => { throw new Error('Fixture failed'); }
+    })('fixture', async ({ foo }) => {});
+  `);
+  async function run(name, args) {
+    const report = path.join(cwd, `${name}.json`);
+    await assert.rejects(promisify(execFile)(process.execPath, [...args, 'test', '--output', name], {
+      cwd, env: { ...process.env, PLAYWRIGHT_JSON_OUTPUT_FILE: report, CHROME_BIN: resolveChromiumExecutable(),
+        MILLWRIGHT_EXPERIMENT_STEP_STACKS: '1', MILLWRIGHT_EXPERIMENT_RACE_STACKS: '1' },
+    }), { code: 1 });
+    const { suites, stats } = JSON.parse(fs.readFileSync(report));
+    assert.equal(stats.unexpected, 3);
+    return Promise.all(suites[0].specs.map(async spec => {
+      const result = spec.tests[0].results[0];
+      const trace = result.attachments.find(a => a.name === 'trace');
+      const { stdout } = await promisify(execFile)('unzip', ['-p', trace.path, 'test.trace']);
+      const stacks = stdout.trim().split('\n').map(s => JSON.parse(s)).filter(e => e.stack?.length)
+        .map(e => [e.title, e.stack]);
+      return { location: result.error.location, stack: stripVTControlCharacters(result.error.stack), stacks };
+    }));
+  }
+  const stock = await run('stock', [path.join(root, 'node_modules/@playwright/test/cli.js')]);
+  assert.deepEqual(stock.map(e => e.location.line), [9, 13, 16]);
+  const virtual = await run('virtual', [path.join(root, 'packages/millwright/bin/millwright.mjs'),
+    '--no-config', '--worker-isolation=virtual', '--lazy-paint']);
+  assert.deepEqual(virtual, stock);
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_step_locations
 test('CPU comparisons preserve boxed and API step locations and CDP payloads', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-cpu-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -53,7 +146,7 @@ test('CPU comparisons preserve boxed and API step locations and CDP payloads', a
     BENCH_SKIP_PSS: 'true', GITHUB_STEP_SUMMARY: '' } });
   const { rows } = JSON.parse(fs.readFileSync(path.join(dir, 'reports/results.json')));
   assert.deepEqual(rows.map(r => r.arm), [
-    'stock', 'millwright', 'step-stacks', 'pipe', 'both', 'v8-cache', 'v8-both', 'repeat-control',
+    'stock', 'millwright', 'step-stacks', 'stacks', 'no-stream', 'v8-cache', 'v8-no-stream', 'combined', 'repeat-control',
   ]);
   const locations = row => row.diagnostics.coordinator.tests[0].steps
     .filter(s => s.category !== 'hook').map(s => [s.title, s.location?.line, s.location?.column, s.location?.file]);

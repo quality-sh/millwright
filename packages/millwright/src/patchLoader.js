@@ -154,6 +154,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
     return prelude + source;
   }
 
+  // @provenance rule: rule_mw_error_locations
   function patchCommonIndexJs(source) {
     const prelude = `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});\n`;
 
@@ -191,6 +192,15 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       ].join('\n'),
     );
 
+    // Virtual ESM imports reuse the coordinator's compiled file. Its source
+    // map is indexed by the original URL, without the per-worker query.
+    source = replaceExact(
+      source,
+      'virtual-esm-source-map',
+      '    retrieveSourceMap(source) {\n      if (!sourceMaps.has(source))',
+      '    retrieveSourceMap(source) {\n      if (!sourceMaps.has(source)) source = source.replace(/\\?bw_worker=\\d+$/, "");\n      if (!sourceMaps.has(source))',
+    );
+
     source = replaceExact(
       source,
       'virtual-requireOrImport-cjs-isolation',
@@ -225,6 +235,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   }
 
   // @provenance rule: rule_mw_virtual_page_closure
+  // @provenance rule: rule_mw_step_locations
   function patchWorkerProcessEntryJs(source) {
     const prelude = `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});\n`;
 
@@ -235,7 +246,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         source,
         'experiment-step-stacks',
         'const filteredStack = filteredStackTrace3(captureRawStack());',
-        'const filteredStack = !data.box && (data.location || data.group === "internal") ? [] : filteredStackTrace3(captureRawStack());',
+        'const filteredStack = !data.box && (data.location || (parentStep?.group ?? data.group) === "internal") ? [] : filteredStackTrace3(captureRawStack());',
       );
     }
 
@@ -615,12 +626,31 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       `_boxedStackPrefixes = [...prefixes, ${JSON.stringify(__dirname + path.sep)}];`,
     );
 
-    if (process.env.MILLWRIGHT_EXPERIMENT_PIPE_WRITE === '1') {
+    if (process.env.MILLWRIGHT_EXPERIMENT_RACE_STACKS === '1') {
+      // Capture at the call site, but only pay for source mapping when
+      // LongStandingScope.close actually needs to clone the error.
       source = replaceExact(
         source,
-        'experiment-pipe-write',
-        'this._pipeWrite.write(JSON.stringify(message));\n        this._pipeWrite.write("\\0");',
-        'this._pipeWrite.write(JSON.stringify(message) + "\\0");',
+        'experiment-race-stack-capture',
+        'const frames = (new Error().stack || "").split("\\n");\n        if (this._terminateError)',
+        'const frames = new Error();\n        if (this._terminateError)',
+      );
+      source = replaceExact(
+        source,
+        'experiment-race-stack-format',
+        'function cloneError(error, frames) {\n  const clone = new Error();',
+        'function cloneError(error, capture) {\n  const frames = (capture.stack || "").split("\\n");\n  const clone = new Error();',
+      );
+    }
+
+    if (process.env.MILLWRIGHT_EXPERIMENT_NO_STREAM === '1') {
+      // Append to the pinned feature list. A second --disable-features
+      // argument would replace Playwright's defaults.
+      source = replaceExact(
+        source,
+        'experiment-module-cache',
+        '    disabledFeatures = [\n',
+        '    disabledFeatures = [\n      "ScriptStreaming",\n',
       );
     }
 

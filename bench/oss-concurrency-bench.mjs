@@ -43,10 +43,11 @@ const cpuVariants = {
   stock: {},
   millwright: {},
   'step-stacks': { stacks: true },
-  pipe: { pipe: true },
-  both: { stacks: true, pipe: true },
+  stacks: { stacks: true, race: true },
+  'no-stream': { noStream: true },
   'v8-cache': { cache: true },
-  'v8-both': { stacks: true, pipe: true, cache: true },
+  'v8-no-stream': { cache: true, noStream: true },
+  combined: { stacks: true, race: true, cache: true, noStream: true },
   'repeat-control': {},
 };
 const clockTicks = probe ? Number(spawnSync('getconf', ['CLK_TCK'], { encoding: 'utf8' }).stdout) : 0;
@@ -1107,7 +1108,8 @@ async function runSingleSweepArm({
     env: buildCleanEnv(adapter, chromeBin, {
       PLAYWRIGHT_JSON_OUTPUT_FILE: jsonReportPath,
       ...(variant.stacks ? { MILLWRIGHT_EXPERIMENT_STEP_STACKS: '1' } : {}),
-      ...(variant.pipe ? { MILLWRIGHT_EXPERIMENT_PIPE_WRITE: '1' } : {}),
+      ...(variant.race ? { MILLWRIGHT_EXPERIMENT_RACE_STACKS: '1' } : {}),
+      ...(variant.noStream ? { MILLWRIGHT_EXPERIMENT_NO_STREAM: '1' } : {}),
       ...(cpuTrace ? {
         CHROME_BIN: path.join(__dirname, 'trace-chromium.sh'),
         BENCH_CHROMIUM: chromeBin,
@@ -1475,7 +1477,7 @@ function buildMarkdownSummary(payload) {
   // Full sweep table
   lines.push('### Concurrency Sweep Results');
   if (meta.cpuTrace) lines.push('CPU profiling enabled. Use the traces for attribution, not capacity or timing comparisons.');
-  if (meta.cpuSweep) lines.push('CPU comparison: both combines step stacks and pipe writes; v8-both adds persistent V8 slots. Repeat-control repeats unmodified Millwright.');
+  if (meta.cpuSweep) lines.push('CPU comparison: stacks combines step and race optimizations; no-stream disables Chromium script streaming. Combined uses both with persistent V8 slots. Repeat-control repeats baseline Millwright.');
   if (meta.skipPss) lines.push('Timing run: process memory sampling disabled. No memory or density estimates.');
   if (diagnose) lines.push('All test processes use two CPUs except four-cpu. Each diagnostic changes one setting from millwright. Direct bypasses the asset proxy; repeat-control repeats millwright.');
   lines.push('W = requested / peak / time-weighted mean overlapping tests, including waits. Mean spans first start to last finish. Capacity and MiB/W use peak overlap.');
@@ -1691,6 +1693,7 @@ async function main() {
       skipPss,
       cpuTrace,
       cpuSweep,
+      ...(cpuSweep ? { cpuVariants } : {}),
       millwrightMode: opts.millwrightMode,
       millwrightFlags: MILLWRIGHT_MODES[opts.millwrightMode].flags,
       originalPlaywrightVersions,
