@@ -1,6 +1,8 @@
 {"scope_id":"millwright","id":"thread_requirement_req_millwright_root","parent":{"node_type":"requirement","node_id":"req_millwright_root"},"status":"active","created_at":1}
+{"scope_id":"millwright","id":"thread_requirement_req_mw_browser_efficiency","parent":{"node_type":"requirement","node_id":"req_mw_browser_efficiency"},"status":"active","created_at":1}
 {"scope_id":"millwright","id":"thread_requirement_req_mw_chromium_phase2","parent":{"node_type":"requirement","node_id":"req_mw_chromium_phase2"},"status":"active","created_at":1}
 {"scope_id":"millwright","id":"thread_requirement_req_mw_render_parity","parent":{"node_type":"requirement","node_id":"req_mw_render_parity"},"status":"active","created_at":1}
+{"scope_id":"millwright","id":"thread_requirement_req_mw_step_locations","parent":{"node_type":"requirement","node_id":"req_mw_step_locations"},"status":"active","created_at":1}
 {"scope_id":"millwright","id":"thread_rule_rule_mw_chromium_shared_v8_cache","parent":{"node_type":"rule","node_id":"rule_mw_chromium_shared_v8_cache"},"status":"active","created_at":1}
 {"scope_id":"millwright","id":"thread_rule_rule_mw_http_cache_isolation","parent":{"node_type":"rule","node_id":"rule_mw_http_cache_isolation"},"status":"active","created_at":1}
 {"scope_id":"millwright","id":"thread_rule_rule_mw_sharded_crash_containment","parent":{"node_type":"rule","node_id":"rule_mw_sharded_crash_containment"},"status":"active","created_at":1}

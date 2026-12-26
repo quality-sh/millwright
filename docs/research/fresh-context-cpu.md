@@ -1,0 +1,151 @@
+# CPU investigations with fresh browser contexts
+
+Research baseline: `e262ee0`, Playwright 1.62.1 and Chrome Headless Shell
+151.0.7922.34 (revision 1234). The [xyflow results](xyflow-cpu.md) are
+measurements on GitHub Actions. The probes below use synthetic fixtures
+on Linux to identify mechanisms. Do not use their times as capacity estimates.
+
+## Decision: stop URL-based compilation cache work
+
+The CDP `Page` compilation cache did not produce a blob for an external ES
+module with script streaming on or off. In contrast, it produced a blob for
+the same bytes as a classic script. Only the classic script with streaming
+off reused the supplied blob. This matches the pinned Chromium
+[script runner](https://github.com/chromium/chromium/blob/151.0.7922.34/third_party/blink/renderer/bindings/core/v8/v8_script_runner.cc)
+and [Page agent](https://github.com/chromium/chromium/blob/151.0.7922.34/third_party/blink/renderer/core/inspector/inspector_page_agent.cc).
+This CDP path is distinct from Chromium's native cache in a persistent profile.
+
+All 12 loads used fresh contexts, made a new origin request and saw empty
+cookies and local storage. A fresh request did **not** guarantee fresh code.
+In the classic-script control, the origin served B at the same URL and with
+the same length as A. With a cache entry for A, the page executed A. A longer
+script executed correctly after a rejected deserialization attempt.
+Check the executed result, not just `V8.CompileDeserialize`.
+
+Comparing the actual response bytes before injection avoided stale execution
+in the single-load fixture. A 50,706-byte source required 67,608 base64
+characters from Chromium and 168,320 back on a hit. The experiment did not
+establish a binding between an entry and one particular request if another
+load uses that URL. Do not ship this approach.
+
+## Where a fresh page spends CPU
+
+The staged stock Playwright diagnostic used four blocks, ten cycles per
+stage, 280 fresh contexts and two-CPU affinity. Each block varied the order
+of the stages. Values are medians of adjacent stage differences within
+each block, including Node, browser descendants and the loopback server.
+The harness used Linux `wait4` and collected adopted children separately.
+
+| Added operation | Incremental CPU ms per cycle | Range across blocks |
+|---|---:|---:|
+| Context creation and close | 4 | −25 to 13 |
+| Blank page creation and close | 47 | 46 to 53 |
+| Static navigation and check | 36 | 25 to 48 |
+| Load a 1.07 MB external module without mounting | 30 | 12 to 52 |
+| Mount an interactive graph | 24 | −2 to 35 |
+| Two locator clicks with a verified interaction | 61 | 49 to 93 |
+
+Context cost was below reliable measurement resolution. The page and click
+costs include necessary browser and application work. They justify measuring
+page setup and first-use locator costs separately, not reusing test state
+or disabling actionability checks. Removing unused functions saved a median
+28 CPU-ms, but one block regressed by 36 ms. Millwright cannot assume that
+it can remove application code.
+
+## Playwright's first locator
+
+In the [six-worker xyflow trace](https://github.com/quality-sh/millwright/actions/runs/52014781145),
+a parse signature calibrated against Playwright's `InjectedScript` appeared
+85 times across 58 tests. It accounted for about 0.50 renderer CPU-seconds
+in Millwright and 0.49 in the repeat control. In 27 renderers it appeared
+twice. A synthetic `locator.evaluateAll()` after a click reproduced the
+second injection in a different JavaScript world. Sharing handles between
+these worlds would change behavior.
+
+A separate three-click diagnostic sent 79 CDP commands. The injected script
+accounted for about 331 KB of 388 KB outbound JSON. Replaying serialization
+with a pre-escaped constant fragment reduced Node thread time from roughly
+949 to 350 microseconds per large message. This is a small opportunity at
+one or two messages per test. It saves neither the transfer nor the parse.
+Keep dynamic options, custom selectors, event ordering and input barriers
+intact. CPU samples in `writeUtf8String` do not measure avoidable JSON work.
+
+One candidate to measure is the internal locator result. In Playwright
+1.62.1, `_retryWithProgressIfNotConnected` gets `{log, success, element}`
+then reads the metadata and the element handle in two separate evaluations.
+`ElementHandle` also initializes a preview after the locator already
+computed one for its log. In the diagnostic these operations accounted for
+nine of 28 `Runtime.callFunctionOn` commands across three clicks. This is
+an investigation target, not nine removable calls. Any change must retain
+the same element, public handle previews, strictness errors, detachment
+handling, actionability, navigation waits and trace output.
+
+## Native CBOR versus JSON
+
+The stock shell supports `--remote-debugging-pipe=cbor`. Chromium's
+[pipe handler](https://github.com/chromium/chromium/blob/151.0.7922.34/content/browser/devtools/devtools_pipe_handler.cc)
+uses [CRDTP framing](https://github.com/chromium/chromium/blob/151.0.7922.34/third_party/inspector_protocol/crdtp/cbor.h).
+The local probe switched only Playwright's pipe and launch argument in
+memory. The browser used its native implementation; the Node adapter was
+JavaScript. This was a prototype for selected commands, not a full codec.
+
+The smoke check exercised large Unicode strings, an exception and a
+byte-identical screenshot. Across four fresh pages with three locator
+clicks and reads each, both arms sent 322 commands. Total wire bytes fell
+from 1,640,444 to 1,583,431 (3.5%). Most outbound data was source text.
+
+Timing runs disabled wire counts and tracing. Each batch used four
+concurrent loops on two CPUs. One workload opened 20 fresh contexts and
+pages, navigated to a local counter, verified storage isolation, clicked
+three times, checked each value and closed each context. The other issued
+6,000 small `Runtime.evaluate` commands via four page CDP sessions and
+verified every result. Linux `wait4` CPU includes the entire process tree
+from startup through shutdown. Wall time covers the worker loop only.
+
+In six alternating pairs, median whole-tree CPU changed by −2.7% for
+fresh pages and −3.3% for the CDP loop. The binary adapter uses one write
+per message while Playwright sends JSON and its NUL delimiter separately.
+
+We added single-write JSON and ran all six orders of the three transports.
+The table shows median within-block differences. Negative means less CPU.
+
+| Workload | One-write JSON vs stock | CBOR vs stock | CBOR vs one-write JSON |
+|---|---:|---:|---:|
+| Fresh page and three clicks | −2.4% | −5.7% | −4.1% |
+| Small CDP calls | −1.4% | −2.9% | −1.3% |
+
+Across both experiments, CBOR used less CPU than stock JSON in 11 of 12
+pairs for each workload. Paired median reductions were 4.55% for fresh
+pages and 2.96% for CDP. The first three-way block had an unusually slow
+stock page batch (10.6 s versus a typical 1.6 s). It remains in the table.
+Without that block the page CPU differences versus stock and one-write JSON
+were −5.0% and −3.5%. All workload assertions passed. Two single-write
+JSON batches had one adopted child each exit on SIGTERM; the harness
+included their CPU and both Node processes exited successfully.
+
+Treat this as a candidate for an opt-in xyflow comparison, not a reason
+to rewrite the transport. No application bundle or Playwright Test runner
+ran in this probe. Compare with both stock and single-write JSON using
+the same command stream, verify diagnostics and traces, and check p95
+and CPU per test on real workloads before deciding. The binary protocol
+does not eliminate locator calls, script injection or actionability checks.
+
+## Stack compatibility beyond xyflow
+
+Stock, the combined stack experiment and two Millwright controls produced
+the same four intended failures (in-flight cancellation, a closed page, a
+nested boxed step and fixture teardown) and one success. All four matched
+on failure locations and the 24 stack-bearing trace entries. Raw reporter
+events differed from stock in browser launch events and ANSI formatting.
+The candidate matched both Millwright controls on the checked fields.
+
+The [xyflow CPU savings](xyflow-cpu.md#stack-processing-without-profile-reuse)
+are still specific to that application. The current Lexical adapter changes
+upstream helpers and timeouts. Replace that with localhost forwarding and
+hand off the exact built assets to the test runner before discovery. Epic
+Stack needs a dynamic host and consistent database and mock state between
+fixtures and application. No cross-application timing runs were made.
+
+Local experiments under `bench/results/`: `research-bytecode/`,
+`research-startup/`, `research-protocol/`, `research-cbor/` and
+`research-stack/`. These scripts and raw results are outside version control.

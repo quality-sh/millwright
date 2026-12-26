@@ -7,6 +7,7 @@
 ## Executive Verdict
 
 1. **Native Rust CDP transport (`PipeTransport` / JSON framing): DEFER (do not build).**
+   - Follow-up: [Chromium's native CBOR pipe versus stock and single-write JSON](fresh-context-cpu.md#native-cbor-versus-json) tests a separate option without Rust or a browser fork.
    - Even under an extreme 128-worker CDP-chatter stress test (35+ Playwright commands/test, 0 ms API wait), raw CDP framing + JSON serialization (`PipeTransport.send`, `writeUtf8String`, `JSON.parse`/`stringify`) accounts for only **~3–5.2% of active Node CPU** (`~1.5–2.5%` of total 4-core CPU).
    - Moving CDP transport across a JS ↔ Rust FFI/N-API boundary would add substantial maintenance complexity for `< 2%` net wall-time gain.
 
