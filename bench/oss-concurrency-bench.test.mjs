@@ -8,6 +8,14 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
+test('diagnostics reject a missing CPU budget before running the suite', async () => {
+  await assert.rejects(promisify(execFile)(process.execPath, [
+    fileURLToPath(new URL('./oss-concurrency-bench.mjs', import.meta.url)),
+    '--target-url', 'http://127.0.0.1',
+  ], { env: { ...process.env, BENCH_PROBE: 'true', BENCH_DIAGNOSE: 'true', BENCH_CGROUP: '' } }),
+  /Diagnostic comparisons require/);
+});
+
 test('counts overlap by elapsed time including gaps, but not touching endpoints', async () => {
   const { measureOverlap } = await import('./overlap.mjs');
   // Two slots busy for 3 ms, one for 6 ms, neither for 1 ms.

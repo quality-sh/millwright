@@ -1573,11 +1573,11 @@ async function main() {
   console.log(`[setup] chromeBin=${chromeBin || 'playwright-default'} patchedFiles=${patchedFiles.join(', ') || 'none'}`);
 
   // Quick reachability check against Job 1 tunnel URL
-  const probe = await fetch(opts.targetUrl, { signal: AbortSignal.timeout(15_000) });
-  if (!probe.ok) {
-    throw new Error(`Target URL ${opts.targetUrl} returned HTTP ${probe.status}`);
+  const response = await fetch(opts.targetUrl, { signal: AbortSignal.timeout(15_000) });
+  if (!response.ok) {
+    throw new Error(`Target URL ${opts.targetUrl} returned HTTP ${response.status}`);
   }
-  console.log(`[setup] Verified target URL reachable (HTTP ${probe.status})`);
+  console.log(`[setup] Verified target URL reachable (HTTP ${response.status})`);
 
   // Discover exact test suite & subset
   const suite = discoverSuiteSubset(adapter, chromeBin, opts, opts.outDir);
