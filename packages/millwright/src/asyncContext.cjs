@@ -110,6 +110,29 @@ class SharedBrowserPool {
       }
     }
 
+    if (browserName === 'chromium') {
+      const fs = require('node:fs');
+      const os = require('node:os');
+      const path = require('node:path');
+      if (process.env.MILLWRIGHT_LAZY_PAINT === '1' || process.env.MILLWRIGHT_SHARED_CODE_CACHE === '1') {
+        const customBin = (process.env.MILLWRIGHT_CHROMIUM_BIN && fs.existsSync(process.env.MILLWRIGHT_CHROMIUM_BIN))
+          ? process.env.MILLWRIGHT_CHROMIUM_BIN
+          : path.join(os.homedir(), '.cache', 'millwright', 'chromium', 'millwright-headless-shell');
+        if (!effectiveOpts.executablePath && fs.existsSync(customBin)) {
+          effectiveOpts.executablePath = customBin;
+          const args = Array.isArray(effectiveOpts.args) ? [...effectiveOpts.args] : [];
+          if (process.env.MILLWRIGHT_LAZY_PAINT === '1' && !args.includes('--millwright-lazy-paint'))
+            args.push('--millwright-lazy-paint');
+          if (process.env.MILLWRIGHT_SHARED_CODE_CACHE === '1' && !args.includes('--millwright-shared-code-cache'))
+            args.push('--millwright-shared-code-cache');
+          effectiveOpts.args = args;
+        }
+      }
+      if (!effectiveOpts.executablePath && process.env.CHROME_BIN && fs.existsSync(process.env.CHROME_BIN)) {
+        effectiveOpts.executablePath = process.env.CHROME_BIN;
+      }
+    }
+
     // Launch outside any single test's AsyncLocalStorage store so browser-level events
     // never bind to an individual test's instrumentation.
     const launchPromise = workerStorage.exit(() => playwright[browserName].launch(effectiveOpts));
@@ -217,7 +240,9 @@ function installEnvOverlayProxy() {
     deleteProperty(target, prop) {
       const store = workerStorage.getStore();
       if (store && typeof prop === 'string') {
-        delete store.envOverlay[prop];
+        // Tombstone with undefined so deleting an inherited host env var masks it in this worker
+        // and lets _emitProducedEnv emit [prop, null] on teardown.
+        store.envOverlay[prop] = undefined;
         return true;
       }
       return delete target[prop];
@@ -225,18 +250,27 @@ function installEnvOverlayProxy() {
     has(target, prop) {
       const store = workerStorage.getStore();
       if (store && typeof prop === 'string' && Object.prototype.hasOwnProperty.call(store.envOverlay, prop))
-        return true;
+        return store.envOverlay[prop] !== undefined;
       return prop in target;
     },
     ownKeys(target) {
       const store = workerStorage.getStore();
       if (!store)
         return Reflect.ownKeys(target);
-      return Array.from(new Set([...Reflect.ownKeys(target), ...Object.keys(store.envOverlay)]));
+      const keys = new Set(Reflect.ownKeys(target));
+      for (const [k, v] of Object.entries(store.envOverlay)) {
+        if (v === undefined)
+          keys.delete(k);
+        else
+          keys.add(k);
+      }
+      return Array.from(keys);
     },
     getOwnPropertyDescriptor(target, prop) {
       const store = workerStorage.getStore();
       if (store && typeof prop === 'string' && Object.prototype.hasOwnProperty.call(store.envOverlay, prop)) {
+        if (store.envOverlay[prop] === undefined)
+          return undefined;
         return { configurable: true, enumerable: true, writable: true, value: store.envOverlay[prop] };
       }
       return Reflect.getOwnPropertyDescriptor(target, prop);

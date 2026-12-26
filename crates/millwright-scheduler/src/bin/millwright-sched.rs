@@ -79,13 +79,16 @@ impl LiveMonitor {
 
     fn on_complete(&mut self, slot: usize, duration_ms: f64, cpu_ratio: f64) -> (usize, f64, f64) {
         self.completions += 1;
+        // Sample active slot saturation BEFORE removing the completing slot so steady-state
+        // full-concurrency completions can trigger additive recovery (+1).
+        let active_before_complete = self.active_slots.len();
         self.active_slots.remove(&slot);
         self.aimd.record_latency_ms(duration_ms);
         let mem_ratio = read_linux_memory_ratio();
         let decision = self.aimd.step(ResourceSample {
             mem_ratio,
             cpu_ratio,
-            active_slots: self.active_slots.len(),
+            active_slots: active_before_complete,
         });
         (decision.target_workers, decision.mem_ratio, decision.latency_ratio)
     }
@@ -348,6 +351,7 @@ struct ServerState {
     coord: Mutex<WorkStealCoordinator>,
     auth_token: Option<String>,
     history_file: Option<String>,
+    history_write_lock: Mutex<()>,
 }
 
 impl ServerState {
@@ -355,6 +359,7 @@ impl ServerState {
         let Some(ref path) = self.history_file else {
             return;
         };
+        let _guard = self.history_write_lock.lock().unwrap();
         let mut body = String::from("{");
         for (idx, (k, v)) in history.iter().enumerate() {
             if idx > 0 {
@@ -365,7 +370,7 @@ impl ServerState {
             body.push_str(&v.to_string());
         }
         body.push('}');
-        let tmp = format!("{path}.tmp");
+        let tmp = format!("{path}.{}.tmp", std::process::id());
         if fs::write(&tmp, body).is_ok() {
             let _ = fs::rename(&tmp, path);
         }
@@ -755,6 +760,7 @@ fn run_serve_mode(args: &[String]) {
         coord: Mutex::new(coord),
         auth_token,
         history_file,
+        history_write_lock: Mutex::new(()),
     });
 
     for incoming in listener.incoming() {

@@ -82,10 +82,12 @@ pub struct AimdController {
 }
 
 impl AimdController {
-    pub fn new(cfg: AimdConfig) -> Self {
+    pub fn new(mut cfg: AimdConfig) -> Self {
+        cfg.min_workers = cfg.min_workers.max(1);
+        cfg.max_workers = cfg.max_workers.max(cfg.min_workers);
         let target = cfg
             .initial_workers
-            .clamp(cfg.min_workers.max(1), cfg.max_workers.max(1));
+            .clamp(cfg.min_workers, cfg.max_workers);
         Self {
             cfg,
             target_workers: target,
@@ -297,5 +299,24 @@ mod tests {
             active_slots: 1,
         });
         assert_eq!(d3.target_workers, 1);
+    }
+
+    #[test]
+    fn aimd_zero_min_workers_still_floors_at_one() {
+        let mut ctrl = AimdController::new(AimdConfig {
+            min_workers: 0,
+            max_workers: 4,
+            initial_workers: 2,
+            ..AimdConfig::for_max_workers(4)
+        });
+        for _ in 0..4 {
+            let d = ctrl.step(ResourceSample {
+                mem_ratio: 0.99,
+                cpu_ratio: 0.99,
+                active_slots: 1,
+            });
+            assert!(d.target_workers >= 1);
+        }
+        assert_eq!(ctrl.target_workers(), 1);
     }
 }

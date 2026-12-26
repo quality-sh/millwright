@@ -206,7 +206,11 @@ class WorkStealClient {
       if (res.action === 'run' && res.group_key) {
         const group = this._groupByKey.get(res.group_key);
         if (!group) {
-          // Group missing locally (version skew); report complete as 0ms so run doesn't stall
+          // Group missing locally (version skew); complete immediately with 0ms so the lease is not stranded until TTL
+          await this.finishLease(
+            { leaseId: res.lease_id, groupKey: res.group_key, startMs: Date.now() },
+            0,
+          );
           return { action: 'wait', retry_after_ms: 50 };
         }
         const lease = {

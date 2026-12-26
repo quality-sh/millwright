@@ -1,0 +1,99 @@
+import http from 'node:http';
+import { test, expect } from '@playwright/test';
+
+// Verifies Millwright Chromium capture-parity contract (layout, hit-testing, ARIA,
+// on-demand screenshot, locator screenshot, and PDF capture) across isolated contexts.
+// @provenance verification: conformance
+// @provenance rule: rule_mw_chromium_prepaint_cut
+// @provenance rule: rule_mw_chromium_shared_v8_cache
+test('chromium capture parity: layout, transformed hit-test, ARIA, screenshot, and PDF match across isolated contexts', async ({ browser }) => {
+  const server = http.createServer((req, res) => {
+    if (req.url === '/bundle.js') {
+      res.writeHead(200, {
+        'content-type': 'application/javascript',
+        'cache-control': 'public, max-age=31536000, immutable',
+      });
+      res.end(`
+        window.__CLICK_COUNT = 0;
+        window.addEventListener('DOMContentLoaded', () => {
+          const btn = document.getElementById('action-btn');
+          btn.addEventListener('click', () => {
+            window.__CLICK_COUNT++;
+            document.getElementById('status').textContent = 'clicked-' + window.__CLICK_COUNT;
+          });
+        });
+      `);
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end(`<!doctype html><html><head><style>
+      body { margin: 0; font-family: sans-serif; background: #ffffff; }
+      #stage { width: 400px; height: 200px; position: relative; background: #1e40af; }
+      #action-btn {
+        position: absolute;
+        left: 20px;
+        top: 20px;
+        width: 120px;
+        height: 40px;
+        transform: translate(40px, 30px);
+        background: #22c55e;
+        color: #000;
+        border: 0;
+      }
+    </style><script src="/bundle.js"></script></head>
+    <body>
+      <main id="stage">
+        <button id="action-btn" type="button">Submit Order</button>
+        <div id="status" role="status">idle</div>
+      </main>
+    </body></html>`);
+  });
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const url = `http://127.0.0.1:${port}/`;
+
+  try {
+    for (let i = 1; i <= 2; i++) {
+      const ctx = await browser.newContext({ viewport: { width: 640, height: 480 } });
+      try {
+        const page = await ctx.newPage();
+        await page.goto(url);
+
+        // 1. Pre-paint transform geometry & elementFromPoint hit-test parity
+        const btn = page.getByRole('button', { name: 'Submit Order' });
+        const box = await btn.boundingBox();
+        expect(box).not.toBeNull();
+        expect(Math.round(box.x)).toBe(60); // 20 + translateX(40)
+        expect(Math.round(box.y)).toBe(50); // 20 + translateY(30)
+
+        const hitId = await page.evaluate(() => {
+          const el = document.elementFromPoint(80, 65);
+          return el ? el.id : null;
+        });
+        expect(hitId).toBe('action-btn');
+
+        // 2. Click interaction + isolated per-context JS state (shared V8 bytecode must NOT share runtime state!)
+        await btn.click();
+        await expect(page.getByRole('status')).toHaveText('clicked-1');
+
+        // 3. On-demand full-page PNG screenshot capture
+        const png = await page.screenshot();
+        expect(png.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe(true);
+        expect(png.byteLength).toBeGreaterThan(500);
+
+        // 4. On-demand locator PNG screenshot capture
+        const btnPng = await btn.screenshot();
+        expect(btnPng.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe(true);
+
+        // 5. On-demand PDF capture
+        const pdf = await page.pdf({ format: 'A4' });
+        expect(pdf.subarray(0, 5).toString('ascii')).toBe('%PDF-');
+      } finally {
+        await ctx.close();
+      }
+    }
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});

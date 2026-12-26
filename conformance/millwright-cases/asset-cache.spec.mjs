@@ -163,6 +163,7 @@ async function verifyRfc9111PolicyGuards() {
   expect(isCacheableResponse(200, { 'cache-control': 'public, max-age=3600', vary: '*' }, {})).toBe(false);
   expect(isCacheableResponse(200, { 'cache-control': 'public, max-age=3600', vary: 'Accept-Encoding' }, {})).toBe(true);
   expect(isCacheableResponse(200, { 'cache-control': 'public, max-age=3600', 'access-control-allow-origin': 'http://a.test' }, { origin: 'http://a.test' })).toBe(false);
+  expect(isCacheableResponse(200, { 'cache-control': 'public, max-age=3600', 'access-control-allow-origin': 'http://a.test' }, {})).toBe(false);
   expect(isCacheableResponse(200, { 'cache-control': 'public, max-age=3600', 'access-control-allow-origin': '*' }, { origin: 'http://a.test' })).toBe(true);
   expect(isCacheableResponse(302, { 'cache-control': 'public, max-age=3600' }, {})).toBe(false);
 }

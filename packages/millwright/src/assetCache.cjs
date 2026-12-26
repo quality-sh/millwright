@@ -166,12 +166,11 @@ function evaluateCacheableResponse(status, resHeaders, reqHeaders = {}) {
     }
   }
 
-  // Extra CORS guard: if request sent Origin and response reflects a specific origin (not `*`), do not cache
-  if (reqHeaders.origin) {
-    const acao = resHeaders['access-control-allow-origin'];
-    if (acao && String(acao).trim() !== '*')
-      return null;
-  }
+  // Extra CORS guard: never cache responses carrying an origin-specific Access-Control-Allow-Origin (anything other than `*`),
+  // even when the triggering request omitted Origin, so a later cross-origin request cannot read a mismatched ACAO header.
+  const acao = resHeaders['access-control-allow-origin'];
+  if (acao && String(acao).trim() !== '*')
+    return null;
 
   return { ttlSeconds, publicOrImmutable, varyAcceptEncoding };
 }
@@ -417,11 +416,13 @@ class SharedAssetProxy {
       if (!upstream.destroyed) upstream.destroy();
     };
 
+    let established = false;
     upstream.on('connect', () => {
       if (clientSocket.destroyed) {
         upstream.destroy();
         return;
       }
+      established = true;
       clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       if (head && head.length > 0)
         upstream.write(head);
@@ -430,7 +431,7 @@ class SharedAssetProxy {
     });
 
     upstream.on('error', () => {
-      if (!clientSocket.destroyed) {
+      if (!established && !clientSocket.destroyed) {
         try { clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch {}
       }
       cleanup();
