@@ -146,4 +146,18 @@ test.describe.serial('Zero-fork --v8-code-cache slot reuse and strict isolation'
     const files = fs.readdirSync(codeCacheDir);
     expect(files.length).toBeGreaterThan(0);
   });
+
+  test('step 4: install context-wide code that would run on every new page', async ({ context, page }) => {
+    await context.addInitScript(() => { window.fromPreviousTest = true; });
+    await context.exposeFunction('previousCallback', () => 42);
+    await page.goto(baseUrl);
+    expect(await page.evaluate(() => window.fromPreviousTest)).toBe(true);
+    expect(await page.evaluate(() => window.previousCallback())).toBe(42);
+  });
+
+  test('step 5: a reused slot cannot execute the previous test’s code', async ({ page }) => {
+    await page.goto(baseUrl);
+    expect(await page.evaluate(() => [typeof window.fromPreviousTest, typeof window.previousCallback]))
+      .toEqual(['undefined', 'undefined']);
+  });
 });

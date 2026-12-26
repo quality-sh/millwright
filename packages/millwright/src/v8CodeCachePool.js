@@ -240,8 +240,19 @@ class V8CodeCachePool {
       defaultContextOptions: combinedContextOptions ? { ...combinedContextOptions } : {},
       alive: true,
       leased: true,
+      retireOnRelease: false,
       releasePromise: null,
     };
+
+    // A storage reset cannot revoke code installed on the context. Retire
+    // the profile before creating any new page that could execute that code.
+    for (const method of ['addInitScript', 'exposeFunction', 'exposeBinding', 'routeWebSocket']) {
+      const install = context[method].bind(context);
+      context[method] = (...args) => {
+        slot.retireOnRelease = true;
+        return install(...args);
+      };
+    }
 
     context.__bwV8Slot = slot;
     if (anchorPage && !anchorPage.isClosed()) {
@@ -277,6 +288,17 @@ class V8CodeCachePool {
       return;
 
     const doRelease = async () => {
+      if (slot.retireOnRelease) {
+        slot.alive = false;
+        try {
+          await slot.realClose();
+        } finally {
+          if (this._slots.get(slot.key) === slot)
+            this._slots.delete(slot.key);
+          this._removeDir(slot.userDataDir);
+        }
+        return;
+      }
       const ctx = slot.context;
       const oldPages = ctx.pages();
 
