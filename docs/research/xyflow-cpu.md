@@ -244,3 +244,36 @@ kept old HTTP responses, so it cannot establish an isolated speedup. The
 profiler now recommends `balanced` rather than inferring bytecode reuse from
 Chromium CPU time or the size of cached assets. `spa-heavy` remains available
 for explicit experiments.
+
+The [post-fix xyflow trace](https://github.com/quality-sh/millwright/actions/runs/52014781145)
+at `fd455a2` confirmed the local result. All nine configurations passed
+58/58 with six workers. Each persistent configuration created six slots
+and reused them 52 times. All made 116 origin asset requests, matching
+stock, versus 12 before the fix. Chromium consumed **zero of 58** cached
+modules, even with streaming disabled. This trace establishes cache
+behavior, not a timing comparison.
+
+## Stack processing without profile reuse
+
+The `stacks` experiment also captures an error at the start of a Playwright
+scope race and delays formatting its stack until the scope closes with an
+error. Successful operations avoid that formatting. This comparison uses
+fresh browser contexts. It excludes all persistent configurations.
+
+| Run | Workers | Tests per configuration | Node CPU change | Workload CPU change |
+|---|---:|---:|---:|---:|
+| [Three repeats](https://github.com/quality-sh/millwright/actions/runs/52012879764) | 2 | 174 | −14.1% | −2.8% |
+| Same | 6 | 174 | −19.4% | −3.1% |
+| Same | 7 | 174 | −22.5% | −4.9% |
+| [Four repeats](https://github.com/quality-sh/millwright/actions/runs/52012880171) | 6 | 232 | −16.2% | +0.3% |
+| Same | 8 | 232 | −22.2% | −3.2% |
+| [Five repeats](https://github.com/quality-sh/millwright/actions/runs/52013463299) | 6 | 290 | −22.4% | −4.2% |
+
+All 1,276 `stacks` executions passed strict validation. Relative to the
+mean of the two Millwright controls at each setting, the median reduction
+was 20.8% in sampled Node CPU, 3.2% in workload CPU and 3.8% in test p95.
+The [three-repeat run](https://github.com/quality-sh/millwright/actions/runs/52012879764)
+had a stock two-worker p95 of 1,145 ms. Six workers averaged 5.85 tests
+in flight with p95 2,151 ms, within the 2,290 ms limit. Seven workers
+averaged 6.85 but exceeded the limit at 2,432 ms. Keep six as the starting
+point for this workload.
