@@ -4,6 +4,10 @@ run-name: ${{ inputs.target_app }} / ${{ inputs.millwright_mode }} / W=${{ input
 on:
   workflow_dispatch:
     inputs:
+      diagnose:
+        description: "Profile 2 CPUs against 4, native paint, two Node hosts, four browser roots and direct HTTPS"
+        type: boolean
+        default: false
       two_cpu:
         description: "Limit the benchmark process tree to 2 CPUs and 8 GiB"
         type: boolean
@@ -540,20 +544,24 @@ jobs:
           STOCK_MAX_WORKERS: ${{ inputs.stock_max_workers }}
           COMPARE_PAINT: ${{ inputs.compare_paint }}
           TWO_CPU: ${{ inputs.two_cpu }}
+          BENCH_DIAGNOSE: ${{ inputs.diagnose }}
+          BENCH_PROBE: ${{ inputs.diagnose }}
           SPEC_FILTER: ${{ inputs.spec_filter }}
           MILLWRIGHT_MODE: ${{ inputs.millwright_mode }}
         run: |
           set -euo pipefail
-          if [[ "$TWO_CPU" == true ]]; then
+          if [[ "$TWO_CPU" == true || "$BENCH_DIAGNOSE" == true ]]; then
             # Put only this step and descendants in the measured cgroup.
             export BENCH_CGROUP="/sys/fs/cgroup/mw-$GITHUB_RUN_ID"
             echo '+cpu +memory' | sudo tee /sys/fs/cgroup/cgroup.subtree_control
             sudo mkdir "$BENCH_CGROUP"
             echo 8589934592 | sudo tee "$BENCH_CGROUP/memory.max"
             echo 0 | sudo tee "$BENCH_CGROUP/memory.swap.max"
-            echo '200000 100000' | sudo tee "$BENCH_CGROUP/cpu.max"
             echo "$$" | sudo tee "$BENCH_CGROUP/cgroup.procs"
-            taskset -pc 0,1 "$$"
+            if [[ "$BENCH_DIAGNOSE" != true ]]; then
+              echo '200000 100000' | sudo tee "$BENCH_CGROUP/cpu.max"
+              taskset -pc 0,1 "$$"
+            fi
             export RUN_PROFILE=false
           fi
           node bench/oss-concurrency-bench.mjs \

@@ -34,6 +34,9 @@ const MW_NODE_MODULES = path.join(REPO_ROOT, 'node_modules');
 const SAMPLE_INTERVAL_MS = 150;
 const COOLDOWN_MS = 1500;
 const COMFORTABLE_P95_RATIO = 2.0;
+const probe = process.env.BENCH_PROBE === 'true';
+const diagnose = process.env.BENCH_DIAGNOSE === 'true';
+const clockTicks = probe ? Number(spawnSync('getconf', ['CLK_TCK'], { encoding: 'utf8' }).stdout) : 0;
 
 const MILLWRIGHT_MODES = {
   'default-virtual': {
@@ -195,6 +198,13 @@ function benchStat(file) {
 function cpuUsec() {
   const stat = benchStat('cpu.stat');
   return stat ? Number(stat.match(/^usage_usec (\d+)/m)[1]) : null;
+}
+
+function pressure() {
+  return Object.fromEntries(['cpu', 'io', 'memory'].map(resource => {
+    const raw = benchStat(`${resource}.pressure`);
+    return [resource, raw ? Number(raw.match(/^some .*total=(\d+)/m)[1]) : null];
+  }));
 }
 
 function getRunnerHardware() {
@@ -461,7 +471,8 @@ export default defineConfig({
   timeout: ${configObj.timeout},
   testIgnore: ${JSON.stringify(configObj.testIgnore)},
   reporter: process.env.PLAYWRIGHT_JSON_OUTPUT_FILE
-    ? [['json', { outputFile: process.env.PLAYWRIGHT_JSON_OUTPUT_FILE }]]
+    ? [['json', { outputFile: process.env.PLAYWRIGHT_JSON_OUTPUT_FILE }],
+       ...(process.env.BENCH_STEPS ? [[${JSON.stringify(path.join(__dirname, 'step-probe.cjs'))}]] : [])]
     : 'dot',
   use: {
     baseURL: process.env.TARGET_URL ? ${adapter.baseURL.endsWith('/') ? 'process.env.TARGET_URL.replace(/\\/+$/, "") + "/"' : 'process.env.TARGET_URL.replace(/\\/+$/, "")'} : ${JSON.stringify(configObj.use.baseURL)},
@@ -847,6 +858,7 @@ class ProcessTreeTracker {
     this.rootPid = rootPid;
     this.knownTreePids = new Set([rootPid]);
     this.roleCache = new Map();
+    this.cpuSamples = new Map();
     this.peakPssMiB = 0;
     this.peakRssMiB = 0;
     this.peakProcs = 0;
@@ -879,7 +891,7 @@ class ProcessTreeTracker {
         const fields = st.slice(rp + 2).split(' ');
         const ppid = Number(fields[1]);
         const pgrp = Number(fields[2]);
-        statMap.set(pid, { ppid, pgrp });
+        statMap.set(pid, { ppid, pgrp, ticks: Number(fields[11]) + Number(fields[12]), start: fields[19] });
         if (!children.has(ppid)) children.set(ppid, []);
         children.get(ppid).push(pid);
       } catch {}
@@ -922,6 +934,10 @@ class ProcessTreeTracker {
         }
       }
       roleCounts[role] = (roleCounts[role] || 0) + 1;
+      if (probe) {
+        const { ticks, start } = statMap.get(pid);
+        this.cpuSamples.set(`${pid}:${start}`, { role, ticks });
+      }
 
       let pssKb = 0;
       let rssKb = 0;
@@ -959,6 +975,15 @@ class ProcessTreeTracker {
     if (roleCounts.renderer > this.peakRenderers) this.peakRenderers = roleCounts.renderer;
     if (roleCounts.browser > this.peakBrowsers) this.peakBrowsers = roleCounts.browser;
     if (roleCounts.node > this.peakNodeProcs) this.peakNodeProcs = roleCounts.node;
+  }
+
+  // Last observed CPU per process is a lower bound: a renderer can exit
+  // between samples. cgroup usage includes those tails and the sampler.
+  cpuByRole() {
+    const seconds = {};
+    for (const { role, ticks } of this.cpuSamples.values())
+      seconds[role] = (seconds[role] ?? 0) + ticks / clockTicks;
+    return seconds;
   }
 
   summary() {
@@ -1013,6 +1038,8 @@ async function runSingleSweepArm({
   const safeArm = arm.replace(/[^a-z0-9_-]/gi, '_');
   const jsonReportPath = path.join(outDir, `report-${safeArm}-w${workers}.json`);
   const logPath = path.join(outDir, `run-${safeArm}-w${workers}.log`);
+  const stepsPath = path.join(outDir, `steps-${safeArm}-w${workers}.json`);
+  if (probe) fs.rmSync(stepsPath, { force: true });
   try { fs.unlinkSync(jsonReportPath); } catch {}
 
   let nodeArgs;
@@ -1029,7 +1056,10 @@ async function runSingleSweepArm({
     nodeArgs = [
       MILLWRIGHT_BIN,
       '--no-config',
-      ...mwCfg.flags.filter(flag => arm !== 'native-paint' || flag !== '--lazy-paint'),
+      ...mwCfg.flags.filter(flag => !(arm === 'native-paint' && flag === '--lazy-paint') &&
+        !(arm === 'direct' && flag === '--asset-cache')),
+      ...(arm === 'two-hosts' ? ['--node-hosts=2'] : []),
+      ...(arm === 'four-roots' ? ['--browser-roots=4'] : []),
       'test',
       '-c', adapter.configPath,
       `--workers=${workers}`,
@@ -1038,6 +1068,8 @@ async function runSingleSweepArm({
   }
 
   const originBefore = await fetchOriginStats(targetUrl);
+  const stalls = probe ? pressure() : null;
+  const samplerStart = process.cpuUsage();
   const cpuBefore = cpuUsec();
   const t0 = process.hrtime.bigint();
   let timedOut = false;
@@ -1046,10 +1078,12 @@ async function runSingleSweepArm({
   let stdoutBuf = '';
   let stderrBuf = '';
 
-  const child = spawn(process.execPath, nodeArgs, {
+  const pin = diagnose && arm !== 'four-cpu';
+  const child = spawn(pin ? 'taskset' : process.execPath, pin ? ['-c', '0,1', process.execPath, ...nodeArgs] : nodeArgs, {
     cwd: adapter.testCwd,
     env: buildCleanEnv(adapter, chromeBin, {
       PLAYWRIGHT_JSON_OUTPUT_FILE: jsonReportPath,
+      ...(probe ? { BENCH_STEPS: stepsPath } : {}),
     }),
     detached: true,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -1057,6 +1091,18 @@ async function runSingleSweepArm({
 
   const tracker = new ProcessTreeTracker(child.pid);
   tracker.sample();
+  const originMs = [];
+  let probeRequest;
+  function sampleOrigin() {
+    if (probeRequest) return;
+    const start = performance.now();
+    probeRequest = fetchOriginStats(targetUrl).then(stats => {
+      originMs.push(stats ? round(performance.now() - start, 2) : null);
+      probeRequest = null;
+    });
+  }
+  const originTimer = probe ? setInterval(sampleOrigin, 1000) : null;
+  if (probe) sampleOrigin();
 
   child.stdout.on('data', (chunk) => {
     if (stdoutBuf.length < 4 * 1024 * 1024) stdoutBuf += chunk.toString('utf8');
@@ -1085,12 +1131,30 @@ async function runSingleSweepArm({
   });
 
   clearInterval(sampler);
+  clearInterval(originTimer);
   clearTimeout(timeoutTimer);
   // Ensure no stragglers remain in the child's process group
   try { process.kill(-child.pid, 'SIGKILL'); } catch {}
 
   const wallSec = round(Number(process.hrtime.bigint() - t0) / 1e9, 2);
   const meanCpuCores = cpuBefore === null ? null : round((cpuUsec() - cpuBefore) / 1e6 / wallSec, 2);
+  let diagnostics;
+  if (probe) {
+    const after = pressure();
+    const sampler = process.cpuUsage(samplerStart);
+    const sampledCpuSec = tracker.cpuByRole();
+    await probeRequest;
+    diagnostics = {
+      originMs,
+      coordinator: readJsonSafe(stepsPath),
+      sampledCpuSec,
+      nodeCpuSec: sampledCpuSec.node ?? 0,
+      samplerCpuSec: (sampler.user + sampler.system) / 1e6,
+      // Fraction of wall time with at least one task stalled on each resource.
+      pressurePct: Object.fromEntries(Object.entries(stalls).map(([resource, before]) =>
+        [resource, before === null ? null : round((after[resource] - before) / 1e4 / wallSec, 2)])),
+    };
+  }
   const originAfter = await fetchOriginStats(targetUrl);
   const originAssetFetches =
     originBefore && originAfter
@@ -1111,6 +1175,8 @@ async function runSingleSweepArm({
   if (timedOut) reasons.push(`timeout>${perRunTimeoutSec}s`);
   if (signal) reasons.push(`signal=${signal}`);
   if (exitCode !== 0) reasons.push(`exit=${exitCode}`);
+  if (probe && diagnostics.coordinator?.tests.length !== expected) reasons.push('missing-step-data');
+  if (diagnose && diagnostics.coordinator?.cpus !== (pin ? 2 : 4)) reasons.push('cpu-affinity-mismatch');
   if (!parsed.parsed) reasons.push('json-parse-failed');
   if (parsed.parsed) {
     if (parsed.invalidOutcomes) reasons.push(`invalidOutcomes=${parsed.invalidOutcomes}`);
@@ -1145,6 +1211,7 @@ async function runSingleSweepArm({
     peakMs: parsed.peakMs ?? null,
     spanMs: parsed.spanMs ?? null,
     meanCpuCores,
+    diagnostics,
     strictPass,
     failureReason: reasons.join(', ') || null,
     exitCode,
@@ -1373,6 +1440,7 @@ function buildMarkdownSummary(payload) {
 
   // Full sweep table
   lines.push('### Concurrency Sweep Results');
+  if (diagnose) lines.push('All test processes use two CPUs except four-cpu. Each diagnostic changes one setting from millwright. Direct bypasses the asset proxy; repeat-control repeats millwright.');
   lines.push('W = requested / peak / time-weighted mean overlapping tests, including waits. Mean spans first start to last finish. Capacity and MiB/W use peak overlap.');
   if (headlines.stockBaseline) {
     lines.push(
@@ -1470,7 +1538,9 @@ function buildMarkdownSummary(payload) {
 async function main() {
   const opts = parseCliArgs(process.argv.slice(2));
   const runner = getRunnerHardware();
-  if (process.env.BENCH_CGROUP && (runner.vcpus !== 2 || runner.totalMemGiB !== 8))
+  if (diagnose && (!probe || opts.millwrightMode !== 'default-virtual' || !process.env.BENCH_CGROUP))
+    throw new Error('Diagnostic comparisons require probes, a cgroup and default-virtual mode');
+  if (process.env.BENCH_CGROUP && (runner.vcpus !== (diagnose ? 4 : 2) || runner.totalMemGiB !== 8))
     throw new Error(`Unexpected benchmark limits: ${JSON.stringify(runner)}`);
   fs.mkdirSync(opts.outDir, { recursive: true });
 
@@ -1549,7 +1619,9 @@ async function main() {
   suite.ids = manifest.ids;
   const rows = [];
   for (const w of opts.workersList) {
-    const arms = opts.comparePaint ? ['stock', 'native-paint', 'millwright'] : ['stock', 'millwright'];
+    const arms = diagnose
+      ? ['stock', 'millwright', 'four-cpu', 'native-paint', 'two-hosts', 'four-roots', 'direct', 'repeat-control']
+      : opts.comparePaint ? ['stock', 'native-paint', 'millwright'] : ['stock', 'millwright'];
     for (const arm of arms) {
       if (arm === 'stock' && w > opts.stockMaxWorkers) continue;
       const row = await runSingleSweepArm({
