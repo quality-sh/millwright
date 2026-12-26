@@ -287,13 +287,9 @@ function getAppAdapter(targetApp, appDir, targetUrl) {
         repoUrl: 'https://github.com/facebook/lexical.git',
         testCwd,
         configPath: path.join(testCwd, 'mw-bench.config.mjs'),
-        testDirRel: './packages/lexical-playground/__tests__/e2e',
+        testDirRel: './packages/lexical-playground/__tests__',
         baseURL: targetUrl,
-        testTimeoutMs: 30_000,
-        viewport: { width: 1250, height: 1000 },
-        testIgnore: ['**/Collab*.spec.*', '**/Collaboration*.spec.*'],
-        defaultExcludePatterns: [/collab/i, /yjs/i, /server/i, /clipboard/i],
-        extraEnv: { E2E_BROWSER: 'chromium', LEGACY_EVENTS: 'false' },
+        extraEnv: { E2E_BROWSER: 'chromium', E2E_EDITOR_MODE: 'rich-text', E2E_PORT: '4000' },
         playwrightPkgJsonPaths: [
           path.join(appDir, 'package.json'),
           path.join(appDir, 'packages/lexical-playground/package.json'),
@@ -302,36 +298,7 @@ function getAppAdapter(targetApp, appDir, targetUrl) {
           path.join(appDir, 'node_modules'),
           path.join(appDir, 'packages/lexical-playground/node_modules'),
         ],
-        patchRepo: () => {
-          const patched = [];
-          const candidates = [
-            path.join(appDir, 'packages/lexical-playground/__tests__/utils/index.mjs'),
-            path.join(appDir, 'packages/lexical-playground/__tests__/utils/index.ts'),
-            path.join(appDir, 'packages/lexical-playground/__tests__/utils/index.js'),
-          ];
-          for (const filePath of candidates) {
-            if (!fs.existsSync(filePath)) continue;
-            const orig = fs.readFileSync(filePath, 'utf8');
-            let next = orig;
-            // Replace template literals like `http://localhost:${E2E_PORT}/...` or `http://localhost:3000`
-            next = next.replace(
-              /`http:\/\/localhost:\$\{[^}]+\}/g,
-              '`${(process.env.TARGET_URL || "http://localhost:3000").replace(/\\/+$/, "")}',
-            );
-            next = next.replace(
-              /(['"`])http:\/\/localhost:3000/g,
-              (m, q) =>
-                q === '`'
-                  ? '`${(process.env.TARGET_URL || "http://localhost:3000").replace(/\\/+$/, "")}'
-                  : '(process.env.TARGET_URL || "http://localhost:3000").replace(/\\/+$/, "") + ' + q,
-            );
-            if (next !== orig) {
-              fs.writeFileSync(filePath, next, 'utf8');
-              patched.push(path.relative(appDir, filePath));
-            }
-          }
-          return patched;
-        },
+        patchRepo: () => [],
       };
     }
 
@@ -467,6 +434,26 @@ function pinPlaywrightToMillwright(adapter) {
 }
 
 function writeBenchmarkConfig(adapter, chromeBin) {
+  if (adapter.id === 'lexical') {
+    // Keep upstream CI, viewport, timing and reporting. Only the remote host
+    // starts the playground. List mode overrides reporters with --reporter=json.
+    fs.writeFileSync(adapter.configPath, `
+import upstream from './playwright.config.mjs';
+const { webServer, ...config } = upstream;
+const projects = config.projects.filter(p => p.name === 'chromium');
+if (!config.forbidOnly || config.timeout !== 150000 || config.use.actionTimeout !== 10000 ||
+    config.use.navigationTimeout !== 30000 || projects.length !== 1 || projects[0].use.launchOptions.slowMo !== 50)
+  throw Error('Unexpected Lexical CI configuration');
+export default {
+  ...config, retries: 0,
+  projects: projects.map(p => ({ ...p, use: { ...p.use,
+    launchOptions: { ...p.use.launchOptions, executablePath: process.env.CHROME_BIN } } })),
+  reporter: [...config.reporter, ['json', { outputFile: process.env.PLAYWRIGHT_JSON_OUTPUT_FILE }],
+    ...(process.env.BENCH_STEPS ? [[${JSON.stringify(path.join(__dirname,'step-probe.cjs'))}]] : [])],
+};
+`);
+    return adapter.configPath;
+  }
   const configObj = {
     testDir: adapter.testDirRel,
     fullyParallel: true,
@@ -1223,6 +1210,10 @@ async function runSingleSweepArm({
 
   const expected = suite.expectedUniqueTests * suite.repeatEach;
   const reasons = [];
+  if (adapter.id === 'lexical') {
+    if (diagnostics.coordinator?.cpus !== 2) reasons.push('cpu-affinity-mismatch');
+    if (!(originAssetFetches > 0)) reasons.push('no-remote-assets');
+  }
   if (timedOut) reasons.push(`timeout>${perRunTimeoutSec}s`);
   if (signal) reasons.push(`signal=${signal}`);
   if (exitCode !== 0) reasons.push(`exit=${exitCode}`);
@@ -1453,6 +1444,14 @@ function buildMarkdownSummary(payload) {
     `- **Millwright Mode:** \`${meta.millwrightMode}\` (\`${MILLWRIGHT_MODES[meta.millwrightMode].description}\`)`,
   );
 
+  if (meta.targetApp === 'lexical') {
+    lines.push('', 'Lexical compatibility comparison: localhost:4000 forwards to the app host. No capacity inference.',
+      'Only stacks enables both step and race stack experiments. CI slowMo: 50 ms.', '');
+    for (const row of rows) {
+      lines.push(`- ${row.arm}: ${row.strictPass ? 'PASS' : 'FAIL'} ${row.uniquePassed}/${row.expectedTests}; origin assets: ${row.originAssetFetches ?? 'unknown'} ${row.failureReason ?? ''}`);
+    }
+    return lines.join('\n') + '\n';
+  }
   if (meta.tunnelMode === 'cloudflared' || meta.targetUrlProtocol === 'https') {
     lines.push(
       `- **HTTPS Tunnel Note:** Over \`https://\`, \`--asset-cache\` tunnels TLS untouched (zero MITM) and \`--pack-renderers\` safely falls back to native isolated contexts; virtual workers, \`--lazy-paint\`, \`--v8-code-cache\`, and \`--node-hosts\` remain active.`,
@@ -1598,6 +1597,14 @@ function buildMarkdownSummary(payload) {
 
 async function main() {
   const opts = parseCliArgs(process.argv.slice(2));
+  const lexical = opts.targetApp === 'lexical';
+  const lexicalSmoke = lexical && !opts.specFilter;
+  if (lexical) {
+    if (!cpuSweep || !process.env.BENCH_CGROUP || cpuTrace || opts.tunnelMode !== 'cloudflared' ||
+        opts.runProfile || protocolSweep || opts.workersList.some(w => w > opts.stockMaxWorkers))
+      throw Error('Lexical requires cpu_sweep, cloudflared and a stock control at every worker count');
+    if (lexicalSmoke) opts.specFilter = 'e2e/Clear\\.spec\\.mjs$';
+  }
   const runner = getRunnerHardware();
   if (protocolSweep && (opts.targetApp !== 'xyflow' || process.env.BENCH_CPU_SWEEP === 'true'))
     throw new Error('Protocol sweep requires xyflow and cannot run with the original CPU sweep');
@@ -1628,6 +1635,17 @@ async function main() {
   const appGit = getGitHeadInfo(opts.appDir);
   const originalPlaywrightVersions = detectOriginalPlaywrightVersions(adapter.playwrightPkgJsonPaths);
   const pinInfo = pinPlaywrightToMillwright(adapter);
+  if (lexical) {
+    appGit.sha = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: opts.appDir, encoding: 'utf8' }).stdout.trim();
+    if (appGit.sha !== process.env.LEXICAL_REV || !chromeBin) throw Error('Lexical revision or shell mismatch');
+    for (const dir of adapter.linkNodeModulesDirs) {
+      for (const pkg of ['@playwright/test', 'playwright', 'playwright-core']) {
+        const linked = fs.realpathSync(path.join(dir, pkg));
+        if (linked !== fs.realpathSync(path.join(MW_NODE_MODULES, pkg)) ||
+            readJsonSafe(path.join(linked, 'package.json'))?.version !== '1.62.1') throw Error(`Wrong ${pkg}`);
+      }
+    }
+  }
   const patchedFiles = adapter.patchRepo();
   writeBenchmarkConfig(adapter, chromeBin);
 
@@ -1681,10 +1699,11 @@ async function main() {
   const manifest = listTests(adapter, chromeBin, suite.pwArgs, opts.outDir, 'executions');
   if (!manifest.ids?.length || manifest.ids.length !== suite.expectedUniqueTests * opts.repeatEach)
     throw new Error('Playwright did not list a distinct ID for each expected execution');
+  if (lexicalSmoke && suite.expectedUniqueTests !== 1) throw Error('Expected one Lexical Clear smoke test');
   suite.ids = manifest.ids;
   const rows = [];
   for (const w of opts.workersList) {
-    const arms = cpuSweep ? Object.keys(cpuVariants) : diagnose
+    const arms = lexical ? ['stock', 'millwright', 'stacks', 'repeat-control'] : cpuSweep ? Object.keys(cpuVariants) : diagnose
       ? ['stock', 'millwright', 'four-cpu', 'native-paint', 'two-hosts', 'four-roots', 'direct', 'repeat-control']
       : opts.comparePaint ? ['stock', 'native-paint', 'millwright'] : ['stock', 'millwright'];
     for (const arm of arms) {
@@ -1698,7 +1717,7 @@ async function main() {
       });
       rows.push(row);
       fs.appendFileSync(path.join(opts.outDir, 'progress.jsonl'), `${JSON.stringify(row)}\n`);
-      if (!protocolSweep) await sleep(COOLDOWN_MS);
+      if (!lexical && !protocolSweep) await sleep(COOLDOWN_MS);
     }
   }
 
@@ -1718,7 +1737,7 @@ async function main() {
       cpuTrace,
       cpuSweep,
       protocolSweep,
-      ...(cpuSweep ? { cpuVariants } : {}),
+      ...(cpuSweep ? { cpuVariants: Object.fromEntries(rows.map(({arm}) => [arm, cpuVariants[arm]])) } : {}),
       millwrightMode: opts.millwrightMode,
       millwrightFlags: MILLWRIGHT_MODES[opts.millwrightMode].flags,
       originalPlaywrightVersions,

@@ -9,7 +9,7 @@ on:
         type: boolean
         default: false
       cpu_sweep:
-        description: "Compare stack processing, script streaming and V8 cache reuse on two CPUs"
+        description: "Compare CPU variants on two CPUs (required for Lexical; default Lexical filter is Clear)"
         type: boolean
         default: false
       cpu_trace:
@@ -79,6 +79,7 @@ permissions:
   actions: read
 
 env:
+  LEXICAL_REV: 327711e55dbcfa616772ca849fd38aace4eeb4b0
   XYFLOW_REV: 69efc8ec49fd8521326898377a568ece0870da7b
 
 jobs:
@@ -89,8 +90,12 @@ jobs:
     steps:
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: ${{ inputs.target_app == 'lexical' && '24.24.0' || '22' }}
 
+      - if: inputs.target_app == 'lexical'
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Clone & build target OSS app
         env:
           TARGET_APP: ${{ inputs.target_app }}
@@ -112,24 +117,20 @@ jobs:
               ;;
 
             lexical)
-              git clone --depth=1 https://github.com/facebook/lexical.git /tmp/target-app
+              git init /tmp/target-app
               cd /tmp/target-app
-              if [ -f pnpm-lock.yaml ]; then
-                corepack enable
-                pnpm install --frozen-lockfile || pnpm install --no-frozen-lockfile
-                pnpm --filter lexical-playground... build || pnpm run build-prod
-              else
-                npm ci || npm install
-                npm run build-prod --workspace=packages/lexical-playground || npm run build
-              fi
-              if [ -d /tmp/target-app/packages/lexical-playground/build ]; then
-                STATIC_DIR="/tmp/target-app/packages/lexical-playground/build"
-              elif [ -d /tmp/target-app/packages/lexical-playground/dist ]; then
-                STATIC_DIR="/tmp/target-app/packages/lexical-playground/dist"
-              else
-                echo "::error::Could not locate built lexical-playground output directory"
-                exit 1
-              fi
+              git fetch --depth=1 https://github.com/facebook/lexical.git "$LEXICAL_REV"
+              git checkout --detach FETCH_HEAD
+              test "$(git rev-parse HEAD)" = "$LEXICAL_REV"
+              npm install --global pnpm@11.24.0
+              test "$(pnpm --version)" = 11.24.0
+              pnpm install --frozen-lockfile
+              pnpm run prepare-ci
+              git diff --exit-code HEAD -- packages/lexical-playground/__tests__ playwright.config.mjs
+              echo LEXICAL_HOST=1 >> "$GITHUB_ENV"
+              STATIC_DIR="$PWD/packages/lexical-playground/build"
+              mkdir -p /tmp/tunnel-handoff
+              tar -cf /tmp/tunnel-handoff/build.tar packages/lexical-playground/build packages/*/dist
               ;;
 
             super-productivity)
@@ -291,6 +292,11 @@ jobs:
           nohup env STATIC_DIR="$STATIC_DIR" PORT=3000 node /tmp/mw-static-server.mjs </dev/null >/tmp/app-server.log 2>&1 &
           echo $! > /tmp/app-server.pid
 
+          if [[ -n "${LEXICAL_HOST:-}" ]]; then
+            node bench/lexical-ready.mjs server
+            curl -fsS http://127.0.0.1:3000/__mw_health
+            exit 0
+          fi
           for i in $(seq 1 20); do
             if curl -fsS http://127.0.0.1:3000/__mw_health >/dev/null 2>&1; then
               curl -fsS http://127.0.0.1:3000/ >/dev/null
@@ -303,7 +309,35 @@ jobs:
           echo "::error::Static HTTP server failed to start"
           exit 1
 
+      - name: Connect Lexical tunnel
+        if: inputs.target_app == 'lexical'
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64 -o /tmp/cloudflared
+          echo '758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2  /tmp/cloudflared' | sha256sum -c -
+          chmod +x /tmp/cloudflared
+          nohup /tmp/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:3000 </dev/null >/tmp/tunnel.log 2>&1 &
+          echo $! > /tmp/tunnel.pid
+          node bench/lexical-ready.mjs tunnel
+          cd /tmp/tunnel-handoff
+          echo "$LEXICAL_REV" > revision
+          sha256sum build.tar > build.sha256
+      - name: Upload Lexical build
+        if: inputs.target_app == 'lexical'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lexical-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/tunnel-handoff/
+          retention-days: 1
+          if-no-files-found: error
+      - name: Keep Lexical host alive until bench completes
+        if: inputs.target_app == 'lexical'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node bench/lexical-ready.mjs done
+
       - name: Start ephemeral tunnel & verify external URL
+        if: inputs.target_app != 'lexical'
         env:
           TUNNEL_MODE: ${{ inputs.tunnel_mode }}
         run: |
@@ -383,6 +417,7 @@ jobs:
           echo "Verified ${TARGET_URL} reachable; ready to upload handoff artifact."
 
       - name: Upload tunnel URL artifact
+        if: inputs.target_app != 'lexical'
         uses: actions/upload-artifact@v4
         with:
           name: tunnel-url-${{ github.run_id }}
@@ -390,6 +425,7 @@ jobs:
           retention-days: 1
 
       - name: Wait for bench-runner completion (48-minute limit)
+        if: inputs.target_app != 'lexical'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -443,13 +479,18 @@ jobs:
     timeout-minutes: 48
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        if: inputs.target_app != 'lexical'
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: ${{ inputs.target_app == 'lexical' && '24.24.0' || '22' }}
           cache: npm
 
-      - name: Install Millwright dependencies, Rust scheduler & Chromium headless shell
+      - name: Install benchmark dependencies and Chromium headless shell
+        env:
+          LEXICAL_SMOKE: ${{ inputs.target_app == 'lexical' }}
         run: |
           set -euo pipefail
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci
@@ -458,6 +499,13 @@ jobs:
           if [ -n "$HEADLESS_BIN" ]; then
             echo "CHROME_BIN=$HEADLESS_BIN" >> "$GITHUB_ENV"
             echo "Resolved CHROME_BIN=$HEADLESS_BIN"
+          fi
+          if [[ "$LEXICAL_SMOKE" == true ]]; then
+            shell="$HOME/.cache/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-linux64/chrome-headless-shell"
+            test -x "$shell"
+            "$shell" --version
+            echo "CHROME_BIN=$shell" >> "$GITHUB_ENV"
+            exit 0
           fi
           cargo build --release --bin millwright-sched
           node packages/millwright/bin/millwright.mjs --print-budget
@@ -481,15 +529,16 @@ jobs:
                 || pnpm install --no-frozen-lockfile --ignore-scripts
               ;;
             lexical)
-              git clone --depth=1 https://github.com/facebook/lexical.git /tmp/target-app
+              git init /tmp/target-app
               cd /tmp/target-app
-              if [ -f pnpm-lock.yaml ]; then
-                corepack enable
-                pnpm install --frozen-lockfile --ignore-scripts || pnpm install --no-frozen-lockfile --ignore-scripts
-              else
-                npm ci --ignore-scripts || npm install --ignore-scripts
-              fi
+              git fetch --depth=1 https://github.com/facebook/lexical.git "$LEXICAL_REV"
+              git checkout --detach FETCH_HEAD
+              test "$(git rev-parse HEAD)" = "$LEXICAL_REV"
+              npm install --global pnpm@11.24.0
+              test "$(pnpm --version)" = 11.24.0
+              pnpm install --frozen-lockfile
               ;;
+
             super-productivity)
               git clone --depth=1 https://github.com/johannesjo/super-productivity.git /tmp/target-app
               cd /tmp/target-app
@@ -501,7 +550,21 @@ jobs:
               ;;
           esac
 
+      - name: Retrieve matching playground build before discovery
+        if: inputs.target_app == 'lexical'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          node bench/lexical-ready.mjs build
+          cd /tmp/tunnel-handoff
+          test "$(cat revision)" = "$LEXICAL_REV"
+          sha256sum -c build.sha256
+          tar -xf build.tar -C /tmp/target-app
+          grep -Ex 'https://[a-z0-9-]+\.trycloudflare\.com' url.txt
+          echo "TARGET_URL=$(cat url.txt)" >> "$GITHUB_ENV"
       - name: Wait for App Host tunnel URL artifact & verify reachability
+        if: inputs.target_app != 'lexical'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -584,7 +647,11 @@ jobs:
             fi
             export RUN_PROFILE=false
           fi
-          node bench/oss-concurrency-bench.mjs \
+          driver=(node)
+          if [[ "$TARGET_APP" == lexical ]]; then
+            driver+=(bench/lexical-relay.mjs)
+          fi
+          "${driver[@]}" bench/oss-concurrency-bench.mjs \
             --target-app "$TARGET_APP" \
             --app-dir /tmp/target-app \
             --target-url "$TARGET_URL" \
@@ -594,6 +661,9 @@ jobs:
             --spec-filter "$SPEC_FILTER" \
             --out-dir bench/results/oss-two-runner
 
+      - name: Verify Lexical tests and configuration remain unchanged
+        if: always() && inputs.target_app == 'lexical'
+        run: git -C /tmp/target-app diff --exit-code HEAD -- packages/lexical-playground/__tests__ playwright.config.mjs
       - name: Upload raw benchmark results & logs
         if: always()
         uses: actions/upload-artifact@v4

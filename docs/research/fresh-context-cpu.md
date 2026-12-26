@@ -163,11 +163,23 @@ events differed from stock in browser launch events and ANSI formatting.
 The candidate matched both Millwright controls on the checked fields.
 
 The [xyflow CPU savings](xyflow-cpu.md#stack-processing-without-profile-reuse)
-are still specific to that application. The current Lexical adapter changes
-upstream helpers and timeouts. Replace that with localhost forwarding and
-hand off the exact built assets to the test runner before discovery. Epic
-Stack needs a dynamic host and consistent database and mock state between
-fixtures and application. No cross-application timing runs were made.
+are still specific to that application. To check another application, use
+`target_app=lexical`, `cpu_sweep=true`, `workers_list=1`, `repeat_each=1`
+and the default Cloudflare tunnel. The default smoke case is Lexical's
+`Clear.spec.mjs`. Use `spec_filter` to select further upstream files.
+
+Both jobs check out Lexical at `327711e55dbcfa616772ca849fd38aace4eeb4b0`.
+The host builds the playground and transfers the assets that the upstream
+helper looks up during discovery. The test machine forwards localhost:4000
+to the app host. It does not serve the copied build. The adapter imports the
+original CI config, removing its local server, disabling retries and pinning
+Chromium and Playwright. It keeps the 150 s test, 10 s action and 30 s
+navigation timeouts and upstream 50 ms slow motion. All four configurations
+must fetch assets from the host and pass the same discovered tests. A
+one-test smoke run says nothing about throughput or capacity.
+
+Epic Stack still needs a dynamic host and consistent database and mock
+state between fixtures and application.
 
 Local experiments under `bench/results/`: `research-bytecode/`,
 `research-startup/`, `research-protocol/`, `research-cbor/` and
