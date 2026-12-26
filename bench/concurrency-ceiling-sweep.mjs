@@ -91,30 +91,73 @@ function percentile(sorted, p) {
   return Math.round(sorted[idx]);
 }
 
-function parseDurationsFromJsonReport(raw) {
+function parseDurationsFromJsonReport(raw, expectedTestCount) {
   const durations = [];
+  const outcomesByTest = new Map();
   let passed = 0;
   let failed = 0;
+  let duplicateOutcomes = 0;
+  let reportComplete = false;
+  let topLevelErrors = 0;
+  let statsMatch = false;
+
   const startIdx = raw.indexOf('{');
-  if (startIdx < 0) return { durations, passed, failed };
+  if (startIdx < 0) {
+    return { durations, passed, failed, uniqueTotal: 0, duplicateOutcomes, reportComplete, topLevelErrors, statsMatch };
+  }
   try {
     const json = JSON.parse(raw.slice(startIdx));
+    if (!json || !Array.isArray(json.suites) || typeof json.stats !== 'object' || json.stats === null) {
+      return { durations, passed, failed, uniqueTotal: 0, duplicateOutcomes, reportComplete, topLevelErrors, statsMatch };
+    }
+    reportComplete = true;
+    topLevelErrors = Array.isArray(json.errors) ? json.errors.length : 0;
+
     function walk(suite) {
       for (const spec of suite.specs || []) {
         for (const t of spec.tests || []) {
-          for (const r of t.results || []) {
-            if (typeof r.duration === 'number') durations.push(r.duration);
-            if (r.status === 'passed') passed++;
+          const testKey = `${spec.file || ''}:${spec.line || 0}:${spec.title || ''}`;
+          const results = Array.isArray(t.results) ? t.results : [];
+          if (results.length !== 1) {
+            // Multiple results (e.g. retries) or missing result must never silently count as clean pass
+            if (results.length > 1) duplicateOutcomes += results.length - 1;
+          }
+          const finalResult = results[results.length - 1];
+          const status = finalResult?.status || 'missing';
+          if (typeof finalResult?.duration === 'number') durations.push(finalResult.duration);
+          if (outcomesByTest.has(testKey)) {
+            duplicateOutcomes++;
+          } else {
+            outcomesByTest.set(testKey, status);
+            if (status === 'passed') passed++;
             else failed++;
           }
         }
       }
       for (const child of suite.suites || []) walk(child);
     }
-    for (const s of json.suites || []) walk(s);
-  } catch {}
+    for (const s of json.suites) walk(s);
+
+    const st = json.stats;
+    statsMatch =
+      st.expected === expectedTestCount &&
+      (st.unexpected || 0) === 0 &&
+      (st.flaky || 0) === 0 &&
+      (st.skipped || 0) === 0;
+  } catch {
+    reportComplete = false;
+  }
   durations.sort((a, b) => a - b);
-  return { durations, passed, failed };
+  return {
+    durations,
+    passed,
+    failed,
+    uniqueTotal: outcomesByTest.size,
+    duplicateOutcomes,
+    reportComplete,
+    topLevelErrors,
+    statsMatch,
+  };
 }
 
 async function runArm({ label, cmd, args, cwd, env, testCount, workers }) {
@@ -150,27 +193,49 @@ async function runArm({ label, cmd, args, cwd, env, testCount, workers }) {
     killTree();
   }, armTimeoutMs);
 
-  const code = await new Promise(resolve => child.on('exit', c => resolve(c ?? 1)));
+  const { code, signal } = await new Promise(resolve => child.on('exit', (c, sig) => resolve({ code: c, signal: sig })));
   clearInterval(timer);
   clearTimeout(timeoutHandle);
 
   const wallSec = +((performance.now() - t0) / 1000).toFixed(2);
-  const { durations, passed, failed } = parseDurationsFromJsonReport(stdout);
-  const testsPerMin = wallSec > 0 && passed > 0 ? +((passed / wallSec) * 60).toFixed(1) : 0;
+  const report = parseDurationsFromJsonReport(stdout, testCount);
+  const { durations, passed, failed, uniqueTotal, duplicateOutcomes, reportComplete, topLevelErrors, statsMatch } = report;
+  const ok =
+    !abortedReason &&
+    code === 0 &&
+    signal === null &&
+    reportComplete &&
+    topLevelErrors === 0 &&
+    statsMatch &&
+    duplicateOutcomes === 0 &&
+    uniqueTotal === testCount &&
+    passed === testCount &&
+    failed === 0;
+  const testsPerMin = ok && wallSec > 0 ? +((passed / wallSec) * 60).toFixed(1) : 0;
   const p50 = percentile(durations, 0.5);
   const p95 = percentile(durations, 0.95);
   const mibPerWorker = workers > 0 ? +(peakSample.totalPssMiB / workers).toFixed(1) : 0;
 
-  if ((code !== 0 || failed > 0) && !abortedReason) {
-    console.error(`  [ERR] ${label} exit=${code} passed=${passed}/${testCount} failed=${failed}\n${stderr.slice(-800)}`);
+  if (!ok && !abortedReason) {
+    console.error(
+      `  [ERR] ${label} exit=${code} sig=${signal} reportComplete=${reportComplete} topErrors=${topLevelErrors} statsMatch=${statsMatch} unique=${uniqueTotal}/${testCount} dupes=${duplicateOutcomes} passed=${passed} failed=${failed}\n${stderr.slice(-800)}`,
+    );
   }
 
   return {
     label,
     workers,
     testCount,
+    code,
+    signal,
+    ok,
     passed,
     failed,
+    uniqueTotal,
+    duplicateOutcomes,
+    reportComplete,
+    topLevelErrors,
+    statsMatch,
     abortedReason,
     wallSec,
     testsPerMin,
@@ -288,7 +353,20 @@ test('journey-${i}', async ({ page }) => {
   console.log('-------------------------|--------:|------:|------------:|---------:|------:|------:|--------:|--------:|-------:|-------');
 
   function printRow(r, assets) {
-    const status = r.abortedReason || (r.passed === r.testCount && r.failed === 0 ? `PASS (${r.passed}/${r.testCount})` : `FAIL (${r.passed}/${r.testCount})`);
+    let status;
+    if (r.abortedReason) {
+      status = r.abortedReason;
+    } else if (r.ok) {
+      status = `PASS (${r.passed}/${r.testCount})`;
+    } else {
+      const reasons = [];
+      if (r.code !== 0 || r.signal !== null) reasons.push(`exit=${r.code}${r.signal ? '/' + r.signal : ''}`);
+      if (!r.reportComplete) reasons.push('incomplete-report');
+      if (r.topLevelErrors > 0) reasons.push(`errors=${r.topLevelErrors}`);
+      if (r.duplicateOutcomes > 0) reasons.push(`dupes=${r.duplicateOutcomes}`);
+      if (!r.statsMatch) reasons.push('stats-mismatch');
+      status = `FAIL (${r.passed}/${r.testCount}${reasons.length ? ', ' + reasons.join(' ') : ''})`;
+    }
     console.log(
       `${r.label.padEnd(24)} | ${String(r.workers).padStart(7)} | ${String(r.testCount).padStart(5)} | ${String(r.testsPerMin + '/m').padStart(11)} | ${String(r.peakPssMiB + 'M').padStart(8)} | ${String(r.mibPerWorker).padStart(5)} | ${String(r.peakProcs).padStart(5)} | ${String(r.p50).padStart(7)} | ${String(r.p95).padStart(7)} | ${String(assets).padStart(6)} | ${status}`,
     );
