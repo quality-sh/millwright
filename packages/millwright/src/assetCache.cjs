@@ -270,8 +270,8 @@ class SharedAssetProxy {
     this._startPromise = null;
     this._agent = new http.Agent({
       keepAlive: true,
-      maxSockets: 128,
-      maxFreeSockets: 32,
+      maxSockets: 512,
+      maxFreeSockets: 64,
       keepAliveMsecs: 15000,
     });
     this._activeSockets = new Set();

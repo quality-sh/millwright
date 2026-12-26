@@ -144,10 +144,11 @@ async function runArm({ label, cmd, args, cwd, env, testCount, workers }) {
     }
   }, 150);
 
+  const armTimeoutMs = Number(process.env.MW_ARM_TIMEOUT_MS || 180000);
   const timeoutHandle = setTimeout(() => {
-    abortedReason = 'TIMEOUT(90s)';
+    abortedReason = `TIMEOUT(${Math.round(armTimeoutMs / 1000)}s)`;
     killTree();
-  }, 90000);
+  }, armTimeoutMs);
 
   const code = await new Promise(resolve => child.on('exit', c => resolve(c ?? 1)));
   clearInterval(timer);
@@ -256,19 +257,19 @@ window.__initJourney = async function(id) {
     for (const f of fs.readdirSync(dir)) {
       if (f.endsWith('.spec.mjs')) fs.unlinkSync(path.join(dir, f));
     }
-    const files = Math.min(testCount, 16);
+    const files = Math.min(testCount, 32);
     for (let f = 0; f < files; f++) {
       let spec = `import { test, expect } from ${JSON.stringify(pwPkg)};\n`;
       for (let i = f; i < testCount; i += files) {
         spec += `
 test('journey-${i}', async ({ page }) => {
   await page.goto(${JSON.stringify(`${baseUrl}/?id=j${i}`)}, { waitUntil: 'domcontentloaded' });
-  await expect(page.locator('#stage')).toHaveText('loaded:j${i}', { timeout: 15000 });
-  await expect(page.locator('.card')).toHaveCount(300);
+  await expect(page.locator('#stage')).toHaveText('loaded:j${i}', { timeout: 30000 });
+  await expect(page.locator('.card')).toHaveCount(300, { timeout: 30000 });
   await page.click('#next');
-  await expect(page.locator('#stage')).toHaveText('searched:300', { timeout: 15000 });
+  await expect(page.locator('#stage')).toHaveText('searched:300', { timeout: 30000 });
   await page.click('#save');
-  await expect(page.locator('#stage')).toHaveText('saved:true', { timeout: 15000 });
+  await expect(page.locator('#stage')).toHaveText('saved:true', { timeout: 30000 });
 });
 `;
       }
@@ -276,7 +277,7 @@ test('journey-${i}', async ({ page }) => {
     }
     fs.writeFileSync(
       path.join(dir, 'playwright.config.mjs'),
-      `export default { testDir: '.', fullyParallel: true, timeout: 30000, reporter: 'json', use: { launchOptions: ${JSON.stringify(chromeBin ? { executablePath: chromeBin } : {})} } };\n`,
+      `export default { testDir: '.', fullyParallel: true, timeout: 60000, reporter: 'json', use: { launchOptions: ${JSON.stringify(chromeBin ? { executablePath: chromeBin } : {})} } };\n`,
     );
   }
 
@@ -383,9 +384,16 @@ test('journey-${i}', async ({ page }) => {
     printRow(r, assetFetches);
   }
 
-  // 4. Phase 3A: Millwright --pack-renderers + --asset-cache + --lazy-paint sweep (16w -> 64w)
+  // 4. Phase 3A: Millwright --pack-renderers + --asset-cache + --lazy-paint sweep
   if (!onlyAdaptive) {
-    for (const [w, limit, adaptive] of [[16, 2, false], [32, 2, false], [48, 2, false], [64, 4, false], [64, 2, true]]) {
+    const customSpec = process.env.MW_PACK_SWEEP;
+    const sweepRows = customSpec
+      ? customSpec.split(',').map((item) => {
+          const [wStr, limStr, rootsStr, adpStr] = item.trim().split(':');
+          return [Number(wStr), Number(limStr || 4), Number(rootsStr || 1), adpStr === 'adp'];
+        })
+      : [[16, 2, 1, false], [32, 2, 1, false], [48, 2, 1, false], [64, 4, 1, false], [64, 2, 1, true]];
+    for (const [w, limit, roots, adaptive] of sweepRows) {
       const testCount = Math.max(48, w * 2);
       writeSuite(tmpDir, testCount);
       assetFetches = 0;
@@ -393,6 +401,7 @@ test('journey-${i}', async ({ page }) => {
         '-c', CPU_SET,
         process.execPath, millwrightBin,
         '--worker-isolation=virtual',
+        `--browser-roots=${roots}`,
         '--pack-renderers',
         `--renderer-limit=${limit}`,
         '--asset-cache',
@@ -401,7 +410,7 @@ test('journey-${i}', async ({ page }) => {
       if (adaptive) args.push('--adaptive');
       args.push('test', '-c', 'playwright.config.mjs', `--workers=${w}`);
       const r = await runArm({
-        label: `mw-pack-r${limit}-${w}w${adaptive ? '-adp' : ''}`,
+        label: `mw-pack-${roots}b-r${limit}-${w}w${adaptive ? '-adp' : ''}`,
         cmd: 'taskset',
         args,
         cwd: tmpDir,

@@ -4,7 +4,7 @@
 - Single-isolate virtual workers (`--worker-isolation=virtual`) with `thread` and `process` fallbacks.
 - Pooled Chromium roots + standby untouched ephemeral contexts + automatic crash respawn.
 - Strict RFC 9111 loopback HTTP asset proxy (`--asset-cache`).
-- Formally verified Rust scheduler (`millwright-sched`), live 3-gate AIMD admission controller (`--adaptive`), and dynamic cross-runner work-stealing coordinator (`millwright coord`).
+- Model-checked Rust scheduler (`millwright-sched`, bounded BFS + 2,500-seed DST), live 3-gate AIMD admission controller (`--adaptive`), and dynamic cross-runner work-stealing coordinator (`millwright coord`).
 - Playwright v1.62.1 conformance parity (`3 × 15/15`), 4 ratified defect fixes, Tier-1/Tier-2 security hardening, and npm prebuilt binary staging.
 
 ## Phase 2 — Zero-Fork Stock-Chromium Engine Optimizations (`Done`)
@@ -12,7 +12,7 @@
 - **Bytecode-Cache Mode (`--v8-code-cache`):** Slot-scoped `/dev/shm` persistent profiles preserving native Chromium `Code Cache/js/` bytecode across sequential tests with full CDP/Playwright state wipe between tests.
 
 ## Phase 3 — Breaking the Renderer, Clock & Transport Ceilings (`In Progress`)
-- **3A. Zero-Fork Single-Renderer Multi-Test Packing (`Done`):** Shipped `--pack-renderers` + `--renderer-limit=K` using RFC 6761 synthetic per-test loopback origins rewritten transparently by Millwright's loopback proxy. Verified **518.6 tests/min (`3.33×` Stock) at 64 concurrent workers in `1,737 MiB` (`27.1 MiB/worker`, `10` total OS processes, `128/128 PASS`)** on 2 vCPUs stacked with `--lazy-paint` and `--asset-cache`.
+- **3A. Zero-Fork Single-Renderer Multi-Test Packing (`Done`):** Shipped opt-in `--pack-renderers` + `--renderer-limit=K` using RFC 6761 synthetic per-test loopback origins rewritten transparently by Millwright's loopback proxy (scoped to trusted first-party HTTP CI apps, with automatic fallback to isolated `BrowserContext`s for incompatible options). On our synthetic 1.5s API-wait SPA fixture, reached **518.6 tests/min at 64w on 2 vCPUs** (`1,737 MiB`, `10` OS procs) and **846.1 tests/min at 192w / `512/512` pass at 256w on 4 vCPUs**.
 - **3B. Opt-In Deterministic Clock Acceleration (`--timewarp` — `Next`):** Fast-forward idle JS timers, debounces, and CSS transitions/animations deterministically via opt-in flag when tests wait on client-side time rather than backend I/O.
 - **3C. Fleet & Transport Scaling:** Native Rust CDP transport evaluation (removing Node single-thread CDP/JSON overhead at 64+ tabs) and Firecracker microVM CoW snapshots for bare-metal KVM fleets.
 

@@ -41,6 +41,7 @@ test.describe.serial('Zero-fork --v8-code-cache slot reuse and strict isolation'
 
   test.afterAll(async () => {
     if (server) {
+      server.closeAllConnections?.();
       await new Promise(resolve => server.close(resolve));
     }
   });
