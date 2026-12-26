@@ -126,6 +126,14 @@ class SharedBrowserPool {
           if (process.env.MILLWRIGHT_SHARED_CODE_CACHE === '1' && !args.includes('--millwright-shared-code-cache'))
             args.push('--millwright-shared-code-cache');
           effectiveOpts.args = args;
+        } else if (process.env.MILLWRIGHT_LAZY_PAINT === '1' && effectiveOpts.headless !== false) {
+          // Zero-fork stock chrome-headless-shell lazy paint via HeadlessExperimental.beginFrame({ noDisplayUpdates: true })
+          const args = Array.isArray(effectiveOpts.args) ? [...effectiveOpts.args] : [];
+          if (!args.includes('--enable-begin-frame-control'))
+            args.push('--enable-begin-frame-control');
+          if (!args.includes('--run-all-compositor-stages-before-draw'))
+            args.push('--run-all-compositor-stages-before-draw');
+          effectiveOpts.args = args;
         }
       }
       if (!effectiveOpts.executablePath && process.env.CHROME_BIN && fs.existsSync(process.env.CHROME_BIN)) {

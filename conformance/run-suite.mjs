@@ -193,6 +193,30 @@ const fastHeadlessRun = spawnSync(
 if (fastHeadlessRun.status !== 0)
   failed = true;
 
+// Verify zero-fork --lazy-paint preserves layout, transformed hit-testing, ARIA, screenshots, and PDFs on stock Chromium
+console.log('\n=== Millwright Zero-Fork --lazy-paint Capture Parity Witness ===');
+const lazyPaintRun = spawnSync(
+  process.execPath,
+  [
+    millwrightBin,
+    '--worker-isolation=virtual',
+    '--browser-roots=1',
+    '--lazy-paint',
+    'test',
+    '-c', path.join(__dirname, 'millwright.config.mjs'),
+    'chromium-capture-parity.spec.mjs',
+    '--output', path.join(__dirname, 'runs', 'millwright-lazy-paint'),
+  ],
+  {
+    cwd: __dirname,
+    env: { ...process.env, ...(chromeBin ? { CHROME_BIN: chromeBin } : {}) },
+    stdio: 'inherit',
+    timeout: 30000,
+  },
+);
+if (lazyPaintRun.status !== 0)
+  failed = true;
+
 // Verify pooled browser crash auto-respawn in an isolated 1-root run
 console.log('\n=== Millwright Pooled Browser Crash Auto-Respawn Witness ===');
 const crashRecoveryRun = spawnSync(

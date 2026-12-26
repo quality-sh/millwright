@@ -15,6 +15,7 @@ const asyncContextPath = path.join(__dirname, 'asyncContext.cjs');
 const schedulerBridgePath = path.join(__dirname, 'schedulerBridge.cjs');
 const warmPoolPath = path.join(__dirname, 'warmPool.cjs');
 const workStealClientPath = path.join(__dirname, 'workStealClient.cjs');
+const lazyPaintDriverPath = path.join(__dirname, 'lazyPaintDriver.cjs');
 
 if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__ = true;
@@ -661,6 +662,61 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       'security-t1-15-createTempFiles-rootDirName',
       'const tempDirWithRootName = params2.rootDirName ? import_path35.default.join(tmpDir, import_path35.default.basename(params2.rootDirName)) : tmpDir;',
       'const tempDirWithRootName = params2.rootDirName ? (() => { const base = import_path35.default.basename(params2.rootDirName); if (!base || base === "." || base === ".." || base !== params2.rootDirName || /[\\\\/]/.test(params2.rootDirName)) throw new Error("Invalid rootDirName: " + params2.rootDirName); return import_path35.default.join(tmpDir, base); })() : tmpDir;',
+    );
+
+    // Zero-Fork Stock-Chromium Lazy Paint Driver (--lazy-paint) on CRPage / CRPDF:
+    // Drives HeadlessExperimental.beginFrame({ noDisplayUpdates: true }) during normal test steps
+    // and wakes display paint on demand for Page.captureScreenshot, Page.startScreencast, and Page.printToPDF.
+    const lazyPaintPrelude = `const { attachLazyPaintDriver: __mwAttachLazyPaint } = require(${JSON.stringify(lazyPaintDriverPath)});\n`;
+    source = lazyPaintPrelude + source;
+
+    source = replaceExact(
+      source,
+      'lazy-paint-crpage-attach',
+      'this._mainFrameSession = new FrameSession(this, client, targetId, null);',
+      'this._mainFrameSession = new FrameSession(this, client, targetId, null);\n        __mwAttachLazyPaint(client, this._page);',
+    );
+
+    source = replaceExact(
+      source,
+      'lazy-paint-capture-screenshot',
+      'const result2 = await progress2.race(this._mainFrameSession._client.send("Page.captureScreenshot", { format: format2, quality, clip, captureBeyondViewport: !fitsViewport }));',
+      'const __mwLpCap = this._mainFrameSession._client.__mwLazyPaint;\n        const result2 = await progress2.race(__mwLpCap ? __mwLpCap.withPaint(() => this._mainFrameSession._client.send("Page.captureScreenshot", { format: format2, quality, clip, captureBeyondViewport: !fitsViewport })) : this._mainFrameSession._client.send("Page.captureScreenshot", { format: format2, quality, clip, captureBeyondViewport: !fitsViewport }));',
+    );
+
+    source = replaceExact(
+      source,
+      'lazy-paint-start-screencast',
+      [
+        '      startScreencast(options) {',
+        '        this._mainFrameSession._client.send("Page.startScreencast", {',
+      ].join('\n'),
+      [
+        '      startScreencast(options) {',
+        '        if (this._mainFrameSession._client.__mwLazyPaint) this._mainFrameSession._client.__mwLazyPaint.acquireScreencast();',
+        '        this._mainFrameSession._client.send("Page.startScreencast", {',
+      ].join('\n'),
+    );
+
+    source = replaceExact(
+      source,
+      'lazy-paint-stop-screencast',
+      [
+        '      stopScreencast() {',
+        '        this._mainFrameSession._client._sendMayFail("Page.stopScreencast").catch(() => {',
+      ].join('\n'),
+      [
+        '      stopScreencast() {',
+        '        if (this._mainFrameSession._client.__mwLazyPaint) this._mainFrameSession._client.__mwLazyPaint.releaseScreencast();',
+        '        this._mainFrameSession._client._sendMayFail("Page.stopScreencast").catch(() => {',
+      ].join('\n'),
+    );
+
+    source = replaceExact(
+      source,
+      'lazy-paint-print-to-pdf',
+      '        const result2 = await this._client.send("Page.printToPDF", {',
+      '        const __mwSendPdf = (p) => this._client.__mwLazyPaint ? this._client.__mwLazyPaint.withPaint(() => this._client.send("Page.printToPDF", p)) : this._client.send("Page.printToPDF", p);\n        const result2 = await __mwSendPdf({',
     );
 
     if (strictIsolation) {
