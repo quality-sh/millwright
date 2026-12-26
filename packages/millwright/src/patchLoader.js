@@ -716,6 +716,19 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       'this._mainFrameSession = new FrameSession(this, client, targetId, null);\n        __mwAttachLazyPaint(client, this._page);\n        __mwAttachTimewarp(client);',
     );
 
+    // Focus runs in Playwright's utility world, bypassing DOM.getBoxModel.
+    // A target still hidden pending layout silently ignores focus in Chromium.
+    source = replaceExact(
+      source,
+      'lazy-paint-focus-layout',
+      'async _focus(progress2, resetSelectionIfNotFocused) {',
+      [
+        'async _focus(progress2, resetSelectionIfNotFocused) {',
+        '        const driver = this._page.delegate._mainFrameSession?._client?.__mwLazyPaint;',
+        '        if (driver) await progress2.race(driver._flushGeometry());',
+      ].join('\n'),
+    );
+
     source = replaceExact(
       source,
       'lazy-paint-explicit-page-cdp-session',

@@ -2,6 +2,24 @@ import http from 'node:http';
 import { test, expect } from '@playwright/test';
 
 // @provenance verification: examples
+// @provenance rule: rule_mw_render_callbacks
+test('lazy paint: focus reaches a control revealed by a resize callback', async ({ page }) => {
+  await page.setContent(`<button id="target" style="visibility:hidden">Activate</button>
+    <script>
+      const button = document.querySelector('#target');
+      const observer = new ResizeObserver(() => {
+        observer.disconnect();
+        button.style.visibility = 'visible';
+      });
+      observer.observe(button);
+      document.onkeydown = event => window.recipient = event.target.id;
+    </script>`);
+  await page.locator('#target').focus();
+  await page.keyboard.press('Enter');
+  expect(await page.evaluate(() => window.recipient)).toBe('target');
+});
+
+// @provenance verification: examples
 // @provenance rule: rule_mw_render_input
 // @provenance rule: rule_mw_chromium_prepaint_cut
 test('lazy paint: touch input through a separate page CDP session completes', async ({ page, context }) => {
