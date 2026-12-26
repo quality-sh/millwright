@@ -1,0 +1,63 @@
+# Millwright
+
+Millwright is a drop-in Playwright test runner that scales unmodified Playwright suites from small runners to large multi-core hosts and multi-runner fleets while keeping each test isolated. This glossary separates upstream Playwright and Chromium concepts from Millwright-specific concepts.
+
+## Upstream Playwright and Chromium Terms
+
+**Playwright Worker**:
+A Playwright execution slot that runs test groups and manages fixtures.
+_Avoid_: Slot process, runner thread
+
+**Test Group**:
+Playwright's schedulable unit of tests that share worker configuration and execution order.
+_Avoid_: Shard unit, job batch
+
+**Browser Context**:
+An isolated Playwright and Chromium session with separate cookies, storage, and permissions.
+_Avoid_: Tab session, browser profile
+
+**Chromium**:
+The stock upstream browser engine controlled by Playwright.
+_Avoid_: Stock browser, default engine
+
+## Millwright-Specific Terms
+
+**Virtual Mode**:
+A Millwright runner mode that hosts multiple Playwright workers inside one Node runtime instead of one OS runtime per worker.
+_Avoid_: Single-isolate mode, in-process mode
+
+**Browser Pool**:
+A Millwright layer above Chromium that shares Chromium instances across compatible workers while giving each test an isolated browser context.
+_Avoid_: Shared browser root, Chromium cache
+
+**Standby Context**:
+A clean browser context opened ahead of time by Millwright's browser pool before a test claims it.
+_Avoid_: Pre-warmed context, warm slot
+
+**Asset-Cache Mode**:
+An opt-in Millwright mode that routes Chromium HTTP traffic through a local loopback memory proxy for explicit RFC 9111 public responses.
+_Avoid_: Loopback cache, HTTP interceptor
+
+**Local Scheduler**:
+Millwright's deterministic single-host dispatch engine that assigns Playwright test groups to worker slots without duplicates and preserves serial sequence.
+_Avoid_: Rust scheduler, host dispatcher
+
+**Adaptive Mode**:
+An opt-in Millwright mode in which the local scheduler monitors host memory, CPU, and latency and lowers active workers during high pressure down to a floor of one.
+_Avoid_: AIMD mode, pressure throttle
+
+**Multi-Runner Mode**:
+A Millwright execution mode where parallel runners claim test groups dynamically from a coordinator instead of splitting suites into static Playwright shards.
+_Avoid_: Work-stealing mode, dynamic sharding
+
+**Coordinator**:
+Millwright's central lease server for multi-runner mode that grants exclusive test-group leases, releases expired leases, and enforces a global error limit across runners.
+_Avoid_: Rust coordinator, lease broker
+
+**Millwright Chromium**:
+An optional Millwright-patched headless Chromium browser, distinct from stock Chromium.
+_Avoid_: Phase 2 Chromium, custom shell
+
+**No-Paint Mode**:
+A Millwright Chromium mode that skips off-screen frame paint during headless steps until Playwright starts screenshot, screencast, or PDF capture.
+_Avoid_: Pre-paint cut, headless skip-raster
