@@ -94,7 +94,7 @@ class BrowserBeginFrameScheduler {
     }
   }
 
-  async runExclusivePaintFrame(driver) {
+  async runExclusiveFrame(driver, forceDisplay) {
     while (this._running) {
       await this.waitIdle();
     }
@@ -102,7 +102,7 @@ class BrowserBeginFrameScheduler {
       return;
     this._running = true;
     try {
-      await driver._sendOneFrame(true);
+      await driver._sendOneFrame(forceDisplay);
     } finally {
       this._running = false;
       this._flushIdleWaiters();
@@ -187,6 +187,17 @@ class LazyPaintDriver {
     }
   }
 
+  // @provenance rule: rule_mw_render_geometry
+  // @provenance rule: rule_mw_render_callbacks
+  // @provenance rule: rule_mw_render_input
+  async _flushGeometry() {
+    // ResizeObserver runs after animation callbacks. A layout adjustment it
+    // schedules with requestAnimationFrame therefore needs the following frame.
+    // Do this before Playwright reads coordinates, never after the mouse moves.
+    await this._scheduler.runExclusiveFrame(this, false);
+    await this._scheduler.runExclusiveFrame(this, false);
+  }
+
   start() {
     if (this._closed || this._enabled)
       return;
@@ -202,6 +213,8 @@ class LazyPaintDriver {
       this._client.send = (method, params) => {
         if (typeof method === 'string' && !method.startsWith('HeadlessExperimental.')) {
           this.noteActivity();
+          if (method === 'DOM.getBoxModel' && this._enabled && !this._closed)
+            return this._flushGeometry().then(() => orig(method, params));
           if (requiresCompositorCommit(method, params)) {
             return this.withPaint(() => orig(method, params));
           }
@@ -263,7 +276,7 @@ class LazyPaintDriver {
       resultPromise.then(() => { done = true; }, () => { done = true; });
       const pump = (async () => {
         while (!done && !this._closed && this._enabled) {
-          await this._scheduler.runExclusivePaintFrame(this);
+          await this._scheduler.runExclusiveFrame(this, true);
           if (!done)
             await new Promise(resolve => setTimeout(resolve, 10));
         }

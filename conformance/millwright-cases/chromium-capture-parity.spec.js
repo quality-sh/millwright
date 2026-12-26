@@ -1,6 +1,40 @@
 import http from 'node:http';
 import { test, expect } from '@playwright/test';
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_render_geometry
+// @provenance rule: rule_mw_render_input
+// @provenance rule: rule_mw_render_callbacks
+test('lazy paint: drag from a handle positioned by a resize callback', async ({ page }) => {
+  await page.setContent(`<div id="pane" style="width:100px">
+    <div id="source" style="width:12px;height:12px;background:red"></div>
+  </div>`);
+  const source = page.locator('#source');
+  await page.evaluate(() => {
+    const pane = document.querySelector('#pane');
+    const handle = document.querySelector('#source');
+    const observer = new ResizeObserver(([entry]) => {
+      observer.disconnect();
+      requestAnimationFrame(() => {
+        handle.style.transform = 'translateX(' + entry.contentRect.width + 'px)';
+      });
+    });
+    observer.observe(pane);
+    handle.onpointerdown = () => {
+      document.onpointermove = event => {
+        if (event.buttons === 1) handle.dataset.dragging = 'true';
+      };
+    };
+  });
+  const box = await source.boundingBox();
+  expect(box.x).toBe(108);
+  await page.mouse.move(box.x + 6, box.y + 6);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 86, box.y + 86, { steps: 4 });
+  await page.mouse.up();
+  await expect(source).toHaveAttribute('data-dragging', 'true');
+});
+
 // Verifies Millwright Chromium capture-parity contract (layout, hit-testing, ARIA,
 // on-demand screenshot, locator screenshot, and PDF capture) across isolated contexts.
 // @provenance verification: conformance
