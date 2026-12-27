@@ -169,11 +169,11 @@ test(`${comparison} comparisons preserve boxed and API step locations and CDP pa
     '--target-url', `http://127.0.0.1:${origin.address().port}`,
     '--workers', '1', '--no-profile', '--out-dir', 'reports', '--spec-filter', 'ALL',
   ], { cwd: dir, env: { ...process.env, BENCH_CPU_SWEEP: String(!protocol), BENCH_PROTOCOL_SWEEP: String(protocol), BENCH_PROBE: 'true',
-    BENCH_PROTOCOL_CANDIDATES: focused ? 'protocol-combined,stacks' : '',
+    BENCH_PROTOCOL_CANDIDATES: focused ? 'protocol-combined,stacks,cbor-profile' : '',
     BENCH_SKIP_PSS: 'true', GITHUB_STEP_SUMMARY: '' } });
   const { rows, meta } = JSON.parse(fs.readFileSync(path.join(dir, 'reports/results.json')));
   assert.deepEqual(rows.map(r => r.arm), focused ? [
-    'stock', 'millwright', 'protocol-combined', 'stacks', 'repeat-control',
+    'stock', 'millwright', 'protocol-combined', 'stacks', 'cbor-profile', 'repeat-control',
   ] : protocol ? [
     'stock', 'millwright', 'one-write', 'cbor', 'locator', 'window', 'stacks', 'protocol-combined', 'repeat-control',
   ] : [
@@ -188,7 +188,15 @@ test(`${comparison} comparisons preserve boxed and API step locations and CDP pa
     assert.deepEqual(locations(row), locations(rows[0]), row.arm);
     if (protocol) {
       const log = fs.readFileSync(path.join(dir, `reports/run-${row.arm}-w1.log`), 'utf8');
-      assert.equal(log.includes('[protocol] binary reply'), ['cbor', 'protocol-combined'].includes(row.arm));
+      assert.equal(log.includes('[protocol] binary reply'), ['cbor', 'protocol-combined', 'cbor-profile'].includes(row.arm));
+      const codec = row.diagnostics.codec;
+      if (row.arm === 'cbor-profile') {
+        assert.ok(codec.encode.calls > 0 && codec.decode.calls >= codec.encode.calls);
+        assert.ok(codec.encode.bytes > 100000 && codec.framing.bytes > 100000);
+        for (const phase of [codec.encode, codec.framing, codec.decode]) assert.ok(phase.cpuUs > 0);
+      } else {
+        assert.equal(codec, undefined);
+      }
       assert.equal(log.includes('[protocol] locator read'), ['locator', 'protocol-combined'].includes(row.arm));
       assert.equal(log.includes('[protocol] window overlap'), row.arm === 'window');
     }

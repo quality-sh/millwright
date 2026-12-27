@@ -19,6 +19,7 @@ function transport(source) {
   if (pipe === 'one-write')
     return replace(source, send, `__mwWitness('single write'); this._pipeWrite.write(JSON.stringify(message) + "\\0");`);
   if (pipe !== 'cbor') throw Error(`Unknown benchmark pipe: ${pipe}`);
+  const codec = process.env.BENCH_CODEC_PROFILE === '1' ? './crdtp-profile.cjs' : './crdtp.cjs';
   source = replace(source, 'chromeArguments.push("--remote-debugging-pipe");',
     'chromeArguments.push("--remote-debugging-pipe=cbor");');
   source = replace(source, 'new PipeTransport2(stdio[3], stdio[4])',
@@ -27,7 +28,7 @@ function transport(source) {
     PipeTransport2 = class {
       constructor(pipeWrite, pipeRead, binary) {
         if (binary) {
-          this._binary = require(${JSON.stringify(require.resolve('./crdtp.cjs'))});
+          this._binary = require(${JSON.stringify(require.resolve(codec))});
           this._dispatch = this._binary.createReader(decode => this._waitForNextTask(() => {
             if (!this.onmessage) return;
             const message = decode();

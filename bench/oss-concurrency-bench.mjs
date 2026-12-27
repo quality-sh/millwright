@@ -49,6 +49,7 @@ const cpuVariants = protocolSweep ? {
   window: { overlap: true },
   stacks: { stacks: true, race: true },
   'protocol-combined': { pipe: 'cbor', locator: true, stacks: true, race: true },
+  'cbor-profile': { pipe: 'cbor', codecProfile: true },
   'repeat-control': {},
 } : {
   stock: {},
@@ -514,7 +515,7 @@ function buildCleanEnv(adapter, chromeBin, extra = {}) {
   for (const [k, v] of Object.entries(process.env)) {
     if (
       k.startsWith('MILLWRIGHT_') ||
-      k === 'BENCH_PIPE' || k === 'BENCH_LOCATOR' || k === 'BENCH_WINDOW' ||
+      k === 'BENCH_PIPE' || k === 'BENCH_LOCATOR' || k === 'BENCH_WINDOW' || k === 'BENCH_CODEC_PROFILE' ||
       k === 'TEST_WORKER_INDEX' ||
       k === 'TEST_PARALLEL_INDEX' ||
       k === 'PLAYWRIGHT_JSON_OUTPUT_FILE' ||
@@ -1109,6 +1110,7 @@ async function runSingleSweepArm({
     env: buildCleanEnv(adapter, chromeBin, {
       PLAYWRIGHT_JSON_OUTPUT_FILE: jsonReportPath,
       ...(variant.pipe ? { BENCH_PIPE: variant.pipe } : {}),
+      ...(variant.codecProfile ? { BENCH_CODEC_PROFILE: '1' } : {}),
       ...(variant.locator ? { BENCH_LOCATOR: '1' } : {}),
       ...(variant.overlap ? { BENCH_WINDOW: '1' } : {}),
       ...(variant.stacks ? { MILLWRIGHT_EXPERIMENT_STEP_STACKS: '1' } : {}),
@@ -1219,6 +1221,21 @@ async function runSingleSweepArm({
   if (exitCode !== 0) reasons.push(`exit=${exitCode}`);
   if (variant.pipe === 'one-write' && !stderrBuf.includes('[protocol] single write')) reasons.push('missing-single-write');
   if (variant.pipe === 'cbor' && !stderrBuf.includes('[protocol] binary reply')) reasons.push('missing-binary-reply');
+  if (variant.codecProfile) {
+    const profiles = Array.from(stderrBuf.matchAll(/^\[codec\] (.+)$/gm), match => JSON.parse(match[1]));
+    if (!profiles.length || profiles.some(p => !p.encode.calls || !p.decode.calls || !p.framing.calls)) {
+      reasons.push('missing-codec-profile');
+    } else {
+      const totals = { encode: {}, framing: {}, decode: {} };
+      for (const profile of profiles) {
+        for (const [phase, metrics] of Object.entries(totals)) {
+          for (const [key, value] of Object.entries(profile[phase]))
+            metrics[key] = (metrics[key] ?? 0) + value;
+        }
+      }
+      diagnostics.codec = totals;
+    }
+  }
   if (variant.locator && !stderrBuf.includes('[protocol] locator read')) reasons.push('missing-locator-read');
   if (variant.overlap && !stderrBuf.includes('[protocol] window overlap')) reasons.push('missing-window-overlap');
   if (probe && diagnostics.coordinator?.tests.length !== expected) reasons.push('missing-step-data');
@@ -1444,9 +1461,11 @@ function buildMarkdownSummary(payload) {
     `- **Millwright Mode:** \`${meta.millwrightMode}\` (\`${MILLWRIGHT_MODES[meta.millwrightMode].description}\`)`,
   );
 
+  if (meta.cpuVariants?.['cbor-profile'])
+    lines.push('', 'cbor-profile includes CPU instrumentation. Use only for codec attribution.');
   if (meta.targetApp === 'lexical') {
     lines.push('', 'Lexical compatibility comparison: localhost:4000 forwards to the app host. No capacity inference.',
-      'Only stacks enables both step and race stack experiments. CI slowMo: 50 ms.', '');
+      'CI slowMo: 50 ms.', '');
     for (const row of rows) {
       lines.push(`- ${row.arm}: ${row.strictPass ? 'PASS' : 'FAIL'} ${row.uniquePassed}/${row.expectedTests}; origin assets: ${row.originAssetFetches ?? 'unknown'} ${row.failureReason ?? ''}`);
     }
@@ -1606,8 +1625,8 @@ function comparisonArms(opts) {
       throw Error('Focused comparisons require a stock control at every worker count');
     return arms;
   }
-  if (opts.targetApp === 'lexical') return ['stock', 'millwright', 'stacks', 'repeat-control'];
-  if (cpuSweep) return Object.keys(cpuVariants);
+  if (opts.targetApp === 'lexical' && !protocolSweep) return ['stock', 'millwright', 'stacks', 'repeat-control'];
+  if (cpuSweep) return Object.keys(cpuVariants).filter(name => !cpuVariants[name].codecProfile);
   if (diagnose) return ['stock', 'millwright', 'four-cpu', 'native-paint', 'two-hosts', 'four-roots', 'direct', 'repeat-control'];
   return opts.comparePaint ? ['stock', 'native-paint', 'millwright'] : ['stock', 'millwright'];
 }
@@ -1619,13 +1638,13 @@ async function main() {
   const lexicalSmoke = lexical && !opts.specFilter;
   if (lexical) {
     if (!cpuSweep || !process.env.BENCH_CGROUP || cpuTrace || opts.tunnelMode !== 'cloudflared' ||
-        opts.runProfile || protocolSweep || opts.workersList.some(w => w > opts.stockMaxWorkers))
-      throw Error('Lexical requires cpu_sweep, cloudflared and a stock control at every worker count');
+        opts.runProfile || opts.workersList.some(w => w > opts.stockMaxWorkers))
+      throw Error('Lexical requires a CPU or protocol sweep, cloudflared and a stock control at every worker count');
     if (lexicalSmoke) opts.specFilter = 'e2e/Clear\\.spec\\.mjs$';
   }
   const runner = getRunnerHardware();
-  if (protocolSweep && (opts.targetApp !== 'xyflow' || process.env.BENCH_CPU_SWEEP === 'true'))
-    throw new Error('Protocol sweep requires xyflow and cannot run with the original CPU sweep');
+  if (protocolSweep && ((!lexical && opts.targetApp !== 'xyflow') || process.env.BENCH_CPU_SWEEP === 'true'))
+    throw new Error('Protocol sweep requires xyflow or Lexical and cannot run with the original CPU sweep');
   if (cpuSweep && (!probe || !skipPss || diagnose || opts.comparePaint || opts.millwrightMode !== 'default-virtual'))
     throw new Error('CPU sweep requires timing probes, default-virtual and no other comparisons');
   if (diagnose && (!probe || opts.millwrightMode !== 'default-virtual' || !process.env.BENCH_CGROUP))

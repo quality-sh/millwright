@@ -5,15 +5,15 @@ on:
   workflow_dispatch:
     inputs:
       protocol_sweep:
-        description: "Compare fresh-context JSON, binary CDP, locator reads and stacks on xyflow"
+        description: "Compare fresh-context JSON, binary CDP, locator reads and stacks on xyflow or Lexical"
         type: boolean
         default: false
       protocol_candidates:
-        description: "Optional protocol_sweep subset in order: one-write,cbor,locator,window,stacks,protocol-combined. Controls included."
+        description: "Protocol candidates: one-write,cbor,locator,window,stacks,protocol-combined or diagnostic cbor-profile. Controls included."
         type: string
         default: ""
       cpu_sweep:
-        description: "Compare CPU variants on two CPUs (required for Lexical; default Lexical filter is Clear)"
+        description: "Compare CPU variants on two CPUs (Lexical requires this or protocol_sweep; default filter is Clear)"
         type: boolean
         default: false
       cpu_trace:
