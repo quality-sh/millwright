@@ -71,7 +71,8 @@ async function warmNavigation(context, url, navigate) {
   } finally {
     clearTimeout(timer);
     // CodeCacheHost writes are asynchronous even after the load event.
-    if (last) setTimeout(release, 100);
+    // A 1.4 MB xyflow module still missed every W=64 load at 100 ms.
+    if (last) setTimeout(release, 300);
     else release();
   }
 }

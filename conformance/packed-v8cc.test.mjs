@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import http from 'node:http';
+import https from 'node:https';
 import test from 'node:test';
 import playwright from 'playwright';
 import { sharedBrowserPool } from '../packages/millwright/src/asyncContext.js';
@@ -21,7 +22,9 @@ test('packed concurrent waves retain renderer processes and consume classic and 
       window.runtime=document.currentScript.src;
       const d=document.createElement('script'),a='${chunk}';d.setAttribute("data-webpack","test"),d.src=a;document.head.append(d)`;
   process.env.MILLWRIGHT_PACK_LOADER_SHA256 = createHash('sha256').update(runtimeSource).digest('hex');
-  const server = http.createServer((req, res) => {
+  const cert = process.env.PACKED_TLS_FIXTURE;
+  const server = cert ? https.createServer({ cert: fs.readFileSync(cert), key: fs.readFileSync(cert + '.key') }) : http.createServer();
+  server.on('request', (req, res) => {
     if (req.url === '/') {
       res.writeHead(200, { 'Content-Type': 'text/html' });
       return res.end(`<head><script type="module" crossorigin src="/assets/main-12345678.js"></script>
@@ -34,7 +37,7 @@ test('packed concurrent waves retain renderer processes and consume classic and 
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  const baseURL = `http://127.0.0.1:${server.address().port}`;
+  const baseURL = `${cert ? 'https' : 'http'}://127.0.0.1:${server.address().port}`;
   const pool = new PackedRendererPool();
   t.after(async () => {
     delete process.env.MILLWRIGHT_PACK_ZERO_CHURN;
@@ -78,6 +81,7 @@ test('packed concurrent waves retain renderer processes and consume classic and 
     preParseMs: events.filter(e => e.name === 'V8.PreParse').reduce((n,e) => n + (e.tdur || 0), 0) / 1000 });
   assert.equal(origins.size, width * 2);
   assert.ok(pids.size <= 8);
+  assert.ok(consumed.length >= width * 3, 'most large scripts must deserialize');
   assert.ok(consumed.some(e => e.args.data.url.endsWith(chunk)));
   assert.ok(consumed.some(e => e.name === 'v8.compileModule'));
 });
