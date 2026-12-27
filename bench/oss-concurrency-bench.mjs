@@ -52,6 +52,8 @@ const strictSlots = { cache: true, httpsCache: true,
 const packedModules = { shipping: true, focusedOnly: true, packed: true,
   env: { MILLWRIGHT_PACK_V8CC: '1' } };
 const warmPatch = variant => ({ ...variant, env: { ...variant.env, MILLWRIGHT_PATCH_CACHE: '1' } });
+const packedGrid = Object.fromEntries([1, 2].flatMap(hosts => [4, 8, 12, 16].map(limit =>
+  [`packed-m${hosts}-k${limit}`, warmPatch({ ...packedModules, hosts, limit })])));
 const cpuVariants = protocolSweep ? {
   v8cc: { cache: true, httpsCache: true },
   'https-cache': { httpsCache: true },
@@ -81,6 +83,7 @@ const cpuVariants = protocolSweep ? {
   'packed-https': { ...megaStack, packed: true },
   'packed-v8cc': packedModules,
   'packed-v8cc-pc': warmPatch(packedModules),
+  ...packedGrid,
   'mega-stack-acf': { ...megaStack, acf: supportsAcf },
   'adaptive-knee': { focusedOnly: true, adaptive: true },
   direct: { assetCache: false },
@@ -1142,9 +1145,10 @@ async function runSingleSweepArm({
       ...mwCfg.flags.filter(flag => !(arm === 'native-paint' && flag === '--lazy-paint') &&
         !((arm === 'direct' || variant.assetCache === false) && flag === '--asset-cache')),
       ...(arm === 'two-hosts' ? ['--node-hosts=2'] : []),
+      ...(variant.hosts ? [`--node-hosts=${variant.hosts}`] : []),
       ...(arm === 'four-roots' ? ['--browser-roots=4'] : []),
       ...(variant.cache ? ['--v8-code-cache'] : []),
-      ...(variant.packed ? ['--pack-renderers', `--renderer-limit=${nativeFour ? 8 : 4}`, '--pack-origin-mode=rewrite'] : []),
+      ...(variant.packed ? ['--pack-renderers', `--renderer-limit=${variant.limit ?? (nativeFour ? 8 : 4)}`, '--pack-origin-mode=rewrite'] : []),
       ...(variant.adaptive ? ['--adaptive'] : []),
       'test',
       '-c', adapter.configPath,
@@ -1153,6 +1157,14 @@ async function runSingleSweepArm({
     ];
   }
 
+  const hostPaths = [];
+  if (variant.hosts > 1) {
+    nodeArgs.unshift('--require', path.join(__dirname, 'host-probe.cjs'));
+    for (let i = 0; i < variant.hosts; i++) {
+      hostPaths.push(`${stepsPath}.host-${i}.json`);
+      fs.rmSync(hostPaths[i], { force: true });
+    }
+  }
   if (variant.pipe || variant.locator || variant.overlap)
     nodeArgs.unshift('--require', path.join(__dirname, 'protocol-experiment.cjs'));
   const traceDir = path.join(outDir, `cpu-${safeArm}-w${workers}`);
@@ -1337,6 +1349,19 @@ async function runSingleSweepArm({
 
   const expected = suite.expectedUniqueTests * suite.repeatEach;
   const reasons = [];
+  if (hostPaths.length) {
+    const hosts = hostPaths.map(file => readJsonSafe(file));
+    diagnostics.hosts = hosts;
+    if (!coordinator || hosts.some(h => !h?.pack || h.limit !== variant.limit / variant.hosts ||
+        !h.proxy || !h.pin || h.proxy !== hosts[0]?.proxy || h.pin !== hosts[0]?.pin)) {
+      reasons.push('host-probe-mismatch');
+    } else {
+      coordinator.pack = {
+        packed: hosts.reduce((sum, h) => sum + h.pack.packed, 0),
+        isolated: hosts.reduce((sum, h) => sum + h.pack.isolated, 0),
+      };
+    }
+  }
   if (oomKillCount) reasons.push(`oom-kills=${oomKillCount}`);
   if (adapter.id === 'lexical') {
     if (diagnostics.coordinator?.cpus !== (nativeFour ? 4 : 2)) reasons.push('cpu-affinity-mismatch');
@@ -1794,6 +1819,15 @@ function comparisonArms(opts) {
   }
   if (selection) {
     const candidates = selection.split(',').map(name => name.trim());
+    if (candidates.some(name => Object.hasOwn(packedGrid, name))) {
+      const grafana = opts.targetApp === 'grafana';
+      if (!protocolSweep || !nativeFour || (!grafana && opts.targetApp !== 'xyflow') ||
+          new Set(candidates).size !== candidates.length ||
+          candidates.some(name => !Object.hasOwn(packedGrid, name) && !(grafana && name === 'v8cc-20ms-pc')))
+        throw Error('Expected distinct four-core packed grid candidates');
+      cpuVariants.millwright = { shipping: true, bin: process.env.BENCH_MAIN_BIN };
+      return grafana ? ['millwright', ...candidates] : candidates;
+    }
     // Native product comparisons use one shipping control and only the requested treatments.
     const stacked = candidates.every(name => ['v8cc-20ms', 'v8cc-20ms-pc', 'packed-v8cc', 'packed-v8cc-pc'].includes(name));
     if (protocolSweep && (stacked || (nativeFour && candidates.every(name => ['packed-https', 'v8cc-fast'].includes(name))))) {

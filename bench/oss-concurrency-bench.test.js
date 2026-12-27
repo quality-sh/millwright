@@ -169,6 +169,32 @@ test(`${target}: an unreachable host reports the underlying error before discove
   ]), { code: 1, stderr: /UND_ERR_SOCKET|ECONNRESET/ });
 });
 
+test('packed grid checks packing across both hosts and splits the global renderer limit', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-grid-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const specs = path.join(dir, 'tests/playwright/e2e');
+  fs.mkdirSync(specs, { recursive: true });
+  fs.writeFileSync(path.join(specs, 'grid.spec.ts'), `
+    const { test } = require('@playwright/test');
+    for (let i = 0; i < 2; i++) test('grid ' + i, async ({ page }) => { await page.title(); });
+  `);
+  const origin = http.createServer((_, res) => res.end('{"assetRequests":0}'));
+  await new Promise(resolve => origin.listen(0, '127.0.0.1', resolve));
+  t.after(() => origin.close());
+  await promisify(execFile)(process.execPath, [
+    fileURLToPath(new URL('./oss-concurrency-bench.mjs', import.meta.url)),
+    '--target-app', 'xyflow', '--app-dir', dir, '--target-url', `http://127.0.0.1:${origin.address().port}`,
+    '--workers', '2', '--no-profile', '--out-dir', 'reports', '--spec-filter', 'ALL',
+  ], { cwd: dir, env: { ...process.env, BENCH_PROTOCOL_SWEEP: 'true', TWO_CPU: 'false',
+    BENCH_PROTOCOL_CANDIDATES: 'packed-m1-k4,packed-m2-k8', BENCH_PROBE: 'true', BENCH_SKIP_PSS: 'true', GITHUB_STEP_SUMMARY: '' } });
+  const { rows } = JSON.parse(fs.readFileSync(path.join(dir, 'reports/results.json')));
+  assert.deepEqual(rows.map(r => r.arm), ['packed-m1-k4', 'packed-m2-k8']);
+  assert.ok(rows.every(r => r.strictPass && r.diagnostics.coordinator.pack.packed === 2));
+  const hosts = rows[1].diagnostics.hosts;
+  assert.deepEqual(hosts.map(h => h.limit), [4, 4]);
+  assert.ok(hosts.every(h => h.loopBusy > 0 && h.loopP95Ms > 0 && h.pack.packed === 1));
+});
+
 test('stacked treatments start warm with only stock and shipping controls', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-stack-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

@@ -425,10 +425,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Pin main control for high-W comparisons
-        if: inputs.protocol_candidates == 'packed-v8cc-pc'
+        if: inputs.protocol_candidates == 'packed-v8cc-pc' || contains(inputs.protocol_candidates, 'packed-m')
         uses: actions/checkout@v4
         with:
-          ref: 2157ed989cc82fffd0c10df34fc273a91acd564c
+          ref: ${{ contains(inputs.protocol_candidates, 'packed-m') && 'a01ec7c6010c51ca1560696b50b5cab0f62630fa' || '2157ed989cc82fffd0c10df34fc273a91acd564c' }}
           path: main-control
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -626,7 +626,7 @@ jobs:
           echo 8589934592 | sudo tee "$BENCH_CGROUP/memory.max"
           echo 0 | sudo tee "$BENCH_CGROUP/memory.swap.max"
           sudo chown "$USER" "$BENCH_CGROUP/memory.peak"
-          if [[ "$BENCH_PROTOCOL_CANDIDATES" == packed-v8cc-pc ]]; then
+          if [[ "$BENCH_PROTOCOL_CANDIDATES" == packed-v8cc-pc || "$BENCH_PROTOCOL_CANDIDATES" == *packed-m* ]]; then
             export BENCH_MAIN_BIN="$PWD/main-control/packages/millwright/bin/millwright.mjs"
             ln -s "$PWD/node_modules" main-control/node_modules
             export BENCH_ARM_CGROUP=1
