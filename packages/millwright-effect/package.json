@@ -1,0 +1,25 @@
+{
+  "name": "@millwright/effect",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./dist/src/index.js",
+    "./browser": "./dist/src/browser.js",
+    "./test": "./dist/src/test.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test dist/test/poc.js"
+  },
+  "peerDependencies": {
+    "@playwright/test": "1.62.1",
+    "effect": "4.1.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22",
+    "esbuild": "^0.25.0",
+    "typescript": "~5.9.3"
+  }
+}
