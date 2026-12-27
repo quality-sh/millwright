@@ -9,6 +9,20 @@ import { fileURLToPath } from 'node:url';
 import { promisify, stripVTControlCharacters } from 'node:util';
 import { resolveChromiumExecutable } from '../packages/millwright/src/browserPool.mjs';
 
+test('codec profile accumulates user and system CPU for each phase', async () => {
+  const { stderr } = await promisify(execFile)(process.execPath, ['-e', `
+    const profile = require('./crdtp-profile.cjs');
+    process.threadCpuUsage = start => start ? { user: 3, system: 2 } : { user: 10, system: 4 };
+    const feed = profile.createReader(decode => setImmediate(decode));
+    for (const id of [1, 2]) feed(profile.encode({ id, result: {} }));
+  `], { cwd: fileURLToPath(new URL('.', import.meta.url)) });
+  const stats = JSON.parse(stderr.match(/\[codec\] (.+)/)[1]);
+  for (const phase of [stats.encode, stats.framing, stats.decode]) {
+    assert.equal(phase.calls, 2);
+    assert.equal(phase.cpuUs, 10);
+  }
+});
+
 test('fast source maps preserve V8 async Promise.all and native frames', async () => {
   const script = `
     require('./packages/millwright/src/patchLoader.js');
@@ -373,7 +387,11 @@ test(`${comparison} comparisons preserve boxed and API step locations and CDP pa
       if (row.arm === 'cbor-profile') {
         assert.ok(codec.encode.calls > 0 && codec.decode.calls >= codec.encode.calls);
         assert.ok(codec.encode.bytes > 100000 && codec.framing.bytes > 100000);
-        for (const phase of [codec.encode, codec.framing, codec.decode]) assert.ok(phase.cpuUs > 0);
+        // Short operations can fall entirely between thread CPU accounting ticks.
+        for (const phase of [codec.encode, codec.framing, codec.decode]) {
+          assert.ok(phase.calls > 0);
+          assert.ok(Number.isSafeInteger(phase.cpuUs) && phase.cpuUs >= 0);
+        }
       } else {
         assert.equal(codec, undefined);
       }
