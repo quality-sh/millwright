@@ -1045,6 +1045,25 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         ].join('\n'),
       );
     }
+    // Fold slot-specific switches into Playwright's defaults; Chromium only
+    // honors the last occurrence of --disable-features.
+    source = replaceExact(
+      source,
+      'v8-slot-features',
+      '        const chromeArguments = [...chromiumSwitches()];',
+      `        const chromeArguments = [...chromiumSwitches()];
+        if (args.includes("--disable-features=BackgroundResourceFetch")) {
+          const prefix = "--disable-features=";
+          const index = chromeArguments.findIndex(arg => arg.startsWith(prefix));
+          const features = new Set(disabledFeatures);
+          for (let i = args.length - 1; i >= 0; --i) {
+            if (!args[i].startsWith(prefix)) continue;
+            for (const name of args[i].slice(prefix.length).split(",")) features.add(name);
+            args.splice(i, 1);
+          }
+          chromeArguments[index] = prefix + [...features].join(",");
+        }`,
+    );
 
     if (process.env.MILLWRIGHT_EXPERIMENT_NO_STREAM === '1') {
       // Append to the pinned feature list. A second --disable-features
@@ -1506,7 +1525,9 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '    }));',
         '    this._workerSlots[workerIndex].jobDispatcher = jobDispatcher;',
         '    const __bwSlot = this._workerSlots[workerIndex];',
-        '    const __bwDelay = this._bwPace && !__bwSlot.bwStarted && this._workerSlots.length >= 4 ? Math.min(500, workerIndex * 80) : 0;',
+        '    const __bwColdSlot = __bwV8Pool.isEnabled() && process.env.MILLWRIGHT_V8_FAST_RESET === "1";',
+        '    const __bwDelay = this._bwPace && !__bwSlot.bwStarted && this._workerSlots.length >= 4',
+        '      ? (__bwColdSlot ? Math.min(5400, workerIndex * 650) : Math.min(500, workerIndex * 80)) : 0;',
         '    __bwSlot.bwStarted = true;',
         '    const __bwStart = Date.now() + __bwDelay;',
         '    __bwSched.onDispatch(workerIndex, this._workerSlots[workerIndex].worker?.workerIndex);',
