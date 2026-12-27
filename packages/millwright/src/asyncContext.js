@@ -134,6 +134,21 @@ class SharedBrowserPool {
     this._onDisconnectCallbacks.add(cb);
   }
 
+  async prewarm(config, groups) {
+    const roots = Math.min(Number(process.env.MILLWRIGHT_SHARED_BROWSER_ROOTS), config.config.workers, groups.length);
+    if (!(roots > 0) || !groups.every(g => g.projectId === groups[0].projectId))
+      return;
+    const use = config.projects.find(p => p.id === groups[0].projectId)?.project.use;
+    if (!use || (use.browserName ?? 'chromium') !== 'chromium' || use.connectOptions)
+      return;
+    const options = { handleSIGINT: false, ...use.launchOptions };
+    options.headless = use.headless ?? options.headless ?? true;
+    options.channel = use.channel ?? options.channel;
+    // A speculative failure should be reported by the actual browser fixture.
+    await Promise.allSettled(Array.from({ length: roots }, (_, index) =>
+      this.acquire(require('playwright'), 'chromium', index, options)));
+  }
+
   // @provenance rule: rule_mw_pool_crash_respawn
   async acquire(playwright, browserName, rootIdx, launchOptions) {
     const sig = launchOptionsSignature(launchOptions);

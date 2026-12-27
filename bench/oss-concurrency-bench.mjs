@@ -51,6 +51,8 @@ const cpuVariants = protocolSweep ? {
   stacks: { stacks: true, race: true },
   'protocol-combined': { pipe: 'cbor', locator: true, stacks: true, race: true },
   'cbor-profile': { pipe: 'cbor', codecProfile: true },
+  'wave0-pace': { focusedOnly: true, env: { MILLWRIGHT_WAVE0_PACE: '1' } },
+  'adaptive-knee': { focusedOnly: true, adaptive: true },
   direct: { assetCache: false },
   'repeat-control': {},
 } : {
@@ -1070,6 +1072,7 @@ async function runSingleSweepArm({
       ...(arm === 'two-hosts' ? ['--node-hosts=2'] : []),
       ...(arm === 'four-roots' ? ['--browser-roots=4'] : []),
       ...(variant.cache ? ['--v8-code-cache'] : []),
+      ...(variant.adaptive ? ['--adaptive'] : []),
       'test',
       '-c', adapter.configPath,
       `--workers=${workers}`,
@@ -1661,7 +1664,7 @@ function comparisonArms(opts) {
     return arms;
   }
   if (opts.targetApp === 'lexical' && !protocolSweep) return ['stock', 'millwright', 'stacks', 'repeat-control'];
-  if (cpuSweep) return Object.keys(cpuVariants).filter(name => !cpuVariants[name].codecProfile && name !== 'direct');
+  if (cpuSweep) return Object.keys(cpuVariants).filter(name => !cpuVariants[name].focusedOnly && !cpuVariants[name].codecProfile && name !== 'direct');
   if (diagnose) return ['stock', 'millwright', 'four-cpu', 'native-paint', 'two-hosts', 'four-roots', 'direct', 'repeat-control'];
   return opts.comparePaint ? ['stock', 'native-paint', 'millwright'] : ['stock', 'millwright'];
 }

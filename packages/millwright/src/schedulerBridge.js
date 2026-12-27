@@ -131,7 +131,7 @@ class SchedulerBridge {
       return;
     this._maxWorkers = Math.max(1, Number(maxWorkers) || 1);
     this._targetWorkers = this._adaptive
-      ? Math.min(this._maxWorkers, Math.max(4, detectAllowedCpuCount() * 8))
+      ? Math.min(this._maxWorkers, detectAllowedCpuCount() * 2)
       : this._maxWorkers;
     this._onTargetIncreased = onTargetIncreased || null;
 
@@ -148,6 +148,7 @@ class SchedulerBridge {
         env: { ...process.env },
       });
       this._proc.unref?.();
+      const proc = this._proc;
       const rl = readline.createInterface({ input: this._proc.stdout });
       rl.on('line', (line) => {
         try {
@@ -157,7 +158,7 @@ class SchedulerBridge {
             console.error(`[millwright-sched] INVARIANT VIOLATION: ${msg.violation}`);
             process.exitCode = 1;
           }
-          if (typeof msg.target_workers === 'number') {
+          if (proc === this._proc && typeof msg.target_workers === 'number') {
             const prev = this._targetWorkers;
             this._targetWorkers = msg.target_workers;
             if (this._adaptive && this._targetWorkers > prev && this._onTargetIncreased) {
@@ -181,6 +182,11 @@ class SchedulerBridge {
     }
 
     this._send({ cmd: 'init', workers: this._maxWorkers });
+    if (this._adaptive) {
+      clearInterval(this._sampleTimer);
+      this._sampleTimer = setInterval(() => this._send({ cmd: 'sample' }), 250);
+      this._sampleTimer.unref();
+    }
   }
 
   onDispatch(slot, workerIndex) {
@@ -200,17 +206,18 @@ class SchedulerBridge {
       cmd: 'complete',
       slot,
       duration_ms: Math.max(0.1, Number(durationMs) || 1),
-      cpu_ratio: 0,
     });
   }
 
   onStop() {
+    clearInterval(this._sampleTimer);
     if (!this._proc)
       return;
     this._send({ cmd: 'stop' });
   }
 
   shutdown() {
+    clearInterval(this._sampleTimer);
     if (!this._proc)
       return;
     this._send({ cmd: 'stats' });

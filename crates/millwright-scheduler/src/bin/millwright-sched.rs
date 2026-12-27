@@ -27,7 +27,7 @@ struct LiveMonitor {
     aimd: AimdController,
     cpu_sampler: LinuxCpuSampler,
     last_shed_at: Option<Instant>,
-    last_increase_at: Option<Instant>,
+    warmed_slots: BTreeSet<usize>,
     active_slots: BTreeMap<usize, (String, u32)>,
     seen_workers: BTreeSet<u32>,
     max_worker_seen: Option<u32>,
@@ -41,21 +41,15 @@ impl LiveMonitor {
     fn new(max_workers: usize) -> Self {
         let max_w = max_workers.max(1);
         let cpus = allowed_cpu_count().max(1);
-        let initial_w = max_w.min((cpus * 8).max(4));
+        let initial_w = max_w.min(cpus * 2);
         let mut cfg = AimdConfig::for_max_workers(max_w);
         cfg.initial_workers = initial_w;
-        // On real CI runners, 95-100% CPU utilization with healthy test latency is desirable
-        // saturation, not congestion. Let memory pressure (mem_hold/mem_shed) and observed
-        // queuing delay (lat_hold=1.8x / lat_shed=2.5x) drive shedding so I/O-bound suites
-        // hold right at peak throughput instead of throttling down to 40% CPU.
-        cfg.cpu_hold = 0.995;
-        cfg.cpu_shed = 1.05;
         Self {
             max_workers: max_w,
             aimd: AimdController::new(cfg),
             cpu_sampler: LinuxCpuSampler::new(),
             last_shed_at: None,
-            last_increase_at: None,
+            warmed_slots: BTreeSet::new(),
             active_slots: BTreeMap::new(),
             seen_workers: BTreeSet::new(),
             max_worker_seen: None,
@@ -95,53 +89,27 @@ impl LiveMonitor {
         Ok(())
     }
 
-    fn on_complete(&mut self, slot: usize, duration_ms: f64, cpu_ratio: f64) -> (usize, f64, f64, f64) {
+    fn on_complete(&mut self, slot: usize, duration_ms: f64) {
         self.completions += 1;
-        // Sample active slot saturation BEFORE removing the completing slot so steady-state
-        // full-concurrency completions can trigger additive recovery (+1).
-        let active_before_complete = self.active_slots.len();
-        self.active_slots.remove(&slot);
-        self.aimd.record_latency_ms(duration_ms);
-        let mem_ratio = read_linux_memory_ratio();
-        let effective_cpu = if cpu_ratio > 0.0 {
-            cpu_ratio
-        } else {
-            self.cpu_sampler.sample()
-        };
-        let now = Instant::now();
-        let shed_cooling_down = self
-            .last_shed_at
-            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(1500));
-        let inc_cooling_down = self
-            .last_increase_at
-            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(120));
-
-        // Prevent simultaneous burst completions from collapsing target_workers to 1 in 50ms:
-        // during shed cooldown, hold instead of repeatedly halving while in-flight jobs drain.
-        let lat_ratio = self.aimd.latency_ratio();
-        let would_shed = mem_ratio >= 0.78 || lat_ratio >= 2.5;
-        let would_hold = mem_ratio >= 0.65 || lat_ratio >= 1.8;
-
-        if (would_shed && shed_cooling_down) || (!would_shed && !would_hold && inc_cooling_down) {
-            return (self.aimd.target_workers(), mem_ratio, effective_cpu, lat_ratio);
+        if self.active_slots.remove(&slot).is_some() && !self.warmed_slots.insert(slot) {
+            // A slot's first job includes worker and browser startup.
+            self.aimd.record_latency_ms(duration_ms);
         }
+    }
 
+    fn on_sample(&mut self, cpu_ratio: f64, mem_ratio: f64) {
+        if self.stopped || self.active_slots.is_empty() { return; }
+        let now = Instant::now();
+        let cooling = self.last_shed_at.is_some_and(|t| now.duration_since(t) < Duration::from_millis(1500));
+        if cooling && (cpu_ratio > 0.94 || mem_ratio >= 0.78 || self.aimd.latency_ratio() >= 2.5) {
+            return;
+        }
         let decision = self.aimd.step(ResourceSample {
             mem_ratio,
-            cpu_ratio: effective_cpu,
-            active_slots: active_before_complete,
+            cpu_ratio,
+            active_slots: self.active_slots.len(),
         });
-        match decision.action {
-            AimdAction::Shed => self.last_shed_at = Some(now),
-            AimdAction::Increase => self.last_increase_at = Some(now),
-            AimdAction::Hold => {}
-        }
-        (
-            decision.target_workers,
-            decision.mem_ratio,
-            decision.cpu_ratio,
-            decision.latency_ratio,
-        )
+        if decision.action == AimdAction::Shed { self.last_shed_at = Some(now); }
     }
 
     fn on_stop(&mut self) {
@@ -912,8 +880,15 @@ fn run_stdio_coprocess() {
             "complete" => {
                 let slot = extract_num(trimmed, "slot").unwrap_or(0.0) as usize;
                 let duration_ms = extract_num(trimmed, "duration_ms").unwrap_or(0.0);
-                let cpu_ratio = extract_num(trimmed, "cpu_ratio").unwrap_or(0.0);
-                let (target, mem, cpu, lat_ratio) = monitor.on_complete(slot, duration_ms, cpu_ratio);
+                monitor.on_complete(slot, duration_ms);
+                let _ = writeln!(out, "{{\"ok\":true}}");
+            }
+            "sample" => {
+                let cpu = monitor.cpu_sampler.sample();
+                let mem = read_linux_memory_ratio();
+                monitor.on_sample(cpu, mem);
+                let target = monitor.aimd.target_workers();
+                let lat_ratio = monitor.aimd.latency_ratio();
                 let _ = writeln!(
                     out,
                     "{{\"ok\":true,\"target_workers\":{},\"mem_ratio\":{:.4},\"cpu_ratio\":{:.4},\"latency_ratio\":{:.3}}}",
@@ -948,6 +923,27 @@ fn run_stdio_coprocess() {
         }
         let _ = out.flush();
     }
+}
+
+#[test]
+fn io_bound_ramps_without_completions() {
+    let initial = 2 * allowed_cpu_count();
+    let mut monitor = LiveMonitor::new(initial + 4);
+    for slot in 0..initial {
+        monitor.on_dispatch(slot, slot.to_string(), None).unwrap();
+    }
+    for slot in initial..initial + 4 {
+        monitor.on_sample(0.2, 0.3);
+        assert_eq!(monitor.aimd.target_workers(), slot + 1);
+        monitor.on_dispatch(slot, slot.to_string(), None).unwrap();
+    }
+}
+
+#[test]
+fn slow_start_caps_at_two_workers_per_cpu() {
+    let cpus = allowed_cpu_count();
+    assert_eq!(LiveMonitor::new(8 * cpus).aimd.target_workers(), 2 * cpus);
+    assert_eq!(LiveMonitor::new(1).aimd.target_workers(), 1);
 }
 
 fn main() {
