@@ -1,11 +1,10 @@
 import { test, expect } from '@playwright/test';
 
-// 48 realistic wait-heavy enterprise SPA tests:
-// ~1.05 MB immutable JS/CSS bundles + ~800ms realistic staging API wait per test.
+// Four awaited API calls total 1.1s before logout.
 
 test.describe.configure({ mode: 'parallel' });
 
-for (let i = 0; i < 48; i++) {
+for (let i = 0; i < Number(process.env.SPA_TESTS || 48); i++) {
   test(`spa-journey-${i}`, async ({ page }) => {
     const base = process.env.SPA_BASE_URL;
     const user = `eng-${i}@acme.test`;
@@ -13,6 +12,8 @@ for (let i = 0; i < 48; i++) {
 
     // 1. Fresh context redirects to /login and loads immutable SPA bundles
     await page.goto(`${base}/app`);
+    if (process.env.CHECK_PACK === '1')
+      expect(await page.evaluate(() => location.hostname)).toMatch(/^t.+\.localhost$/);
     await expect(page).toHaveURL(/\/login$/);
     expect(await page.evaluate(() => window.__VENDOR_LOADED && window.__APP_READY)).toBe(true);
 
