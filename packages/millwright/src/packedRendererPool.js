@@ -36,6 +36,46 @@ const { workerStorage, sharedBrowserPool, packedProfiles } = require('./asyncCon
 const { isDeepStrictEqual } = require('node:util');
 const { parsePackConfigFromEnv } = require('./configLoader.js');
 
+/** @type {WeakMap<Context, Map<string, {remaining:number, ready:Promise<void>}>>} */
+const warmups = new WeakMap();
+
+/**
+ * One discovery load, then two shared-URL loads for Chromium's heat check.
+ * Never replay a navigation or hold a test indefinitely on another test's load.
+ * @template T
+ * @param {Context} context @param {string} url @param {() => Promise<T>} navigate
+ */
+async function warmNavigation(context, url, navigate) {
+  const gates = warmups.get(context);
+  if (!gates || !/^https?:/.test(url)) return navigate();
+  const { origin: key, pathname } = new URL(url);
+  if (pathname.startsWith('/api/')) return navigate();
+  let gate = gates.get(key);
+  if (!gate) {
+    gate = { remaining: 3, ready: Promise.resolve() };
+    gates.set(key, gate);
+  }
+  const previous = gate.ready;
+  if (!gate.remaining) {
+    await previous;
+    return navigate();
+  }
+  const last = --gate.remaining === 0;
+  /** @type {() => void} */
+  let release = () => {};
+  gate.ready = new Promise(resolve => { release = resolve; });
+  await previous;
+  const timer = setTimeout(release, 2500);
+  try {
+    return await navigate();
+  } finally {
+    clearTimeout(timer);
+    // CodeCacheHost writes are asynchronous even after the load event.
+    if (last) setTimeout(release, 100);
+    else release();
+  }
+}
+
 const DISQUALIFYING_KEYS = new Set([
   'recordVideo',
   'recordHar',
@@ -345,7 +385,8 @@ class PackedContextSession {
 
     const origGoto = page.goto.bind(page);
     page.goto = async (url, options) => {
-      const resp = await origGoto(await this.ensureSyntheticUrl(url), options);
+      const target = await this.ensureSyntheticUrl(url);
+      const resp = await warmNavigation(this.sharedContext, this.toRealUrl(target), () => origGoto(target, options));
       return this._wrapUrlAccessor(resp);
     };
 
@@ -661,6 +702,12 @@ class PackedRendererPool {
           if (bySig.get(bucketSig) === ctxPromise)
             bySig.delete(bucketSig);
         });
+        if (defaults && process.env.MILLWRIGHT_PACK_ZERO_CHURN === '1') {
+          warmups.set(ctx, new Map());
+          const count = Number(process.env.MILLWRIGHT_RENDERER_LIMIT || 4);
+          // Keep an unowned blank target in each renderer even between waves.
+          return Promise.all(Array.from({ length: count - ctx.pages().length }, () => ctx.newPage())).then(() => ctx);
+        }
         return ctx;
       });
       bySig.set(bucketSig, ctxPromise);

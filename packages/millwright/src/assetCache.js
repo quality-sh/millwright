@@ -38,6 +38,24 @@ const MAX_ENTRY_BYTES = 10 * 1024 * 1024; // 10 MiB per asset
 const MAX_TOTAL_BYTES = 128 * 1024 * 1024; // 128 MiB bounded LRU
 const DEFAULT_IMMUTABLE_TTL_SEC = 3600;
 const HASHED_MODULE = /^\/assets\/[\w.-]+-[\w-]{8,}\.js$/;
+const HASHED_CLASSIC = /^\/public\/build\/[\w-]+\.[a-f0-9]{20}\.js$/;
+
+/** @type {Map<string,string> | undefined} */
+let manifest;
+/** @param {URL} url */
+function pinnedDigest(url) {
+  const file = process.env.MILLWRIGHT_PACK_MANIFEST;
+  if (!file || url.origin !== process.env.MILLWRIGHT_PACK_MANIFEST_ORIGIN || url.search ||
+      !HASHED_CLASSIC.test(url.pathname)) return;
+  if (!manifest) {
+    manifest = new Map();
+    for (const line of require('node:fs').readFileSync(file, 'utf8').split('\n')) {
+      const match = /^([a-f0-9]{64})  (public\/build\/\S+)$/.exec(line);
+      if (match) manifest.set('/' + match[2], match[1]);
+    }
+  }
+  return manifest.get(url.pathname);
+}
 
 /** @param {string} url @param {Headers} request @param {Headers} response @param {Buffer} body */
 function shareableModule(url, request, response, body) {
@@ -433,7 +451,18 @@ class SharedAssetProxy {
     // Keep content-encoding intact because body is stored raw (zero decode/re-encode CPU)
     const cleanHeaders = stripHopByHopHeaders(resHeaders, ['content-length', 'set-cookie']);
     cleanHeaders['content-length'] = String(size);
+    const script = process.env.MILLWRIGHT_PACK_ZERO_CHURN === '1' && process.env.MILLWRIGHT_PACK_V8CC === '1' &&
+      reqHeaders['sec-fetch-dest'] === 'script' && reqHeaders['sec-fetch-mode'] === 'no-cors' &&
+      !resHeaders['content-encoding'] && !resHeaders['cross-origin-resource-policy'] &&
+      parseCacheControl(resHeaders['cache-control']).has('public') &&
+      /^(?:application|text)\/javascript(?:;|$)/i.test(String(resHeaders['content-type'])) ? new URL(url) : null;
+    const classic = script && !script.search && HASHED_CLASSIC.test(script.pathname) &&
+      (!reqHeaders.cookie || pinnedDigest(script)) ? script : null;
+    const loader = !!classic && !!process.env.MILLWRIGHT_PACK_LOADER_SHA256 &&
+      require('node:crypto').createHash('sha256').update(body).digest('hex') === process.env.MILLWRIGHT_PACK_LOADER_SHA256;
     const entry = {
+      loader,
+      classic: classic && !loader && !/\b(?:Worker|SharedWorker|currentScript)\b|\bimport\s*[.(\/]/.test(body.toString('utf8')) ? classic : null,
       moduleUrl: shareableModule(url, reqHeaders, resHeaders, body) ? new URL(url) : null,
       status,
       statusMessage: statusMessage || undefined,
@@ -464,6 +493,15 @@ class SharedAssetProxy {
    */
   _mapModules(body, syn) {
     const html = body.toString('utf8');
+    if (process.env.MILLWRIGHT_PACK_ZERO_CHURN === '1' && html.includes('public/build/') &&
+        !/content-security-policy|<base\b(?! href="\/")/i.test(html)) {
+      const paths = this._classicPaths(syn);
+      if (paths.size) {
+        const mapped = html.replace(/(<script\s+(?:nonce="[^"]*"\s+)?src=")\/?(public\/build\/[\w.-]+\.js)"(?=\s*(?:type="text\/javascript"\s*)?(?:defer\s*)?>)/g,
+          (tag, prefix, path) => paths.has('/' + path) ? `${prefix}${this._assetOrigin(syn)}/${path}"` : tag);
+        if (mapped !== html) return Buffer.from(mapped);
+      }
+    }
     if (!html.includes('<head>') || !html.includes('<script type="module" crossorigin src="/assets/') ||
         /<base\b|importmap|content-security-policy/i.test(html)) return body;
     const paths = new Set();
@@ -472,13 +510,7 @@ class SharedAssetProxy {
         paths.add(entry.moduleUrl.pathname);
     }
     if (!paths.size) return body;
-    let host = this._moduleHosts.get(syn.realOrigin);
-    if (!host) {
-      host = `assets-${require('node:crypto').randomUUID()}.localhost`;
-      this._moduleHosts.set(syn.realOrigin, host);
-      this._router.register(host, syn.realOrigin);
-    }
-    const origin = `${new URL(syn.realOrigin).protocol}//${host}`;
+    const origin = this._assetOrigin(syn);
     /** @type {Record<string, string>} */
     const imports = { [`${origin}/`]: '/' };
     for (const path of paths) {
@@ -488,6 +520,27 @@ class SharedAssetProxy {
     const mapped = html.replace(/(<(?:script type="module" crossorigin src|link rel="modulepreload" crossorigin href)=")(\/assets\/[\w.-]+\.js)(">)/g,
       (_, start, path, end) => start + (imports[path] || path) + end);
     return Buffer.from(mapped.replace('<head>', `<head><script type="importmap">${JSON.stringify({ imports })}</script>`));
+  }
+
+  /** @param {NonNullable<import('./syntheticOriginRouter').Route>} syn */
+  _classicPaths(syn) {
+    const paths = new Set();
+    for (const entry of this._entries.values()) {
+      if (entry.classic?.origin === syn.realOrigin && entry.expiresAt > Date.now())
+        paths.add(entry.classic.pathname);
+    }
+    return paths;
+  }
+
+  /** @param {NonNullable<import('./syntheticOriginRouter').Route>} syn */
+  _assetOrigin(syn) {
+    let host = this._moduleHosts.get(syn.realOrigin);
+    if (!host) {
+      host = `assets-${require('node:crypto').randomUUID()}.localhost`;
+      this._moduleHosts.set(syn.realOrigin, host);
+      this._router.register(host, syn.realOrigin);
+    }
+    return `${new URL(syn.realOrigin).protocol}//${host}`;
   }
 
   /** @param {string} syntheticHost */
@@ -741,13 +794,15 @@ class SharedAssetProxy {
     }
     // This alias is cache-only. Never forward a miss, credentials or an API call.
     if (syn && this._moduleHosts.get(syn.realOrigin) === syn.syntheticHost) {
-      const source = this._router.resolve(String(clientReq.headers.origin || '').split('/')[2]);
-      const entry = source?.realOrigin === syn.realOrigin && source.syntheticOrigin === clientReq.headers.origin &&
+      const classic = HASHED_CLASSIC.test(parsed.pathname) && clientReq.headers['sec-fetch-mode'] === 'no-cors';
+      const caller = classic ? clientReq.headers.referer?.split('/').slice(0, 3).join('/') : clientReq.headers.origin;
+      const source = this._router.resolve(String(caller || '').split('/')[2]);
+      const entry = source?.realOrigin === syn.realOrigin && source.syntheticOrigin === caller &&
         !clientReq.headers.cookie && clientReq.headers['sec-fetch-dest'] === 'script' &&
-        clientReq.headers['sec-fetch-mode'] === 'cors' && !parsed.search &&
+        (classic || clientReq.headers['sec-fetch-mode'] === 'cors') && !parsed.search &&
         isEligibleRequest(clientReq.method, parsed.href, clientReq.headers, !!secureOrigin) &&
         this._lookup(syn.realOrigin + parsed.pathname, clientReq.headers);
-      if (!entry || !entry.moduleUrl) return void clientRes.writeHead(403).end();
+      if (!entry || !(classic ? entry.classic : entry.moduleUrl)) return void clientRes.writeHead(403).end();
       clientRes.writeHead(200, { ...entry.headers, 'access-control-allow-origin': '*' });
       clientRes.end(entry.body);
       return;
@@ -782,6 +837,17 @@ class SharedAssetProxy {
     const cache = this.slotCache || this;
     const cached = cache._lookup(cacheKeyUrl, clientReq.headers);
     if (cached) {
+      if (syn?.mode === 'rewrite' && cached.loader && clientReq.headers['sec-fetch-dest'] === 'script' &&
+          clientReq.headers['sec-fetch-mode'] === 'no-cors') {
+        // Only the explicitly reviewed loader is patched. Keep publicPath and
+        // the loader's own URL intact; unknown chunks still load locally.
+        const paths = [...this._classicPaths(syn)];
+        const origin = this._assetOrigin(syn);
+        const body = Buffer.from(cached.body.toString('utf8').replace('d.src=a', () =>
+          `d.src=(${JSON.stringify(paths)}.includes("/"+a.replace(/^\\//,""))?${JSON.stringify(origin + '/')}+a.replace(/^\\//,""):a)`));
+        clientRes.writeHead(200, { ...cached.headers, 'cache-control': 'no-store', 'content-length': body.length });
+        return void clientRes.end(body);
+      }
       clientRes.writeHead(cached.status, cached.statusMessage, this._router.rewriteResponseHeadersObj(cached.headers, syn));
       clientRes.end(cached.body);
       return;
@@ -845,7 +911,7 @@ class SharedAssetProxy {
     if (syn) {
       const prepared = this._router.prepareUpstreamHeaders(syn, baseReqHeaders, parsed.pathname);
       reqHeaders = prepared.headers;
-      if (process.env.MILLWRIGHT_PACK_V8CC === '1' && syn.mode === 'rewrite' && HASHED_MODULE.test(parsed.pathname))
+      if (process.env.MILLWRIGHT_PACK_V8CC === '1' && syn.mode === 'rewrite' && (HASHED_MODULE.test(parsed.pathname) || HASHED_CLASSIC.test(parsed.pathname)))
         reqHeaders['accept-encoding'] = 'identity';
     } else {
       reqHeaders = baseReqHeaders;
@@ -867,7 +933,9 @@ class SharedAssetProxy {
         const statusMessage = upstreamRes.statusMessage;
 
         let policy = tryCache ? evaluateCacheableResponse(status, upstreamRes.headers, clientReq.headers) : null;
-        if (policy && (parsed.protocol === 'https:' || (syn && process.env.MILLWRIGHT_PACK_V8CC === '1')) &&
+        const digest = syn?.mode === 'rewrite' && process.env.MILLWRIGHT_PACK_ZERO_CHURN === '1' &&
+          clientReq.headers['sec-fetch-dest'] === 'script' && pinnedDigest(new URL(canonicalUrl));
+        if (policy && !digest && (parsed.protocol === 'https:' || (syn && process.env.MILLWRIGHT_PACK_V8CC === '1')) &&
             !parseCacheControl(upstreamRes.headers['cache-control']).has('immutable'))
           policy = null;
         if (this.slotCache && !this.retainResponse(clientReq, upstreamRes, canonicalUrl))
@@ -982,7 +1050,8 @@ class SharedAssetProxy {
             return;
           }
           const body = Buffer.concat(chunks, total);
-          const entry = (this.slotCache || this)._store(canonicalUrl, clientReq.headers, status, statusMessage, upstreamRes.headers, body, policy);
+          const entry = digest && require('node:crypto').createHash('sha256').update(body).digest('hex') !== digest
+            ? null : (this.slotCache || this)._store(canonicalUrl, clientReq.headers, status, statusMessage, upstreamRes.headers, body, policy);
           if (resolveInflight) resolveInflight(entry);
           if (!clientRes.writableEnded && !clientRes.destroyed) {
             const rawOut = entry ? entry.headers : stripHopByHopHeaders(upstreamRes.headers);

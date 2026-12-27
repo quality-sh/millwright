@@ -5,6 +5,79 @@ import test from 'node:test';
 import playwright from 'playwright';
 import { sharedBrowserPool } from '../packages/millwright/src/asyncContext.js';
 import { PackedRendererPool } from '../packages/millwright/src/packedRendererPool.js';
+import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+
+// @provenance verifies: rule_mw_pack_renderers_origin_isolation
+test('packed concurrent waves retain renderer processes and consume classic and module bytecode', async t => {
+  Object.assign(process.env, {
+    MILLWRIGHT_PACK_RENDERERS: '1', MILLWRIGHT_PACK_ORIGIN_MODE: 'rewrite',
+    MILLWRIGHT_ASSET_CACHE: '1', MILLWRIGHT_PACK_V8CC: '1', MILLWRIGHT_RENDERER_LIMIT: '8',
+    MILLWRIGHT_PACK_ZERO_CHURN: '1',
+  });
+  const source = Array.from({ length: 4000 }, (_, i) => `function f${i}(x){return x+${i}}`).join('\n');
+  const chunk = '/public/build/123.aabbccddeeff11223344.js';
+  const runtimeSource = `
+      window.runtime=document.currentScript.src;
+      const d=document.createElement('script'),a='${chunk}';d.setAttribute("data-webpack","test"),d.src=a;document.head.append(d)`;
+  process.env.MILLWRIGHT_PACK_LOADER_SHA256 = createHash('sha256').update(runtimeSource).digest('hex');
+  const server = http.createServer((req, res) => {
+    if (req.url === '/') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      return res.end(`<head><script type="module" crossorigin src="/assets/main-12345678.js"></script>
+        <script src="/public/build/runtime.0123456789abcdef1234.js"></script></head>`);
+    }
+    res.writeHead(200, { 'Content-Type': 'text/javascript', 'Cache-Control': 'public, max-age=600, immutable' });
+    if (req.url === chunk) return res.end(source + '\nwindow.chunk=f3999(2)');
+    if (req.url.startsWith('/public/build/')) return res.end(runtimeSource);
+    res.end(source + '\nwindow.moduleResult=f3999(1)');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const baseURL = `http://127.0.0.1:${server.address().port}`;
+  const pool = new PackedRendererPool();
+  t.after(async () => {
+    delete process.env.MILLWRIGHT_PACK_ZERO_CHURN;
+    delete process.env.MILLWRIGHT_PACK_LOADER_SHA256;
+    await pool.closeAll();
+    await sharedBrowserPool.closeAll();
+    server.close();
+  });
+  const browser = await sharedBrowserPool.acquire(playwright, 'chromium', 0, {});
+  const root = await browser.newBrowserCDPSession();
+  const events = [];
+  root.on('Tracing.dataCollected', ({ value }) => events.push(...value));
+  await root.send('Tracing.start', { categories: 'v8,v8.compile,disabled-by-default-v8.compile,devtools.timeline' });
+  const origins = new Set();
+  const width = Number(process.env.PROBE_WIDTH || 16);
+  for (let wave = 0; wave < 2; wave++) {
+    await Promise.all(Array.from({ length: width }, async (_, i) => {
+      const ctx = await pool.acquire(browser, 'chromium', { baseURL }, false, false, { file: 'wave', title: String(i) });
+      const page = await ctx.newPage();
+      await page.goto('/');
+      const [origin, runtime, loaded, result] = await page.evaluate(() =>
+        [location.origin, window.runtime, window.chunk, window.moduleResult]);
+      origins.add(origin);
+      assert.equal(new URL(runtime).origin, origin);
+      assert.equal(loaded, 4001);
+      assert.equal(result, 4000);
+      await ctx.close();
+    }));
+  }
+  const done = once(root, 'Tracing.tracingComplete');
+  await root.send('Tracing.end');
+  await done;
+  if (process.env.PROBE_TRACE) fs.writeFileSync(process.env.PROBE_TRACE, JSON.stringify(events));
+  const loads = events.filter(e => ['v8.compileModule', 'v8.compile'].includes(e.name) && e.args.data?.url?.includes('.js'));
+  const pids = new Set(loads.map(e => e.pid));
+  const consumed = loads.filter(e => e.args.data.consumedCacheSize);
+  console.log({ pids: pids.size, loads: loads.length, consumed: consumed.length,
+    preParseMs: events.filter(e => e.name === 'V8.PreParse').reduce((n,e) => n + (e.tdur || 0), 0) / 1000 });
+  assert.equal(origins.size, width * 2);
+  assert.ok(pids.size <= 8);
+  assert.ok(consumed.some(e => e.args.data.url.endsWith(chunk)));
+  assert.ok(consumed.some(e => e.name === 'v8.compileModule'));
+});
 
 // @provenance rule: rule_mw_pack_renderers_origin_isolation
 test('packed immutable ESM cache preserves worker origin, mutable scripts and canvas output', async t => {

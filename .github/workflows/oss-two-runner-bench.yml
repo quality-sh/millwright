@@ -128,6 +128,7 @@ jobs:
       - name: Start seeded Grafana with a per-run encrypted login handoff
         if: inputs.target_app == 'grafana'
         env:
+          ZERO_CHURN: ${{ contains(inputs.protocol_candidates, 'packed-v8cc-zero-churn') }}
           GH_TOKEN: ${{ github.token }}
           TUNNEL_MODE: ${{ inputs.tunnel_mode }}
         run: |
@@ -139,6 +140,9 @@ jobs:
           done
           mv /tmp/key/bench.pub /tmp/bench.pub
           bash bench/grafana/start.sh
+          if [[ "$ZERO_CHURN" == true ]]; then
+            docker exec grafana sh -c 'cd /usr/share/grafana && sha256sum public/build/*.js' > /tmp/tunnel-handoff/build.sha256
+          fi
           echo HEALTH_PATH=api/health >> "$GITHUB_ENV"
       - name: Clone & build target OSS app
         if: inputs.target_app != 'miniflux' && inputs.target_app != 'grafana' && inputs.target_app != 'spa-wait'
@@ -425,10 +429,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Pin main control for high-W comparisons
-        if: inputs.protocol_candidates == 'packed-v8cc-pc'
+        if: inputs.protocol_candidates == 'packed-v8cc-pc' || contains(inputs.protocol_candidates, 'packed-v8cc-zero-churn')
         uses: actions/checkout@v4
         with:
-          ref: 2157ed989cc82fffd0c10df34fc273a91acd564c
+          ref: ${{ contains(inputs.protocol_candidates, 'packed-v8cc-zero-churn') && 'a01ec7c6010c51ca1560696b50b5cab0f62630fa' || '2157ed989cc82fffd0c10df34fc273a91acd564c' }}
           path: main-control
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -626,7 +630,7 @@ jobs:
           echo 8589934592 | sudo tee "$BENCH_CGROUP/memory.max"
           echo 0 | sudo tee "$BENCH_CGROUP/memory.swap.max"
           sudo chown "$USER" "$BENCH_CGROUP/memory.peak"
-          if [[ "$BENCH_PROTOCOL_CANDIDATES" == packed-v8cc-pc ]]; then
+          if [[ "$BENCH_PROTOCOL_CANDIDATES" == packed-v8cc-pc || "$BENCH_PROTOCOL_CANDIDATES" == *packed-v8cc-zero-churn* ]]; then
             export BENCH_MAIN_BIN="$PWD/main-control/packages/millwright/bin/millwright.mjs"
             ln -s "$PWD/node_modules" main-control/node_modules
             export BENCH_ARM_CGROUP=1

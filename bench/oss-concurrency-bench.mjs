@@ -81,6 +81,8 @@ const cpuVariants = protocolSweep ? {
   'packed-https': { ...megaStack, packed: true },
   'packed-v8cc': packedModules,
   'packed-v8cc-pc': warmPatch(packedModules),
+  'packed-v8cc-zero-churn': warmPatch({ ...packedModules,
+    env: { ...packedModules.env, MILLWRIGHT_PACK_ZERO_CHURN: '1' } }),
   'mega-stack-acf': { ...megaStack, acf: supportsAcf },
   'adaptive-knee': { focusedOnly: true, adaptive: true },
   direct: { assetCache: false },
@@ -1200,6 +1202,12 @@ async function runSingleSweepArm({
       // Keep isolated sweep arms and their legacy controls comparable.
       ...(cpuSweep ? { MILLWRIGHT_MEGA_STACK: variant.shipping ? '1' : '0' } : {}),
       ...variant.env,
+      ...(variant.env?.MILLWRIGHT_PACK_ZERO_CHURN && adapter.id === 'grafana' ? {
+        MILLWRIGHT_PACK_MANIFEST: '/tmp/tunnel-handoff/build.sha256',
+        MILLWRIGHT_PACK_MANIFEST_ORIGIN: new URL(targetUrl).origin,
+        // Grafana 11.4.0 runtime.4cca0eee7c58070d5f08.js, reviewed webpack d.src=a loader.
+        MILLWRIGHT_PACK_LOADER_SHA256: '05b816d43bb490885c2f7ff0fb20ac601f6ddb6ac8b486ab1be20ef9ceefcf9d',
+      } : {}),
       ...(variant.packed && adapter.id === 'spa-wait' ? {
         MILLWRIGHT_WAVE0_PACE: '1', MILLWRIGHT_PACK_ADMIT_MS: '10', MILLWRIGHT_PACK_WAVE_ONLY: '0', CHECK_PACK: '1',
       } : {}),
@@ -1794,6 +1802,15 @@ function comparisonArms(opts) {
   }
   if (selection) {
     const candidates = selection.split(',').map(name => name.trim());
+    if (protocolSweep && candidates.includes('packed-v8cc-zero-churn')) {
+      const controls = opts.targetApp === 'grafana' ? ['millwright', 'v8cc-20ms-pc'] : ['packed-v8cc-pc'];
+      const arms = [...controls, 'packed-v8cc-zero-churn'];
+      if (!process.env.BENCH_MAIN_BIN || candidates.join(',') !== arms.slice(controls[0] === 'millwright' ? 1 : 0).join(','))
+        throw Error('Expected pinned main control and paired zero-churn candidates');
+      for (const name of controls)
+        cpuVariants[name] = { ...cpuVariants[name], ...(name === 'millwright' ? { shipping: true } : {}), bin: process.env.BENCH_MAIN_BIN };
+      return arms;
+    }
     // Native product comparisons use one shipping control and only the requested treatments.
     const stacked = candidates.every(name => ['v8cc-20ms', 'v8cc-20ms-pc', 'packed-v8cc', 'packed-v8cc-pc'].includes(name));
     if (protocolSweep && (stacked || (nativeFour && candidates.every(name => ['packed-https', 'v8cc-fast'].includes(name))))) {
