@@ -47,6 +47,9 @@ async function main() {
     const defaultSampleWorkers = Math.min(4, Math.max(2, Math.floor(budget.effectiveCpus || 2)));
     const parsed = parseProfileCliArgs(process.argv.slice(3), defaultSampleWorkers);
     const report = await runWorkloadProfile({
+      autotune: parsed.autotune,
+      sampleTests: parsed.sampleTests,
+      budget,
       cwd: process.cwd(),
       playwrightArgs: parsed.playwrightArgs,
       sampleWorkers: parsed.sampleWorkers,
@@ -55,6 +58,7 @@ async function main() {
       millwrightBin: path.join(__dirname, 'millwright.mjs'),
       env: process.env,
     });
+    if (parsed.autotune && !report.winner) process.exitCode = 1;
     if (parsed.jsonOutput) {
       process.stdout.write(JSON.stringify(report, null, 2) + '\n');
     } else {
@@ -75,6 +79,7 @@ async function main() {
     fastHeadless,
     lazyPaint,
     v8CodeCache,
+    packV8cc,
     packRenderers,
     rendererLimit,
     packOriginMode,
@@ -100,6 +105,7 @@ async function main() {
     MILLWRIGHT_LAZY_PAINT: lazyPaint ? '1' : '0',
     MILLWRIGHT_ASSET_CACHE: assetCache ? '1' : '0',
     MILLWRIGHT_V8_CODE_CACHE: v8CodeCache ? '1' : '0',
+    MILLWRIGHT_PACK_V8CC: packV8cc ? '1' : '0',
     MILLWRIGHT_PACK_RENDERERS: packRenderers ? '1' : '0',
     MILLWRIGHT_PACK_HOST_INVARIANT_ASSETS: packHostInvariantAssets ? '1' : '0',
   });

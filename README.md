@@ -41,6 +41,10 @@ npx millwright --timewarp=10 test
 npx millwright --fast-headless test
 npx millwright --worker-isolation=process test
 
+# Compare modes on a deterministic slice of a trusted Chromium suite
+npx millwright profile --autotune --sample-tests=12 --sample-workers=4 -- --project=chromium
+npx millwright profile --autotune --json --write-config -- --project=chromium
+
 # Dynamic cross-runner work-stealing (replaces static --shard=i/N)
 npx millwright coord --bind 0.0.0.0:7700 --auth-token "$TOKEN" --history-file .mw-history.json
 npx millwright --coordinator-url=http://coord:7700 --run-id="$GITHUB_RUN_ID" --auth-token="$TOKEN" test --reporter=blob
@@ -50,6 +54,20 @@ npm run test:rust
 npm run test:conformance
 npm run stage:npm-binary
 ```
+
+`profile --autotune` runs the same 12 tests by default, once in each direction
+through the candidate list: fresh contexts, strict V8 slots, packed renderers
+with shared immutable modules (`--pack-v8cc`), and two Node hosts on ≥4 CPUs.
+It ignores existing Millwright settings for the probes. Use Playwright file,
+project or grep filters after `--`. Tests and setup must tolerate repeated runs.
+
+The table ranks passing modes by measured tests/min including startup. A failure,
+skip, changed test list, OOM kill, missing Linux PSS measurement, or sampled peak
+above 65% of the runner memory budget disqualifies a mode. The slower round's
+p95 must be at most twice the default's (or the first qualifying fallback's).
+If none qualify the command exits nonzero without writing a config. Otherwise
+`--write-config` writes `millwright.config.json`; use the printed worker count
+with `millwright test`. Validate the winner on the full suite before adoption.
 
 Millwright enables the Node stack and channel fast paths, paced pooled Chromium
 startup, and Chromium lifecycle and V8 optimizations by default. To compare
