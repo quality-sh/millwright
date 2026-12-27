@@ -110,7 +110,8 @@ test('focused protocol comparisons reject control names, duplicates and unknown 
   }
 });
 
-test('an unreachable host reports the underlying error before discovery', async t => {
+for (const target of ['xyflow', 'miniflux'])
+test(`${target}: an unreachable host reports the underlying error before discovery`, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-unreachable-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const origin = http.createServer(req => req.socket.destroy());
@@ -118,7 +119,7 @@ test('an unreachable host reports the underlying error before discovery', async 
   t.after(() => origin.close());
   await assert.rejects(promisify(execFile)(process.execPath, [
     fileURLToPath(new URL('./oss-concurrency-bench.mjs', import.meta.url)),
-    '--target-app', 'xyflow', '--app-dir', dir, '--out-dir', path.join(dir, 'reports'),
+    '--target-app', target, '--app-dir', dir, '--out-dir', path.join(dir, 'reports'),
     '--target-url', `http://127.0.0.1:${origin.address().port}`,
   ]), { code: 1, stderr: /UND_ERR_SOCKET|ECONNRESET/ });
 });

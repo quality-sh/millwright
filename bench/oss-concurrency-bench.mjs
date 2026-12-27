@@ -159,7 +159,7 @@ function parseCliArgs(argv) {
     else if (arg === '--no-live-profile') opts.runLiveProfile = false;
     else if (arg === '--help' || arg === '-h') {
       console.log(`Usage: node bench/oss-concurrency-bench.mjs [options]
-  --target-app <xyflow|lexical|super-productivity>
+  --target-app <xyflow|lexical|miniflux|super-productivity>
   --app-dir <path>
   --target-url <http(s)://...>
   --tunnel-mode <bore|cloudflared|local>
@@ -253,6 +253,11 @@ function cpuUsec() {
   return stat ? Number(stat.match(/^usage_usec (\d+)/m)[1]) : null;
 }
 
+function oomKills() {
+  const events = benchStat('memory.events');
+  return events ? Number(events.match(/^oom_kill (\d+)/m)[1]) : null;
+}
+
 function pressure() {
   return Object.fromEntries(['cpu', 'io', 'memory'].map(resource => {
     const raw = benchStat(`${resource}.pressure`);
@@ -282,6 +287,22 @@ function getRunnerHardware() {
 
 function getAppAdapter(targetApp, appDir, targetUrl) {
   switch (targetApp) {
+    case 'miniflux':
+      return {
+        id: targetApp,
+        repoUrl: 'https://github.com/miniflux/v2.git',
+        testCwd: appDir,
+        configPath: path.join(appDir, 'mw-bench.config.mjs'),
+        testDirRel: './e2e',
+        baseURL: `${targetUrl}/`,
+        testTimeoutMs: 90_000,
+        viewport: { width: 1280, height: 720 },
+        testIgnore: [],
+        defaultExcludePatterns: [],
+        playwrightPkgJsonPaths: [],
+        linkNodeModulesDirs: [path.join(appDir, 'node_modules')],
+        patchRepo: () => [],
+      };
     case 'xyflow': {
       const testCwd = path.join(appDir, 'tests/playwright');
       return {
@@ -396,7 +417,7 @@ function getAppAdapter(targetApp, appDir, targetUrl) {
     }
 
     default:
-      throw new Error(`Unsupported --target-app "${targetApp}". Expected: xyflow, lexical, super-productivity`);
+      throw new Error(`Unsupported --target-app "${targetApp}". Expected: xyflow, lexical, miniflux, super-productivity`);
   }
 }
 
@@ -1102,7 +1123,8 @@ async function runSingleSweepArm({
     fs.mkdirSync(traceDir, { recursive: true });
     nodeArgs.unshift('--cpu-prof', `--cpu-prof-dir=${traceDir}`);
   }
-  const originBefore = await fetchOriginStats(targetUrl);
+  const originBefore = adapter.id === 'miniflux' ? null : await fetchOriginStats(targetUrl);
+  const oomBefore = oomKills();
   const stalls = probe ? pressure() : null;
   const samplerStart = process.cpuUsage();
   const cpuBefore = cpuUsec();
@@ -1192,6 +1214,7 @@ async function runSingleSweepArm({
 
   const wallSec = round(Number(process.hrtime.bigint() - t0) / 1e9, 2);
   const cpuSec = cpuBefore === null ? null : (cpuUsec() - cpuBefore) / 1e6;
+  const oomKillCount = oomBefore === null ? null : oomKills() - oomBefore;
   const meanCpuCores = cpuSec === null ? null : round(cpuSec / wallSec, 2);
   let diagnostics;
   if (probe) {
@@ -1211,7 +1234,7 @@ async function runSingleSweepArm({
         [resource, before === null ? null : round((after[resource] - before) / 1e4 / wallSec, 2)])),
     };
   }
-  const originAfter = await fetchOriginStats(targetUrl);
+  const originAfter = adapter.id === 'miniflux' ? null : await fetchOriginStats(targetUrl);
   const originAssetFetches =
     originBefore && originAfter
       ? Math.max(0, originAfter.assetRequests - originBefore.assetRequests)
@@ -1302,6 +1325,8 @@ async function runSingleSweepArm({
     peakMs: timing?.peakMs ?? null,
     spanMs: timing?.spanMs ?? null,
     meanCpuCores,
+    cpuSec,
+    oomKills: oomKillCount,
     diagnostics,
     strictPass,
     failureReason: reasons.join(', ') || null,
@@ -1728,7 +1753,9 @@ async function main() {
   const chromeBin = resolveChromiumExecutable() || '';
 
   const adapter = getAppAdapter(opts.targetApp, opts.appDir, opts.targetUrl);
-  const appGit = getGitHeadInfo(opts.appDir);
+  const appGit = adapter.id === 'miniflux'
+    ? { sha: process.env.MINIFLUX_VERSION || 'unknown', branch: 'official Docker image, curated specs' }
+    : getGitHeadInfo(opts.appDir);
   const originalPlaywrightVersions = detectOriginalPlaywrightVersions(adapter.playwrightPkgJsonPaths);
   const pinInfo = pinPlaywrightToMillwright(adapter);
   if (lexical) {

@@ -44,6 +44,7 @@ on:
         options:
           - xyflow
           - lexical
+          - miniflux
           - super-productivity
       tunnel_mode:
         description: "Ephemeral tunnel from Job 1 (app-host) to Job 2 (bench-runner)"
@@ -90,6 +91,7 @@ permissions:
 env:
   LEXICAL_REV: 327711e55dbcfa616772ca849fd38aace4eeb4b0
   XYFLOW_REV: 69efc8ec49fd8521326898377a568ece0870da7b
+  MINIFLUX_VERSION: 2.2.12
 
 jobs:
   app-host:
@@ -105,6 +107,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Clone & build target OSS app
+        if: inputs.target_app != 'miniflux'
         env:
           TARGET_APP: ${{ inputs.target_app }}
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
@@ -177,7 +180,11 @@ jobs:
           echo "STATIC_DIR=${STATIC_DIR}" >> "$GITHUB_ENV"
           echo "Built ${TARGET_APP} successfully -> ${STATIC_DIR}"
 
+      - name: Start Miniflux and PostgreSQL and seed isolated readers
+        if: inputs.target_app == 'miniflux'
+        run: bash bench/miniflux/start.sh
       - name: Start high-concurrency static HTTP server on 127.0.0.1:3000
+        if: inputs.target_app != 'miniflux'
         run: |
           set -euo pipefail
 
@@ -285,7 +292,7 @@ jobs:
           echo "Discovered tunnel URL: ${TARGET_URL}"
           REACHABLE=0
           for i in $(seq 1 25); do
-            if curl -fsS --max-time 15 "${TARGET_URL}/__mw_health" >/dev/null 2>&1; then
+            if curl -fsS --max-time 15 "${TARGET_URL}/${HEALTH_PATH:-__mw_health}" >/dev/null 2>&1; then
               REACHABLE=1
               break
             fi
@@ -337,7 +344,7 @@ jobs:
 
             if [ "$BENCH_STATUS" = "completed" ]; then
               echo "bench-runner completed! Final origin server stats:"
-              curl -fsS http://127.0.0.1:3000/__mw_stats || true
+              curl -fsS "http://127.0.0.1:3000/${HEALTH_PATH:-__mw_stats}" || true
               echo ""
               exit 0
             fi
@@ -345,7 +352,7 @@ jobs:
           done
 
           echo "::warning::Reached 48-minute safety timeout while waiting for bench-runner; shutting down app-host cleanly."
-          curl -fsS http://127.0.0.1:3000/__mw_stats || true
+          curl -fsS "http://127.0.0.1:3000/${HEALTH_PATH:-__mw_stats}" || true
           echo ""
 
       - name: Cleanup app server & tunnel
@@ -403,6 +410,10 @@ jobs:
           rm -rf /tmp/target-app
 
           case "$TARGET_APP" in
+            miniflux)
+              mkdir -p /tmp/target-app/e2e
+              cp bench/miniflux/*.spec.mjs /tmp/target-app/e2e/
+              ;;
             xyflow)
               git init /tmp/target-app
               cd /tmp/target-app
