@@ -50,6 +50,7 @@ const cpuVariants = protocolSweep ? {
   stacks: { stacks: true, race: true },
   'protocol-combined': { pipe: 'cbor', locator: true, stacks: true, race: true },
   'cbor-profile': { pipe: 'cbor', codecProfile: true },
+  direct: { assetCache: false },
   'repeat-control': {},
 } : {
   stock: {},
@@ -1207,6 +1208,8 @@ async function runSingleSweepArm({
     if (!(originAssetFetches > 0)) reasons.push('no-remote-assets');
   }
   if (timedOut) reasons.push(`timeout>${perRunTimeoutSec}s`);
+  if (protocolSweep && arm !== 'stock' && coordinator?.assetCache !== (variant.assetCache ?? true))
+    reasons.push('asset-cache-mode-mismatch');
   if (signal) reasons.push(`signal=${signal}`);
   if (exitCode !== 0) reasons.push(`exit=${exitCode}`);
   if (variant.pipe === 'one-write' && !stderrBuf.includes('[protocol] single write')) reasons.push('missing-single-write');
@@ -1463,6 +1466,9 @@ function buildMarkdownSummary(payload) {
   lines.push('', 'Latency and overlap use worker timestamps from Before Hooks through After Hooks. Original Playwright durations are separate in playwrightTiming.');
   if (meta.cpuVariants?.['cbor-profile'])
     lines.push('', 'cbor-profile includes CPU instrumentation. Use only for codec attribution.');
+  if (meta.cpuVariants?.direct)
+    lines.push('', 'The direct arm disables the Millwright asset proxy. It uses the same remote host and tunnel as stock.');
+  if (meta.cpuTrace) lines.push('', 'CPU profiling enabled. Use the traces for attribution, not capacity or timing comparisons.');
   if (meta.targetApp === 'lexical') {
     lines.push('', 'Lexical compatibility comparison: localhost:4000 forwards to the app host. No capacity inference.',
       'CI slowMo: 50 ms.', '');
@@ -1517,7 +1523,6 @@ function buildMarkdownSummary(payload) {
 
   // Full sweep table
   lines.push('### Concurrency Sweep Results');
-  if (meta.cpuTrace) lines.push('CPU profiling enabled. Use the traces for attribution, not capacity or timing comparisons.');
   if (meta.protocolSweep) lines.push(`Fresh-context protocol comparison: ${Object.keys(meta.cpuVariants).join(', ')}. Repeat-control repeats baseline Millwright.`);
   else if (meta.cpuSweep) lines.push('CPU comparison: stacks combines step and race optimizations; no-stream disables Chromium script streaming. Combined uses both with persistent V8 slots. Repeat-control repeats baseline Millwright.');
   if (meta.skipPss) lines.push('Timing run: process memory sampling disabled. No memory or density estimates.');
@@ -1628,7 +1633,7 @@ function comparisonArms(opts) {
     return arms;
   }
   if (opts.targetApp === 'lexical' && !protocolSweep) return ['stock', 'millwright', 'stacks', 'repeat-control'];
-  if (cpuSweep) return Object.keys(cpuVariants).filter(name => !cpuVariants[name].codecProfile);
+  if (cpuSweep) return Object.keys(cpuVariants).filter(name => !cpuVariants[name].codecProfile && name !== 'direct');
   if (diagnose) return ['stock', 'millwright', 'four-cpu', 'native-paint', 'two-hosts', 'four-roots', 'direct', 'repeat-control'];
   return opts.comparePaint ? ['stock', 'native-paint', 'millwright'] : ['stock', 'millwright'];
 }
@@ -1639,7 +1644,7 @@ async function main() {
   const lexical = opts.targetApp === 'lexical';
   const lexicalSmoke = lexical && !opts.specFilter;
   if (lexical) {
-    if (!cpuSweep || !process.env.BENCH_CGROUP || cpuTrace || opts.tunnelMode !== 'cloudflared' ||
+    if (!cpuSweep || !process.env.BENCH_CGROUP || opts.tunnelMode !== 'cloudflared' ||
         opts.runProfile || opts.workersList.some(w => w > opts.stockMaxWorkers))
       throw Error('Lexical requires a CPU or protocol sweep, cloudflared and a stock control at every worker count');
     if (lexicalSmoke) opts.specFilter = 'e2e/Clear\\.spec\\.mjs$';

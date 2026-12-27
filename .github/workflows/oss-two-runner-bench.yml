@@ -9,7 +9,7 @@ on:
         type: boolean
         default: false
       protocol_candidates:
-        description: "Protocol candidates: one-write,cbor,locator,window,stacks,protocol-combined or diagnostic cbor-profile. Controls included."
+        description: "Candidates: one-write,cbor,locator,window,stacks,protocol-combined,direct (no asset proxy),cbor-profile. Controls included."
         type: string
         default: ""
       cpu_sweep:
@@ -660,19 +660,25 @@ jobs:
             sudo mkdir "$BENCH_CGROUP"
             echo 8589934592 | sudo tee "$BENCH_CGROUP/memory.max"
             echo 0 | sudo tee "$BENCH_CGROUP/memory.swap.max"
-            echo "$$" | sudo tee "$BENCH_CGROUP/cgroup.procs"
             if [[ "$BENCH_DIAGNOSE" != true ]]; then
               echo '200000 100000' | sudo tee "$BENCH_CGROUP/cpu.max"
-              taskset -pc 0,1 "$$"
             fi
             export RUN_PROFILE=false
           fi
-          driver=(node)
+          # The relay owns the driver and closes the listener in finally.
+          # Only the child shell enters the measured cgroup, then execs Node.
+          driver=()
           if [[ "$TARGET_APP" == lexical ]]; then
-            driver+=(bench/lexical-relay.mjs)
+            driver=(taskset -c 2,3 node bench/lexical-relay.mjs --)
           fi
           mkdir -p bench/results/oss-two-runner
-          "${driver[@]}" bench/oss-concurrency-bench.mjs \
+          "${driver[@]}" bash -euo pipefail -c '
+            if [[ -n "${BENCH_CGROUP:-}" ]]; then
+              echo "$$" | sudo tee "$BENCH_CGROUP/cgroup.procs"
+              if [[ "$BENCH_DIAGNOSE" != true ]]; then taskset -pc 0,1 "$$"; fi
+            fi
+            exec node bench/oss-concurrency-bench.mjs "$@"
+          ' bench \
             --target-app "$TARGET_APP" \
             --app-dir /tmp/target-app \
             --target-url "$TARGET_URL" \

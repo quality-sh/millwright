@@ -9,6 +9,17 @@ import { fileURLToPath } from 'node:url';
 import { promisify, stripVTControlCharacters } from 'node:util';
 import { resolveChromiumExecutable } from '../packages/millwright/src/browserPool.mjs';
 
+test('Lexical CPU tracing reaches the sweep probe checks', async t => {
+  const group = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-budget-'));
+  t.after(() => fs.rmSync(group, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(group, 'memory.max'), '8589934592');
+  await assert.rejects(promisify(execFile)(process.execPath, [
+    fileURLToPath(new URL('./oss-concurrency-bench.mjs', import.meta.url)),
+    '--target-app', 'lexical', '--target-url', 'https://example.org', '--no-profile', '--tunnel-mode', 'cloudflared',
+  ], { env: { ...process.env, BENCH_PROTOCOL_SWEEP: 'true', BENCH_CPU_TRACE: 'true',
+    BENCH_CGROUP: group, BENCH_PROBE: 'false' } }), /CPU sweep requires timing probes/);
+});
+
 test('diagnostics reject a missing CPU budget before running the suite', async () => {
   await assert.rejects(promisify(execFile)(process.execPath, [
     fileURLToPath(new URL('./oss-concurrency-bench.mjs', import.meta.url)),
@@ -38,6 +49,45 @@ test('an unreachable host reports the underlying error before discovery', async 
     '--target-app', 'xyflow', '--app-dir', dir, '--out-dir', path.join(dir, 'reports'),
     '--target-url', `http://127.0.0.1:${origin.address().port}`,
   ]), { code: 1, stderr: /UND_ERR_SOCKET|ECONNRESET/ });
+});
+
+test('direct comparison fetches the same static assets as stock across isolated contexts', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-direct-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let assetRequests = 0;
+  const origin = http.createServer((req, res) => {
+    if (req.url === '/__mw_stats') return res.end(JSON.stringify({ assetRequests }));
+    if (req.url === '/app.js') {
+      assetRequests++;
+      res.writeHead(200, { 'Content-Type': 'text/javascript', 'Cache-Control': 'public, max-age=3600' });
+      return res.end('document.title = "loaded"');
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end('<script src="/app.js"></script>');
+  });
+  await new Promise(resolve => origin.listen(0, '127.0.0.1', resolve));
+  t.after(() => origin.close());
+  const url = `http://127.0.0.1:${origin.address().port}`;
+  const specs = path.join(dir, 'tests/playwright/e2e');
+  fs.mkdirSync(specs, { recursive: true });
+  fs.writeFileSync(path.join(specs, 'loads.spec.ts'), `
+    const { test, expect } = require('@playwright/test');
+    for (const name of ['first', 'second']) test(name, async ({ page }) => {
+      await page.goto('${url}/');
+      expect(await page.title()).toBe('loaded');
+    });
+  `);
+  await promisify(execFile)(process.execPath, [
+    fileURLToPath(new URL('./oss-concurrency-bench.mjs', import.meta.url)),
+    '--target-app', 'xyflow', '--app-dir', dir, '--target-url', url,
+    '--workers', '1', '--no-profile', '--out-dir', 'reports', '--spec-filter', 'ALL',
+  ], { cwd: dir, env: { ...process.env, BENCH_PROTOCOL_SWEEP: 'true', BENCH_PROTOCOL_CANDIDATES: 'direct',
+    BENCH_PROBE: 'true', BENCH_SKIP_PSS: 'true', GITHUB_STEP_SUMMARY: '' } });
+  const { rows } = JSON.parse(fs.readFileSync(path.join(dir, 'reports/results.json')));
+  assert.deepEqual(rows.map(r => [r.arm, r.strictPass, r.originAssetFetches, r.diagnostics.coordinator.assetCache]), [
+    ['stock', true, 2, null], ['millwright', true, 1, true],
+    ['direct', true, 2, false], ['repeat-control', true, 1, true],
+  ]);
 });
 
 test('counts overlap by elapsed time including gaps, but not touching endpoints', async () => {
