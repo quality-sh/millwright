@@ -118,7 +118,7 @@ async function applyMillwrightChromiumLaunchOptions(launchOptions) {
     const args = Array.isArray(effectiveOpts.args) ? [...effectiveOpts.args] : [];
     if (!args.includes('--disable-site-isolation-trials'))
       args.push('--disable-site-isolation-trials');
-    const limit = Math.max(1, Number(process.env.MILLWRIGHT_RENDERER_LIMIT || Math.min(4, Math.max(2, os.cpus().length))));
+    const limit = Math.max(1, Number(process.env.MILLWRIGHT_RENDERER_LIMIT || (os.availableParallelism() >= 4 ? 8 : 4)));
     const filtered = args.filter(a => !String(a).startsWith('--renderer-process-limit='));
     filtered.push(`--renderer-process-limit=${limit}`);
     if (process.env.MILLWRIGHT_PACK_V8CC === '1')

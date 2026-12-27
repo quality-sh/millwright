@@ -81,7 +81,7 @@ async function main() {
     v8CodeCache,
     packV8cc,
     packRenderers,
-    rendererLimit,
+    rendererLimit: configuredRendererLimit,
     packOriginMode,
     packHostInvariantAssets,
     packConfig,
@@ -112,6 +112,7 @@ async function main() {
   if (!timewarp) delete process.env.MILLWRIGHT_TIMEWARP;
   require('../src/patchLoader.js');
   const budget = detectResourceBudget();
+  const rendererLimit = configuredRendererLimit || (packRenderers ? String(budget.packedRendererLimit) : '');
 
   if (printBudget) {
     console.log(JSON.stringify(budget, null, 2));

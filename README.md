@@ -55,6 +55,11 @@ npm run test:conformance
 npm run stage:npm-binary
 ```
 
+`--pack-renderers` defaults to one Node host and a soft renderer limit of 8
+on 4 or more effective CPUs, or 4 otherwise. `--renderer-limit` overrides
+this budget. Set `MILLWRIGHT_UPSTREAM_H2=1` to opt into HTTP/2 for eligible
+HTTPS proxy requests. The default upstream transport is HTTP/1.1.
+
 `profile --autotune` runs the same 12 tests by default, once in each direction
 through the candidate list: fresh contexts, strict V8 slots, packed renderers
 with shared immutable modules (`--pack-v8cc`), and two Node hosts on ≥4 CPUs.

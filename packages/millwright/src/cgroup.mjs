@@ -89,6 +89,7 @@ export function detectResourceBudget() {
     cgroupMemGiB: cgroupMemBytes ? Number((cgroupMemBytes / (1024 ** 3)).toFixed(2)) : null,
     effectiveMemGiB: Number(effectiveMemGiB.toFixed(2)),
     recommendedRoots,
+    packedRendererLimit: effectiveCpus >= 4 ? 8 : 4,
     recommendedVirtualWorkers,
   };
 }
