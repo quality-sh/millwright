@@ -52,6 +52,10 @@ const cpuVariants = protocolSweep ? {
   'protocol-combined': { pipe: 'cbor', locator: true, stacks: true, race: true },
   'cbor-profile': { pipe: 'cbor', codecProfile: true },
   direct: { assetCache: false },
+  'v8-safe': { chromium: 'v8-safe' },
+  'v8-optin': { chromium: 'v8-optin' },
+  'page-lifecycle': { chromium: 'page-lifecycle' },
+  'chromium-combo': { chromium: 'chromium-combo' },
   'repeat-control': {},
 } : {
   stock: {},
@@ -1101,6 +1105,7 @@ async function runSingleSweepArm({
     cwd: adapter.testCwd,
     env: buildCleanEnv(adapter, chromeBin, {
       ...variant.env,
+      ...(variant.chromium ? { MILLWRIGHT_EXPERIMENT_CHROMIUM: variant.chromium } : {}),
       BENCH_CHROME_ARGS: JSON.stringify(variant.flags ?? []),
       PLAYWRIGHT_JSON_OUTPUT_FILE: jsonReportPath,
       ...(variant.pipe ? { BENCH_PIPE: variant.pipe } : {}),
@@ -1661,7 +1666,7 @@ function comparisonArms(opts) {
     return arms;
   }
   if (opts.targetApp === 'lexical' && !protocolSweep) return ['stock', 'millwright', 'stacks', 'repeat-control'];
-  if (cpuSweep) return Object.keys(cpuVariants).filter(name => !cpuVariants[name].codecProfile && name !== 'direct');
+  if (cpuSweep) return Object.keys(cpuVariants).filter(name => !cpuVariants[name].codecProfile && !cpuVariants[name].chromium && name !== 'direct');
   if (diagnose) return ['stock', 'millwright', 'four-cpu', 'native-paint', 'two-hosts', 'four-roots', 'direct', 'repeat-control'];
   return opts.comparePaint ? ['stock', 'native-paint', 'millwright'] : ['stock', 'millwright'];
 }

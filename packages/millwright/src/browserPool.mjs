@@ -3,6 +3,37 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+// Chromium only honors the last occurrence of a valued switch. Merge after
+// Playwright has assembled its defaults, keeping caller V8 overrides last.
+export function experimentArgs(args, arm) {
+  const lifecycle = arm === 'page-lifecycle' || arm === 'chromium-combo';
+  const v8 = arm === 'v8-optin'
+    ? '--disable-optimizing-compilers --single-threaded --min-semi-space-size=8 --max-semi-space-size=16'
+    : arm === 'v8-safe' || arm === 'chromium-combo' ? '--single-threaded --battery-saver-mode' : '';
+  const js = [v8];
+  const features = new Set([
+    'BackForwardCache', 'AcceptCHFrame', 'AutofillServerCommunication',
+    'InterestFeedContentSuggestions', 'CalculateNativeWinOcclusion',
+    'DeclarativePerformanceObserver', 'DIPS', 'AudioServiceOutOfProcess', 'SpeculationRules',
+  ]);
+  const merged = [];
+  for (const arg of args) {
+    if (v8 && arg.startsWith('--js-flags='))
+      js.push(arg.slice('--js-flags='.length));
+    else if (lifecycle && arg.startsWith('--disable-features='))
+      arg.slice('--disable-features='.length).split(',').forEach(f => features.add(f));
+    else
+      merged.push(arg);
+  }
+  if (v8) merged.push(`--js-flags=${js.join(' ')}`);
+  if (lifecycle) {
+    merged.push(`--disable-features=${[...features].join(',')}`);
+    for (const flag of ['--disable-smooth-scrolling', '--disable-domain-reliability', '--disable-gl-drawing-for-tests'])
+      if (!merged.includes(flag)) merged.push(flag);
+  }
+  return merged;
+}
+
 export function resolveChromiumExecutable(explicitPath) {
   if (explicitPath && fs.existsSync(explicitPath))
     return explicitPath;

@@ -25,6 +25,8 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__ = true;
 
   const strictIsolation = process.env.MILLWRIGHT_STRICT_ISOLATION === '1';
+  const chromiumArm = process.env.MILLWRIGHT_EXPERIMENT_CHROMIUM;
+  const lifecycle = chromiumArm === 'page-lifecycle' || chromiumArm === 'chromium-combo';
 
   function replaceExact(source, label, target, replacement) {
     if (!source.includes(target)) {
@@ -238,6 +240,10 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   // @provenance rule: rule_mw_step_locations
   function patchWorkerProcessEntryJs(source) {
     const prelude = `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});\n`;
+    if (lifecycle) {
+      source = replaceExact(source, 'warm-test-start', 'entries.delete(tests[i].id);',
+        `entries.delete(tests[i].id);\n        require(${JSON.stringify(warmPoolPath)}).warmContextPool.testStarted();`);
+    }
 
     // Internal steps have no reporter or trace location. Keep the original
     // capture for boxed steps and whenever a public location needs inference.
@@ -617,6 +623,39 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   }
 
   function patchCoreBundleJs(source) {
+    if (lifecycle || chromiumArm === 'v8-safe' || chromiumArm === 'v8-optin') {
+      const pool = require('node:url').pathToFileURL(path.join(__dirname, 'browserPool.mjs')).href;
+      source = replaceExact(source, 'chromium-experiment-args',
+        'const chromeArguments = this._innerDefaultArgs(options);',
+        `const chromeArguments = (await import(${JSON.stringify(pool)})).experimentArgs(this._innerDefaultArgs(options), ${JSON.stringify(chromiumArm)});`);
+    }
+    if (lifecycle) {
+      // Subsequent documents get the utility world from the new-document script.
+      source = replaceExact(source, 'blank-world-init',
+        '              this._client._sendMayFail("Page.createIsolatedWorld", {',
+        `              const createWorld = () => this._client._sendMayFail("Page.createIsolatedWorld", {`);
+      source = replaceExact(source, 'blank-world-defer',
+        '                worldName: this._crPage.utilityWorldName\n              });\n            }\n            const isInitialEmptyPage',
+        `                worldName: this._crPage.utilityWorldName
+              });
+              if (this._isMainFrame() && localFrames.length === 1 && ["", ":", "about:blank"].includes(frame.url()))
+                frame.__mwCreateWorld = createWorld;
+              else
+                createWorld();
+            }
+            const isInitialEmptyPage`);
+      source = replaceExact(source, 'blank-world-demand',
+        'return this._contextData.get(world).contextPromise.then(',
+        `if (world === "utility" && this.__mwCreateWorld) {
+          const createWorld = this.__mwCreateWorld;
+          this.__mwCreateWorld = undefined;
+          if (!this._contextData.get(world).context)
+            createWorld();
+        }
+        return this._contextData.get(world).contextPromise.then(`);
+      source = replaceExact(source, 'blank-world-clear', 'contextCreated(world, context2) {',
+        'contextCreated(world, context2) {\n        if (world === "utility") this.__mwCreateWorld = undefined;');
+    }
     // Treat the virtual worker's dispatch frame like Playwright's own runner
     // frames. Otherwise test.step({box:true}) can point at runtimeBootstrap.
     source = replaceExact(
@@ -889,6 +928,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '      this._queue = [];',
         '    } else {',
         '      this._queue = testGroups;',
+        ...(lifecycle ? ['      __bwWarmPool.remainingTests = testGroups.reduce((n, group) => n + group.tests.length, 0);'] : []),
         '      for (const group of testGroups)',
         '        this._updateCounterForWorkerHash(group.workerHash, 1);',
         '    }',

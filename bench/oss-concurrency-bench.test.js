@@ -299,11 +299,11 @@ test(`${comparison} comparisons preserve boxed and API step locations and CDP pa
     '--target-url', `http://127.0.0.1:${origin.address().port}`,
     '--workers', '1', '--no-profile', '--out-dir', 'reports', '--spec-filter', 'ALL',
   ], { cwd: dir, env: { ...process.env, BENCH_CPU_SWEEP: String(!protocol), BENCH_PROTOCOL_SWEEP: String(protocol), BENCH_PROBE: 'true',
-    BENCH_PROTOCOL_CANDIDATES: focused ? 'protocol-combined,stacks,cbor-profile' : '',
+    BENCH_PROTOCOL_CANDIDATES: focused ? 'protocol-combined,stacks,cbor-profile,v8-safe,page-lifecycle,chromium-combo,v8-optin' : '',
     BENCH_SKIP_PSS: 'true', GITHUB_STEP_SUMMARY: '' } });
   const { rows, meta } = JSON.parse(fs.readFileSync(path.join(dir, 'reports/results.json')));
   assert.deepEqual(rows.map(r => r.arm), focused ? [
-    'stock', 'millwright', 'protocol-combined', 'stacks', 'cbor-profile', 'repeat-control',
+    'stock', 'millwright', 'protocol-combined', 'stacks', 'cbor-profile', 'v8-safe', 'page-lifecycle', 'chromium-combo', 'v8-optin', 'repeat-control',
   ] : protocol ? [
     'stock', 'millwright', 'one-write', 'cbor', 'locator', 'window', 'stacks', 'protocol-combined', 'repeat-control',
   ] : [
