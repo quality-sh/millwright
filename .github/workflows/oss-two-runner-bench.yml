@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       protocol_sweep:
-        description: "Compare fresh-context JSON, binary CDP, locator reads and stacks on xyflow or Lexical"
+        description: "Compare protocol or V8 cache candidates on xyflow or Lexical"
         type: boolean
         default: false
       protocol_candidates:

@@ -8,17 +8,24 @@ test.describe.serial('HTTP cache isolation between tests', () => {
   let server, url, slot;
   let value = 'A';
   let requests = 0;
+  let posts = 0;
 
   test.beforeAll(async () => {
     server = http.createServer((req, res) => {
+      if (req.method === 'POST') ++posts;
+      if (req.url === '/mutable.js') {
+        res.writeHead(200, { 'Content-Type': 'application/javascript', 'Cache-Control': 'public, max-age=3600' });
+        res.end(`window.currentValue = "${value}";`);
+        return;
+      }
       if (req.url === '/value') {
         ++requests;
         res.writeHead(200, { 'Content-Type': 'text/plain', 'Cache-Control': 'public, max-age=3600' });
         res.end(value);
         return;
       }
-      res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
-      res.end('<!doctype html><title>Cache test</title>');
+      res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-cache' });
+      res.end('<!doctype html><title>Cache test</title>' + (slot ? '<script src="/mutable.js"></script>' : ''));
     });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     url = `http://127.0.0.1:${server.address().port}/`;
@@ -33,7 +40,10 @@ test.describe.serial('HTTP cache isolation between tests', () => {
     slot = context.__bwV8Slot;
     if (process.env.MILLWRIGHT_V8_CODE_CACHE === '1')
       expect(slot).toBeTruthy();
-    await page.goto(url);
+    const response = await page.goto(url);
+    if (slot && process.env.MILLWRIGHT_V8_FAST_RESET === '1')
+      expect(response.headers()['cache-control']).toContain('no-store');
+    if (slot) expect(await page.evaluate(() => window.currentValue)).toBe('A');
     expect(await page.evaluate(async () => (await fetch('/value')).text())).toBe('A');
     value = 'B';
     expect(await page.evaluate(async () => (await fetch('/value')).text())).toBe('A');
@@ -44,6 +54,8 @@ test.describe.serial('HTTP cache isolation between tests', () => {
     if (slot)
       expect(context.__bwV8Slot === slot).toBe(true);
     await page.goto(url);
+    if (slot) expect(await page.evaluate(() => window.currentValue)).toBe('B');
+    expect(posts).toBe(0);
     expect(await page.evaluate(async () => (await fetch('/value')).text())).toBe('B');
     expect(requests).toBe(2);
   });

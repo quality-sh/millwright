@@ -330,11 +330,11 @@ test(`${comparison} comparisons preserve boxed and API step locations and CDP pa
     '--target-url', `http://127.0.0.1:${origin.address().port}`,
     '--workers', '1', '--no-profile', '--out-dir', 'reports', '--spec-filter', 'ALL',
   ], { cwd: dir, env: { ...process.env, BENCH_CPU_SWEEP: String(!protocol), BENCH_PROTOCOL_SWEEP: String(protocol), BENCH_PROBE: 'true',
-    BENCH_PROTOCOL_CANDIDATES: focused ? 'protocol-combined,stacks,node-fastpath,cbor-profile,wave0-pace,v8-safe,page-lifecycle,chromium-combo,v8-optin,mega-stack,mega-stack-acf' : '',
+    BENCH_PROTOCOL_CANDIDATES: focused ? 'protocol-combined,stacks,node-fastpath,cbor-profile,wave0-pace,v8-safe,page-lifecycle,chromium-combo,v8-optin,mega-stack,mega-stack-acf,mega-v8cc-fast,mega-https-cache' : '',
     BENCH_SKIP_PSS: 'true', GITHUB_STEP_SUMMARY: '' } });
   const { rows, meta } = JSON.parse(fs.readFileSync(path.join(dir, 'reports/results.json')));
   assert.deepEqual(rows.map(r => r.arm), focused ? [
-    'stock', 'millwright', 'protocol-combined', 'stacks', 'node-fastpath', 'cbor-profile', 'wave0-pace', 'v8-safe', 'page-lifecycle', 'chromium-combo', 'v8-optin', 'mega-stack', 'mega-stack-acf', 'repeat-control',
+    'stock', 'millwright', 'protocol-combined', 'stacks', 'node-fastpath', 'cbor-profile', 'wave0-pace', 'v8-safe', 'page-lifecycle', 'chromium-combo', 'v8-optin', 'mega-stack', 'mega-stack-acf', 'mega-v8cc-fast', 'mega-https-cache', 'repeat-control',
   ] : protocol ? [
     'stock', 'millwright', 'one-write', 'cbor', 'locator', 'window', 'stacks', 'protocol-combined', 'repeat-control',
   ] : [
@@ -377,7 +377,7 @@ test('ALL includes upstream exclusions and captures each repeat from both runner
       await page.setContent('<button>Click</button>');
       await page.locator('button').click();
     });
-    test('two', async () => {});
+    test.describe('nested', () => { test('two', async () => {}); });
   `);
   const probe = http.createServer((_, res) => res.end('{"assetRequests":0}'));
   await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve));

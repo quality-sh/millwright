@@ -64,7 +64,8 @@ async function measure(kind, reset) {
     const complete = once(cdp, 'Tracing.tracingComplete');
     await cdp.send('Tracing.end');
     await complete;
-    assert.equal(requests, reset ? loads : 1);
+    assert.equal(requests, 1);
+    assert.ok(deserializations > 0, `No ${kind} bytecode consumed (reset=${reset})`);
     assert.ok(evaluations >= loads, 'No usable script trace');
     return { chromium: browser.version(), kind, reset, loads, requests, deserializations };
   } finally {
