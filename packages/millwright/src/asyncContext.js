@@ -148,8 +148,13 @@ class SharedBrowserPool {
     options.headless = use.headless ?? options.headless ?? true;
     options.channel = use.channel ?? options.channel;
     // A speculative failure should be reported by the actual browser fixture.
-    await Promise.allSettled(Array.from({ length: roots }, (_, index) =>
-      this.acquire(require('playwright'), 'chromium', index, options)));
+    const launches = Array.from({ length: roots }, (_, index) =>
+      this.acquire(require('playwright'), 'chromium', index, options));
+    if (process.env.MILLWRIGHT_V8_FAST_RESET === '1' && process.env.MILLWRIGHT_V8_CODE_CACHE === '1') {
+      const { v8CodeCachePool } = require('./v8CodeCachePool.js');
+      launches.push(v8CodeCachePool.prewarm(use, options, Math.min(config.config.workers, groups.length)));
+    }
+    await Promise.allSettled(launches);
   }
 
   // @provenance rule: rule_mw_pool_crash_respawn

@@ -38,7 +38,7 @@ class SlotProxy extends SharedAssetProxy {
     res.end();
   }
 
-  async evict(page, origins) {
+  async evict(page, origins, cdp) {
     if (!this.mutable.size) return;
     this.resetToken = randomUUID();
     const targets = [...this.mutable];
@@ -48,7 +48,14 @@ class SlotProxy extends SharedAssetProxy {
       throw new Error('Multiple mutable cache partitions');
     // A real document establishes the same network isolation key. Verify the
     // loopback path before issuing any unsafe method, and bypass SW handlers.
-    const response = await page.goto(`${origin}/.mw-reset-${this.resetToken}`, { timeout: 5000, waitUntil: 'commit' });
+    // Drive only this internal navigation over CDP. Playwright's slowMo is
+    // for user actions; waiting for commit and proxy acknowledgement suffices.
+    const url = `${origin}/.mw-reset-${this.resetToken}`;
+    const [response] = await Promise.all([
+      page.waitForResponse(url, { timeout: 5000 }),
+      page.waitForURL(url, { timeout: 5000, waitUntil: 'commit' }),
+      cdp.send('Page.navigate', { url }),
+    ]);
     if (response?.headers()['x-millwright-reset'] !== this.resetToken)
       throw new Error('Missing reset proxy acknowledgement');
     await page.evaluate(async ({ targets, token }) => {

@@ -311,6 +311,7 @@ test(`${comparison} comparisons preserve boxed and API step locations and CDP pa
     test('location', async ({ page }) => {
       await test.step('boxed', async () => {
         const payload = '🏭\\0'.repeat(30000);
+        if (process.env.MILLWRIGHT_V8_FAST_RESET === '1') expect(page.context().__bwV8Slot?.prewarmed).toBe(true);
         expect(await page.evaluate(s => s, payload)).toBe(payload);
       }, { box: true });
       await page.setContent('<button>Ready</button>');
@@ -358,7 +359,7 @@ test(`${comparison} comparisons preserve boxed and API step locations and CDP pa
   assert.deepEqual(Object.keys(meta.cpuVariants), rows.map(r => r.arm));
   const locations = row => row.diagnostics.coordinator.tests[0].steps
     .filter(s => s.category !== 'hook').map(s => [s.title, s.location?.line, s.location?.column, s.location?.file]);
-  assert.deepEqual(locations(rows[0]).map(([, line]) => line), focused ? [4, 8, 9, 10, 26] : [4, 8, 9]);
+  assert.deepEqual(locations(rows[0]).map(([, line]) => line), focused ? [4, 9, 10, 11, 27] : [4, 9, 10]);
   for (const row of rows) {
     assert.ok(row.strictPass);
     assert.equal(row.timingSource, 'worker-hooks');
