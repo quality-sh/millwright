@@ -21,6 +21,18 @@ else
   export PORT=3000 STATIC_DIR=/tmp/target-app/examples/react/dist
 fi
 export TARGET_URL="http://127.0.0.1:$PORT"
+if [[ "$TARGET_APP" == xyflow && $(jq -r '.variant' <<< "$BENCH_CANDIDATE") == packed-https ]]; then
+  # Both arms use the same TLS origin. Only the control connects directly.
+  tls_dir=$(mktemp -d)
+  trap 'rm -rf "$tls_dir"' EXIT
+  export NODE_EXTRA_CA_CERTS="$tls_dir/cert.pem" BENCH_TLS_KEY="$tls_dir/key.pem"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+    -subj /CN=localhost -addext subjectAltName=IP:127.0.0.1 \
+    -keyout "$BENCH_TLS_KEY" -out "$NODE_EXTRA_CA_CERTS"
+  BENCH_ORIGIN_PIN=$(openssl x509 -in "$NODE_EXTRA_CA_CERTS" -pubkey -noout |
+    openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl base64 -A)
+  export BENCH_ORIGIN_PIN CURL_CA_BUNDLE="$NODE_EXTRA_CA_CERTS" TARGET_URL="https://127.0.0.1:$PORT"
+fi
 
 app=/sys/fs/cgroup/mw-app
 export BENCH_CGROUP=/sys/fs/cgroup/mw-bench
@@ -35,7 +47,7 @@ echo 0 | sudo tee "$BENCH_CGROUP/memory.swap.max"
 
 taskset -c 2,3 node bench/static-host.mjs > "$OUT_DIR/origin.log" 2>&1 &
 pid=$!
-trap 'kill "$pid" || true; wait "$pid" || true' EXIT
+trap 'kill "$pid" || true; wait "$pid" || true; if [[ -n ${tls_dir:-} ]]; then rm -rf "$tls_dir"; fi' EXIT
 echo "$pid" | sudo tee "$app/cgroup.procs"
 curl --retry 8 --retry-connrefused -fsS "$TARGET_URL/__mw_health"
 grep -qx "$pid" "$app/cgroup.procs"

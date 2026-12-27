@@ -1,6 +1,7 @@
 'use strict';
 
 /**
+ * @typedef {import('node:net').Socket & {proxyOrigin: URL, packedRoute: import('./syntheticOriginRouter').Route | null}} ProxySocket
  * @typedef {http.IncomingHttpHeaders} Headers
  * @typedef {ReturnType<SharedAssetProxy['_store']>} CacheResult
  * @typedef {(entry: CacheResult) => void} SettleCache
@@ -13,7 +14,7 @@
 // 127.0.0.1:0 (Tier-1 loopback security).
 //
 // Isolation & correctness guarantees:
-// 1. HTTPS CONNECT requests are tunneled untouched at TCP level (never MITMs TLS).
+// 1. Only explicitly pinned origins and registered packed HTTPS aliases terminate locally.
 // 2. Only static HTTP GET 200 responses with EXPLICIT RFC-9111 shared-cache headers are cached:
 //    - Must contain Cache-Control with `immutable` OR positive `s-maxage`/`max-age`.
 //    - Unmarked responses (no Cache-Control) are NEVER cached.
@@ -27,7 +28,10 @@
 //    so user route mocks ALWAYS take precedence with zero LIFO hacks.
 
 const http = require('node:http');
+const https = require('node:https');
 const net = require('node:net');
+const tls = require('node:tls');
+const { localIdentity } = require('./localIdentity.js');
 const { SyntheticOriginRouter, MAX_REWRITE_BODY_BYTES } = require('./syntheticOriginRouter.js');
 
 const MAX_ENTRY_BYTES = 10 * 1024 * 1024; // 10 MiB per asset
@@ -93,11 +97,12 @@ const ASSET_PATH = /\.(?:m?js|css|woff2?|ttf|otf|png|jpe?g|webp|gif|ico|svg|avif
  * @param {string | undefined} method
  * @param {string} url
  * @param {Headers} headers
+ * @param {boolean} [secure]
  */
-function isEligibleRequest(method, url, headers) {
+function isEligibleRequest(method, url, headers, secure = false) {
   if (method !== 'GET')
     return false;
-  if (!url || !url.startsWith('http://'))
+  if (!url || !url.startsWith(secure ? 'https://' : 'http://'))
     return false;
   if (!headers)
     return false;
@@ -306,6 +311,22 @@ function parseConnectTarget(authority) {
 }
 
 class SharedAssetProxy {
+  /** @type {ReturnType<typeof localIdentity> | undefined} */
+  packedIdentity;
+  /** @type {URL | undefined} */
+  origin;
+  /** @type {http.Server | undefined} */
+  _tlsHttp;
+  /** @type {SharedAssetProxy | undefined} */
+  slotCache;
+  /** @type {string | null} */
+  resetToken = null;
+
+  /** @param {http.IncomingMessage} req @param {http.IncomingMessage} res @param {string} url */
+  retainResponse(req, res, url) {
+    return false;
+  }
+
   constructor(maxBytes = MAX_TOTAL_BYTES) {
     this._maxBytes = maxBytes;
     this._totalBytes = 0;
@@ -457,6 +478,8 @@ class SharedAssetProxy {
 
   // @provenance rule: rule_mw_proxy_loopback_bind
   async ensureStarted() {
+    if (this === sharedAssetProxy && process.env.MILLWRIGHT_ASSET_CACHE === '1' && process.env.MILLWRIGHT_V8_CODE_CACHE !== '1')
+      this.enablePinnedOrigin(process.env.MILLWRIGHT_HTTPS_CACHE_ORIGIN);
     if (this._port)
       return this.url();
     if (this._startPromise)
@@ -533,6 +556,22 @@ class SharedAssetProxy {
     return port === this._port && (h === '127.0.0.1' || h === 'localhost' || h === '::1');
   }
 
+  /** @param {string | undefined} origin */
+  enablePinnedOrigin(origin) {
+    if (!origin || this.origin?.origin === origin) return;
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'https:' || parsed.origin !== origin)
+      throw new Error('MILLWRIGHT_HTTPS_CACHE_ORIGIN must be an exact HTTPS origin');
+    this.identity = localIdentity(parsed.hostname.replace(/^\[|\]$/g, ''));
+    this.origin = parsed;
+  }
+
+  launchPin() {
+    if (process.env.MILLWRIGHT_PACK_RENDERERS === '1')
+      this.packedIdentity ??= localIdentity('*.localhost');
+    return [this.identity?.pin, this.packedIdentity?.pin].filter(Boolean).join(',');
+  }
+
   // @provenance rule: rule_mw_proxy_https_passthrough
   /**
    * @param {http.IncomingMessage} req
@@ -540,13 +579,34 @@ class SharedAssetProxy {
    * @param {Buffer} head
    */
   _handleConnect(req, clientSocket, head) {
-    this.tunnels++;
     const target = parseConnectTarget(req.url);
     if (!target || this._isSelfLoop(target.host, target.port)) {
       clientSocket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
       return;
     }
 
+    const authority = target.port === 443 ? target.host : `${target.host}:${target.port}`;
+    const route = this._router.resolve(authority);
+    const packed = route?.syntheticOrigin === `https://${authority}` && this.packedIdentity;
+    const pinned = this.origin && req.url === `${this.origin.hostname}:${this.origin.port || 443}`;
+    if (packed || pinned) {
+      const identity = packed || this.identity;
+      if (!identity) return clientSocket.destroy();
+      clientSocket.on('error', () => clientSocket.destroy());
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head.length) clientSocket.unshift(head);
+      const secure = new tls.TLSSocket(clientSocket, { isServer: true, secureContext: identity.context });
+      secure.on('error', () => secure.destroy());
+      Object.assign(secure, {
+        proxyOrigin: packed ? new URL(route.syntheticOrigin) : this.origin,
+        packedRoute: packed ? route : null,
+      });
+      this._tlsHttp ??= http.createServer((req, res) => this._handleHttpRequest(req, res, /** @type {ProxySocket} */ (req.socket).proxyOrigin));
+      this._tlsHttp.emit('connection', secure);
+      return;
+    }
+    if (this.resetToken) return clientSocket.destroy();
+    this.tunnels++;
     const upstream = net.connect({ host: target.host, port: target.port });
     this._activeSockets.add(upstream);
     upstream.on('close', () => this._activeSockets.delete(upstream));
@@ -588,12 +648,17 @@ class SharedAssetProxy {
   /**
    * @param {http.IncomingMessage} clientReq
    * @param {http.ServerResponse} clientRes
+   * @param {URL} [secureOrigin]
    */
-  _handleHttpRequest(clientReq, clientRes) {
+  _handleHttpRequest(clientReq, clientRes, secureOrigin) {
     let parsed;
     try {
       const rawUrl = clientReq.url || '';
-      if (rawUrl.startsWith('http://') || rawUrl.startsWith('https://')) {
+      if (secureOrigin) {
+        if (!rawUrl.startsWith('/') || clientReq.headers.host !== secureOrigin.host)
+          throw new Error('Unexpected CONNECT authority');
+        parsed = new URL(secureOrigin.origin + rawUrl);
+      } else if (rawUrl.startsWith('http://') || rawUrl.startsWith('https://')) {
         parsed = new URL(rawUrl);
       } else if (clientReq.headers.host) {
         parsed = new URL(rawUrl, `http://${clientReq.headers.host}`);
@@ -608,19 +673,24 @@ class SharedAssetProxy {
       return;
     }
 
-    if (parsed.protocol !== 'http:') {
+    if (parsed.protocol !== (secureOrigin ? 'https:' : 'http:')) {
       clientRes.writeHead(501);
       clientRes.end('Unsupported proxy protocol');
       return;
     }
 
     const syn = this._router.resolve(parsed.host);
+    if ((secureOrigin && (syn ?? null) !== /** @type {ProxySocket} */ (clientReq.socket).packedRoute) || (syn && syn.syntheticOrigin !== parsed.origin)) {
+      clientRes.writeHead(421);
+      clientRes.end();
+      return;
+    }
     const targetHost = syn
       ? syn.realHostname
       : (parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')
         ? parsed.hostname.slice(1, -1)
         : parsed.hostname);
-    const targetPort = syn ? syn.realPort : (parsed.port ? Number(parsed.port) : 80);
+    const targetPort = syn ? syn.realPort : (parsed.port ? Number(parsed.port) : secureOrigin ? 443 : 80);
     if (this._isSelfLoop(targetHost, targetPort)) {
       clientRes.writeHead(400);
       clientRes.end('Proxy loop rejected');
@@ -632,8 +702,8 @@ class SharedAssetProxy {
     // - In default 'passthrough' mode without hostInvariantAssets, keep cache slot-scoped so
     //   host-dependent assets without Vary: Host can never leak across tests.
     const cacheKeyUrl = this._router.getCacheKeyUrl(parsed, syn);
-    const cacheEnabled = process.env.MILLWRIGHT_ASSET_CACHE === '1' || !syn;
-    const eligible = cacheEnabled && isEligibleRequest(clientReq.method, cacheKeyUrl, clientReq.headers);
+    const cacheEnabled = process.env.MILLWRIGHT_ASSET_CACHE === '1' || (!syn && !this.slotCache);
+    const eligible = cacheEnabled && isEligibleRequest(clientReq.method, cacheKeyUrl, clientReq.headers, !!secureOrigin);
 
     if (!eligible) {
       this.bypassed++;
@@ -642,7 +712,8 @@ class SharedAssetProxy {
     }
 
     // 1. Fast path: zero-base64 in-memory cache hit
-    const cached = this._lookup(cacheKeyUrl, clientReq.headers);
+    const cache = this.slotCache || this;
+    const cached = cache._lookup(cacheKeyUrl, clientReq.headers);
     if (cached) {
       clientRes.writeHead(cached.status, cached.statusMessage, this._router.rewriteResponseHeadersObj(cached.headers, syn));
       clientRes.end(cached.body);
@@ -652,14 +723,14 @@ class SharedAssetProxy {
     // 2. Coalesce concurrent unauthenticated cold fetches to prevent thundering herd
     const canCoalesce = !clientReq.headers.cookie;
     const inflightKey = `${cacheKeyUrl}\0ae=${String(clientReq.headers['accept-encoding'] || '').toLowerCase()}`;
-    const inflight = canCoalesce && this._inflight.get(inflightKey);
+    const inflight = canCoalesce && cache._inflight.get(inflightKey);
     if (inflight) {
       inflight.then((entry) => {
         if (clientRes.writableEnded || clientRes.destroyed)
           return;
         if (entry && Date.now() < entry.expiresAt) {
-          this.hits++;
-          this.bytesSaved += entry.size;
+          cache.hits++;
+          cache.bytesSaved += entry.size;
           clientRes.writeHead(entry.status, entry.statusMessage, this._router.rewriteResponseHeadersObj(entry.headers, syn));
           clientRes.end(entry.body);
           return;
@@ -670,7 +741,7 @@ class SharedAssetProxy {
       return;
     }
 
-    this.misses++;
+    cache.misses++;
     /** @type {SettleCache | null} */
     let resolveInflight = null;
     if (canCoalesce) {
@@ -680,11 +751,11 @@ class SharedAssetProxy {
         resolveInflight = val => {
           if (settled) return;
           settled = true;
-          this._inflight.delete(inflightKey);
+          cache._inflight.delete(inflightKey);
           resolve(val);
         };
       });
-      this._inflight.set(inflightKey, p);
+      cache._inflight.set(inflightKey, p);
     }
 
     this._streamForward(parsed, cacheKeyUrl, targetHost, targetPort, clientReq, clientRes, true, resolveInflight, syn);
@@ -712,20 +783,25 @@ class SharedAssetProxy {
       reqHeaders.host = parsed.host;
     }
 
-    const upstreamReq = http.request(
+    const transport = parsed.protocol === 'https:' ? https : http;
+    const upstreamReq = transport.request(
       {
         hostname: targetHost,
         port: targetPort,
         method: clientReq.method,
         path: parsed.pathname + parsed.search,
         headers: reqHeaders,
-        agent: this._agent ?? false,
+        agent: transport === https ? https.globalAgent : this._agent ?? false,
       },
       (upstreamRes) => {
         const status = upstreamRes.statusCode || 502;
         const statusMessage = upstreamRes.statusMessage;
 
-        const policy = tryCache ? evaluateCacheableResponse(status, upstreamRes.headers, clientReq.headers) : null;
+        let policy = tryCache ? evaluateCacheableResponse(status, upstreamRes.headers, clientReq.headers) : null;
+        if (policy && parsed.protocol === 'https:' && !parseCacheControl(upstreamRes.headers['cache-control']).has('immutable'))
+          policy = null;
+        if (this.slotCache && !this.retainResponse(clientReq, upstreamRes, canonicalUrl))
+          policy = null;
         const contentLength = parseNonNegativeInt(String(upstreamRes.headers['content-length'] || ''));
         const tooLarge = contentLength !== null && contentLength > MAX_ENTRY_BYTES;
 
@@ -831,7 +907,7 @@ class SharedAssetProxy {
             return;
           }
           const body = Buffer.concat(chunks, total);
-          const entry = this._store(canonicalUrl, clientReq.headers, status, statusMessage, upstreamRes.headers, body, policy);
+          const entry = (this.slotCache || this)._store(canonicalUrl, clientReq.headers, status, statusMessage, upstreamRes.headers, body, policy);
           if (resolveInflight) resolveInflight(entry);
           if (!clientRes.writableEnded && !clientRes.destroyed) {
             const rawOut = entry ? entry.headers : stripHopByHopHeaders(upstreamRes.headers);

@@ -7,25 +7,45 @@
 //
 // Between tests on a slot, Millwright resets browser state:
 // - Opens a fresh untouched about:blank anchor page and closes every page touched by the prior test.
-// - Clears all cookies via Playwright + CDP Network.clearBrowserCookies.
-// - Clears Chromium's HTTP response cache; CacheStorage is a separate store.
+// - Clears all cookies via CDP Network.clearBrowserCookies.
+// - Evicts mutable HTTP responses through the slot's loopback proxy.
 // - Clears localStorage, sessionStorage, IndexedDB, CacheStorage, WebSQL, ServiceWorkers,
 //   shared storage, and interest groups for every origin touched during the test via
 //   CDP Storage.clearDataForOrigin.
 // - Clears permissions, unroutes custom handlers, and resets context overrides.
 //
-// launchPersistentContext adds one Chromium browser per slot. On the pinned
-// shell, clearing the HTTP cache also removed the observed bytecode benefit.
+// launchPersistentContext adds one Chromium browser per slot.
 
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { SlotProxy } = require('./slotProxy.js');
 
 const {
   workerStorage,
   launchOptionsSignature,
   applyMillwrightChromiumLaunchOptions,
 } = require('./asyncContext.js');
+
+/**
+ * @typedef {typeof import('playwright')} Playwright
+ * @typedef {import('playwright').LaunchOptions} LaunchOptions
+ * @typedef {import('playwright').BrowserContextOptions & Record<string, unknown>} Options
+ * @typedef {import('playwright').Page & {__mwV8OriginTracked?: boolean}} Page
+ * @typedef {Page & {_connection?: {toImpl?: (page: Page) => {
+ *   delegate?: {_mainFrameSession?: {_client?: import('playwright').CDPSession}}
+ * }}}} InternalPage
+ * @typedef {import('playwright').BrowserContext & import('node:events').EventEmitter & {
+ *   __bwWarmPage?: Page | null, __bwOwnerTestInfo?: unknown, __bwV8Slot?: Slot, _routes?: unknown[]
+ * }} Context
+ * @typedef {{
+ *   key: string, userDataDir: string, context: Context, realClose: Context['close'],
+ *   sessionFactory: Context['newCDPSession'], proxy: SlotProxy, anchorPage: Page | null,
+ *   origins: Set<string>, defaultContextOptions: Options, alive: boolean, leased: boolean,
+ *   retireOnRelease: boolean, releasePromise: Promise<void> | null, prewarmed?: boolean,
+ *   overrides: Set<string>, listeners: Map<string | symbol, Function[]>
+ * }} Slot
+ */
 
 const DISQUALIFYING_CONTEXT_KEYS = new Set([
   'recordVideo',
@@ -48,6 +68,12 @@ const CLEARABLE_STORAGE_TYPES = [
   'interest_groups',
 ].join(',');
 
+/**
+ * @param {string} browserName
+ * @param {Options} options
+ * @param {boolean} captureVideo
+ * @param {boolean} traceActive
+ */
 function canUsePersistentSlot(browserName, options, captureVideo, traceActive) {
   if (process.env.MILLWRIGHT_V8_CODE_CACHE !== '1')
     return false;
@@ -62,9 +88,11 @@ function canUsePersistentSlot(browserName, options, captureVideo, traceActive) {
   return true;
 }
 
+/** @param {Options} options */
 function stableContextSignature(options) {
   if (!options || typeof options !== 'object')
     return '{}';
+  /** @type {Record<string, unknown>} */
   const clean = {};
   for (const k of Object.keys(options).sort()) {
     const v = options[k];
@@ -93,6 +121,10 @@ function resolveTmpfsBaseDir() {
   return os.tmpdir();
 }
 
+/**
+ * @param {string} rawUrl
+ * @param {Set<string>} originSet
+ */
 function recordOriginFromUrl(rawUrl, originSet) {
   if (!rawUrl || typeof rawUrl !== 'string')
     return;
@@ -107,6 +139,10 @@ function recordOriginFromUrl(rawUrl, originSet) {
   }
 }
 
+/**
+ * @param {Page} page
+ * @param {Set<string>} originSet
+ */
 function attachPageOriginTracker(page, originSet) {
   if (!page || page.__mwV8OriginTracked)
     return;
@@ -130,7 +166,10 @@ function attachPageOriginTracker(page, originSet) {
 class V8CodeCachePool {
   constructor() {
     // key -> slot { key, userDataDir, context, realClose, anchorPage, origins, defaultContextOptions, alive, leased, releasePromise }
+    /** @type {Map<string, Slot>} */
     this._slots = new Map();
+    /** @type {Map<string, Promise<string>>} */
+    this._seeds = new Map();
     this._createdDirs = new Set();
     this._exitHookInstalled = false;
     this.hits = 0;
@@ -157,8 +196,50 @@ class V8CodeCachePool {
     });
   }
 
+  /**
+   * @param {import('@playwright/test').PlaywrightWorkerOptions&Partial<import('@playwright/test').PlaywrightTestOptions>} use
+   * @param {LaunchOptions} launchOptions
+   * @param {number} count
+   */
+  async prewarm(use, launchOptions, count) {
+    if (process.env.MILLWRIGHT_V8_PRESEED_URL || count > 10 ||
+        (use.trace && use.trace !== 'off') || (use.video && use.video !== 'off'))
+      return;
+    // Predict the pinned Playwright fixture defaults. acquire() still requires
+    // an exact match at dispatch, including any per-test overrides.
+    /** @type {Options} */
+    const options = {
+      acceptDownloads: true, bypassCSP: false, colorScheme: 'light', hasTouch: false,
+      ignoreHTTPSErrors: false, isMobile: false, javaScriptEnabled: true, locale: 'en-US',
+      offline: false, viewport: { width: 1280, height: 720 }, serviceWorkers: 'allow',
+      baseURL: process.env.PLAYWRIGHT_TEST_BASE_URL, ...use.contextOptions,
+    };
+    for (const key of [...Object.keys(options), ...DISQUALIFYING_CONTEXT_KEYS, 'deviceScaleFactor',
+      'extraHTTPHeaders', 'geolocation', 'permissions', 'timezoneId', 'userAgent']) {
+      const value = use[/** @type {keyof typeof use} */ (key)];
+      if (value !== undefined) options[key] = value;
+    }
+    await Promise.allSettled(Array.from({ length: count }, async (_, index) => {
+      const slot = await this.acquire(require('playwright'), 'chromium', index, launchOptions, options, false, false);
+      if (slot) {
+        slot.prewarmed = true;
+        slot.leased = false;
+      }
+    }));
+  }
+
+  /**
+   * @param {Playwright} playwright
+   * @param {string} browserName
+   * @param {number} slotId
+   * @param {LaunchOptions} launchOptions
+   * @param {Options} combinedContextOptions
+   * @param {boolean} captureVideo
+   * @param {boolean} traceActive
+   */
   async acquire(playwright, browserName, slotId, launchOptions, combinedContextOptions, captureVideo, traceActive) {
-    if (!canUsePersistentSlot(browserName, combinedContextOptions, captureVideo, traceActive))
+    if (launchOptions?.proxy || launchOptions?.args?.some(arg => /^--(?:no-proxy|proxy-|ignore-certificate-errors)/.test(arg)) ||
+        !canUsePersistentSlot(browserName, combinedContextOptions, captureVideo, traceActive))
       return null;
 
     const ctxSig = stableContextSignature(combinedContextOptions);
@@ -168,7 +249,7 @@ class V8CodeCachePool {
     const launchSig = launchOptionsSignature(launchOptions);
     const key = `${slotId}:${launchSig}:${ctxSig}`;
 
-    let slot = this._slots.get(key);
+    const slot = this._slots.get(key);
     if (slot) {
       if (slot.releasePromise) {
         await slot.releasePromise.catch(() => {});
@@ -193,6 +274,55 @@ class V8CodeCachePool {
     }
 
     this._ensureExitCleanup();
+    const url = process.env.MILLWRIGHT_V8_PRESEED_URL;
+    let seed;
+    if (url) {
+      const seedKey = JSON.stringify([url, launchSig, ctxSig]);
+      if (!this._seeds.has(seedKey))
+        this._seeds.set(seedKey, workerStorage.exit(() =>
+          this._warmSeed(playwright, launchOptions, combinedContextOptions, url, seedKey)));
+      seed = await this._seeds.get(seedKey);
+    }
+    return this._createSlot(playwright, launchOptions, combinedContextOptions, key, slotId, seed);
+  }
+
+  /**
+   * @param {Playwright} playwright
+   * @param {LaunchOptions} launchOptions
+   * @param {Options} options
+   * @param {string} url
+   * @param {string} key
+   */
+  async _warmSeed(playwright, launchOptions, options, url, key) {
+    const slot = await this._createSlot(playwright, launchOptions, { ...options, serviceWorkers: 'block' }, key, 'seed');
+    try {
+      for (let i = 0; i < 2; i++) {
+        const page = slot.context.__bwWarmPage || slot.anchorPage;
+        slot.anchorPage = null;
+        slot.leased = true;
+        if (!page) throw new Error('Missing V8 seed page');
+        const response = await page.goto(url, { timeout: 15000 });
+        if (!response?.ok()) throw new Error(`V8 seed navigation failed: ${response?.status()}`);
+        await this.release(slot);
+        if (!slot.alive) throw new Error('V8 seed reset failed');
+      }
+    } finally {
+      // Flush Simple Cache indexes before any reader can copy the profile.
+      await slot.realClose();
+    }
+    console.log('[millwright] V8 seed ready after two loads');
+    return slot.userDataDir;
+  }
+
+  /**
+   * @param {Playwright} playwright
+   * @param {LaunchOptions} launchOptions
+   * @param {Options} combinedContextOptions
+   * @param {string} key
+   * @param {string|number} slotId
+   * @param {string} [seed]
+   */
+  async _createSlot(playwright, launchOptions, combinedContextOptions, key, slotId, seed) {
     const baseDir = resolveTmpfsBaseDir();
     const coordTag = process.env.MILLWRIGHT_COORD_PID ? `${process.env.MILLWRIGHT_COORD_PID}-` : '';
     // Never reopen a retired profile, even if removal failed.
@@ -200,17 +330,28 @@ class V8CodeCachePool {
     this._createdDirs.add(userDataDir);
     globalThis.__MILLWRIGHT_HOST_BRIDGE__?.notifyV8DirAdd(userDataDir);
 
-    const effectiveLaunch = await applyMillwrightChromiumLaunchOptions(launchOptions);
-    const mergedOpts = {
-      ...(combinedContextOptions || {}),
-      ...effectiveLaunch,
-    };
-
     const origins = new Set();
+    /** @type {Context} */
     let context;
+    let proxy;
     try {
-      context = await workerStorage.exit(() => playwright.chromium.launchPersistentContext(userDataDir, mergedOpts));
+      if (seed) {
+        for (const sub of ['Default/Cache', 'Default/Code Cache/js'])
+          await fs.promises.cp(path.join(seed, sub), path.join(userDataDir, sub), { recursive: true });
+      }
+      proxy = new SlotProxy(process.env.MILLWRIGHT_HTTPS_CACHE_ORIGIN);
+      const args = [...(launchOptions?.args || []), '--disable-features=BackgroundResourceFetch'];
+      if (process.env.MILLWRIGHT_V8_FAST_RESET === '1' && !args.some(arg => arg.startsWith('--renderer-process-limit=')))
+        args.push('--renderer-process-limit=1');
+      if (proxy.identity)
+        args.push(`--ignore-certificate-errors-spki-list=${proxy.identity.pin}`);
+      const effectiveLaunch = await applyMillwrightChromiumLaunchOptions({
+        ...launchOptions, args, proxy: { server: await proxy.ensureStarted() },
+      });
+      const mergedOpts = { ...combinedContextOptions, ...effectiveLaunch };
+      context = /** @type {Context} */ (await workerStorage.exit(() => playwright.chromium.launchPersistentContext(userDataDir, mergedOpts)));
     } catch (err) {
+      await proxy?.close();
       this._removeDir(userDataDir);
       throw err;
     }
@@ -227,11 +368,16 @@ class V8CodeCachePool {
       await initialPages[i].close().catch(() => {});
     }
 
-    slot = {
+    /** @type {Slot} */
+    const slot = {
+      overrides: new Set(),
+      listeners: new Map(),
       key,
       userDataDir,
       context,
       realClose,
+      sessionFactory: context.newCDPSession,
+      proxy,
       anchorPage: null,
       origins,
       defaultContextOptions: combinedContextOptions ? { ...combinedContextOptions } : {},
@@ -243,15 +389,27 @@ class V8CodeCachePool {
 
     // A storage reset cannot revoke code installed on the context. Retire
     // the profile before creating any new page that could execute that code.
-    for (const method of ['addInitScript', 'exposeFunction', 'exposeBinding', 'routeWebSocket']) {
-      const install = context[method].bind(context);
-      context[method] = (...args) => {
-        slot.retireOnRelease = true;
-        return install(...args);
-      };
+    for (const method of /** @type {const} */ (['addInitScript', 'exposeFunction', 'exposeBinding', 'routeWebSocket'])) {
+      const install = context[method];
+      Object.assign(context, {
+        [method](/** @type {unknown[]} */ ...args) {
+          slot.retireOnRelease = true;
+          return Reflect.apply(install, context, args);
+        },
+      });
     }
 
     context.__bwV8Slot = slot;
+    // Avoid broadcasting unchanged emulation options to every target.
+    for (const method of /** @type {const} */ (['setOffline', 'setExtraHTTPHeaders', 'setGeolocation'])) {
+      const apply = context[method];
+      Object.assign(context, {
+        [method](/** @type {unknown[]} */ ...args) {
+          slot.overrides.add(method);
+          return Reflect.apply(apply, context, args);
+        },
+      });
+    }
     if (anchorPage && !anchorPage.isClosed()) {
       context.__bwWarmPage = anchorPage;
     }
@@ -262,6 +420,7 @@ class V8CodeCachePool {
     };
 
     context.once('close', () => {
+      void proxy.close();
       slot.alive = false;
       slot.leased = false;
       if (this._slots.get(key) === slot)
@@ -270,10 +429,11 @@ class V8CodeCachePool {
 
     slot.listeners = new Map(context.eventNames().map(name => [name, context.rawListeners(name)]));
     this._slots.set(key, slot);
-    this.misses++;
+    if (slotId !== 'seed') this.misses++;
     return slot;
   }
 
+  /** @param {Slot} slot */
   _listenersChanged(slot) {
     const events = slot.context.eventNames();
     return events.length !== slot.listeners.size || events.some(name => {
@@ -283,6 +443,7 @@ class V8CodeCachePool {
     });
   }
 
+  /** @param {Slot} slot */
   async _retire(slot) {
     slot.alive = false;
     try {
@@ -295,6 +456,7 @@ class V8CodeCachePool {
   }
 
   // @provenance rule: rule_mw_http_cache_isolation
+  /** @param {Slot} slot */
   async release(slot) {
     if (!slot || !slot.leased)
       return;
@@ -309,58 +471,78 @@ class V8CodeCachePool {
       const ctx = slot.context;
       const oldPages = ctx.pages();
 
-      // Collect every origin visited across pages and cookies before clearing
+      // Session storage dies with the old pages. A cookie domain isn't a
+      // storage origin (it has no port); clear cookies profile-wide instead.
       for (const p of oldPages) {
         recordOriginFromUrl(p.url(), slot.origins);
         for (const f of p.frames())
           recordOriginFromUrl(f.url(), slot.origins);
       }
-      for (const c of await ctx.cookies()) {
-        const host = c.domain?.replace(/^\./, '');
-        if (host) {
-          slot.origins.add(`http://${host}`);
-          slot.origins.add(`https://${host}`);
-        }
-      }
-
-      // Open a brand-new untouched anchor page first so Chromium keeps the persistent
-      // context alive when all test pages are closed.
-      const freshBlank = await workerStorage.exit(() => ctx.newPage());
-      // pagehide handlers can still write storage while the old pages close.
-      for (const p of oldPages) {
-        if (!p.isClosed())
-          await p.close();
-      }
-
-      // CacheStorage does not include the browser's HTTP response cache.
-      // Each persistent slot has its own browser, so this cannot evict a sibling's responses.
-      const cdp = await workerStorage.exit(() => ctx.newCDPSession(freshBlank));
+      // Start the replacement before closing old targets. Do not clear data
+      // until all pagehide handlers have finished writing.
+      const defaults = slot.defaultContextOptions || {};
+      const fast = process.env.MILLWRIGHT_V8_FAST_RESET === '1';
+      // On clean slots Target.createTarget and Target.closeTarget travel
+      // in order on the same browser pipe. Overlap renderer initialization
+      // with close, but never race interception/emulation changes with it.
+      const overlap = fast && ctx._routes?.length === 0 && !slot.overrides.size &&
+        !defaults.offline && !defaults.extraHTTPHeaders;
+      const closePages = () => oldPages.filter(p => !p.isClosed()).map(p => p.close());
+      const [freshBlank] = await Promise.all([
+        workerStorage.exit(() => ctx.newPage()),
+        ctx.unrouteAll({ behavior: 'ignoreErrors' }),
+        (defaults.offline || slot.overrides.has('setOffline')) && ctx.setOffline(false),
+        (defaults.extraHTTPHeaders || slot.overrides.has('setExtraHTTPHeaders')) && ctx.setExtraHTTPHeaders({}),
+        ctx.clearPermissions(),
+        slot.overrides.has('setGeolocation') && ctx.setGeolocation(defaults.geolocation ?? null),
+        ...(overlap ? closePages() : []),
+      ]);
+      // Use the pinned in-process Playwright session only for stateless
+      // commands. Eviction needs a private session for the SW override.
+      const borrowed = overlap && !slot.proxy.mutable.size && ctx.newCDPSession === slot.sessionFactory &&
+        /** @type {InternalPage} */ (freshBlank)._connection?.toImpl?.(freshBlank)?.delegate?._mainFrameSession?._client;
+      const [cdp] = await Promise.all([
+        borrowed || workerStorage.exit(() => ctx.newCDPSession(freshBlank)),
+        ...(overlap ? [] : closePages()),
+      ]);
+      let anchor = freshBlank;
       try {
-        await cdp.send('Network.clearBrowserCookies');
-        for (const origin of slot.origins) {
-          await cdp.send('Storage.clearDataForOrigin', {
-            origin,
-            storageTypes: CLEARABLE_STORAGE_TYPES,
-          });
+        // A tunneled response has no observable cache policy. Never reuse
+        // its profile, or issue an eviction through an untrusted path.
+        if ([...slot.origins].some(origin => origin.startsWith('https:') && origin !== slot.proxy.origin?.origin))
+          throw new Error('Untracked HTTPS partition');
+        await Promise.all([
+          cdp.send('Network.clearBrowserCookies'),
+          ...Array.from(slot.origins, origin => cdp.send('Storage.clearDataForOrigin', {
+            origin, storageTypes: CLEARABLE_STORAGE_TYPES,
+          })),
+          !borrowed && cdp.send('Network.setBypassServiceWorker', { bypass: true }),
+        ]);
+        if (borrowed && slot.proxy.mutable.size)
+          throw new Error('Late mutable response during cleanup');
+        if (slot.proxy.mutable.size) {
+          // Keep the eviction document out of the next test's history.
+          // Build its untouched replacement while the local POSTs run.
+          [anchor] = await Promise.all([
+            workerStorage.exit(() => ctx.newPage()),
+            slot.proxy.evict(freshBlank, slot.origins, cdp),
+          ]);
         }
-        await cdp.send('Network.clearBrowserCache');
       } finally {
-        await cdp.detach();
+        if (!borrowed) await cdp.detach();
       }
 
       // Reset Playwright-level context state
-      await ctx.unrouteAll({ behavior: 'ignoreErrors' });
-      await ctx.clearCookies();
-      await ctx.clearPermissions();
-      const defaults = slot.defaultContextOptions || {};
-      await ctx.setExtraHTTPHeaders(defaults.extraHTTPHeaders || {});
-      await ctx.setGeolocation(defaults.geolocation ?? null);
-      await ctx.setOffline(Boolean(defaults.offline));
+      if (defaults.extraHTTPHeaders) await ctx.setExtraHTTPHeaders(defaults.extraHTTPHeaders);
+      if (defaults.offline) await ctx.setOffline(true);
+      slot.overrides.clear();
 
-      if (freshBlank.isClosed() || ctx.pages().length !== 1 || freshBlank.url() !== 'about:blank')
+      if (anchor !== freshBlank)
+        await freshBlank.close();
+      if (anchor.isClosed() || ctx.pages().length !== 1 || anchor.url() !== 'about:blank')
         throw new Error('Expected one untouched blank page after cleanup');
       slot.origins.clear();
-      slot.anchorPage = freshBlank;
+      slot.anchorPage = anchor;
     };
 
     const doRelease = async () => {
@@ -369,7 +551,7 @@ class V8CodeCachePool {
       try {
         await reset();
       } catch (error) {
-        console.warn(`[millwright] Discarding V8 slot after cleanup failed: ${error.message}`);
+        console.warn(`[millwright] Discarding V8 slot after cleanup failed: ${error instanceof Error ? error.message : error}`);
         return this._retire(slot);
       }
     };
@@ -379,6 +561,7 @@ class V8CodeCachePool {
     await slot.releasePromise;
   }
 
+  /** @param {string} dir */
   _removeDir(dir) {
     if (!dir)
       return;
@@ -393,6 +576,7 @@ class V8CodeCachePool {
   }
 
   async closeAll() {
+    this._seeds.clear();
     const slots = Array.from(this._slots.values());
     this._slots.clear();
     await Promise.all(

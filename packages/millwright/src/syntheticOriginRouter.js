@@ -99,7 +99,9 @@ class SyntheticOriginRouter {
   getOriginPolicy(applicationOrigin) {
     const cfg = this._activeConfig();
     const override = cfg.origins && cfg.origins[applicationOrigin];
-    const mode = (override && override.mode) || cfg.originMode || 'passthrough';
+    // The TLS peer and virtual host must both be the upstream application.
+    const mode = applicationOrigin.startsWith('https:') ? 'rewrite' :
+      (override && override.mode) || cfg.originMode || 'passthrough';
     const hostInvariantAssets = override && typeof override.hostInvariantAssets === 'boolean'
       ? override.hostInvariantAssets
       : Boolean(cfg.hostInvariantAssets);
@@ -117,13 +119,13 @@ class SyntheticOriginRouter {
     const synKey = String(syntheticHost || '').toLowerCase();
     if (!synKey || !realHost)
       return null;
-    const u = new URL(`http://${realHost}`);
+    const u = new URL(/^https?:\/\//.test(realHost) ? realHost : `http://${realHost}`);
     const realHostname = u.hostname.startsWith('[') && u.hostname.endsWith(']')
       ? u.hostname.slice(1, -1)
       : u.hostname;
-    const realPort = u.port ? Number(u.port) : 80;
+    const realPort = u.port ? Number(u.port) : u.protocol === 'https:' ? 443 : 80;
     const realOrigin = u.origin;
-    const syntheticOrigin = `http://${synKey}`;
+    const syntheticOrigin = `${u.protocol}//${synKey}`;
     const policy = this.getOriginPolicy(realOrigin);
     const rec = {
       // Explicit 3-value origin model

@@ -131,6 +131,8 @@ async function main() {
   const chromeBin = resolveChromiumExecutable();
   const pwArgs = passthrough.length === 0 ? ['test'] : passthrough;
   const serializedPackConfig = JSON.stringify(packConfig);
+  if (v8CodeCache)
+    process.env.MILLWRIGHT_V8_FAST_RESET ??= '1';
 
   // Fast path: in 'virtual' mode, run Playwright coordinator directly IN-PROCESS with lazy CDP-pipe
   // shared browser roots (saves extra wrapper Node process, WebSocket proxy, and N*142 MiB V8 isolates!)

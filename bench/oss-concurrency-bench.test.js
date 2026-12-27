@@ -65,7 +65,7 @@ test('local ABBA isolates candidate CLI, Chromium arguments and environment', as
   fs.symlinkSync(fileURLToPath(new URL('../node_modules', import.meta.url)), path.join(checkout, 'node_modules'));
   const cli = path.join(checkout, 'packages/millwright/bin/millwright.mjs');
   fs.writeFileSync(cli, fs.readFileSync(cli, 'utf8').replace('const __dirname', `process.env.REF_MARK='yes';\nconst __dirname`));
-  const candidate = { name: 'flags', ref: 'exp/test', flags: ['--js-flags=--expose-gc'], env: { CANDIDATE: 'yes' } };
+  const candidate = { name: 'flags', variant: 'packed-https', ref: 'exp/test', flags: ['--js-flags=--expose-gc'], env: { CANDIDATE: 'yes' } };
   await promisify(execFile)(process.execPath, [
     fileURLToPath(new URL('./oss-concurrency-bench.mjs', import.meta.url)),
     '--target-app', 'xyflow', '--app-dir', dir, '--tunnel-mode', 'local',
@@ -76,6 +76,7 @@ test('local ABBA isolates candidate CLI, Chromium arguments and environment', as
   const { rows } = JSON.parse(fs.readFileSync(path.join(dir, 'reports/results.json')));
   assert.deepEqual(rows.map(r => r.arm), ['control-1', 'treatment-1', 'treatment-2', 'control-2']);
   assert.ok(rows.every(r => r.strictPass && r.diagnostics.coordinator.assetCache === false));
+  assert.deepEqual(rows.map(r => r.diagnostics.coordinator.pack?.packed ?? 0), [0, 1, 1, 0]);
   assert.equal(fs.readFileSync(path.join(dir, 'seen'), 'utf8'), ',,false\nyes,yes,true\nyes,yes,true\n,,false\n');
 });
 
@@ -83,13 +84,15 @@ test('matrix summaries weight VMs equally and reject incomplete or failed pairs'
   const { summarize } = await import('./exp-matrix.mjs');
   const cell = values => ({ meta: { candidate: { name: 'fast' }, workersList: [6] },
     rows: ['control-1', 'treatment-1', 'treatment-2', 'control-2'].map((arm, i) =>
-      ({ arm, strictPass: true, wallSec: values[i], diagnostics: { sampledCpuSec: {} } })) });
+      ({ arm, strictPass: true, wallSec: values[i], sampledPeakCgroupMiB: [400, 300, 300, 400][i],
+        diagnostics: { sampledCpuSec: {} } })) });
   const failed = cell([1, 2, 3, 4]);
   failed.rows[2].strictPass = false;
   const partial = cell([1, 2, 3, 4]);
   partial.rows.pop();
   const text = summarize([cell([8, 9, 7, 12]), cell([100, 90, 90, 100]), failed, partial]);
   assert.match(text, /fast \| 6 \| wallSec \| 2\/4 \| -15.00% \| -17.50% … -12.50% \| -20.00% … -10.00%/);
+  assert.match(text, /fast \| 6 \| sampledPeakCgroupMiB \| 2\/4 \| -25.00%/);
 });
 
 test('diagnostics reject a missing CPU budget before running the suite', async () => {
@@ -309,6 +312,7 @@ test(`${comparison} comparisons preserve boxed and API step locations and CDP pa
     test('location', async ({ page }) => {
       await test.step('boxed', async () => {
         const payload = '🏭\\0'.repeat(30000);
+        if (process.env.MILLWRIGHT_V8_CODE_CACHE === '1' && process.env.MILLWRIGHT_MEGA_STACK === '1') expect(page.context().__bwV8Slot?.prewarmed).toBe(true);
         expect(await page.evaluate(s => s, payload)).toBe(payload);
       }, { box: true });
       await page.setContent('<button>Ready</button>');
@@ -343,11 +347,11 @@ test(`${comparison} comparisons preserve boxed and API step locations and CDP pa
     '--target-url', `http://127.0.0.1:${origin.address().port}`,
     '--workers', '1', '--no-profile', '--out-dir', 'reports', '--spec-filter', 'ALL',
   ], { cwd: dir, env: { ...process.env, BENCH_CPU_SWEEP: String(!protocol), BENCH_PROTOCOL_SWEEP: String(protocol), BENCH_PROBE: 'true',
-    BENCH_PROTOCOL_CANDIDATES: focused ? 'protocol-combined,stacks,node-fastpath,cbor-profile,wave0-pace,v8-safe,page-lifecycle,chromium-combo,v8-optin,mega-stack,mega-stack-acf' : '',
+    BENCH_PROTOCOL_CANDIDATES: focused ? 'protocol-combined,stacks,node-fastpath,cbor-profile,wave0-pace,v8-safe,page-lifecycle,chromium-combo,v8-optin,mega-stack,mega-stack-acf,v8cc-fast,packed-https' : '',
     BENCH_SKIP_PSS: 'true', GITHUB_STEP_SUMMARY: '' } });
   const { rows, meta } = JSON.parse(fs.readFileSync(path.join(dir, 'reports/results.json')));
   assert.deepEqual(rows.map(r => r.arm), focused ? [
-    'stock', 'millwright', 'protocol-combined', 'stacks', 'node-fastpath', 'cbor-profile', 'wave0-pace', 'v8-safe', 'page-lifecycle', 'chromium-combo', 'v8-optin', 'mega-stack', 'mega-stack-acf', 'repeat-control',
+    'stock', 'millwright', 'protocol-combined', 'stacks', 'node-fastpath', 'cbor-profile', 'wave0-pace', 'v8-safe', 'page-lifecycle', 'chromium-combo', 'v8-optin', 'mega-stack', 'mega-stack-acf', 'v8cc-fast', 'packed-https', 'repeat-control',
   ] : protocol ? [
     'stock', 'millwright', 'one-write', 'cbor', 'locator', 'window', 'stacks', 'protocol-combined', 'repeat-control',
   ] : [
@@ -356,7 +360,7 @@ test(`${comparison} comparisons preserve boxed and API step locations and CDP pa
   assert.deepEqual(Object.keys(meta.cpuVariants), rows.map(r => r.arm));
   const locations = row => row.diagnostics.coordinator.tests[0].steps
     .filter(s => s.category !== 'hook').map(s => [s.title, s.location?.line, s.location?.column, s.location?.file]);
-  assert.deepEqual(locations(rows[0]).map(([, line]) => line), focused ? [4, 8, 9, 10, 26] : [4, 8, 9]);
+  assert.deepEqual(locations(rows[0]).map(([, line]) => line), focused ? [4, 9, 10, 11, 27] : [4, 9, 10]);
   for (const row of rows) {
     assert.ok(row.strictPass);
     assert.equal(row.timingSource, 'worker-hooks');
@@ -390,7 +394,7 @@ test('ALL includes upstream exclusions and captures each repeat from both runner
       await page.setContent('<button>Click</button>');
       await page.locator('button').click();
     });
-    test('two', async () => {});
+    test.describe('nested', () => { test('two', async () => {}); });
   `);
   const probe = http.createServer((_, res) => res.end('{"assetRequests":0}'));
   await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve));

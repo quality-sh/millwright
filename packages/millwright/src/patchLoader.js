@@ -1050,6 +1050,27 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         ].join('\n'),
       );
     }
+    // Fold slot-specific switches into Playwright's defaults; Chromium only
+    // honors the last occurrence of --disable-features.
+    source = replaceExact(
+      source,
+      'v8-slot-features',
+      // BiDi Chromium also initializes chromeArguments, but guards SwiftShader.
+      '        const chromeArguments = [...chromiumSwitches()];\n        chromeArguments.push("--enable-unsafe-swiftshader");',
+      `        const chromeArguments = [...chromiumSwitches()];
+        if (args.includes("--disable-features=BackgroundResourceFetch")) {
+          const prefix = "--disable-features=";
+          const index = chromeArguments.findIndex(arg => arg.startsWith(prefix));
+          const features = new Set(disabledFeatures);
+          for (let i = args.length - 1; i >= 0; --i) {
+            if (!args[i].startsWith(prefix)) continue;
+            for (const name of args[i].slice(prefix.length).split(",")) features.add(name);
+            args.splice(i, 1);
+          }
+          chromeArguments[index] = prefix + [...features].join(",");
+        }
+        chromeArguments.push("--enable-unsafe-swiftshader");`,
+    );
 
     if (process.env.MILLWRIGHT_EXPERIMENT_NO_STREAM === '1') {
       // Append to the pinned feature list. A second --disable-features
@@ -1295,6 +1316,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '    await __bwHostPool.prepare(this._testRun.config.config.workers);',
         `    this._bwPace = ${enabled(process.env.MILLWRIGHT_WAVE0_PACE)} && !__bwHostPool.isSharded() && Number(process.env.MILLWRIGHT_SHARED_BROWSER_ROOTS) > 0;`,
         '    if (this._bwPace) await __bwAsyncCtx.sharedBrowserPool.prewarm(this._testRun.config, testGroups);',
+        '    this._bwSlowLaunch = this._testRun.config.projects.some(p => p.project.use?.launchOptions?.slowMo > 0);',
         '    __bwSched.init(this._testRun.config.config.workers, () => this._scheduleJob());',
         '    if (__bwWs.isEnabled()) {',
         '      await __bwWs.register(testGroups, this._testRun.config.config.rootDir, this._ignoreMaxFailures ? 0 : this._testRun.config.config.maxFailures);',
@@ -1520,7 +1542,16 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '    }));',
         '    this._workerSlots[workerIndex].jobDispatcher = jobDispatcher;',
         '    const __bwSlot = this._workerSlots[workerIndex];',
-        '    const __bwDelay = this._bwPace && !__bwSlot.bwStarted && this._workerSlots.length >= 4 ? Math.min(500, workerIndex * 80) : 0;',
+        '    const __bwColdSlot = __bwV8Pool.isEnabled() && process.env.MILLWRIGHT_V8_FAST_RESET === "1";',
+        '    const __bwSlotRamp = this._bwSlowLaunch ? Math.min(8400, workerIndex * 1200) : Math.min(5400, workerIndex * 650);',
+        '    let __bwDelay = this._bwPace && !__bwSlot.bwStarted && this._workerSlots.length >= 4',
+        '      ? (__bwColdSlot ? __bwSlotRamp : Math.min(500, workerIndex * 80)) : 0;',
+        '    const __bwInterval = this._bwPace && this._workerSlots.length >= 32 && process.env.MILLWRIGHT_PACK_RENDERERS === "1" ? Number(process.env.MILLWRIGHT_PACK_ADMIT_MS) : 0;',
+        '    if (__bwInterval > 0 && __bwInterval <= 1000 && (!__bwSlot.bwStarted || process.env.MILLWRIGHT_PACK_WAVE_ONLY !== "1")) {',
+        '      const now = Date.now();',
+        '      __bwDelay = Math.max(0, (this._bwNextAdmission || 0) - now);',
+        '      this._bwNextAdmission = now + __bwDelay + __bwInterval;',
+        '    }',
         '    __bwSlot.bwStarted = true;',
         '    const __bwStart = Date.now() + __bwDelay;',
         '    __bwSched.onDispatch(workerIndex, this._workerSlots[workerIndex].worker?.workerIndex);',
