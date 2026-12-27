@@ -41,6 +41,9 @@ const cpuTrace = process.env.BENCH_CPU_TRACE === 'true';
 const protocolSweep = process.env.BENCH_PROTOCOL_SWEEP === 'true';
 const candidate = process.env.BENCH_CANDIDATE && JSON.parse(process.env.BENCH_CANDIDATE);
 const cpuSweep = protocolSweep || process.env.BENCH_CPU_SWEEP === 'true';
+const acfFlag = '--experimental-async-context-frame';
+const supportsAcf = process.versions.node.startsWith('22.') && process.allowedNodeEnvironmentFlags.has(acfFlag);
+const nodeFastpath = { stacks: true, race: true, nodeFastpath: true };
 const cpuVariants = protocolSweep ? {
   stock: {},
   millwright: {},
@@ -49,6 +52,8 @@ const cpuVariants = protocolSweep ? {
   locator: { locator: true },
   window: { overlap: true },
   stacks: { stacks: true, race: true },
+  'node-fastpath': nodeFastpath,
+  ...(supportsAcf ? { 'node-fastpath-acf': { ...nodeFastpath, acf: true } } : {}),
   'protocol-combined': { pipe: 'cbor', locator: true, stacks: true, race: true },
   'cbor-profile': { pipe: 'cbor', codecProfile: true },
   direct: { assetCache: false },
@@ -930,7 +935,8 @@ class ProcessTreeTracker {
     for (const pid of aliveTree) {
       this.knownTreePids.add(pid);
       let role = this.roleCache.get(pid);
-      if (!role) {
+      // A freshly forked renderer briefly retains the zygote's command line.
+      if (!role || role === 'utility') {
         try {
           const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
           role = classifyCmdline(cmd);
@@ -1109,6 +1115,8 @@ async function runSingleSweepArm({
       ...(variant.overlap ? { BENCH_WINDOW: '1' } : {}),
       ...(variant.stacks ? { MILLWRIGHT_EXPERIMENT_STEP_STACKS: '1' } : {}),
       ...(variant.race ? { MILLWRIGHT_EXPERIMENT_RACE_STACKS: '1' } : {}),
+      ...(variant.nodeFastpath ? { MILLWRIGHT_EXP_STACK_FASTPATH: '1', MILLWRIGHT_EXP_CHANNEL_FASTPATH: '1' } : {}),
+      ...(variant.acf ? { NODE_OPTIONS: [variant.env?.NODE_OPTIONS ?? process.env.NODE_OPTIONS, acfFlag].filter(Boolean).join(' ') } : {}),
       ...(variant.noStream ? { MILLWRIGHT_EXPERIMENT_NO_STREAM: '1' } : {}),
       ...(cpuTrace ? {
         CHROME_BIN: path.join(__dirname, 'trace-chromium.sh'),
@@ -1661,7 +1669,8 @@ function comparisonArms(opts) {
     return arms;
   }
   if (opts.targetApp === 'lexical' && !protocolSweep) return ['stock', 'millwright', 'stacks', 'repeat-control'];
-  if (cpuSweep) return Object.keys(cpuVariants).filter(name => !cpuVariants[name].codecProfile && name !== 'direct');
+  if (cpuSweep) return Object.keys(cpuVariants).filter(name =>
+    !cpuVariants[name].codecProfile && !cpuVariants[name].nodeFastpath && name !== 'direct');
   if (diagnose) return ['stock', 'millwright', 'four-cpu', 'native-paint', 'two-hosts', 'four-roots', 'direct', 'repeat-control'];
   return opts.comparePaint ? ['stock', 'native-paint', 'millwright'] : ['stock', 'millwright'];
 }

@@ -9,7 +9,7 @@ on:
         type: boolean
         default: false
       protocol_candidates:
-        description: "Candidates: one-write,cbor,locator,window,stacks,protocol-combined,direct (no asset proxy),cbor-profile. Controls included."
+        description: "Candidates: one-write,cbor,locator,window,stacks,node-fastpath,node-fastpath-acf (Node 22),protocol-combined,direct (no asset proxy),cbor-profile. Controls included."
         type: string
         default: ""
       cpu_sweep:
