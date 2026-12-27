@@ -330,8 +330,16 @@ jobs:
           echo '758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2  /tmp/cloudflared' | sha256sum -c -
           chmod +x /tmp/cloudflared
           nohup /tmp/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:3000 </dev/null >/tmp/tunnel.log 2>&1 &
-          echo $! > /tmp/tunnel.pid
-          node bench/lexical-ready.mjs tunnel
+          tunnel=$!
+          echo "$tunnel" > /tmp/tunnel.pid
+          node bench/lexical-ready.mjs tunnel &
+          ready=$!
+          if ! wait -n -p finished "$tunnel" "$ready" || [[ "$finished" != "$ready" ]]; then
+            kill "$ready" 2>/dev/null || true
+            tail -n 30 /tmp/tunnel.log
+            echo "::error::Lexical tunnel failed before handoff"
+            exit 1
+          fi
           cd /tmp/tunnel-handoff
           echo "$LEXICAL_REV" > revision
           sha256sum build.tar > build.sha256

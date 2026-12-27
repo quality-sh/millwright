@@ -233,6 +233,56 @@ passed. All five configurations passed the same 58 tests. CPU fell 5.3%
 for combined and 4.5% for stacks versus the mean of the controls. The
 single worker setting does not give a low-concurrency reference.
 
+### Compiling the JavaScript codec
+
+[scriptc 0.6.0](https://github.com/vercel-labs/scriptc/releases/tag/v0.6.0)
+compiled the unchanged `bench/crdtp.cjs` and a standalone driver to a
+Linux x64 executable with Clang 19. Its coverage report accepted all 152
+codec statements, with 99 in the dynamic tier. This experiment does not
+compile Playwright or measure a bridge from Node to native code.
+
+In six alternating pairs on one CPU, the compiled executable used 4.78
+times the CPU of Node 22.22.0 for 60,000 small round trips. For 500 large
+round trips with a 336,000-byte string it used 0.50 times the CPU. These
+are median paired ratios of user plus system CPU, including startup.
+Each case encoded and decoded its own messages, split every fourth frame,
+and checked the decoded fields. A large round trip is atypical: Playwright
+sends large scripts but generally receives a small acknowledgement.
+
+To measure that asymmetry, we recorded four fresh contexts on the
+synthetic counter page, with three clicks and reads in each. The 323
+outbound commands had a median size of 201 bytes. Four commands accounted
+for 1,268,821 of 1,503,817 outbound bytes. The 459 incoming messages took
+only 79,797 bytes in 345 chunks. Before each timed replay, we checked
+every encoded byte and compared the decoded messages as JSON.
+
+| Replay phase | Node CPU ms | Compiled CPU ms | Paired CPU ratio |
+|---|---:|---:|---:|
+| Encode commands | 1.95 | 13.90 | 7.16× |
+| Frame and decode replies | 1.21 | 1.88 | 1.57× |
+| Both | 3.22 | 15.94 | 4.92× |
+
+Each result is the median over six alternating pairs. Subtract the CPU of
+a zero-loop process that loads and verifies the same capture, then divide
+by 60 replays. The combined result is a separate measurement. This test
+uses the original untyped JavaScript. It says little about other programs
+or purpose-built native implementations.
+
+For in-browser attribution use `protocol_sweep=true` with the explicit
+`protocol_candidates=cbor,cbor-profile`. Only the second candidate times
+the Node main thread around encoding, framing and decoding. Framing includes
+scheduling deferred delivery. The counts include clock overhead and omit
+pipe I/O and the browser's own processing. Treat these as an estimate of
+the cost in scope, not a prediction of the savings from native code.
+
+On [xyflow at six workers](https://github.com/quality-sh/millwright/actions/runs/52038873287),
+all five configurations passed 58/58. The diagnostic measured 115 ms
+encoding 6,633 messages, 13 ms framing and 92 ms decoding 9,837 messages.
+That is 3.81 CPU-ms per test, or 0.71% of 31.08 workload CPU-seconds.
+Uninstrumented CBOR used 0.04% more CPU than the mean of the two controls
+and its test p95 rose 8.1%. The savings from the longer runs did not
+repeat here. Keep JSON as the default and stop the native codec work.
+
 ## Stack compatibility beyond xyflow
 
 Stock, the combined stack experiment and two Millwright controls produced
