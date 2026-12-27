@@ -43,7 +43,9 @@ test('packed concurrent waves retain renderer processes and consume classic and 
     await sharedBrowserPool.closeAll();
     server.close();
   });
-  const browser = await sharedBrowserPool.acquire(playwright, 'chromium', 0, {});
+  const { userAgent, deviceScaleFactor, viewport } = playwright.devices['Desktop Chrome'];
+  const device = { userAgent, deviceScaleFactor, viewport };
+  const browser = await sharedBrowserPool.acquire(playwright, 'chromium', 0, {}, viewport, device);
   const root = await browser.newBrowserCDPSession();
   const events = [];
   root.on('Tracing.dataCollected', ({ value }) => events.push(...value));
@@ -52,8 +54,9 @@ test('packed concurrent waves retain renderer processes and consume classic and 
   const width = Number(process.env.PROBE_WIDTH || 16);
   for (let wave = 0; wave < 2; wave++) {
     await Promise.all(Array.from({ length: width }, async (_, i) => {
-      const ctx = await pool.acquire(browser, 'chromium', { baseURL }, false, false, { file: 'wave', title: String(i) });
+      const ctx = await pool.acquire(browser, 'chromium', { baseURL, ...device }, false, false, { file: 'wave', title: String(i) });
       const page = await ctx.newPage();
+      assert.equal(browser.contexts().length, 1, 'Desktop Chrome must use the persistent profile');
       await page.goto('/');
       const [origin, runtime, loaded, result] = await page.evaluate(() =>
         [location.origin, window.runtime, window.chunk, window.moduleResult]);

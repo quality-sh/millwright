@@ -692,7 +692,9 @@ class PackedRendererPool {
     if (!ctxPromise) {
       const profile = packedProfiles.get(browser);
       // A persistent context is created at launch. Never silently drop context overrides.
-      const defaults = profile && Object.entries(sharedOpts).every(([key, value]) =>
+      const defaults = profile && profile.options.userAgent === sharedOpts.userAgent &&
+        profile.options.deviceScaleFactor === sharedOpts.deviceScaleFactor &&
+        Object.entries(sharedOpts).every(([key, value]) =>
         value === undefined || isDeepStrictEqual(value, Reflect.get(profile.options, key)));
       if (defaults) packedProfiles.delete(browser);
       ctxPromise = workerStorage.exit(() => defaults ? Promise.resolve(profile.context) : browser.newContext(sharedOpts)).then((ctx) => {
