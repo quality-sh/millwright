@@ -31,9 +31,10 @@ for (const hours of [1, 6]) {
         const uid = randomUUID();
         const path = `/api/dashboards/uid/${uid}`;
         const dashboard = { ...seed.dashboard, id: null, uid, title: `Bench ${uid}`, version: 0 };
-        const save = async model => {
-          const response = await api.post('/api/dashboards/db', { data: { dashboard: model } });
-          expect(response.status()).toBe(200);
+        const save = async (model, overwrite = false) => {
+          expect(model.uid).toBe(uid);
+          const response = await api.post('/api/dashboards/db', { data: { dashboard: model, overwrite } });
+          expect(response.status(), await response.text()).toBe(200);
           return response.json();
         };
         const created = await save(dashboard);
@@ -43,7 +44,8 @@ for (const hours of [1, 6]) {
           saved.time.from = `now-${minutes}m`;
           saved.panels[0].title = `Walk ${uid}`;
           saved.panels[0].targets[0].seriesCount = series;
-          const edited = await save(saved);
+          expect(saved.id).toBe(created.id);
+          const edited = await save(saved, true);
           expect(edited.version).toBeGreaterThan(created.version);
           const hits = await (await api.get(`/api/search?type=dash-db&query=${uid}`)).json();
           expect(hits.map(hit => hit.title)).toEqual([saved.title]);
