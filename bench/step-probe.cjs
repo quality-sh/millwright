@@ -1,5 +1,6 @@
 const fs = require('node:fs');
 const os = require('node:os');
+const path = require('node:path');
 const { monitorEventLoopDelay, performance } = require('node:perf_hooks');
 
 // Coordinator only. Step times come from Playwright's worker timestamps, not
@@ -39,11 +40,13 @@ module.exports = class StepProbe {
     }
     this.loop.disable();
     const cpu = process.cpuUsage();
-    const slots = require.cache[require.resolve('../packages/millwright/src/v8CodeCachePool.js')]?.exports.v8CodeCachePool;
+    // A paired run loads its pools from the selected ref, not the reporter checkout.
+    const src = process.env.BENCH_CLI_SRC || path.resolve(__dirname, '../packages/millwright/src');
+    const slots = require.cache[path.join(src, 'v8CodeCachePool.js')]?.exports.v8CodeCachePool;
     fs.writeFileSync(process.env.BENCH_STEPS, JSON.stringify({
       assetCache: process.env.MILLWRIGHT_ASSET_CACHE === undefined ? null : process.env.MILLWRIGHT_ASSET_CACHE === '1',
       slotReuse: slots ? { hits: slots.hits, misses: slots.misses } : null,
-      pack: require.cache[require.resolve('../packages/millwright/src/packedRendererPool.js')]?.exports.packedRendererPool.getStats(),
+      pack: require.cache[path.join(src, 'packedRendererPool.js')]?.exports.packedRendererPool.getStats(),
       cpus: os.availableParallelism(),
       processCpuSec: (cpu.user + cpu.system) / 1e6,
       loopBusy: performance.eventLoopUtilization(this.start).utilization,

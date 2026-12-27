@@ -65,7 +65,7 @@ test('local ABBA isolates candidate CLI, Chromium arguments and environment', as
   fs.symlinkSync(fileURLToPath(new URL('../node_modules', import.meta.url)), path.join(checkout, 'node_modules'));
   const cli = path.join(checkout, 'packages/millwright/bin/millwright.mjs');
   fs.writeFileSync(cli, fs.readFileSync(cli, 'utf8').replace('const __dirname', `process.env.REF_MARK='yes';\nconst __dirname`));
-  const candidate = { name: 'flags', ref: 'exp/test', flags: ['--js-flags=--expose-gc'], env: { CANDIDATE: 'yes' } };
+  const candidate = { name: 'flags', variant: 'packed-https', ref: 'exp/test', flags: ['--js-flags=--expose-gc'], env: { CANDIDATE: 'yes' } };
   await promisify(execFile)(process.execPath, [
     fileURLToPath(new URL('./oss-concurrency-bench.mjs', import.meta.url)),
     '--target-app', 'xyflow', '--app-dir', dir, '--tunnel-mode', 'local',
@@ -76,6 +76,7 @@ test('local ABBA isolates candidate CLI, Chromium arguments and environment', as
   const { rows } = JSON.parse(fs.readFileSync(path.join(dir, 'reports/results.json')));
   assert.deepEqual(rows.map(r => r.arm), ['control-1', 'treatment-1', 'treatment-2', 'control-2']);
   assert.ok(rows.every(r => r.strictPass && r.diagnostics.coordinator.assetCache === false));
+  assert.deepEqual(rows.map(r => r.diagnostics.coordinator.pack?.packed ?? 0), [0, 1, 1, 0]);
   assert.equal(fs.readFileSync(path.join(dir, 'seen'), 'utf8'), ',,false\nyes,yes,true\nyes,yes,true\n,,false\n');
 });
 

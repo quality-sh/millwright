@@ -1145,6 +1145,7 @@ async function runSingleSweepArm({
       ...(variant.httpsCache && targetUrl.startsWith('https:') ?
         { MILLWRIGHT_HTTPS_CACHE_ORIGIN: new URL(targetUrl).origin } : {}),
       BENCH_CHROME_ARGS: JSON.stringify(variant.flags ?? []),
+      BENCH_CLI_SRC: path.resolve(path.dirname(variant.bin ?? MILLWRIGHT_BIN), '../src'),
       PLAYWRIGHT_JSON_OUTPUT_FILE: jsonReportPath,
       ...(variant.pipe ? { BENCH_PIPE: variant.pipe } : {}),
       ...(variant.codecProfile ? { BENCH_CODEC_PROFILE: '1' } : {}),
