@@ -158,6 +158,31 @@ class V8CodeCachePool {
     });
   }
 
+  async prewarm(use, launchOptions, count) {
+    if (process.env.MILLWRIGHT_V8_PRESEED_URL || count > 10 ||
+        (use.trace && use.trace !== 'off') || (use.video && use.video !== 'off'))
+      return;
+    // Predict the pinned Playwright fixture defaults. acquire() still requires
+    // an exact match at dispatch, including any per-test overrides.
+    const options = {
+      acceptDownloads: true, bypassCSP: false, colorScheme: 'light', hasTouch: false,
+      ignoreHTTPSErrors: false, isMobile: false, javaScriptEnabled: true, locale: 'en-US',
+      offline: false, viewport: { width: 1280, height: 720 }, serviceWorkers: 'allow',
+      baseURL: process.env.PLAYWRIGHT_TEST_BASE_URL, ...use.contextOptions,
+    };
+    for (const key of [...Object.keys(options), ...DISQUALIFYING_CONTEXT_KEYS, 'deviceScaleFactor',
+      'extraHTTPHeaders', 'geolocation', 'permissions', 'timezoneId', 'userAgent']) {
+      if (use[key] !== undefined) options[key] = use[key];
+    }
+    await Promise.allSettled(Array.from({ length: count }, async (_, index) => {
+      const slot = await this.acquire(require('playwright'), 'chromium', index, launchOptions, options, false, false);
+      if (slot) {
+        slot.prewarmed = true;
+        slot.leased = false;
+      }
+    }));
+  }
+
   async acquire(playwright, browserName, slotId, launchOptions, combinedContextOptions, captureVideo, traceActive) {
     if (launchOptions?.proxy || launchOptions?.args?.some(arg => /^--(?:no-proxy|proxy-|ignore-certificate-errors)/.test(arg)) ||
         !canUsePersistentSlot(browserName, combinedContextOptions, captureVideo, traceActive))
@@ -419,7 +444,7 @@ class V8CodeCachePool {
           // Build its untouched replacement while the local POSTs run.
           [anchor] = await Promise.all([
             workerStorage.exit(() => ctx.newPage()),
-            slot.proxy.evict(freshBlank, slot.origins),
+            slot.proxy.evict(freshBlank, slot.origins, cdp),
           ]);
         }
       } finally {
