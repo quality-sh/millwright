@@ -9,7 +9,7 @@ on:
         type: boolean
         default: false
       protocol_candidates:
-        description: "Candidates: v8cc (pinned HTTPS),one-write,cbor,locator,window,stacks,protocol-combined,direct,cbor-profile. Controls included."
+        description: "Candidates: https-cache,v8cc,v8cc-preseed,one-write,cbor,locator,window,stacks,protocol-combined,direct,cbor-profile. Controls included."
         type: string
         default: ""
       cpu_sweep:

@@ -43,6 +43,8 @@ const candidate = process.env.BENCH_CANDIDATE && JSON.parse(process.env.BENCH_CA
 const cpuSweep = protocolSweep || process.env.BENCH_CPU_SWEEP === 'true';
 const cpuVariants = protocolSweep ? {
   v8cc: { cache: true, httpsCache: true },
+  'https-cache': { httpsCache: true },
+  'v8cc-preseed': { cache: true, httpsCache: true, preseed: true },
   stock: {},
   millwright: {},
   'one-write': { pipe: 'one-write' },
@@ -1102,6 +1104,9 @@ async function runSingleSweepArm({
     cwd: adapter.testCwd,
     env: buildCleanEnv(adapter, chromeBin, {
       ...variant.env,
+      ...(variant.preseed ? {
+        MILLWRIGHT_V8_PRESEED_URL: adapter.id === 'lexical' ? 'http://localhost:4000/' : targetUrl,
+      } : {}),
       ...(variant.httpsCache && targetUrl.startsWith('https:') ?
         { MILLWRIGHT_HTTPS_CACHE_ORIGIN: new URL(targetUrl).origin } : {}),
       BENCH_CHROME_ARGS: JSON.stringify(variant.flags ?? []),
@@ -1496,7 +1501,7 @@ function buildMarkdownSummary(payload) {
   }
   if (meta.tunnelMode === 'cloudflared' || meta.targetUrlProtocol === 'https') {
     lines.push(
-      `- **HTTPS:** The asset proxy tunnels TLS by default. The v8cc candidate terminates TLS for the target origin using an ephemeral CA pinned in Chromium.`,
+      `- **HTTPS:** The asset proxy tunnels TLS by default. The https-cache, v8cc and v8cc-preseed candidates terminate TLS for the target origin using an ephemeral CA pinned in Chromium.`,
     );
   }
   lines.push('');
@@ -1664,7 +1669,7 @@ function comparisonArms(opts) {
     return arms;
   }
   if (opts.targetApp === 'lexical' && !protocolSweep) return ['stock', 'millwright', 'stacks', 'repeat-control'];
-  if (cpuSweep) return Object.keys(cpuVariants).filter(name => !cpuVariants[name].codecProfile && name !== 'direct' && name !== 'v8cc');
+  if (cpuSweep) return Object.keys(cpuVariants).filter(name => !cpuVariants[name].codecProfile && name !== 'direct' && !cpuVariants[name].httpsCache);
   if (diagnose) return ['stock', 'millwright', 'four-cpu', 'native-paint', 'two-hosts', 'four-roots', 'direct', 'repeat-control'];
   return opts.comparePaint ? ['stock', 'native-paint', 'millwright'] : ['stock', 'millwright'];
 }

@@ -131,6 +131,7 @@ class V8CodeCachePool {
   constructor() {
     // key -> slot { key, userDataDir, context, realClose, anchorPage, origins, defaultContextOptions, alive, leased, releasePromise }
     this._slots = new Map();
+    this._seeds = new Map();
     this._createdDirs = new Set();
     this._exitHookInstalled = false;
     this.hits = 0;
@@ -169,7 +170,7 @@ class V8CodeCachePool {
     const launchSig = launchOptionsSignature(launchOptions);
     const key = `${slotId}:${launchSig}:${ctxSig}`;
 
-    let slot = this._slots.get(key);
+    const slot = this._slots.get(key);
     if (slot) {
       if (slot.releasePromise) {
         await slot.releasePromise.catch(() => {});
@@ -194,6 +195,39 @@ class V8CodeCachePool {
     }
 
     this._ensureExitCleanup();
+    const url = process.env.MILLWRIGHT_V8_PRESEED_URL;
+    let seed;
+    if (url) {
+      const seedKey = JSON.stringify([url, launchSig, ctxSig]);
+      if (!this._seeds.has(seedKey))
+        this._seeds.set(seedKey, workerStorage.exit(() =>
+          this._warmSeed(playwright, launchOptions, combinedContextOptions, url, seedKey)));
+      seed = await this._seeds.get(seedKey);
+    }
+    return this._createSlot(playwright, launchOptions, combinedContextOptions, key, slotId, seed);
+  }
+
+  async _warmSeed(playwright, launchOptions, options, url, key) {
+    const slot = await this._createSlot(playwright, launchOptions, { ...options, serviceWorkers: 'block' }, key, 'seed');
+    try {
+      for (let i = 0; i < 2; i++) {
+        const page = slot.context.__bwWarmPage || slot.anchorPage;
+        slot.anchorPage = null;
+        slot.leased = true;
+        const response = await page.goto(url, { timeout: 15000 });
+        if (!response?.ok()) throw new Error(`V8 seed navigation failed: ${response?.status()}`);
+        await this.release(slot);
+        if (!slot.alive) throw new Error('V8 seed reset failed');
+      }
+    } finally {
+      // Flush Simple Cache indexes before any reader can copy the profile.
+      await slot.realClose();
+    }
+    console.log('[millwright] V8 seed ready after two loads');
+    return slot.userDataDir;
+  }
+
+  async _createSlot(playwright, launchOptions, combinedContextOptions, key, slotId, seed) {
     const baseDir = resolveTmpfsBaseDir();
     const coordTag = process.env.MILLWRIGHT_COORD_PID ? `${process.env.MILLWRIGHT_COORD_PID}-` : '';
     // Never reopen a retired profile, even if removal failed.
@@ -204,6 +238,10 @@ class V8CodeCachePool {
     const origins = new Set();
     let context, proxy;
     try {
+      if (seed) {
+        for (const sub of ['Default/Cache', 'Default/Code Cache/js'])
+          await fs.promises.cp(path.join(seed, sub), path.join(userDataDir, sub), { recursive: true });
+      }
       proxy = new SlotProxy(process.env.MILLWRIGHT_HTTPS_CACHE_ORIGIN);
       const args = [...(launchOptions?.args || []), '--disable-features=BackgroundResourceFetch'];
       if (proxy.identity)
@@ -231,7 +269,7 @@ class V8CodeCachePool {
       await initialPages[i].close().catch(() => {});
     }
 
-    slot = {
+    const slot = {
       key,
       userDataDir,
       context,
@@ -276,7 +314,7 @@ class V8CodeCachePool {
 
     slot.listeners = new Map(context.eventNames().map(name => [name, context.rawListeners(name)]));
     this._slots.set(key, slot);
-    this.misses++;
+    if (slotId !== 'seed') this.misses++;
     return slot;
   }
 
@@ -412,6 +450,7 @@ class V8CodeCachePool {
   }
 
   async closeAll() {
+    this._seeds.clear();
     const slots = Array.from(this._slots.values());
     this._slots.clear();
     await Promise.all(

@@ -23,6 +23,8 @@
 const http = require('node:http');
 const https = require('node:https');
 const net = require('node:net');
+const tls = require('node:tls');
+const { localIdentity } = require('./localIdentity.js');
 const { SyntheticOriginRouter, MAX_REWRITE_BODY_BYTES } = require('./syntheticOriginRouter.js');
 
 const MAX_ENTRY_BYTES = 10 * 1024 * 1024; // 10 MiB per asset
@@ -398,6 +400,8 @@ class SharedAssetProxy {
 
   // @provenance rule: rule_mw_proxy_loopback_bind
   async ensureStarted() {
+    if (this === sharedAssetProxy && process.env.MILLWRIGHT_ASSET_CACHE === '1' && process.env.MILLWRIGHT_V8_CODE_CACHE !== '1')
+      this.enablePinnedOrigin(process.env.MILLWRIGHT_HTTPS_CACHE_ORIGIN);
     if (this._port)
       return this.url();
     if (this._startPromise)
@@ -464,8 +468,28 @@ class SharedAssetProxy {
     return port === this._port && (h === '127.0.0.1' || h === 'localhost' || h === '::1');
   }
 
+  enablePinnedOrigin(origin) {
+    if (!origin || this.origin?.origin === origin) return;
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'https:' || parsed.origin !== origin)
+      throw new Error('MILLWRIGHT_HTTPS_CACHE_ORIGIN must be an exact HTTPS origin');
+    this.identity = localIdentity(parsed.hostname.replace(/^\[|\]$/g, ''));
+    this.origin = parsed;
+    this.secureServer = http.createServer((req, res) => this._handleHttpRequest(req, res, parsed));
+  }
+
   // @provenance rule: rule_mw_proxy_https_passthrough
   _handleConnect(req, clientSocket, head) {
+    if (this.origin && req.url === `${this.origin.hostname}:${this.origin.port || 443}`) {
+      clientSocket.on('error', () => clientSocket.destroy());
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head.length) clientSocket.unshift(head);
+      const secure = new tls.TLSSocket(clientSocket, { isServer: true, secureContext: this.identity.context });
+      secure.on('error', () => secure.destroy());
+      this.secureServer.emit('connection', secure);
+      return;
+    }
+    if (this.resetToken) return clientSocket.destroy();
     this.tunnels++;
     const target = parseConnectTarget(req.url);
     if (!target || this._isSelfLoop(target.host, target.port)) {
@@ -641,6 +665,8 @@ class SharedAssetProxy {
         const statusMessage = upstreamRes.statusMessage;
 
         let policy = tryCache ? evaluateCacheableResponse(status, upstreamRes.headers, clientReq.headers) : null;
+        if (policy && parsed.protocol === 'https:' && !parseCacheControl(upstreamRes.headers['cache-control']).has('immutable'))
+          policy = null;
         if (this.slotCache && !this.retainResponse(clientReq, upstreamRes, canonicalUrl))
           policy = null;
         const contentLength = parseNonNegativeInt(String(upstreamRes.headers['content-length'] || ''));
