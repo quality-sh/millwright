@@ -29,6 +29,7 @@
 
 const http = require('node:http');
 const https = require('node:https');
+const upstreamStats = process.env.MILLWRIGHT_UPSTREAM_STATS === '1' ? require('./upstreamStats') : null;
 const net = require('node:net');
 const tls = require('node:tls');
 const { localIdentity } = require('./localIdentity.js');
@@ -853,6 +854,8 @@ class SharedAssetProxy {
     }
 
     const transport = parsed.protocol === 'https:' ? https : http;
+    const metrics = transport === https ? upstreamStats : null;
+    const start = metrics ? performance.now() : 0;
     const upstreamReq = transport.request(
       {
         hostname: targetHost,
@@ -864,6 +867,7 @@ class SharedAssetProxy {
       },
       (upstreamRes) => {
         const status = upstreamRes.statusCode || 502;
+        metrics?.response(clientReq.method, status, start);
         const statusMessage = upstreamRes.statusMessage;
 
         let policy = tryCache ? evaluateCacheableResponse(status, upstreamRes.headers, clientReq.headers) : null;
@@ -1000,7 +1004,12 @@ class SharedAssetProxy {
       },
     );
 
-    upstreamReq.on('error', () => {
+    if (metrics) upstreamReq.once('socket', socket => {
+      metrics.socket(socket);
+      metrics.request('h1', upstreamReq.reusedSocket);
+    });
+    upstreamReq.on('error', err => {
+      metrics?.error(err);
       if (resolveInflight) resolveInflight(null);
       // Destroy the proxy socket instead of fabricating HTTP 502 so Chromium surfaces a genuine
       // network error (matching direct-connection semantics on ECONNREFUSED / aborted upstream).

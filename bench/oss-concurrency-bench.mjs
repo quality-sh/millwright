@@ -80,7 +80,7 @@ const cpuVariants = protocolSweep ? {
   'mega-https-cache': { ...megaStack, httpsCache: true },
   'packed-https': { ...megaStack, packed: true },
   'packed-v8cc': packedModules,
-  'packed-v8cc-pc': warmPatch(packedModules),
+  'packed-v8cc-pc': warmPatch({ ...packedModules, env: { ...packedModules.env, MILLWRIGHT_UPSTREAM_STATS: '1' } }),
   'mega-stack-acf': { ...megaStack, acf: supportsAcf },
   'adaptive-knee': { focusedOnly: true, adaptive: true },
   direct: { assetCache: false },
