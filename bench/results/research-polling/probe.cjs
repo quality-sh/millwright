@@ -9,7 +9,7 @@ const { chromium, expect } = require('@playwright/test');
   const { startSpaServer } = await import('../../spa-wait/spa-server.mjs');
   const browser = await chromium.launch({
     executablePath: process.env.SHELL_PATH,
-    args: mw ? ['--enable-begin-frame-control','--run-all-compositor-stages-before-draw'] : []
+    args: mw ? ['--enable-begin-frame-control','--run-all-compositor-stages-before-draw','--disable-threaded-animation'] : []
   });
   const { server, baseUrl } = await startSpaServer(0);
   try {
@@ -23,7 +23,7 @@ const { chromium, expect } = require('@playwright/test');
     };
     const cdp = await browser.newBrowserCDPSession();
     const cpu = async () => (await cdp.send('SystemInfo.getProcessInfo')).processInfo.reduce((n,x) => n + x.cpuTime,0);
-    const log = data => console.log(JSON.stringify({mw, smart: !!process.env.MILLWRIGHT_SMART_WAIT,...data}));
+    const log = data => console.log(JSON.stringify({mw, smart: process.env.MILLWRIGHT_SMART_WAIT === '1',...data}));
     await p.addInitScript(() => new MutationObserver(() => {
       const status = document.querySelector('#project-count')?.textContent;
       if (status && status !== window.last) {
@@ -72,7 +72,7 @@ const { chromium, expect } = require('@playwright/test');
       const l = p.locator('input');
       tails.push(await measure(label,()=>label==='visible'?expect(l).toBeVisible():label==='fill'?l.fill('ok'):l[label]()));
     }
-    if (process.env.MILLWRIGHT_SMART_WAIT)
+    if (process.env.MILLWRIGHT_SMART_WAIT === '1')
       assert.ok(tails.every(n=>n<200), JSON.stringify(tails));
   } finally {
     await browser.close();

@@ -1,0 +1,8 @@
+{"mw":true,"smart":true,"label":"load","ms":306,"tail":2}
+{"mw":true,"smart":true,"label":"refresh","ms":554,"tail":2}
+{"mw":true,"smart":true,"parked":"network","ms":2502,"commands":{"HeadlessExperimental.beginFrame":65},"nodeMs":26.148,"chromeMs":20}
+{"mw":true,"smart":true,"parked":"expect","ms":2603,"commands":{"Runtime.callFunctionOn":27,"HeadlessExperimental.beginFrame":94},"nodeMs":45.109,"chromeMs":70}
+{"mw":true,"smart":true,"label":"visible","ms":412,"tail":2}
+{"mw":true,"smart":true,"label":"waitFor","ms":415,"tail":5}
+{"mw":true,"smart":true,"label":"click","ms":436,"tail":26}
+{"mw":true,"smart":true,"label":"fill","ms":414,"tail":4}

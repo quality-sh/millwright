@@ -1,0 +1,19 @@
+run arm tests test_ms expects expect_ms expects_ge100 expect_pct click_fill_wait_pct
+52041225983 steps-millwright-w2 58 36723 210 1230 2 3.35 5.46
+52041225983 steps-millwright-w6 58 71908 199 3006 10 4.18 9.99
+52041225983 steps-millwright-w7 58 83378 197 3941 15 4.73 10.69
+52041225983 steps-stock-w2 58 42746 210 1440 2 3.37 4.77
+52041225983 steps-stock-w6 58 74760 204 3211 8 4.3 6.72
+52041225983 steps-stock-w7 58 91076 200 4080 9 4.48 7.01
+52041261767 steps-millwright-w2 31 61614 131 720 0 1.17 12.69
+52041261767 steps-millwright-w6 31 119889 131 2094 0 1.75 12.41
+52041261767 steps-millwright-w8 31 151889 131 3266 1 2.15 13.32
+52041261767 steps-stock-w2 31 73225 131 909 0 1.24 11.62
+52041261767 steps-stock-w6 31 139869 131 3282 1 2.35 8.59
+52041261767 steps-stock-w8 31 192347 131 5167 3 2.69 6.82
+52044097833 steps-direct-w6.json 31 191347 131 3208 1 1.68 12.02
+52044097833 steps-millwright-w6.json 31 195774 131 3753 2 1.92 11.43
+52044097833 steps-repeat-control-w6.json 31 189205 131 3505 2 1.85 11.63
+52044097833 steps-stock-w6.json 31 234531 131 5444 2 2.32 6.34
+cpu-stock-w6/ node samples 281995 self samples Counter({'retryWithProgressAndTimeouts': 8, '_retryAction': 4, 'retryWithProgressAndBackoff': 2, '_expectInternal': 0}) trace events [(b'Scheduler::BeginFrame', 1266), (b'auto cc::Scheduler::SendDidNotProduceFrame(const viz::BeginFrameArgs &, FrameSkippedReason)::(lambda)::operator()()::(lambda)::operator()(uint32_t) const', 993), (b'AnimationFrame', 836), (b'AnimationFrame::Script::Execute', 458), (b'AnimationFrame::Render', 414), (b'AnimationFrame::StyleAndLayout', 414), (b'AnimationFrame::Presentation', 207), (b'AnimationFrame::FirstUIEvent', 195), (b'NeedsBeginFrames', 181), (b'Scheduler::BeginFrameDropped', 86)]
+cpu-millwright-w6/ node samples 47731 self samples Counter({'_drainRound': 7, '_sendOneFrame': 7, 'client.send': 4, '': 3, 'retryWithProgressAndTimeouts': 3, 'noteActivity': 3, 'kick': 1, 'retryWithProgressAndBackoff': 1, '_isDue': 1, 'wrapSession': 1, 'attachLazyPaintDriver': 0, 'start': 0, 'add': 0, 'runExclusiveFrame': 0, '_expectInternal': 0, '_retryAction': 0, '_flushGeometry': 0}) trace events [(b'AnimationFrame', 5600), (b'Scheduler::BeginFrame', 3721), (b'auto cc::Scheduler::SendDidNotProduceFrame(const viz::BeginFrameArgs &, FrameSkippedReason)::(lambda)::operator()()::(lambda)::operator()(uint32_t) const', 3655), (b'AnimationFrame::Render', 3042), (b'AnimationFrame::StyleAndLayout', 3042), (b'AnimationFrame::Script::Execute', 2276), (b'AnimationFrame::Presentation', 1255), (b'AnimationFrame::FirstUIEvent', 1014), (b'NeedsBeginFrames', 196), (b'RequestAnimationFrame', 153)]

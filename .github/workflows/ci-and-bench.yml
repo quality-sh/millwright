@@ -6,14 +6,38 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      profiler_only:
+        description: "Isolate workload-profiler conformance on both polling arms"
+        type: boolean
+        default: false
       run_benchmarks:
         description: "Run 4-arm synthetic + multi-page CUJ benchmarks"
         type: boolean
         default: true
 
 jobs:
+  profiler-check:
+    if: inputs.profiler_only
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium-headless-shell
+      - run: cargo build --release --bin millwright-sched
+      - working-directory: conformance
+        run: |
+          export CHROME_BIN=$(node --input-type=module -e "import { resolveChromiumExecutable } from '../packages/millwright/src/browserPool.mjs'; console.log(resolveChromiumExecutable())")
+          status=0
+          for arm in 0 1; do
+            echo "MILLWRIGHT_SMART_WAIT=$arm"
+            MILLWRIGHT_SMART_WAIT=$arm node ../packages/millwright/bin/millwright.mjs --no-config --worker-isolation=virtual --browser-roots=0 test -c playwright-millwright.config.mjs profiles-and-profiler.spec.js --workers=1 --output "runs/profiler-$arm" || status=1
+          done
+          exit "$status"
   smart-wait:
-    if: github.event_name == 'workflow_dispatch' && github.ref_name == 'exp/smart-wait-polling'
+    if: github.event_name == 'workflow_dispatch' && github.ref_name == 'exp/smart-wait-polling' && !inputs.profiler_only
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,6 +55,7 @@ jobs:
           name: smart-wait
           path: bench/results/*spa*
   rust-verify:
+    if: ${{ !inputs.profiler_only }}
     name: Rust Scheduler BFS, Mutation, DST & AIMD
     runs-on: ubuntu-latest
     steps:
@@ -42,6 +67,7 @@ jobs:
         run: cargo build --release --bin millwright-sched
 
   conformance:
+    if: ${{ !inputs.profiler_only }}
     name: Playwright v1.62.1 Conformance Parity & Security Witnesses
     runs-on: ubuntu-latest
     steps:
