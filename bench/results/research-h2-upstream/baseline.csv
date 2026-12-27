@@ -1,0 +1,7 @@
+artifact,arm,W,pass,expected,wall_s,strict_tpm,p95_ms,cpu_s,peak_MiB,h1,h2,sockets,tls,reuse_pct,ttfb50_ms,ttfb95_ms,errors,statuses
+oss-bench-xyflow-default-virtual-52119686516,packed-v8cc-pc,32,58,58,4.9,710.2,3338,14.486851,818.1,60,0,17,17,71.67,78.44,156.79,{},"{""GET:200"": 60}"
+oss-bench-xyflow-default-virtual-52119686516,packed-v8cc-pc,64,58,58,5.36,649.3,3935,14.962264,892.8,60,0,38,38,36.67,277.68,379.63,{},"{""GET:200"": 60}"
+oss-bench-xyflow-default-virtual-52119686516,packed-v8cc-pc,128,58,58,5.26,661.6,3788,14.97003,894.2,60,0,29,29,51.67,123.38,261.19,{},"{""GET:200"": 60}"
+oss-bench-miniflux-default-virtual-52119686413,packed-v8cc-pc,32,128,128,27.08,283.6,6851,64.737473,2550.0,2062,0,96,96,95.34,128.47,568.67,{},"{""GET:200"": 1678, ""POST:302"": 256, ""GET:302"": 128}"
+oss-bench-miniflux-default-virtual-52119686413,packed-v8cc-pc,64,128,128,25.98,295.6,13063,67.802195,2690.2,2245,0,171,171,92.38,187.35,1185.44,{},"{""GET:200"": 1861, ""POST:302"": 256, ""GET:302"": 128}"
+oss-bench-miniflux-default-virtual-52119686413,packed-v8cc-pc,128,127,128,26.86,0,24761,72.20968,2984.4,2295,0,169,169,92.64,200.02,1975.79,{},"{""GET:200"": 1883, ""POST:302"": 256, ""GET:302"": 127, ""GET:429"": 29}"
