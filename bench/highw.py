@@ -14,6 +14,7 @@ def stats(file):
 assert [read(f) for f in ('memory.max','memory.swap.max','cpu.max')] == ['8589934592','0','200000 100000']
 peak = Counter()
 ticks = {}
+identities = Counter()
 reason = None
 start = time.monotonic()
 p = subprocess.Popen(['bash','-ec','echo $$ | sudo tee "$1/cgroup.procs" >/dev/null; shift; exec taskset -c 0,1 "$@"','child',group,*cmd])
@@ -26,16 +27,18 @@ while p.poll() is None:
         proc = Path('/proc')/pid
         try:
             args = (proc/'cmdline').read_bytes()
-            name = os.path.basename(args.split(b'\0')[0])
+            name = (proc/'exe').readlink().name.lower()
+            comm = (proc/'comm').read_text().strip()
             role = 'other'
-            if name == b'node':
+            if name == 'node':
                 role = 'node'
-            elif b'chrome' in name or b'headless_shell' in name:
+            elif any(k in name for k in ('chrome','headless','chromium')) or b'--type=' in args:
                 counts['chrome'] += 1
-                role = 'renderer' if b'--type=renderer' in args else 'aux' if b'--type=' in args else 'browser'
+                role = 'renderer' if b'--type=renderer' in args or 'renderer' in comm.lower() else 'aux' if b'--type=' in args else 'browser'
+            identities[name+':'+comm+':'+role] += 1
             counts[role] += 1
             stat = (proc/'stat').read_text().rsplit(')',1)[1].split()
-            ticks[pid,role] = int(stat[11])+int(stat[12])
+            ticks[pid] = role,int(stat[11])+int(stat[12])
             if role in ('node','browser'):
                 peak[role+'FD'] = max(peak[role+'FD'],len(os.listdir(proc/'fd')))
         except OSError:
@@ -46,9 +49,9 @@ wall = time.monotonic()-start
 subprocess.run(['sudo','tee',str(cg/'cgroup.kill')],input=b'1\n',check=True,stdout=subprocess.DEVNULL)
 rc = p.wait()
 cpu = Counter()
-for (_,role),n in ticks.items():
+for role,n in ticks.values():
     cpu[role] += n/os.sysconf('SC_CLK_TCK')
-result = dict(wall=wall, exit=rc, reason=reason, peak=peak, sampledCPU=cpu, memoryPeak=int(read('memory.peak')),
+result = dict(wall=wall, exit=rc, reason=reason, peak=peak, sampledCPU=cpu, identities=identities, memoryPeak=int(read('memory.peak')),
               events=stats('memory.events'), cpu=stats('cpu.stat'), fdLimit=os.sysconf('SC_OPEN_MAX'),
               pressure={r:read(r+'.pressure') for r in ('cpu','memory','io')})
 Path(output).write_text(json.dumps(result,indent=2))

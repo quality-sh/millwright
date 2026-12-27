@@ -39,7 +39,9 @@ jobs:
           curl --retry 6 --retry-connrefused -fsS "$SPA_BASE_URL/login" >/dev/null
           taskset -pc "$server"
           cat "/proc/$server/cgroup"
-          for mode in stock mega pack; do
+          modes=(stock mega pack)
+          if [[ "$PARALLEL" == 128 ]]; then modes+=(packedLong); fi
+          for mode in "${modes[@]}"; do
             prefix="$PWD/results/$mode-$PARALLEL"
             export BENCH_STEPS="$prefix.steps" PLAYWRIGHT_JSON_OUTPUT_FILE="$prefix.json"
             args=(node node_modules/@playwright/test/cli.js)
@@ -48,7 +50,8 @@ jobs:
               export MILLWRIGHT_EXPERIMENT_STEP_STACKS=1 MILLWRIGHT_EXPERIMENT_RACE_STACKS=1
               export MILLWRIGHT_EXP_STACK_FASTPATH=1 MILLWRIGHT_EXP_CHANNEL_FASTPATH=1
               args=(node packages/millwright/bin/millwright.mjs --no-config --worker-isolation=virtual --lazy-paint --asset-cache)
-              if [[ "$mode" == pack ]]; then
+              if [[ "$mode" == packedLong ]]; then export SPA_TIMEOUT=90000 SPA_EXPECT=20000; fi
+              if [[ "$mode" == pack* ]]; then
                 export CHECK_PACK=1
                 args+=(--pack-renderers --renderer-limit=4 --pack-origin-mode=passthrough)
               fi
