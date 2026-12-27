@@ -39,8 +39,9 @@ jobs:
           cache: npm
       - run: node --version
       - run: PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci
+      - run: npm run build
       - run: npm run typecheck
-      - run: node --test bench/runtime-hardening.test.cjs
+      - run: node --test bench/runtime-hardening.test.cjs conformance/package.test.mjs
       - name: Install Chromium headless shell
         run: |
           npx playwright install --with-deps chromium-headless-shell
@@ -66,6 +67,7 @@ jobs:
       - name: Install dependencies, Rust scheduler & Chromium headless shell
         run: |
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci
+          npm run build
           npx playwright install --with-deps chromium-headless-shell
           cargo build --release --bin millwright-sched
       - name: Record runner resource budget

@@ -4,12 +4,21 @@
   "description": "High-density, drop-in Playwright v1.62.1 CI runner with virtual workers, pooled hardened Chromium roots, strict RFC-9111 asset caching, and a model-checked Rust scheduler",
   "license": "Apache-2.0",
   "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p ../../tsconfig.json",
+    "prepack": "npm run build"
+  },
   "bin": {
     "millwright": "./bin/millwright.mjs"
   },
   "files": [
     "bin/millwright.mjs",
-    "src/"
+    "src/package.json",
+    "src/*.js",
+    "src/*.mjs",
+    "!src/*.test.mjs",
+    "dist/"
   ],
   "engines": {
     "node": ">=20.0.0"

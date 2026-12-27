@@ -85,6 +85,7 @@ jobs:
           merge-multiple: true
       - name: Pack main millwright package
         run: |
+          npm ci
           (cd packages/millwright && npm pack --pack-destination "$GITHUB_WORKSPACE/dist/tarballs")
           ls -lh dist/tarballs/
       - uses: actions/upload-artifact@v4

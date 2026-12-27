@@ -30,6 +30,7 @@ High-density, drop-in Playwright v1.62.1 CI runner targeting constrained Linux C
 
 ```bash
 PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install
+npm run build
 npm run build:rust
 
 # Drop-in test execution

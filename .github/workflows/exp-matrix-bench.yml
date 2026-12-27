@@ -76,6 +76,9 @@ jobs:
             if [[ -d "$root" ]]; then continue; fi
             mkdir -p "$root/target/release"
             git archive "$sha" packages package.json package-lock.json Cargo.toml Cargo.lock crates | tar -x -C "$root"
+            if [[ -f "$root/packages/millwright/tsconfig.json" ]]; then
+              git show "$sha:tsconfig.json" > "$root/tsconfig.json"
+            fi
             # One Playwright module identity across harness, app and both CLIs.
             cmp package-lock.json "$root/package-lock.json"
           done < /tmp/refs
@@ -166,6 +169,9 @@ jobs:
           npm ci
           npx playwright install --with-deps chromium-headless-shell
           tar -C /tmp -xf versions.tar
+          for config in /tmp/versions/*/packages/millwright/tsconfig.json; do
+            if [[ -f "$config" ]]; then node_modules/.bin/tsc -p "$config"; fi
+          done
           tar -C /tmp --zstd -xf app.tar.zst
           cat /tmp/versions/refs
       - name: Run paired ABBA on split cores

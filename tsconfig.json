@@ -9,11 +9,9 @@
     "skipLibCheck": true
   },
   "include": [
-    "packages/millwright/src/autotuner.js",
-    "packages/millwright/src/hostBridge.d.ts",
+    "packages/millwright/src/**/*.ts",
     "packages/millwright/src/workStealClient.js",
     "packages/millwright/src/schedulerBridge.js",
-    "packages/millwright/src/configLoader.js",
     "packages/millwright/src/asyncContext.js",
     "packages/millwright/src/warmPool.js",
     "packages/millwright/src/browserPool.mjs",

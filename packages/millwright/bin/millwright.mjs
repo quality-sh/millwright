@@ -10,7 +10,7 @@ import { BrowserPool, resolveChromiumExecutable } from '../src/browserPool.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
 
-const { resolveMillwrightOptions } = require(path.join(__dirname, '../src/configLoader.js'));
+const { resolveMillwrightOptions } = require('../dist/configLoader.js');
 
 async function main() {
   // Subcommand: `millwright coord [args...]` launches the Rust work-stealing HTTP coordinator
