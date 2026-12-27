@@ -68,9 +68,9 @@ export function detectResourceBudget() {
   const effectiveMemGiB = effectiveMemBytes / (1024 ** 3);
 
   // Runner profile recommendations calibrated from local 2-vCPU pilots (docs/research/github-runner-optimizations.md)
-  // - 2 vCPU / 8 GiB class: 2 pooled Chromium roots (cuts crash blast radius 2x for ~5% PSS), up to 16 virtual slots
+  // - 2 vCPU / 8 GiB class: share one Chromium root, up to 16 virtual slots
   // - 4+ vCPU / 16+ GiB class: 2-4 pooled Chromium roots, up to 32 virtual slots
-  const recommendedRoots = effectiveCpus <= 2 ? 2 : Math.min(4, Math.max(2, Math.floor(effectiveCpus / 2)));
+  const recommendedRoots = effectiveCpus <= 2 ? 1 : Math.min(4, Math.max(2, Math.floor(effectiveCpus / 2)));
   const recommendedVirtualWorkers = Math.max(
     2,
     Math.min(
