@@ -31,6 +31,7 @@ interface Call {
 export function createHttpApiObserver() {
   const pending = new Map<number, Call>()
   const failures: Failure[] = []
+  let failureCount = 0
 
   function begin(fiber: Fiber.Fiber<unknown, unknown>, endpoint: Endpoint) {
     pending.get(fiber.id)?.unsubscribe()
@@ -53,6 +54,7 @@ export function createHttpApiObserver() {
     const tag = Option.isNone(Cause.findErrorOption(exit.cause)) ? "Defect"
       : Predicate.hasProperty(error, "_tag") && typeof error._tag === "string"
       ? error._tag : "UnknownError"
+    failureCount++
     failures.push({
       ...call.endpoint, status: call.status, _tag: tag,
       payload: tag === "Defect" ? String(error) : serialize(error)
@@ -61,7 +63,7 @@ export function createHttpApiObserver() {
   }
 
   return {
-    pending, failures, begin, finish
+    pending, failures, begin, finish, get failureCount() { return failureCount }
   }
 }
 
@@ -85,6 +87,7 @@ export function attachAtomRegistry(registry: AtomRegistry.AtomRegistry) {
       }
       return {
         waiting, inFlight: Array.from(observer.pending.values(), call => call.endpoint),
+        failureCount: observer.failureCount,
         failures: observer.failures.slice()
       }
     },

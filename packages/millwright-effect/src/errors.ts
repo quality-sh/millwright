@@ -12,6 +12,7 @@ export type Failure = typeof Failure.Type
 export const Snapshot = Schema.Struct({
   waiting: Schema.Array(Schema.String),
   inFlight: Schema.Array(Endpoint),
+  failureCount: Schema.Number,
   failures: Schema.Array(Failure)
 })
 export type Snapshot = typeof Snapshot.Type

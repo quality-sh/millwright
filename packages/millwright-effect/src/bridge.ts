@@ -33,11 +33,12 @@ const make = (page: Page) => {
       })
     )
   })
-  const failOnUnexpectedApiError = Effect.fn("EffectBridge.failOnUnexpectedApiError")(function* () {
+  const failOnUnexpectedApiError = Effect.fn("EffectBridge.failOnUnexpectedApiError")(function* (since = 0) {
     const tags = yield* allowed
     const check = Effect.gen(function* () {
       const snapshot = yield* getSnapshot()
-      const failure = snapshot.failures.find(f => !tags.includes(f._tag))
+      const failure = snapshot.failures.find((f, i) =>
+        snapshot.failureCount - snapshot.failures.length + i >= since && !tags.includes(f._tag))
       if (failure) return yield* new EffectApiFailureError({ failure, message: JSON.stringify(failure) })
     })
     yield* check.pipe(Effect.repeat(Schedule.spaced(10)))
