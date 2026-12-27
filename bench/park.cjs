@@ -24,7 +24,7 @@ const {chromium,expect} = require('@playwright/test');
   let done=0;
   const start=Date.now();
   const waits=pages.map(async p=>{
-    if(KIND==='network') await p.goto('/hold',{timeout:60000});
+    if(KIND==='network') await p.goto(new URL('/hold',p.url()).href,{timeout:60000});
     if(KIND==='expect') await expect(p.locator('aside')).toBeVisible({timeout:60000});
     if(KIND==='click') await p.locator('button').click({timeout:60000});
     done++;
@@ -41,7 +41,7 @@ const {chromium,expect} = require('@playwright/test');
   if(done) throw Error('early completion');
   const sent=Date.now();
   if(KIND==='network') await fetch('http://127.0.0.1:3018/release');
-  else await Promise.all(pages.map(p=>p.evaluate(()=>setTimeout(()=>{document.querySelector('button').disabled=false;document.body.append(document.createElement('aside'))},2000))));
+  else await Promise.all(pages.map(p=>p.evaluate(()=>setTimeout(()=>{document.querySelector('button').disabled=false;document.body.appendChild(document.createElement('aside')).textContent='ready'},2000))));
   await all;
   fs.writeFileSync(OUT+'.sample',JSON.stringify({ms,counts,done,elapsed:Date.now()-start,releaseMs:Date.now()-sent}));
  } finally { await b.close(); }

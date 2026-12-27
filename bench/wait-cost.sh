@@ -20,7 +20,7 @@ for ARM in "${arms[@]}"; do
   export BENCH_STEPS="$OUT.steps" PLAYWRIGHT_JSON_OUTPUT_FILE="$OUT.json"
   if [[ $ARM == quiet ]]; then export QUIET=1; fi
   bash bench/highw-group.sh "$ARM-$KIND"
-  args=(node -r "$PWD/bench/meter.cjs")
+  args=(env NODE_OPTIONS="--require=$PWD/bench/meter.cjs" node)
   if [[ $APP == park ]]; then
     args+=(bench/park.cjs)
   else
