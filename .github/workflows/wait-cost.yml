@@ -11,11 +11,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        app: [park,spa,miniflux]
+        app: [spa,miniflux]
         w: [32,64,128]
         include:
-          - {app: park, w: 1}
-          - {app: park, w: 16}
+          - {app: extended, w: 128}
     env:
       APP: ${{ matrix.app }}
       PARALLEL: ${{ matrix.w }}

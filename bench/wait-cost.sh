@@ -1,5 +1,8 @@
 set -euo pipefail
 mkdir -p results
+export CHROME_BIN=$(find "$HOME/.cache/ms-playwright" -type f -name chrome-headless-shell | head -1)
+test -x "$CHROME_BIN"
+if [[ $APP == extended ]]; then export SPA_TIMEOUT=90000 SPA_EXPECT=20000; fi
 if [[ $APP == park ]]; then
   taskset -c 2,3 node bench/hold.cjs &
   arms=(stock fresh packed quiet)
@@ -8,7 +11,7 @@ if [[ $APP == park ]]; then
 else
   arms=(packed quiet fresh)
   kinds=(suite)
-  if [[ $APP == spa ]]; then
+  if [[ $APP != miniflux ]]; then
     SPA_PORT=3017 taskset -c 2,3 node bench/spa-wait/spa-server.mjs >results/server.log 2>&1 &
     curl --retry 6 --retry-connrefused -fsS "$SPA_BASE_URL/login" >/dev/null
   fi
