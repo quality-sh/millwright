@@ -200,3 +200,42 @@ test('unexecuted job is released and never completed', async t => {
   assert.equal(release.mock.callCount(), 1);
   assert.equal(finish.mock.callCount(), 0);
 });
+
+test('warm patches preserve stacks, reject changed inputs and recover from corruption', t => {
+  if (!Module.enableCompileCache) return t.skip('Node compile cache unavailable');
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'mw-patches-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const run = () => {
+    const child = spawnSync(process.execPath, ['--enable-source-maps', '-e', `
+      const Module = require('node:module');
+      const fs = require('node:fs');
+      const assert = require('node:assert/strict');
+      require('./packages/millwright/src/patchLoader');
+      const file = require.resolve('playwright-core/package.json').replace('package.json', 'lib/coreBundle.js');
+      const source = fs.readFileSync(file, 'utf8');
+      require(file);
+      assert.throws(() => new Module()._compile(source + source, file), /expected 1/);
+      const mod = new Module(file);
+      mod.filename = file;
+      mod.paths = Module._nodeModulePaths(require('node:path').dirname(file));
+      assert.throws(() => mod._compile(source + '\\nthrow new Error("stack probe")', file), e => {
+        assert.equal(e.message, 'stack probe');
+        assert.ok(e.stack.includes(file + ':'));
+        console.log(e.stack.split('\\n')[1]);
+        return true;
+      });
+    `], { encoding: 'utf8', env: { ...process.env, MILLWRIGHT_PATCH_CACHE: '1', NODE_COMPILE_CACHE: dir } });
+    assert.equal(child.status, 0, child.stderr.slice(-900));
+    return child.stdout;
+  };
+  const cold = run();
+  const files = fs.readdirSync(dir, { recursive: true }).filter(f => f.endsWith('.mwpatch'));
+  assert.ok(files.length >= 2);
+  const file = path.join(dir, files[0]);
+  const stat = fs.statSync(file);
+  assert.equal(run(), cold);
+  assert.equal(fs.statSync(file).mtimeMs, stat.mtimeMs);
+  fs.writeFileSync(file, 'corrupt');
+  assert.equal(run(), cold);
+  assert.equal(fs.statSync(file).size, stat.size);
+});

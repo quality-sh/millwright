@@ -32,6 +32,49 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   const chromiumArm = process.env.MILLWRIGHT_EXPERIMENT_CHROMIUM ?? (defaults ? 'chromium-combo' : '');
   const lifecycle = chromiumArm === 'page-lifecycle' || chromiumArm === 'chromium-combo';
 
+  // Keep executable source in Node's own compile-cache trust boundary.
+  let cacheDir, loaderHash;
+  const hash = () => require('node:crypto').createHash('sha256');
+  if (process.env.MILLWRIGHT_PATCH_CACHE === '1' && Module.enableCompileCache) {
+    try {
+      loaderHash = hash().update(fs.readFileSync(__filename)).digest('hex');
+      const result = Module.enableCompileCache();
+      cacheDir = Module.getCompileCacheDir?.() ?? result.directory;
+    } catch {
+      // Read-only installations still use the exact in-memory patches.
+    }
+  }
+
+  function cachedCoreBundle(content, filename) {
+    const env = process.env;
+    const config = JSON.stringify([loaderHash, __dirname, filename, strictIsolation,
+      fastStacks, chromiumArm,
+      enabled(env.MILLWRIGHT_EXPERIMENT_RACE_STACKS), enabled(env.MILLWRIGHT_EXP_CHANNEL_FASTPATH),
+      env.MILLWRIGHT_EXPERIMENT_NO_STREAM === '1']);
+    // Hash the actual compiler input: other loaders may have transformed it.
+    const key = hash().update(config).update(content, 'utf16le').digest('hex');
+    const checksum = body => hash().update(key).update(body).digest();
+    const file = path.join(cacheDir, key + '.mwpatch');
+    try {
+      const entry = fs.readFileSync(file);
+      const body = entry.subarray(32);
+      if (checksum(body).equals(entry.subarray(0, 32)))
+        return body.toString('utf16le');
+    } catch {
+      // Missing or unreadable entry.
+    }
+    const patched = patchCoreBundleJs(content);
+    const temp = file + '.' + require('node:crypto').randomUUID();
+    try {
+      const body = Buffer.from(patched, 'utf16le');
+      fs.writeFileSync(temp, Buffer.concat([checksum(body), body]), { flag: 'wx', mode: 0o600 });
+      fs.renameSync(temp, file);
+    } catch {
+      try { fs.unlinkSync(temp); } catch {}
+    }
+    return patched;
+  }
+
   function replaceExact(source, label, target, replacement, expectedCount = 1) {
     let count = 0;
     const patched = source.replaceAll(target, () => {
@@ -1784,14 +1827,14 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
     } else if (normalized.endsWith('/playwright/lib/index.js')) {
       patcher = patchPlaywrightIndexJs;
     } else if (normalized.endsWith('/playwright-core/lib/coreBundle.js')) {
-      patcher = patchCoreBundleJs;
+      patcher = cacheDir ? cachedCoreBundle : patchCoreBundleJs;
     } else if (normalized.endsWith('/playwright-core/lib/utilsBundle.js')) {
       patcher = patchUtilsBundleJs;
     }
     if (!patcher) {
       return origCompile.call(this, content, filename);
     }
-    const patched = patcher(content);
+    const patched = patcher(content, filename);
     return origCompile.call(this, patched, filename);
   };
 }
