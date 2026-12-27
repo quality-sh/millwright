@@ -9,15 +9,65 @@ import { fileURLToPath } from 'node:url';
 import { promisify, stripVTControlCharacters } from 'node:util';
 import { resolveChromiumExecutable } from '../packages/millwright/src/browserPool.mjs';
 
-test('Lexical CPU tracing reaches the sweep probe checks', async t => {
+for (const mode of ['cloudflared', 'local'])
+test(`Lexical CPU tracing reaches the sweep probe checks over ${mode}`, async t => {
   const group = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-budget-'));
   t.after(() => fs.rmSync(group, { recursive: true, force: true }));
   fs.writeFileSync(path.join(group, 'memory.max'), '8589934592');
   await assert.rejects(promisify(execFile)(process.execPath, [
     fileURLToPath(new URL('./oss-concurrency-bench.mjs', import.meta.url)),
-    '--target-app', 'lexical', '--target-url', 'https://example.org', '--no-profile', '--tunnel-mode', 'cloudflared',
+    '--target-app', 'lexical', '--target-url', mode === 'local' ? 'http://127.0.0.1:4000' : 'https://example.org',
+    '--no-profile', '--tunnel-mode', mode,
   ], { env: { ...process.env, BENCH_PROTOCOL_SWEEP: 'true', BENCH_CPU_TRACE: 'true',
     BENCH_CGROUP: group, BENCH_PROBE: 'false' } }), /CPU sweep requires timing probes/);
+});
+
+test('local ABBA isolates candidate CLI, Chromium arguments and environment', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-abba-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const origin = http.createServer((_, res) => res.end('{"assetRequests":0}'));
+  await new Promise(resolve => origin.listen(0, '127.0.0.1', resolve));
+  t.after(() => origin.close());
+  const specs = path.join(dir, 'tests/playwright/e2e');
+  fs.mkdirSync(specs, { recursive: true });
+  fs.writeFileSync(path.join(specs, 'candidate.spec.ts'), `
+    const { test } = require('@playwright/test');
+    test('paired', async ({ page }) => {
+      const exposed = await page.evaluate(() => typeof gc === 'function');
+      require('fs').appendFileSync(${JSON.stringify(path.join(dir, 'seen'))},
+        [process.env.CANDIDATE, process.env.REF_MARK, exposed].join(',') + '\\n');
+    });
+  `);
+  const checkout = path.join(dir, 'candidate');
+  fs.cpSync(new URL('../packages/millwright', import.meta.url), path.join(checkout, 'packages/millwright'), { recursive: true });
+  fs.symlinkSync(fileURLToPath(new URL('../node_modules', import.meta.url)), path.join(checkout, 'node_modules'));
+  const cli = path.join(checkout, 'packages/millwright/bin/millwright.mjs');
+  fs.writeFileSync(cli, fs.readFileSync(cli, 'utf8').replace('const __dirname', `process.env.REF_MARK='yes';\nconst __dirname`));
+  const candidate = { name: 'flags', ref: 'exp/test', flags: ['--js-flags=--expose-gc'], env: { CANDIDATE: 'yes' } };
+  await promisify(execFile)(process.execPath, [
+    fileURLToPath(new URL('./oss-concurrency-bench.mjs', import.meta.url)),
+    '--target-app', 'xyflow', '--app-dir', dir, '--tunnel-mode', 'local',
+    '--target-url', `http://127.0.0.1:${origin.address().port}`,
+    '--workers', '1', '--no-profile', '--out-dir', 'reports', '--spec-filter', 'ALL',
+  ], { cwd: dir, env: { ...process.env, BENCH_PROTOCOL_SWEEP: 'true', BENCH_CANDIDATE: JSON.stringify(candidate),
+    BENCH_CANDIDATE_ROOT: checkout, BENCH_PROBE: 'true', BENCH_SKIP_PSS: 'true', GITHUB_STEP_SUMMARY: '' } });
+  const { rows } = JSON.parse(fs.readFileSync(path.join(dir, 'reports/results.json')));
+  assert.deepEqual(rows.map(r => r.arm), ['control-1', 'treatment-1', 'treatment-2', 'control-2']);
+  assert.ok(rows.every(r => r.strictPass && r.diagnostics.coordinator.assetCache === false));
+  assert.equal(fs.readFileSync(path.join(dir, 'seen'), 'utf8'), ',,false\nyes,yes,true\nyes,yes,true\n,,false\n');
+});
+
+test('matrix summaries weight VMs equally and reject incomplete or failed pairs', async () => {
+  const { summarize } = await import('./exp-matrix.mjs');
+  const cell = values => ({ meta: { candidate: { name: 'fast' }, workersList: [6] },
+    rows: ['control-1', 'treatment-1', 'treatment-2', 'control-2'].map((arm, i) =>
+      ({ arm, strictPass: true, wallSec: values[i], diagnostics: { sampledCpuSec: {} } })) });
+  const failed = cell([1, 2, 3, 4]);
+  failed.rows[2].strictPass = false;
+  const partial = cell([1, 2, 3, 4]);
+  partial.rows.pop();
+  const text = summarize([cell([8, 9, 7, 12]), cell([100, 90, 90, 100]), failed, partial]);
+  assert.match(text, /fast \| 6 \| wallSec \| 2\/4 \| -15.00% \| -17.50% … -12.50% \| -20.00% … -10.00%/);
 });
 
 test('diagnostics reject a missing CPU budget before running the suite', async () => {

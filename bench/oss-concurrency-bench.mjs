@@ -39,6 +39,7 @@ const diagnose = process.env.BENCH_DIAGNOSE === 'true';
 const skipPss = process.env.BENCH_SKIP_PSS === 'true';
 const cpuTrace = process.env.BENCH_CPU_TRACE === 'true';
 const protocolSweep = process.env.BENCH_PROTOCOL_SWEEP === 'true';
+const candidate = process.env.BENCH_CANDIDATE && JSON.parse(process.env.BENCH_CANDIDATE);
 const cpuSweep = protocolSweep || process.env.BENCH_CPU_SWEEP === 'true';
 const cpuVariants = protocolSweep ? {
   stock: {},
@@ -459,7 +460,8 @@ if (!config.forbidOnly || config.timeout !== 150000 || config.use.actionTimeout 
 export default {
   ...config, retries: 0,
   projects: projects.map(p => ({ ...p, use: { ...p.use,
-    launchOptions: { ...p.use.launchOptions, executablePath: process.env.CHROME_BIN } } })),
+    launchOptions: { ...p.use.launchOptions, executablePath: process.env.CHROME_BIN,
+      args: [...(p.use.launchOptions.args || []), ...JSON.parse(process.env.BENCH_CHROME_ARGS || '[]')] } } })),
   reporter: [...config.reporter, ['json', { outputFile: process.env.PLAYWRIGHT_JSON_OUTPUT_FILE }],
     ...(process.env.BENCH_STEPS ? [[${JSON.stringify(path.join(__dirname,'step-probe.cjs'))}]] : [])],
 };
@@ -504,7 +506,7 @@ export default defineConfig({
     trace: 'off',
     video: 'off',
     screenshot: 'off',
-    ...(process.env.CHROME_BIN ? { launchOptions: { executablePath: process.env.CHROME_BIN } } : {}),
+    launchOptions: { executablePath: process.env.CHROME_BIN, args: JSON.parse(process.env.BENCH_CHROME_ARGS || '[]') },
   },
   projects: [
     {
@@ -1061,10 +1063,10 @@ async function runSingleSweepArm({
   } else {
     const mwCfg = MILLWRIGHT_MODES[millwrightMode];
     nodeArgs = [
-      MILLWRIGHT_BIN,
+      variant.bin ?? MILLWRIGHT_BIN,
       '--no-config',
       ...mwCfg.flags.filter(flag => !(arm === 'native-paint' && flag === '--lazy-paint') &&
-        !(arm === 'direct' && flag === '--asset-cache')),
+        !((arm === 'direct' || variant.assetCache === false) && flag === '--asset-cache')),
       ...(arm === 'two-hosts' ? ['--node-hosts=2'] : []),
       ...(arm === 'four-roots' ? ['--browser-roots=4'] : []),
       ...(variant.cache ? ['--v8-code-cache'] : []),
@@ -1098,6 +1100,8 @@ async function runSingleSweepArm({
   const child = spawn(pin ? 'taskset' : process.execPath, pin ? ['-c', '0,1', process.execPath, ...nodeArgs] : nodeArgs, {
     cwd: adapter.testCwd,
     env: buildCleanEnv(adapter, chromeBin, {
+      ...variant.env,
+      BENCH_CHROME_ARGS: JSON.stringify(variant.flags ?? []),
       PLAYWRIGHT_JSON_OUTPUT_FILE: jsonReportPath,
       ...(variant.pipe ? { BENCH_PIPE: variant.pipe } : {}),
       ...(variant.codecProfile ? { BENCH_CODEC_PROFILE: '1' } : {}),
@@ -1447,6 +1451,14 @@ function buildMarkdownSummary(payload) {
   const { meta, suite, headlines, rows, profiler } = payload;
   const lines = [];
 
+  if (meta.tunnelMode === 'local') {
+    lines.push(`## Local ${meta.targetApp} — ${candidate?.name ?? 'sweep'}`,
+      'Loopback HTTP origin. Screening only; no capacity inference.',
+      ...(meta.cpuTrace ? ['CPU traces enabled for attribution only.'] : []), '');
+    for (const r of rows)
+      lines.push(`- ${r.arm} W=${r.workers}: ${r.strictPass ? 'PASS' : r.failureReason}, ${r.wallSec}s, p95 ${r.p95Ms} ms`);
+    return lines.join('\n') + '\n';
+  }
   lines.push(`## Millwright Two-Runner OSS Concurrency Benchmark — \`${meta.targetApp}\``);
   lines.push('');
   lines.push(
@@ -1623,6 +1635,22 @@ function buildMarkdownSummary(payload) {
 
 function comparisonArms(opts) {
   const selection = process.env.BENCH_PROTOCOL_CANDIDATES?.trim();
+  if (candidate) {
+    if (opts.tunnelMode !== 'local' || !protocolSweep || selection || opts.runProfile || opts.workersList.length !== 1)
+      throw Error('ABBA requires a local single-worker-count protocol sweep without profiling or other candidates');
+    const variant = candidate.variant ?? 'millwright';
+    if (!Object.hasOwn(cpuVariants, variant) || ['stock', 'repeat-control'].includes(variant))
+      throw Error(`Invalid candidate variant: ${variant}`);
+    const bin = root => root ? path.resolve(root, 'packages/millwright/bin/millwright.mjs') : MILLWRIGHT_BIN;
+    const control = { assetCache: process.env.BENCH_ASSET_CACHE === 'true', bin: bin(process.env.BENCH_CONTROL_ROOT) };
+    if (candidate.ref && !process.env.BENCH_CANDIDATE_ROOT) throw Error('Missing candidate checkout');
+    const treatment = { ...control, ...cpuVariants[variant], flags: candidate.flags, env: candidate.env,
+      bin: candidate.ref ? bin(process.env.BENCH_CANDIDATE_ROOT) : control.bin };
+    if (candidate.assetCache !== undefined) treatment.assetCache = candidate.assetCache;
+    const paired = { 'control-1': control, 'treatment-1': treatment, 'treatment-2': treatment, 'control-2': control };
+    Object.assign(cpuVariants, paired);
+    return Object.keys(paired);
+  }
   if (selection) {
     const candidates = selection.split(',').map(name => name.trim());
     const arms = ['stock', 'millwright', ...candidates, 'repeat-control'];
@@ -1644,9 +1672,9 @@ async function main() {
   const lexical = opts.targetApp === 'lexical';
   const lexicalSmoke = lexical && !opts.specFilter;
   if (lexical) {
-    if (!cpuSweep || !process.env.BENCH_CGROUP || opts.tunnelMode !== 'cloudflared' ||
+    if (!cpuSweep || !process.env.BENCH_CGROUP || !['cloudflared', 'local'].includes(opts.tunnelMode) ||
         opts.runProfile || opts.workersList.some(w => w > opts.stockMaxWorkers))
-      throw Error('Lexical requires a CPU or protocol sweep, cloudflared and a stock control at every worker count');
+      throw Error('Lexical requires a CPU or protocol sweep, cloudflared or local, and a control at every worker count');
     if (lexicalSmoke) opts.specFilter = 'e2e/Clear\\.spec\\.mjs$';
   }
   const runner = getRunnerHardware();
@@ -1767,6 +1795,7 @@ async function main() {
     timestamp: new Date().toISOString(),
     meta: {
       targetApp: opts.targetApp,
+      candidate,
       repoUrl: adapter.repoUrl,
       appGit,
       tunnelMode: opts.tunnelMode,
