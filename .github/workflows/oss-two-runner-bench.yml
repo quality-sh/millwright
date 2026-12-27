@@ -96,7 +96,7 @@ jobs:
         with:
           node-version: ${{ inputs.target_app == 'lexical' && '24.24.0' || '22' }}
 
-      - if: inputs.target_app == 'lexical'
+      - if: inputs.tunnel_mode == 'cloudflared' || inputs.target_app == 'lexical'
         uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -322,10 +322,11 @@ jobs:
           echo "::error::Static HTTP server failed to start"
           exit 1
 
-      - name: Connect Lexical tunnel
-        if: inputs.target_app == 'lexical'
+      - name: Connect Cloudflare tunnel
+        if: inputs.tunnel_mode == 'cloudflared' || inputs.target_app == 'lexical'
         run: |
           set -euo pipefail
+          mkdir -p /tmp/tunnel-handoff
           curl -fsSL https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64 -o /tmp/cloudflared
           echo '758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2  /tmp/cloudflared' | sha256sum -c -
           chmod +x /tmp/cloudflared
@@ -337,12 +338,14 @@ jobs:
           if ! wait -n -p finished "$tunnel" "$ready" || [[ "$finished" != "$ready" ]]; then
             kill "$ready" 2>/dev/null || true
             tail -n 30 /tmp/tunnel.log
-            echo "::error::Lexical tunnel failed before handoff"
+            echo "::error::Cloudflare tunnel failed before handoff"
             exit 1
           fi
-          cd /tmp/tunnel-handoff
-          echo "$LEXICAL_REV" > revision
-          sha256sum build.tar > build.sha256
+          if [[ -n "${LEXICAL_HOST:-}" ]]; then
+            cd /tmp/tunnel-handoff
+            echo "$LEXICAL_REV" > revision
+            sha256sum build.tar > build.sha256
+          fi
       - name: Upload Lexical build
         if: inputs.target_app == 'lexical'
         uses: actions/upload-artifact@v4
@@ -357,14 +360,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: node bench/lexical-ready.mjs done
 
-      - name: Start ephemeral tunnel & verify external URL
+      - name: Start bore if selected and verify external URL
         if: inputs.target_app != 'lexical'
         env:
           TUNNEL_MODE: ${{ inputs.tunnel_mode }}
         run: |
           set -euo pipefail
           mkdir -p /tmp/tunnel-handoff
-          rm -f /tmp/tunnel.log /tmp/tunnel.pid /tmp/tunnel-handoff/url.txt
 
           TARGET_URL=""
           if [ "$TUNNEL_MODE" = "bore" ]; then
@@ -389,25 +391,7 @@ jobs:
               sleep 1
             done
           elif [ "$TUNNEL_MODE" = "cloudflared" ]; then
-            curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
-              -o /tmp/cloudflared
-            chmod +x /tmp/cloudflared
-            nohup /tmp/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:3000 </dev/null >/tmp/tunnel.log 2>&1 &
-            echo $! > /tmp/tunnel.pid
-
-            for i in $(seq 1 45); do
-              if ! kill -0 "$(cat /tmp/tunnel.pid)" 2>/dev/null; then
-                echo "::error::cloudflared process exited unexpectedly"
-                cat /tmp/tunnel.log || true
-                exit 1
-              fi
-              CF_URL="$(grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/tunnel.log | head -n 1 || true)"
-              if [ -n "$CF_URL" ]; then
-                TARGET_URL="$CF_URL"
-                break
-              fi
-              sleep 1
-            done
+            TARGET_URL="$(node bench/quick-tunnel.mjs /tmp/tunnel-handoff/url.txt)"
           else
             echo "::error::Unsupported tunnel_mode: $TUNNEL_MODE"
             exit 1
@@ -582,8 +566,8 @@ jobs:
           test "$(cat revision)" = "$LEXICAL_REV"
           sha256sum -c build.sha256
           tar -xf build.tar -C /tmp/target-app
-          grep -Ex 'https://[a-z0-9-]+\.trycloudflare\.com' url.txt
-          echo "TARGET_URL=$(cat url.txt)" >> "$GITHUB_ENV"
+          TARGET_URL="$(node "$GITHUB_WORKSPACE/bench/quick-tunnel.mjs" url.txt)"
+          echo "TARGET_URL=$TARGET_URL" >> "$GITHUB_ENV"
       - name: Wait for App Host tunnel URL artifact & verify reachability
         if: inputs.target_app != 'lexical'
         env:

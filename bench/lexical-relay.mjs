@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { chromium } from 'playwright';
+import { tunnelOrigin } from './quick-tunnel.mjs';
 
 export function relay(origin) {
   const transport = origin.protocol === 'https:' ? https : http;
@@ -76,8 +77,7 @@ export async function verifyBuild(local, build) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const origin = new URL(process.env.TARGET_URL);
-  if (!/^https:\/\/[a-z0-9-]+\.trycloudflare\.com\/$/.test(origin.href)) throw Error('Invalid tunnel');
+  const origin = tunnelOrigin(process.env.TARGET_URL);
   const server = relay(origin);
   server.listen(4000, '127.0.0.1');
   await once(server, 'listening');

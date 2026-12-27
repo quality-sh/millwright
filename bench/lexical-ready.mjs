@@ -2,6 +2,7 @@
 // HTTP health check, artifact download, build or test.
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { findTunnel } from './quick-tunnel.mjs';
 const mode = process.argv[2];
 const { GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT } = process.env;
 const run = `repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}`;
@@ -19,7 +20,7 @@ if (mode === 'server' || mode === 'tunnel') {
     if (mode === 'server') {
       if (!text.includes('[mw-static-server] Serving')) return;
     } else {
-      const url = text.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com\b/)?.[0];
+      const url = findTunnel(text);
       if (!url || !text.includes('Registered tunnel connection')) return;
       fs.writeFileSync('/tmp/tunnel-handoff/url.txt', url + '\n');
     }
