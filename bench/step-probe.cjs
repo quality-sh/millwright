@@ -6,21 +6,37 @@ const { monitorEventLoopDelay, performance } = require('node:perf_hooks');
 // the time at which the coordinator happens to receive an IPC message.
 module.exports = class StepProbe {
   onBegin() {
+    this.tests = [];
+    if (process.env.BENCH_PROBE !== 'true') return;
     this.loop = monitorEventLoopDelay({ resolution: 10 });
     this.loop.enable();
     this.start = performance.eventLoopUtilization();
-    this.tests = [];
   }
 
   onTestEnd(test, result) {
+    const hooks = result.steps.filter(step => step.category === 'hook');
+    const before = hooks.filter(step => step.title === 'Before Hooks');
+    const after = hooks.filter(step => step.title === 'After Hooks');
+    const start = before.length === 1 ? +before[0].startTime : null;
+    const end = after.length === 1 && after[0].duration >= 0
+      ? +after[0].startTime + after[0].duration : null;
     this.tests.push({
       id: test.id,
+      workerIndex: result.workerIndex,
+      parallelIndex: result.parallelIndex,
+      retry: result.retry,
+      status: result.status,
+      start, end,
       duration: result.duration,
-      steps: result.steps.map(({ category, title, duration, location }) => ({ category, title, duration, location })),
+      steps: this.loop && result.steps.map(({ category, title, duration, location }) => ({ category, title, duration, location })),
     });
   }
 
   onEnd() {
+    if (!this.loop) {
+      fs.writeFileSync(process.env.BENCH_STEPS, JSON.stringify({ tests: this.tests }));
+      return;
+    }
     this.loop.disable();
     const cpu = process.cpuUsage();
     const slots = require.cache[require.resolve('../packages/millwright/src/v8CodeCachePool.js')]?.exports.v8CodeCachePool;

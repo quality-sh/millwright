@@ -350,6 +350,30 @@ plus duration of `Multiline selection format ignores new lines` extended
 on stock. This gave a spurious peak of five at four workers. The xyflow
 subset reports above had no overlapping intervals on the same worker.
 
+### Correction: measure elapsed time at the worker
+
+Playwright 1.62.1 can count part of a test twice when it calls
+`page.pause()` in headless mode. The first pause tells the timeout manager
+to ignore timeouts. The manager adds elapsed time to the current slot at
+that transition and again at the end of the test body, using the same
+start time. The resulting duration is not an elapsed interval. On stock
+Playwright, a synthetic test showed 405 ms of apparent overlap with its
+successor. The worker actually had a 0.290 ms gap before the next test.
+
+The benchmark now uses worker timestamps from the start of `Before Hooks`
+through the end of `After Hooks`. This includes setup, waits and teardown
+inside those hooks, but excludes later worker cleanup. `timingSource` is
+`worker-hooks`. Each step file includes the test ID, attempt, worker,
+parallel slot and both endpoints. Missing or inconsistent measurements
+invalidate the row. The runner does not clip overlapping intervals.
+`playwrightTiming` retains the original duration statistics. Earlier
+artifacts lack the worker endpoints, so their latency and overlap figures
+cannot be converted to this time basis.
+
+Cold and warm synthetic stock and virtual runs at four workers all gave
+peak four from the hooks and from independent monotonic worker dispatch
+timestamps. Reconstructing endpoints from JSON durations gave peak six.
+
 Epic Stack still needs a dynamic host and consistent database and mock
 state between fixtures and application.
 

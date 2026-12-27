@@ -22,7 +22,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { measureOverlap } from './overlap.mjs';
+import { measureWorkerTiming } from './overlap.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -198,6 +198,16 @@ function percentile(sorted, p) {
   if (!sorted.length) return 0;
   const idx = Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * p));
   return Math.round(sorted[idx]);
+}
+
+function durationSummary(durations) {
+  const sorted = durations.toSorted((a, b) => a - b);
+  return {
+    p50Ms: percentile(sorted, 0.5),
+    p95Ms: percentile(sorted, 0.95),
+    maxMs: sorted.at(-1) ?? 0,
+    meanMs: sorted.length ? Math.round(sorted.reduce((sum, ms) => sum + ms, 0) / sorted.length) : 0,
+  };
 }
 
 function readJsonSafe(filePath) {
@@ -515,7 +525,7 @@ function buildCleanEnv(adapter, chromeBin, extra = {}) {
   for (const [k, v] of Object.entries(process.env)) {
     if (
       k.startsWith('MILLWRIGHT_') ||
-      k === 'BENCH_PIPE' || k === 'BENCH_LOCATOR' || k === 'BENCH_WINDOW' || k === 'BENCH_CODEC_PROFILE' ||
+      k === 'BENCH_PIPE' || k === 'BENCH_LOCATOR' || k === 'BENCH_WINDOW' || k === 'BENCH_CODEC_PROFILE' || k === 'BENCH_STEPS' ||
       k === 'TEST_WORKER_INDEX' ||
       k === 'TEST_PARALLEL_INDEX' ||
       k === 'PLAYWRIGHT_JSON_OUTPUT_FILE' ||
@@ -571,11 +581,6 @@ function parsePlaywrightJsonReport(jsonFilePath, fallbackStdout = '') {
     interrupted: 0,
     skipped: 0,
     flaky: 0,
-    durationsMs: [],
-    p50Ms: 0,
-    p95Ms: 0,
-    maxMs: 0,
-    meanMs: 0,
     byFile: {},
     sampleFailures: [],
   };
@@ -612,7 +617,6 @@ function parsePlaywrightJsonReport(jsonFilePath, fallbackStdout = '') {
 
   const topLevelErrors = Array.isArray(json.errors) ? json.errors : [];
   const seenKeys = new Map();
-  const intervals = [];
   let invalidOutcomes = 0;
   const byFile = {};
   const sampleFailures = [];
@@ -630,9 +634,6 @@ function parsePlaywrightJsonReport(jsonFilePath, fallbackStdout = '') {
         testObj.status !== 'expected' || testObj.expectedStatus !== 'passed' ||
         finalRes?.errors?.length || !Number.isFinite(start) ||
         !Number.isFinite(finalRes?.duration) || durationMs < 0) invalidOutcomes++;
-    if (Number.isFinite(start) && durationMs > 0) {
-      intervals.push([start, start + durationMs]);
-    }
     if (!seenKeys.has(key)) {
       seenKeys.set(key, { file, title, status, durationMs, outcome: testObj.status || status, finalRes });
       byFile[file] = (byFile[file] || 0) + 1;
@@ -675,15 +676,12 @@ function parsePlaywrightJsonReport(jsonFilePath, fallbackStdout = '') {
     }
   }
 
-  durationsMs.sort((a, b) => a - b);
-  const sum = durationsMs.reduce((a, b) => a + b, 0);
-
   return {
     parsed: true,
     ids: [...seenKeys.keys()].sort(),
     stats: json.stats,
     invalidOutcomes,
-    ...measureOverlap(intervals),
+    attempts: new Map(Array.from(seenKeys, ([id, entry]) => [id, entry.finalRes])),
     topLevelErrors,
     uniqueTotal: seenKeys.size,
     uniquePassed,
@@ -692,11 +690,7 @@ function parsePlaywrightJsonReport(jsonFilePath, fallbackStdout = '') {
     interrupted,
     skipped,
     flaky,
-    durationsMs,
-    p50Ms: percentile(durationsMs, 0.5),
-    p95Ms: percentile(durationsMs, 0.95),
-    maxMs: durationsMs.length ? Math.round(durationsMs[durationsMs.length - 1]) : 0,
-    meanMs: durationsMs.length ? Math.round(sum / durationsMs.length) : 0,
+    playwrightTiming: durationSummary(durationsMs),
     byFile,
     sampleFailures,
   };
@@ -726,11 +720,6 @@ function parsePlainTextListOutput(stdout) {
     timedOutTests: 0,
     interrupted: 0,
     flaky: 0,
-    durationsMs: [],
-    p50Ms: 0,
-    p95Ms: 0,
-    maxMs: 0,
-    meanMs: 0,
     sampleFailures: [],
   };
 }
@@ -1055,7 +1044,7 @@ async function runSingleSweepArm({
   const jsonReportPath = path.join(outDir, `report-${safeArm}-w${workers}.json`);
   const logPath = path.join(outDir, `run-${safeArm}-w${workers}.log`);
   const stepsPath = path.join(outDir, `steps-${safeArm}-w${workers}.json`);
-  if (probe) fs.rmSync(stepsPath, { force: true });
+  fs.rmSync(stepsPath, { force: true });
   try { fs.unlinkSync(jsonReportPath); } catch {}
 
   const variant = cpuSweep ? cpuVariants[arm] : {};
@@ -1121,7 +1110,7 @@ async function runSingleSweepArm({
         BENCH_CHROMIUM: chromeBin,
         BENCH_TRACE_DIR: traceDir,
       } : {}),
-      ...(probe ? { BENCH_STEPS: stepsPath } : {}),
+      BENCH_STEPS: stepsPath,
     }),
     detached: true,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -1208,6 +1197,7 @@ async function runSingleSweepArm({
   );
 
   const parsed = parsePlaywrightJsonReport(jsonReportPath);
+  const coordinator = probe ? diagnostics.coordinator : readJsonSafe(stepsPath);
   const mem = tracker.summary();
 
   const expected = suite.expectedUniqueTests * suite.repeatEach;
@@ -1238,7 +1228,14 @@ async function runSingleSweepArm({
   }
   if (variant.locator && !stderrBuf.includes('[protocol] locator read')) reasons.push('missing-locator-read');
   if (variant.overlap && !stderrBuf.includes('[protocol] window overlap')) reasons.push('missing-window-overlap');
-  if (probe && diagnostics.coordinator?.tests.length !== expected) reasons.push('missing-step-data');
+  let timing;
+  try {
+    if (coordinator?.tests?.length !== expected || !parsed.attempts) throw Error('missing-step-data');
+    const { durationsMs, ...overlap } = measureWorkerTiming(coordinator.tests, parsed.attempts, workers);
+    timing = { ...overlap, ...durationSummary(durationsMs) };
+  } catch (error) {
+    reasons.push(`timing=${error.message}`);
+  }
   if (diagnose && diagnostics.coordinator?.cpus !== (pin ? 2 : 4)) reasons.push('cpu-affinity-mismatch');
   if (!parsed.parsed) reasons.push('json-parse-failed');
   if (parsed.parsed) {
@@ -1262,17 +1259,19 @@ async function runSingleSweepArm({
   const testsPerMin = strictPass && wallSec > 0 ? round((parsed.uniquePassed / wallSec) * 60, 1) : 0;
   const peakGiB = mem.peakPssMiB > 0 ? mem.peakPssMiB / 1024 : 0;
   const testsPerMinPerGiB = strictPass && peakGiB > 0 ? round(testsPerMin / peakGiB, 1) : null;
-  const mibPerWorker = parsed.peakActive && peakGiB > 0 ? round(mem.peakPssMiB / parsed.peakActive, 1) : null;
+  const mibPerWorker = timing?.peakActive && peakGiB > 0 ? round(mem.peakPssMiB / timing.peakActive, 1) : null;
 
   const row = {
     arm,
     armLabel: arm === 'millwright' ? MILLWRIGHT_MODES[millwrightMode].label : arm,
     workers,
-    peakActive: parsed.peakActive ?? 0,
-    meanActive: parsed.meanActive ?? null,
-    medianActive: parsed.medianActive ?? null,
-    peakMs: parsed.peakMs ?? null,
-    spanMs: parsed.spanMs ?? null,
+    timingSource: timing ? 'worker-hooks' : null,
+    playwrightTiming: parsed.playwrightTiming ?? null,
+    peakActive: timing?.peakActive ?? null,
+    meanActive: timing?.meanActive ?? null,
+    medianActive: timing?.medianActive ?? null,
+    peakMs: timing?.peakMs ?? null,
+    spanMs: timing?.spanMs ?? null,
     meanCpuCores,
     diagnostics,
     strictPass,
@@ -1289,10 +1288,10 @@ async function runSingleSweepArm({
     interrupted: parsed.interrupted,
     skipped: parsed.skipped,
     topLevelErrorsCount: parsed.topLevelErrors.length,
-    p50Ms: parsed.p50Ms,
-    p95Ms: parsed.p95Ms,
-    maxMs: parsed.maxMs,
-    meanMs: parsed.meanMs,
+    p50Ms: timing?.p50Ms ?? null,
+    p95Ms: timing?.p95Ms ?? null,
+    maxMs: timing?.maxMs ?? null,
+    meanMs: timing?.meanMs ?? null,
     testsPerMin,
     testsPerMinPerGiB,
     peakPssMiB: mem.peakPssMiB,
@@ -1309,7 +1308,7 @@ async function runSingleSweepArm({
 
   console.log(
     `[bench] arm=${arm} W=${workers} pass=${strictPass} (${parsed.uniquePassed}/${expected}) wall=${wallSec}s ` +
-      `p50=${parsed.p50Ms}ms p95=${parsed.p95Ms}ms ` +
+      `p50=${row.p50Ms ?? 'n/a'} p95=${row.p95Ms ?? 'n/a'} (worker hooks, ms) ` +
       (skipPss ? 'pss=off ' : `pss=${mem.peakPssMiB}MiB (${mibPerWorker ?? '—'}MiB/W) `) +
       `procs=${mem.peakProcs} renderers=${mem.peakRenderers}` +
       (originAssetFetches !== null ? ` originAssets=${originAssetFetches}` : '') +
@@ -1461,13 +1460,16 @@ function buildMarkdownSummary(payload) {
     `- **Millwright Mode:** \`${meta.millwrightMode}\` (\`${MILLWRIGHT_MODES[meta.millwrightMode].description}\`)`,
   );
 
+  lines.push('', 'Latency and overlap use worker timestamps from Before Hooks through After Hooks. Original Playwright durations are separate in playwrightTiming.');
   if (meta.cpuVariants?.['cbor-profile'])
     lines.push('', 'cbor-profile includes CPU instrumentation. Use only for codec attribution.');
   if (meta.targetApp === 'lexical') {
     lines.push('', 'Lexical compatibility comparison: localhost:4000 forwards to the app host. No capacity inference.',
       'CI slowMo: 50 ms.', '');
     for (const row of rows) {
-      lines.push(`- ${row.arm}: ${row.strictPass ? 'PASS' : 'FAIL'} ${row.uniquePassed}/${row.expectedTests}; origin assets: ${row.originAssetFetches ?? 'unknown'} ${row.failureReason ?? ''}`);
+      lines.push(`- ${row.arm}: ${row.strictPass ? 'PASS' : 'FAIL'} ${row.uniquePassed}/${row.expectedTests}; ` +
+        `workers/peak/mean: ${row.workers}/${row.peakActive ?? '—'}/${row.meanActive ?? '—'}; ` +
+        `p95: ${row.p95Ms ?? '—'} ms; origin assets: ${row.originAssetFetches ?? 'unknown'} ${row.failureReason ?? ''}`);
     }
     return lines.join('\n') + '\n';
   }

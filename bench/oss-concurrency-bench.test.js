@@ -49,6 +49,36 @@ test('counts overlap by elapsed time including gaps, but not touching endpoints'
   });
 });
 
+test('worker hooks bound elapsed time even when Playwright duration crosses the next start', async () => {
+  const { measureWorkerTiming } = await import('./overlap.mjs');
+  const { default: StepProbe } = await import('./step-probe.cjs');
+  const probe = new StepProbe();
+  probe.onBegin();
+  const attempts = new Map();
+  for (const [id, workerIndex, start, end, duration] of [
+    ['a', 0, 100, 500, 800], ['b', 0, 500, 600, 100], ['c', 1, 200, 550, 350],
+  ]) {
+    const result = { workerIndex, parallelIndex: workerIndex, duration, status: 'passed', retry: 0, steps: [
+      { category: 'hook', title: 'Before Hooks', startTime: new Date(start), duration: 10 },
+      { category: 'test.step', title: 'After Hooks', startTime: new Date(start + 10), duration: 10 },
+      { category: 'hook', title: 'After Hooks', startTime: new Date(end - 10), duration: 10 },
+    ] };
+    attempts.set(id, result);
+    probe.onTestEnd({ id }, result);
+  }
+  const rows = probe.tests;
+  const measured = measureWorkerTiming(rows, attempts, 2);
+  assert.equal(measured.peakActive, 2);
+  assert.equal(measured.meanActive, 1.7);
+  assert.equal(measured.spanMs, 500);
+  assert.deepEqual(measured.durationsMs.toSorted((a, b) => a - b), [100, 350, 400]);
+  const invalid = tests => assert.throws(() => measureWorkerTiming(tests, attempts, 2));
+  invalid(rows.slice(1));
+  invalid([rows[0], rows[0], rows[2]]);
+  for (const change of [{ start: 499 }, { end: null }, { end: 490 }, { retry: 1 }, { workerIndex: 1 }, { parallelIndex: 1 }])
+    invalid([rows[0], { ...rows[1], ...change }, rows[2]]);
+});
+
 test('scope races only format a captured stack on close and retain the original caller', async () => {
   const { stdout } = await promisify(execFile)(process.execPath, ['-e', `
     require('./packages/millwright/src/patchLoader.js');
@@ -185,6 +215,8 @@ test(`${comparison} comparisons preserve boxed and API step locations and CDP pa
   assert.deepEqual(locations(rows[0]).map(([, line]) => line), [4, 8, 9]);
   for (const row of rows) {
     assert.ok(row.strictPass);
+    assert.equal(row.timingSource, 'worker-hooks');
+    assert.ok(row.playwrightTiming.p95Ms > 0);
     assert.deepEqual(locations(row), locations(rows[0]), row.arm);
     if (protocol) {
       const log = fs.readFileSync(path.join(dir, `reports/run-${row.arm}-w1.log`), 'utf8');
