@@ -1156,6 +1156,7 @@ async function runSingleSweepArm({
   if (variant.pipe || variant.locator || variant.overlap)
     nodeArgs.unshift('--require', path.join(__dirname, 'protocol-experiment.cjs'));
   if (variant.semi) nodeArgs.unshift(`--max-semi-space-size=${variant.semi}`);
+  if (variant.countGC) nodeArgs.unshift('--require', path.join(__dirname,'wave6-gc.cjs'));
   const traceDir = path.join(outDir, `cpu-${safeArm}-w${workers}`);
   if (cpuTrace) {
     if (!chromeBin) throw new Error('CPU tracing requires a Chromium executable');
@@ -1772,6 +1773,13 @@ function buildMarkdownSummary(payload) {
 
 function comparisonArms(opts) {
   const selection = process.env.BENCH_PROTOCOL_CANDIDATES?.trim();
+  if (protocolSweep && selection === 'w6-gc') {
+    const arms = ['default', '16', '32', '64'];
+    for (const arm of arms) cpuVariants[arm] = {
+      ...warmPatch(packedModules), countGC: true, semi: Number(arm) || undefined,
+    };
+    return arms;
+  }
   if (protocolSweep && selection === 'w6-profile')
     return opts.targetApp === 'grafana' ? ['v8cc-20ms-pc', 'packed-v8cc-pc'] : ['packed-v8cc-pc'];
   if (protocolSweep && /^w6-(16|32|64|stock|maglev)$/.test(selection)) {
