@@ -32,8 +32,8 @@ const {
  * @typedef {import('playwright').LaunchOptions} LaunchOptions
  * @typedef {import('playwright').BrowserContextOptions & Record<string, unknown>} Options
  * @typedef {import('playwright').Page & {__mwV8OriginTracked?: boolean}} Page
- * @typedef {Page & {_connection?: {toImpl?: (page: Page) => {
- *   delegate?: {_mainFrameSession?: {_client?: import('playwright').CDPSession}}
+ * @typedef {Page & {_routes?: unknown[], _connection?: {toImpl?: (page: Page) => {
+ *   delegate?: {_targetId?: string, _mainFrameSession?: {_client?: import('playwright').CDPSession}}
  * }}}} InternalPage
  * @typedef {import('playwright').BrowserContext & import('node:events').EventEmitter & {
  *   __bwWarmPage?: Page | null, __bwOwnerTestInfo?: unknown, __bwV8Slot?: Slot, _routes?: unknown[]
@@ -67,6 +67,11 @@ const CLEARABLE_STORAGE_TYPES = [
   'shared_storage',
   'interest_groups',
 ].join(',');
+
+/** @param {InternalPage} page */
+function pageDelegate(page) {
+  return page._connection?.toImpl?.(page)?.delegate;
+}
 
 /**
  * @param {string} browserName
@@ -488,6 +493,19 @@ class V8CodeCachePool {
       const overlap = fast && ctx._routes?.length === 0 && !slot.overrides.size &&
         !defaults.offline && !defaults.extraHTTPHeaders;
       const closePages = () => oldPages.filter(p => !p.isClosed()).map(p => p.close());
+      // Only borrow a stateful session on a target we are about to destroy.
+      // Busy proxies, page routing and other partitions use the clean document.
+      const old = /** @type {InternalPage} */ (oldPages[0]);
+      const delegate = overlap && process.env.MILLWRIGHT_V8_IN_PLACE !== '0' &&
+        oldPages.length === 1 && old._routes?.length === 0 &&
+        ctx.newCDPSession === slot.sessionFactory && slot.proxy.mutable.size && !slot.proxy.pending &&
+        slot.origins.size === 1 && old.url().startsWith(`${[...slot.origins][0]}/`) && pageDelegate(old);
+      const evictionSession = delegate && delegate._mainFrameSession?._client;
+      const closeOld = () => {
+        if (evictionSession && delegate._targetId)
+          return [slot.proxy.evictInPlace(slot.origins, evictionSession, delegate._targetId).then(() => old.close())];
+        return overlap ? closePages() : [];
+      };
       const [freshBlank] = await Promise.all([
         workerStorage.exit(() => ctx.newPage()),
         ctx.unrouteAll({ behavior: 'ignoreErrors' }),
@@ -495,12 +513,11 @@ class V8CodeCachePool {
         (defaults.extraHTTPHeaders || slot.overrides.has('setExtraHTTPHeaders')) && ctx.setExtraHTTPHeaders({}),
         ctx.clearPermissions(),
         slot.overrides.has('setGeolocation') && ctx.setGeolocation(defaults.geolocation ?? null),
-        ...(overlap ? closePages() : []),
+        ...closeOld(),
       ]);
-      // Use the pinned in-process Playwright session only for stateless
-      // commands. Eviction needs a private session for the SW override.
+      // On the replacement target borrow only for stateless commands.
       const borrowed = overlap && !slot.proxy.mutable.size && ctx.newCDPSession === slot.sessionFactory &&
-        /** @type {InternalPage} */ (freshBlank)._connection?.toImpl?.(freshBlank)?.delegate?._mainFrameSession?._client;
+        pageDelegate(freshBlank)?._mainFrameSession?._client;
       const [cdp] = await Promise.all([
         borrowed || workerStorage.exit(() => ctx.newCDPSession(freshBlank)),
         ...(overlap ? [] : closePages()),
@@ -542,6 +559,7 @@ class V8CodeCachePool {
       if (anchor.isClosed() || ctx.pages().length !== 1 || anchor.url() !== 'about:blank')
         throw new Error('Expected one untouched blank page after cleanup');
       slot.origins.clear();
+      slot.proxy.resetToken = null;
       slot.anchorPage = anchor;
     };
 

@@ -64,13 +64,22 @@ test.describe.serial('HTTP cache isolation between tests', () => {
     value = 'B';
     expect(await page.evaluate(async () => (await fetch('/value')).text())).toBe('A');
     expect(requests).toBe(1);
+    if (slot) {
+      await page.evaluate(() => {
+        window.fetch = () => { throw new Error('reset used application fetch'); };
+        window.addEventListener('pagehide', () => localStorage.setItem('late', 'A'));
+      });
+    }
   });
 
   test('the next test must fetch B at the same URL', async ({ context, page }) => {
     if (slot)
       expect(context.__bwV8Slot === slot).toBe(true);
     await page.goto(url);
-    if (slot) expect(await page.evaluate(() => window.currentValue)).toBe('B');
+    if (slot) {
+      expect(await page.evaluate(() => window.currentValue)).toBe('B');
+      expect(await page.evaluate(() => localStorage.getItem('late'))).toBeNull();
+    }
     expect(posts).toBe(0);
     expect(await page.evaluate(async () => (await fetch('/value')).text())).toBe('B');
     expect(requests).toBe(2);

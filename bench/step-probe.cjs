@@ -6,9 +6,13 @@ const { monitorEventLoopDelay, performance } = require('node:perf_hooks');
 // Coordinator only. Step times come from Playwright's worker timestamps, not
 // the time at which the coordinator happens to receive an IPC message.
 module.exports = class StepProbe {
-  onBegin() {
+  onBegin(config) {
     this.tests = [];
     if (process.env.BENCH_PROBE !== 'true') return;
+    if (config.workers === 6 && process.env.MILLWRIGHT_V8_IN_PLACE !== undefined && process.env.BENCH_CLI_SRC) {
+      const pool = require(path.join(process.env.BENCH_CLI_SRC, 'v8CodeCachePool.js')).v8CodeCachePool;
+      this.resets = require('./reset-probe.cjs')(pool);
+    }
     this.loop = monitorEventLoopDelay({ resolution: 10 });
     this.loop.enable();
     this.start = performance.eventLoopUtilization();
@@ -46,6 +50,7 @@ module.exports = class StepProbe {
     fs.writeFileSync(process.env.BENCH_STEPS, JSON.stringify({
       assetCache: process.env.MILLWRIGHT_ASSET_CACHE === undefined ? null : process.env.MILLWRIGHT_ASSET_CACHE === '1',
       slotReuse: slots ? { hits: slots.hits, misses: slots.misses } : null,
+      resets: this.resets,
       pack: require.cache[path.join(src, 'packedRendererPool.js')]?.exports.packedRendererPool.getStats(),
       cpus: os.availableParallelism(),
       processCpuSec: (cpu.user + cpu.system) / 1e6,
