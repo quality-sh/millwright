@@ -340,12 +340,14 @@ class SharedAssetProxy {
   /** @type {string | null} */
   resetToken = null;
 
-  /** @param {http.IncomingMessage} req @param {http.IncomingMessage} res @param {string} url */
+  /** @param {http.IncomingMessage} req @param {import('./upstreamH2').Response} res @param {string} url */
   retainResponse(req, res, url) {
     return false;
   }
 
   constructor(maxBytes = MAX_TOTAL_BYTES) {
+    /** @type {Map<string, import('./upstreamH2').OriginPool>} */
+    this._h2 = new Map();
     this._maxBytes = maxBytes;
     this._totalBytes = 0;
     // Map preserves insertion order for O(1) LRU eviction:
@@ -585,6 +587,8 @@ class SharedAssetProxy {
   }
 
   async close() {
+    for (const pool of this._h2.values()) pool.close();
+    this._h2.clear();
     this._startPromise = null;
     this._port = 0;
     const server = this._server;
@@ -856,16 +860,8 @@ class SharedAssetProxy {
     const transport = parsed.protocol === 'https:' ? https : http;
     const metrics = transport === https ? upstreamStats : null;
     const start = metrics ? performance.now() : 0;
-    const upstreamReq = transport.request(
-      {
-        hostname: targetHost,
-        port: targetPort,
-        method: clientReq.method,
-        path: parsed.pathname + parsed.search,
-        headers: reqHeaders,
-        agent: transport === https ? https.globalAgent : this._agent ?? false,
-      },
-      (upstreamRes) => {
+    /** @param {import('./upstreamH2').Response} upstreamRes */
+    const respond = (upstreamRes) => {
         const status = upstreamRes.statusCode || 502;
         metrics?.response(clientReq.method, status, start);
         const statusMessage = upstreamRes.statusMessage;
@@ -1001,14 +997,12 @@ class SharedAssetProxy {
           if (resolveInflight) resolveInflight(null);
           if (!clientRes.destroyed) clientRes.destroy();
         });
-      },
-    );
-
-    if (metrics) upstreamReq.once('socket', socket => {
-      metrics.socket(socket);
-      metrics.request('h1', upstreamReq.reusedSocket);
-    });
-    upstreamReq.on('error', err => {
+    };
+    let failed = false;
+    /** @param {unknown} err */
+    const fail = err => {
+      if (failed) return;
+      failed = true;
       metrics?.error(err);
       if (resolveInflight) resolveInflight(null);
       // Destroy the proxy socket instead of fabricating HTTP 502 so Chromium surfaces a genuine
@@ -1018,14 +1012,34 @@ class SharedAssetProxy {
       } else if (!clientRes.destroyed) {
         clientRes.destroy();
       }
-    });
-
-    clientReq.on('aborted', () => {
-      if (resolveInflight) resolveInflight(null);
-      upstreamReq.destroy();
-    });
-
-    clientReq.pipe(upstreamReq);
+    };
+    const path = parsed.pathname + parsed.search;
+    const fallback = () => {
+      const upstreamReq = transport.request({
+        hostname: targetHost, port: targetPort, method: clientReq.method, path,
+        headers: reqHeaders, agent: transport === https ? https.globalAgent : this._agent ?? false,
+      }, respond);
+      if (metrics) upstreamReq.once('socket', socket => {
+        metrics.socket(socket);
+        metrics.request('h1', upstreamReq.reusedSocket);
+      });
+      upstreamReq.on('error', fail);
+      clientReq.on('aborted', () => {
+        if (resolveInflight) resolveInflight(null);
+        upstreamReq.destroy();
+      });
+      clientReq.pipe(upstreamReq);
+    };
+    if (transport !== https || process.env.MILLWRIGHT_UPSTREAM_H2 !== '1' || clientReq.headers.upgrade)
+      return fallback();
+    const key = `${targetHost}:${targetPort}`;
+    let pool = this._h2.get(key);
+    if (!pool) {
+      const { OriginPool } = require('./upstreamH2');
+      pool = new OriginPool(targetHost, targetPort, metrics);
+      this._h2.set(key, pool);
+    }
+    pool.enqueue({ req: clientReq, res: clientRes, headers: reqHeaders, path, respond, fail, fallback });
   }
 }
 
