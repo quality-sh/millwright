@@ -882,6 +882,7 @@ class ProcessTreeTracker {
     this.cpuSamples = new Map();
     this.peakPssMiB = 0;
     this.peakRssMiB = 0;
+    this.sampledPeakCgroupMiB = null;
     this.peakProcs = 0;
     this.peakRenderers = 0;
     this.peakBrowsers = 0;
@@ -892,6 +893,12 @@ class ProcessTreeTracker {
 
   sample() {
     this.samples++;
+    // memory.peak spans all ABBA arms. Sample current usage per arm instead,
+    // including the harness and charged file cache, without walking smaps.
+    if (candidate && process.env.BENCH_CGROUP) {
+      const current = Number(benchStat('memory.current')) / (1024 ** 2);
+      this.sampledPeakCgroupMiB = Math.max(this.sampledPeakCgroupMiB ?? 0, current);
+    }
     let entries;
     try {
       entries = fs.readdirSync('/proc');
@@ -1013,6 +1020,7 @@ class ProcessTreeTracker {
   summary() {
     return {
       samples: this.samples,
+      sampledPeakCgroupMiB: this.sampledPeakCgroupMiB,
       peakPssMiB: skipPss ? null : this.peakPssMiB,
       peakRssMiB: skipPss ? null : this.peakRssMiB,
       peakProcs: this.peakProcs,
@@ -1324,6 +1332,7 @@ async function runSingleSweepArm({
     testsPerMin,
     testsPerMinPerGiB,
     peakPssMiB: mem.peakPssMiB,
+    sampledPeakCgroupMiB: mem.sampledPeakCgroupMiB,
     peakRssMiB: mem.peakRssMiB,
     mibPerWorker,
     peakProcs: mem.peakProcs,

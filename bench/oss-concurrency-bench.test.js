@@ -83,13 +83,15 @@ test('matrix summaries weight VMs equally and reject incomplete or failed pairs'
   const { summarize } = await import('./exp-matrix.mjs');
   const cell = values => ({ meta: { candidate: { name: 'fast' }, workersList: [6] },
     rows: ['control-1', 'treatment-1', 'treatment-2', 'control-2'].map((arm, i) =>
-      ({ arm, strictPass: true, wallSec: values[i], diagnostics: { sampledCpuSec: {} } })) });
+      ({ arm, strictPass: true, wallSec: values[i], sampledPeakCgroupMiB: [400, 300, 300, 400][i],
+        diagnostics: { sampledCpuSec: {} } })) });
   const failed = cell([1, 2, 3, 4]);
   failed.rows[2].strictPass = false;
   const partial = cell([1, 2, 3, 4]);
   partial.rows.pop();
   const text = summarize([cell([8, 9, 7, 12]), cell([100, 90, 90, 100]), failed, partial]);
   assert.match(text, /fast \| 6 \| wallSec \| 2\/4 \| -15.00% \| -17.50% … -12.50% \| -20.00% … -10.00%/);
+  assert.match(text, /fast \| 6 \| sampledPeakCgroupMiB \| 2\/4 \| -25.00%/);
 });
 
 test('diagnostics reject a missing CPU budget before running the suite', async () => {
