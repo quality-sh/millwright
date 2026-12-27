@@ -35,6 +35,7 @@ const SAMPLE_INTERVAL_MS = 150;
 const COOLDOWN_MS = 1500;
 const COMFORTABLE_P95_RATIO = 2.0;
 const probe = process.env.BENCH_PROBE === 'true';
+const nativeFour = process.env.TWO_CPU === 'false';
 const diagnose = process.env.BENCH_DIAGNOSE === 'true';
 const skipPss = process.env.BENCH_SKIP_PSS === 'true';
 const cpuTrace = process.env.BENCH_CPU_TRACE === 'true';
@@ -166,7 +167,7 @@ function parseCliArgs(argv) {
     else if (arg === '--no-live-profile') opts.runLiveProfile = false;
     else if (arg === '--help' || arg === '-h') {
       console.log(`Usage: node bench/oss-concurrency-bench.mjs [options]
-  --target-app <xyflow|lexical|super-productivity>
+  --target-app <xyflow|lexical|miniflux|grafana|super-productivity>
   --app-dir <path>
   --target-url <http(s)://...>
   --tunnel-mode <bore|cloudflared|local>
@@ -260,6 +261,11 @@ function cpuUsec() {
   return stat ? Number(stat.match(/^usage_usec (\d+)/m)[1]) : null;
 }
 
+function oomKills() {
+  const events = benchStat('memory.events');
+  return events ? Number(events.match(/^oom_kill (\d+)/m)[1]) : null;
+}
+
 function pressure() {
   return Object.fromEntries(['cpu', 'io', 'memory'].map(resource => {
     const raw = benchStat(`${resource}.pressure`);
@@ -282,6 +288,7 @@ function getRunnerHardware() {
     hostMemGiB: round(os.totalmem() / (1024 ** 3), 2),
     nodeVersion: process.version,
     vcpus: cpus,
+    ...(nativeFour ? { cpuMax: benchStat('cpu.max') } : {}),
     totalMemGiB,
     memAvailableGiB,
   };
@@ -289,6 +296,23 @@ function getRunnerHardware() {
 
 function getAppAdapter(targetApp, appDir, targetUrl) {
   switch (targetApp) {
+    case 'grafana':
+    case 'miniflux':
+      return {
+        id: targetApp,
+        repoUrl: targetApp === 'grafana' ? 'https://hub.docker.com/r/grafana/grafana-oss' : 'https://github.com/miniflux/v2.git',
+        testCwd: appDir,
+        configPath: path.join(appDir, 'mw-bench.config.mjs'),
+        testDirRel: './e2e',
+        baseURL: `${targetUrl}/`,
+        testTimeoutMs: targetApp === 'grafana' ? 120_000 : 90_000,
+        viewport: { width: 1280, height: 720 },
+        testIgnore: [],
+        defaultExcludePatterns: [],
+        playwrightPkgJsonPaths: [],
+        linkNodeModulesDirs: [path.join(appDir, 'node_modules')],
+        patchRepo: () => [],
+      };
     case 'xyflow': {
       const testCwd = path.join(appDir, 'tests/playwright');
       return {
@@ -403,7 +427,7 @@ function getAppAdapter(targetApp, appDir, targetUrl) {
     }
 
     default:
-      throw new Error(`Unsupported --target-app "${targetApp}". Expected: xyflow, lexical, super-productivity`);
+      throw new Error(`Unsupported --target-app "${targetApp}". Expected: xyflow, lexical, miniflux, grafana, super-productivity`);
   }
 }
 
@@ -1120,7 +1144,22 @@ async function runSingleSweepArm({
     fs.mkdirSync(traceDir, { recursive: true });
     nodeArgs.unshift('--cpu-prof', `--cpu-prof-dir=${traceDir}`);
   }
-  const originBefore = await fetchOriginStats(targetUrl);
+  const fullStack = ['grafana', 'miniflux'].includes(adapter.id);
+  const originBefore = fullStack ? null : await fetchOriginStats(targetUrl);
+  const measured = Boolean(process.env.BENCH_CGROUP);
+  const oomBefore = oomKills();
+  let peakFd, peakBytes = 0;
+  if (measured) {
+    // Linux 6.12+ resets memory.peak for this open file description only.
+    try {
+      peakFd = fs.openSync(path.join(process.env.BENCH_CGROUP, 'memory.peak'), 'r+');
+      fs.writeSync(peakFd, '0');
+    } catch {
+      if (nativeFour) throw Error('Cannot reset memory.peak');
+      if (peakFd !== undefined) fs.closeSync(peakFd);
+      peakFd = undefined;
+    }
+  }
   const stalls = probe ? pressure() : null;
   const samplerStart = process.cpuUsage();
   const cpuBefore = cpuUsec();
@@ -1179,8 +1218,8 @@ async function runSingleSweepArm({
       probeRequest = null;
     });
   }
-  const originTimer = probe ? setInterval(sampleOrigin, 1000) : null;
-  if (probe) sampleOrigin();
+  const originTimer = probe && !fullStack ? setInterval(sampleOrigin, 1000) : null;
+  if (originTimer) sampleOrigin();
 
   child.stdout.on('data', (chunk) => {
     if (stdoutBuf.length < 4 * 1024 * 1024) stdoutBuf += chunk.toString('utf8');
@@ -1192,7 +1231,7 @@ async function runSingleSweepArm({
   let peakGroupBytes = 0;
   const sampler = setInterval(() => {
     tracker.sample();
-    if (probe && process.env.BENCH_CGROUP)
+    if (measured)
       peakGroupBytes = Math.max(peakGroupBytes, Number(benchStat('memory.current')));
   }, SAMPLE_INTERVAL_MS);
   const timeoutTimer = setTimeout(() => {
@@ -1221,6 +1260,7 @@ async function runSingleSweepArm({
 
   const wallSec = round(Number(process.hrtime.bigint() - t0) / 1e9, 2);
   const cpuSec = cpuBefore === null ? null : (cpuUsec() - cpuBefore) / 1e6;
+  const oomKillCount = oomBefore === null ? null : oomKills() - oomBefore;
   const meanCpuCores = cpuSec === null ? null : round(cpuSec / wallSec, 2);
   let diagnostics;
   if (probe) {
@@ -1241,7 +1281,13 @@ async function runSingleSweepArm({
         [resource, before === null ? null : round((after[resource] - before) / 1e4 / wallSec, 2)])),
     };
   }
-  const originAfter = await fetchOriginStats(targetUrl);
+  if (peakFd !== undefined) {
+    const buf = Buffer.alloc(64);
+    const size = fs.readSync(peakFd, buf, 0, buf.length, 0);
+    peakBytes = Number(buf.toString('utf8', 0, size));
+    fs.closeSync(peakFd);
+  }
+  const originAfter = fullStack ? null : await fetchOriginStats(targetUrl);
   const originAssetFetches =
     originBefore && originAfter
       ? Math.max(0, originAfter.assetRequests - originBefore.assetRequests)
@@ -1259,8 +1305,9 @@ async function runSingleSweepArm({
 
   const expected = suite.expectedUniqueTests * suite.repeatEach;
   const reasons = [];
+  if (oomKillCount) reasons.push(`oom-kills=${oomKillCount}`);
   if (adapter.id === 'lexical') {
-    if (diagnostics.coordinator?.cpus !== 2) reasons.push('cpu-affinity-mismatch');
+    if (diagnostics.coordinator?.cpus !== (nativeFour ? 4 : 2)) reasons.push('cpu-affinity-mismatch');
     if (!(originAssetFetches > 0)) reasons.push('no-remote-assets');
   }
   if (timedOut) reasons.push(`timeout>${perRunTimeoutSec}s`);
@@ -1334,6 +1381,8 @@ async function runSingleSweepArm({
     peakMs: timing?.peakMs ?? null,
     spanMs: timing?.spanMs ?? null,
     meanCpuCores,
+    cpuSec,
+    ...(measured ? { oomKills: oomKillCount, peakBytes: peakFd === undefined ? peakGroupBytes : peakBytes, peakSource: peakFd === undefined ? 'memory.current (150ms)' : 'memory.peak' } : {}),
     diagnostics,
     strictPass,
     failureReason: reasons.join(', ') || null,
@@ -1713,6 +1762,14 @@ function comparisonArms(opts) {
   }
   if (selection) {
     const candidates = selection.split(',').map(name => name.trim());
+    // Native product comparisons use one shipping control and only the requested treatments.
+    if (nativeFour && protocolSweep && candidates.every(name => ['packed-https', 'v8cc-fast'].includes(name))) {
+      if (new Set(candidates).size !== candidates.length || opts.workersList.some(w => w > opts.stockMaxWorkers))
+        throw Error('Expected distinct candidates and stock at every worker count');
+      cpuVariants.millwright = { shipping: true };
+      cpuVariants['packed-https'] = { shipping: true, packed: true };
+      return ['stock', 'millwright', ...candidates];
+    }
     // Pair the standalone slot sweep with shipping defaults on both sides.
     if (selection === 'v8cc-fast' && protocolSweep) {
       for (const arm of ['millwright', 'repeat-control'])
@@ -1746,13 +1803,14 @@ async function main() {
     if (lexicalSmoke) opts.specFilter = 'e2e/Clear\\.spec\\.mjs$';
   }
   const runner = getRunnerHardware();
-  if (protocolSweep && ((!lexical && opts.targetApp !== 'xyflow') || process.env.BENCH_CPU_SWEEP === 'true'))
-    throw new Error('Protocol sweep requires xyflow or Lexical and cannot run with the original CPU sweep');
+  if (protocolSweep && (!['lexical', 'xyflow', 'miniflux', 'grafana'].includes(opts.targetApp) || process.env.BENCH_CPU_SWEEP === 'true'))
+    throw new Error('Protocol sweep requires xyflow, Lexical, Miniflux or Grafana and cannot run with the original CPU sweep');
   if (cpuSweep && (!probe || !skipPss || diagnose || opts.comparePaint || opts.millwrightMode !== 'default-virtual'))
     throw new Error('CPU sweep requires timing probes, default-virtual and no other comparisons');
   if (diagnose && (!probe || opts.millwrightMode !== 'default-virtual' || !process.env.BENCH_CGROUP))
     throw new Error('Diagnostic comparisons require probes, a cgroup and default-virtual mode');
-  if (process.env.BENCH_CGROUP && (runner.vcpus !== (diagnose ? 4 : 2) || runner.totalMemGiB !== 8))
+  if (process.env.BENCH_CGROUP && (runner.vcpus !== (diagnose || nativeFour ? 4 : 2) || runner.totalMemGiB !== 8 ||
+      (nativeFour && runner.cpuMax !== 'max 100000')))
     throw new Error(`Unexpected benchmark limits: ${JSON.stringify(runner)}`);
   fs.mkdirSync(opts.outDir, { recursive: true });
 
@@ -1772,7 +1830,10 @@ async function main() {
   const chromeBin = resolveChromiumExecutable() || '';
 
   const adapter = getAppAdapter(opts.targetApp, opts.appDir, opts.targetUrl);
-  const appGit = getGitHeadInfo(opts.appDir);
+  const image = adapter.id === 'grafana' ? process.env.GRAFANA_DIGEST || process.env.GRAFANA_IMAGE : process.env.MINIFLUX_VERSION;
+  const appGit = ['miniflux', 'grafana'].includes(adapter.id)
+    ? { sha: image || 'unknown', branch: 'official Docker image, curated specs' }
+    : getGitHeadInfo(opts.appDir);
   const originalPlaywrightVersions = detectOriginalPlaywrightVersions(adapter.playwrightPkgJsonPaths);
   const pinInfo = pinPlaywrightToMillwright(adapter);
   if (lexical) {
@@ -1796,7 +1857,8 @@ async function main() {
   console.log(`[setup] chromeBin=${chromeBin || 'playwright-default'} patchedFiles=${patchedFiles.join(', ') || 'none'}`);
 
   // Quick reachability check against Job 1 tunnel URL
-  const response = await fetch(opts.targetUrl, { signal: AbortSignal.timeout(15_000) });
+  const response = await fetch(adapter.id === 'grafana' ? `${opts.targetUrl}/api/health` : opts.targetUrl,
+    { signal: AbortSignal.timeout(15_000) });
   if (!response.ok) {
     throw new Error(`Target URL ${opts.targetUrl} returned HTTP ${response.status}`);
   }

@@ -9,6 +9,14 @@ import { fileURLToPath } from 'node:url';
 import { promisify, stripVTControlCharacters } from 'node:util';
 import { resolveChromiumExecutable } from '../packages/millwright/src/browserPool.mjs';
 
+test('curated Grafana suite exposes 64 distinct parallel cases without a live host', async () => {
+  const { stdout } = await promisify(execFile)(process.execPath,
+    ['node_modules/@playwright/test/cli.js', 'test', '--list', '--reporter=list', 'grafana.spec.cjs'],
+    { cwd: fileURLToPath(new URL('..', import.meta.url)) });
+  const cases = stdout.split('\n').filter(line => line.includes('› Grafana '));
+  assert.equal(new Set(cases.map(line => line.split('› ').at(-1))).size, 64);
+});
+
 test('fast source maps preserve V8 async Promise.all and native frames', async () => {
   const script = `
     require('./packages/millwright/src/patchLoader.js');
@@ -103,6 +111,19 @@ test('diagnostics reject a missing CPU budget before running the suite', async (
   /Diagnostic comparisons require/);
 });
 
+test('native protocol sweeps reject an inherited two-core quota', async t => {
+  const group = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-quota-'));
+  t.after(() => fs.rmSync(group, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(group, 'memory.max'), '8589934592');
+  fs.writeFileSync(path.join(group, 'cpu.max'), '200000 100000');
+  await assert.rejects(promisify(execFile)(process.execPath, [
+    fileURLToPath(new URL('./oss-concurrency-bench.mjs', import.meta.url)),
+    '--target-app', 'grafana', '--target-url', 'https://example.org',
+  ], { env: { ...process.env, BENCH_CGROUP: group, TWO_CPU: 'false',
+    BENCH_PROTOCOL_SWEEP: 'true', BENCH_PROTOCOL_CANDIDATES: 'v8cc-fast',
+    BENCH_PROBE: 'true', BENCH_SKIP_PSS: 'true' } }), /Unexpected benchmark limits: .*"cpuMax":"200000 100000"/);
+});
+
 test('focused protocol comparisons reject control names, duplicates and unknown experiments', async () => {
   for (const selection of ['stock', 'locator,locator', 'typo']) {
     await assert.rejects(promisify(execFile)(process.execPath, [
@@ -113,7 +134,8 @@ test('focused protocol comparisons reject control names, duplicates and unknown 
   }
 });
 
-test('an unreachable host reports the underlying error before discovery', async t => {
+for (const target of ['xyflow', 'miniflux'])
+test(`${target}: an unreachable host reports the underlying error before discovery`, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-unreachable-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const origin = http.createServer(req => req.socket.destroy());
@@ -121,7 +143,7 @@ test('an unreachable host reports the underlying error before discovery', async 
   t.after(() => origin.close());
   await assert.rejects(promisify(execFile)(process.execPath, [
     fileURLToPath(new URL('./oss-concurrency-bench.mjs', import.meta.url)),
-    '--target-app', 'xyflow', '--app-dir', dir, '--out-dir', path.join(dir, 'reports'),
+    '--target-app', target, '--app-dir', dir, '--out-dir', path.join(dir, 'reports'),
     '--target-url', `http://127.0.0.1:${origin.address().port}`,
   ]), { code: 1, stderr: /UND_ERR_SOCKET|ECONNRESET/ });
 });
