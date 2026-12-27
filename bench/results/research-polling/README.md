@@ -122,3 +122,7 @@ with the experiment. Passing probes are not proof of universal equivalence.
   only one Clear test by default, passed all arms. The first attempt at the
   full historical filter hit ERR_EMPTY_RESPONSE in relay verification before
   any test (52077046328).
+- [Lexical historical filter](https://github.com/quality-sh/millwright/actions/runs/52077309428):
+  W6 MW 24.22 s, smart 24.43 s, repeat MW 24.06 s, 31/31 each. Smart
+  p95 7293 ms vs 7171/6644 ms. Stock 30/31 (History IME innerHTML mismatch)
+  caused a red workflow. No clear speedup on either OSS workload; keep opt-in.
