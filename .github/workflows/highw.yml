@@ -3,6 +3,7 @@ on:
   push:
     branches: [exp/high-w-evidence]
     paths: ['.github/workflows/highw.yml', 'bench/spa-wait/**', 'bench/highw*']
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -10,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        w: [8, 16, 32, 64, 128]
+        w: ${{ fromJSON(contains(github.event.head_commit.message, '[long-only]') && '[128]' || '[8,16,32,64,128]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 23
     env:
@@ -30,7 +31,7 @@ jobs:
           npm ci
           npx playwright install --with-deps chromium-headless-shell
           cargo build --release --bin millwright-sched
-          bash bench/highw-group.sh stock mega pack
+          bash bench/highw-group.sh stock mega pack packedLong
       - run: |
           mkdir -p results
           SPA_PORT=3017 taskset -c 2,3 node bench/spa-wait/spa-server.mjs >results/server.log 2>&1 &
@@ -41,6 +42,7 @@ jobs:
           cat "/proc/$server/cgroup"
           modes=(stock mega pack)
           if [[ "$PARALLEL" == 128 ]]; then modes+=(packedLong); fi
+          if [[ "${{ contains(github.event.head_commit.message, '[long-only]') }}" == true ]]; then modes=(packedLong); fi
           for mode in "${modes[@]}"; do
             prefix="$PWD/results/$mode-$PARALLEL"
             export BENCH_STEPS="$prefix.steps" PLAYWRIGHT_JSON_OUTPUT_FILE="$prefix.json"
