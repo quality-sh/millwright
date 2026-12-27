@@ -12,6 +12,24 @@ on:
         default: true
 
 jobs:
+  smart-wait:
+    if: github.event_name == 'workflow_dispatch' && github.ref_name == 'exp/smart-wait-polling'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium-headless-shell
+      - run: cargo build --release --bin millwright-sched
+      - run: BENCH_SMART_WAIT=1 BENCH_CPUS=0,1 BENCH_REPS=3 python3 bench/spa-wait/run-spa-bench.py
+      - run: cat bench/results/summary-spa.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smart-wait
+          path: bench/results/*spa*
   rust-verify:
     name: Rust Scheduler BFS, Mutation, DST & AIMD
     runs-on: ubuntu-latest
@@ -39,6 +57,8 @@ jobs:
           npx playwright install --with-deps chromium-headless-shell
           cargo build --release --bin millwright-sched
       - name: Run full 3-engine conformance matrix + defect/security witnesses
+        env:
+          MILLWRIGHT_SMART_WAIT: ${{ github.ref_name == 'exp/smart-wait-polling' && '1' || '0' }}
         run: npm run test:conformance
 
   benchmark-4arm:

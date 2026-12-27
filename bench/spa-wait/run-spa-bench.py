@@ -81,7 +81,9 @@ def run_case(arm: str, n: int, rep: int, cpus: str, base_url: str, chrome_bin: s
             "})();"
         )
         cmd = ["node", "-e", wrapper, pw_cli, cfg, str(n)]
-    elif arm == "millwright-cached-1root":
+    elif arm in ("millwright-cached-1root", "smart-wait"):
+        if arm == "smart-wait":
+            env["MILLWRIGHT_SMART_WAIT"] = "1"
         cmd = [
             "node", bw_bin, "--worker-isolation=virtual", "--browser-roots=1",
             "--adaptive", "--asset-cache", "--warm-contexts",
@@ -183,6 +185,8 @@ def main():
             ("millwright-cached-2roots", 16),
             ("millwright-cached-2roots", 24),
         ]
+        if os.environ.get("BENCH_SMART_WAIT") == "1":
+            matrix = [("millwright-cached-1root", 8), ("smart-wait", 8)]
         cases = [(arm, n, rep) for rep in range(1, reps + 1) for (arm, n) in matrix]
         random.Random(77).shuffle(cases)
         rows = [run_case(arm, n, rep, cpus, base_url, chrome_bin) for arm, n, rep in cases]

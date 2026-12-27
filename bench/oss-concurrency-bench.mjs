@@ -64,6 +64,7 @@ const cpuVariants = protocolSweep ? {
   'page-lifecycle': { chromium: 'page-lifecycle' },
   'chromium-combo': { chromium: 'chromium-combo' },
   'mega-stack': megaStack,
+  'smart-wait': { focusedOnly: true, env: { MILLWRIGHT_SMART_WAIT: '1' } },
   'mega-stack-acf': { ...megaStack, acf: supportsAcf },
   'adaptive-knee': { focusedOnly: true, adaptive: true },
   direct: { assetCache: false },
