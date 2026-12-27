@@ -477,7 +477,7 @@ fn handle_http_connection(mut stream: TcpStream, state: Arc<ServerState>) {
         return;
     }
 
-    // Routes: /v1/runs/<run_id>/(register|claim|heartbeat|complete|status)
+    // Routes: /v1/runs/<run_id>/(register|claim|heartbeat|release|complete|status)
     let segs: Vec<&str> = raw_path.trim_start_matches('/').split('/').collect();
     if segs.len() != 4 || segs[0] != "v1" || segs[1] != "runs" || segs[2].is_empty() {
         write_http_response(&mut stream, 404, "Not Found", "{\"error\":\"not_found\"}");
@@ -644,7 +644,7 @@ fn handle_http_connection(mut stream: TcpStream, state: Arc<ServerState>) {
                 &format!("{{\"ok\":true,\"renewed\":{renewed},\"stop\":{stop}}}"),
             );
         }
-        "complete" => {
+        "release" | "complete" => {
             let runner_id = parsed
                 .get("runner_id")
                 .and_then(JsonVal::as_str)
@@ -654,6 +654,13 @@ fn handle_http_connection(mut stream: TcpStream, state: Arc<ServerState>) {
                 .get("group_key")
                 .and_then(JsonVal::as_str)
                 .unwrap_or("");
+            if action == "release" {
+                let accepted = state.coord.lock().unwrap().release(
+                    run_id, runner_id, lease_id, group_key, now_ms,
+                );
+                write_http_response(&mut stream, 200, "OK", &format!("{{\"accepted\":{accepted}}}"));
+                return;
+            }
             let duration_ms = parsed
                 .get("duration_ms")
                 .and_then(JsonVal::as_u64)

@@ -20,7 +20,7 @@ High-density, drop-in Playwright v1.62.1 CI runner targeting constrained Linux C
   - Unchecked draft Lean 4 specification in [`formal/lean/MillwrightScheduler.lean`](formal/lean/MillwrightScheduler.lean) (not yet CI-checked).
 - **Documented Improvements (Ratified in Provenance):**
   - Fixes 4 Playwright v1.62.1 runtime defects (`trial: true` with `force: true` & `dragAndDrop`, `expectTypes` null + `toHaveURL(predicate)` validation, `expect.poll(...).toBeOK()`, `test.skip()` in `afterEach`/`afterAll` recording failure).
-  - Applies 25 Tier-1 drop-in-safe security protections by default (loopback SOCKS5 + launch-error cleanup, `GET /json` hiding `wsPath`, removing `PWTEST_UNDER_TEST` remote RCE bypass, host:port CSWSH origin validation, `createTempFiles` `..` rejection, `0700` artifacts dirs) and exposes 7 Tier-2 strict checks behind `--strict-isolation`.
+  - Applies 25 Tier-1 drop-in-safe security protections by default (loopback SOCKS5 + launch-error cleanup, `GET /json` hiding `wsPath`, removing `PWTEST_UNDER_TEST` remote RCE bypass, host:port CSWSH origin validation, `createTempFiles` `..` rejection, `0700` artifacts dirs) and offers `--strict-isolation` for locally launched browsers. This flag rejects browser contexts with `ignoreHTTPSErrors: true` or nonempty `clientCertificates` (Playwright’s certificate proxy requires a TLS verification bypass). It does not enforce policy on external browser servers.
   - Cleans leaked permissions, geolocation, context `extraHTTPHeaders`, and offline state when explicit `reuseContext` is used.
 
 ## Quick Start

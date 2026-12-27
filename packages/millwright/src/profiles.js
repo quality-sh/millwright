@@ -55,6 +55,7 @@ const PROFILES = Object.freeze({
 const VALID_PROFILES = Object.freeze(Object.keys(PROFILES));
 
 // @provenance rule: rule_mw_profile_preset_precedence
+/** @param {string | null | undefined} name */
 function resolveProfileDefaults(name) {
   if (name === undefined || name === null || name === '')
     return {};
@@ -63,7 +64,7 @@ function resolveProfileDefaults(name) {
       `[millwright] Unknown profile "${name}" (valid profiles: ${VALID_PROFILES.join(', ')})`,
     );
   }
-  const preset = PROFILES[name];
+  const preset = PROFILES[/** @type {keyof typeof PROFILES} */ (name)];
   const cloned = { ...preset };
   if (preset.packRenderers) {
     cloned.packRenderers = { ...preset.packRenderers };

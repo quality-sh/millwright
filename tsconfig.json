@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "noEmit": true,
+    "allowJs": true,
+    "checkJs": true,
+    "strict": true,
+    "skipLibCheck": true
+  },
+  "include": [
+    "packages/millwright/src/hostBridge.d.ts",
+    "packages/millwright/src/workStealClient.js",
+    "packages/millwright/src/schedulerBridge.js",
+    "packages/millwright/src/configLoader.js",
+    "packages/millwright/src/asyncContext.js",
+    "packages/millwright/src/warmPool.js",
+    "packages/millwright/src/browserPool.mjs",
+    "packages/millwright/src/packedRendererPool.js"
+  ]
+}

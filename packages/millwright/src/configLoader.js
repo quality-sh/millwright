@@ -1,5 +1,15 @@
 'use strict';
 
+/**
+ * @typedef {string | RegExp | {__re: string, flags?: string}} Pattern
+ * @typedef {{mode?: string, hostInvariantAssets?: boolean}} OriginPolicy
+ * @typedef {{enabled?: boolean, rendererLimit?: string, originMode?: string, hostInvariantAssets?: boolean, origins?: Record<string, OriginPolicy>, isolateTests?: Pattern[]}} PackConfig
+ * @typedef {{url?: string, runId?: string, runnerId?: string, authToken?: string, waitForReclaim?: boolean}} CoordinatorConfig
+ * @typedef {'strictIsolation'|'adaptive'|'schedVerify'|'assetCache'|'warmContexts'|'fastHeadless'|'lazyPaint'|'v8CodeCache'} Flag
+ * @typedef {Partial<Record<Flag, boolean>> & {profile?: string, workerIsolation?: string, nodeHosts?: string, browserRoots?: string, timewarp?: string, packRenderers?: PackConfig, coordinator?: CoordinatorConfig}} Config
+ * @typedef {Omit<Config, 'nodeHosts'|'browserRoots'|'timewarp'|'packRenderers'> & {nodeHosts?: number|'auto', browserRoots?: number|'auto', timewarp?: number|boolean, packRenderers?: boolean | (Omit<PackConfig, 'rendererLimit'> & {rendererLimit?: number})}} FileConfig
+ */
+
 // Declarative project configuration loader for Millwright (`millwright.config.*` / `.millwrightrc.json`).
 //
 // Precedence (lowest to highest):
@@ -61,11 +71,16 @@ const VALID_COORDINATOR_KEYS = new Set([
   'waitForReclaim',
 ]);
 
+/**
+ * @param {string} name
+ * @param {unknown} val
+ */
 function assertBoolean(name, val) {
   if (typeof val !== 'boolean')
     throw new Error(`[millwright] Invalid config "${name}": expected boolean, got ${typeof val}`);
 }
 
+/** @param {string} originStr */
 function normalizeOriginKey(originStr) {
   let u;
   try {
@@ -78,6 +93,10 @@ function normalizeOriginKey(originStr) {
   return u.origin;
 }
 
+/**
+ * @param {Pattern} pat
+ * @param {number} idx
+ */
 function serializeIsolatePattern(pat, idx) {
   if (typeof pat === 'string') {
     if (!pat.trim())
@@ -95,6 +114,10 @@ function serializeIsolatePattern(pat, idx) {
   throw new Error(`[millwright] Invalid packRenderers.isolateTests[${idx}]: expected string or RegExp`);
 }
 
+/**
+ * @param {FileConfig} raw
+ * @returns {Config}
+ */
 function validateAndNormalizeConfig(raw, sourceLabel = 'config') {
   if (raw === null || raw === undefined)
     return {};
@@ -106,6 +129,7 @@ function validateAndNormalizeConfig(raw, sourceLabel = 'config') {
       throw new Error(`[millwright] Unknown config key "${key}" in ${sourceLabel}`);
   }
 
+  /** @type {Config} */
   const out = {};
 
   if ('profile' in raw && raw.profile !== undefined) {
@@ -143,7 +167,7 @@ function validateAndNormalizeConfig(raw, sourceLabel = 'config') {
     }
   }
 
-  for (const boolKey of ['strictIsolation', 'adaptive', 'schedVerify', 'assetCache', 'warmContexts', 'fastHeadless', 'lazyPaint', 'v8CodeCache']) {
+  for (const boolKey of /** @type {Flag[]} */ (['strictIsolation', 'adaptive', 'schedVerify', 'assetCache', 'warmContexts', 'fastHeadless', 'lazyPaint', 'v8CodeCache'])) {
     if (boolKey in raw && raw[boolKey] !== undefined) {
       assertBoolean(boolKey, raw[boolKey]);
       out[boolKey] = raw[boolKey];
@@ -171,6 +195,7 @@ function validateAndNormalizeConfig(raw, sourceLabel = 'config') {
         if (!VALID_PACK_KEYS.has(k))
           throw new Error(`[millwright] Unknown key "packRenderers.${k}" in ${sourceLabel}`);
       }
+      /** @type {PackConfig} */
       const normPr = { enabled: pr.enabled !== undefined ? Boolean(pr.enabled) : true };
       if ('enabled' in pr && pr.enabled !== undefined)
         assertBoolean('packRenderers.enabled', pr.enabled);
@@ -191,6 +216,7 @@ function validateAndNormalizeConfig(raw, sourceLabel = 'config') {
       if ('origins' in pr && pr.origins !== undefined) {
         if (!pr.origins || typeof pr.origins !== 'object' || Array.isArray(pr.origins))
           throw new Error(`[millwright] Invalid packRenderers.origins in ${sourceLabel}: expected object`);
+        /** @type {Record<string, OriginPolicy>} */
         const normOrigins = {};
         for (const [originKey, policy] of Object.entries(pr.origins)) {
           const cleanOrigin = normalizeOriginKey(originKey);
@@ -200,6 +226,7 @@ function validateAndNormalizeConfig(raw, sourceLabel = 'config') {
             if (!VALID_ORIGIN_POLICY_KEYS.has(pk))
               throw new Error(`[millwright] Unknown key "packRenderers.origins.${pk}" in ${sourceLabel}`);
           }
+          /** @type {OriginPolicy} */
           const normPolicy = {};
           if ('mode' in policy && policy.mode !== undefined) {
             if (!['passthrough', 'rewrite'].includes(policy.mode))
@@ -233,8 +260,9 @@ function validateAndNormalizeConfig(raw, sourceLabel = 'config') {
       if (!VALID_COORDINATOR_KEYS.has(k))
         throw new Error(`[millwright] Unknown key "coordinator.${k}" in ${sourceLabel}`);
     }
+    /** @type {CoordinatorConfig} */
     const normCoord = {};
-    for (const strKey of ['url', 'runId', 'runnerId', 'authToken']) {
+    for (const strKey of /** @type {const} */ (['url', 'runId', 'runnerId', 'authToken'])) {
       if (strKey in c && c[strKey] !== undefined) {
         if (typeof c[strKey] !== 'string')
           throw new Error(`[millwright] Invalid coordinator.${strKey} in ${sourceLabel}: expected string`);
@@ -266,6 +294,7 @@ function findConfigFile(cwd = process.cwd(), explicitPath = '') {
   return null;
 }
 
+/** @param {string} configPath */
 async function loadConfigFile(configPath) {
   if (!configPath)
     return null;
@@ -276,7 +305,7 @@ async function loadConfigFile(configPath) {
     try {
       parsed = JSON.parse(text);
     } catch (err) {
-      throw new Error(`[millwright] Failed to parse JSON config ${configPath}: ${err.message}`);
+      throw new Error(`[millwright] Failed to parse JSON config ${configPath}: ${err instanceof Error ? err.message : String(err)}`);
     }
     return validateAndNormalizeConfig(parsed, configPath);
   }
@@ -294,6 +323,7 @@ async function loadConfigFile(configPath) {
   return validateAndNormalizeConfig(resolved, configPath);
 }
 
+/** @param {string | undefined} envVal */
 function parseBoolEnv(envVal) {
   if (envVal === undefined || envVal === '')
     return undefined;
@@ -304,6 +334,7 @@ function parseBoolEnv(envVal) {
   return undefined;
 }
 
+/** @param {string[]} argv */
 function parseCliOverrides(argv) {
   const cli = {};
   const passthrough = [];
@@ -331,9 +362,10 @@ function parseCliOverrides(argv) {
       cli.strictIsolation = false;
     } else if (arg === '--adaptive') {
       cli.adaptive = true;
-      cli.schedVerify = true;
     } else if (arg === '--no-adaptive') {
       cli.adaptive = false;
+    } else if (arg === '--no-sched-verify') {
+      cli.schedVerify = false;
     } else if (arg === '--sched-verify') {
       cli.schedVerify = true;
     } else if (arg === '--asset-cache') {
@@ -378,6 +410,8 @@ function parseCliOverrides(argv) {
       cli.timewarp = arg.split('=')[1];
     } else if (arg === '--no-timewarp') {
       cli.timewarp = '';
+    } else if (arg === '--no-wait-for-reclaim') {
+      cli.waitForReclaim = false;
     } else if (arg === '--wait-for-reclaim') {
       cli.waitForReclaim = true;
     } else if (arg.startsWith('--coordinator-url=')) {
@@ -416,14 +450,23 @@ function parseCliOverrides(argv) {
   return { cli, passthrough };
 }
 
+/**
+ * @template T
+ * @param {...(T | undefined)} values
+ * @returns {T}
+ */
 function pick(...values) {
   for (const v of values) {
     if (v !== undefined)
       return v;
   }
-  return undefined;
+  throw new Error('Missing option default');
 }
 
+/**
+ * @param {string[]} passthrough
+ * @param {string} cwd
+ */
 function extractPlaywrightConfigPath(passthrough, cwd) {
   for (let i = 0; i < passthrough.length; i++) {
     const arg = passthrough[i];
@@ -438,10 +481,12 @@ function extractPlaywrightConfigPath(passthrough, cwd) {
 }
 
 // @provenance rule: rule_mw_config_file_precedence
+/** @param {string[]} argv */
 async function resolveMillwrightOptions(argv, env = process.env, cwd = process.cwd()) {
   const { cli, passthrough } = parseCliOverrides(argv);
 
   let configPath = null;
+  /** @type {Config} */
   let fileCfg = {};
   if (!cli.noConfig) {
     const requestedPath = cli.configPath || env.MILLWRIGHT_CONFIG || '';
@@ -449,7 +494,7 @@ async function resolveMillwrightOptions(argv, env = process.env, cwd = process.c
     const pwConfigPath = requestedPath ? null : extractPlaywrightConfigPath(passthrough, cwd);
     if (candidate && (!pwConfigPath || path.resolve(candidate) !== pwConfigPath)) {
       configPath = candidate;
-      fileCfg = await loadConfigFile(configPath);
+      fileCfg = await loadConfigFile(configPath) ?? {};
     }
   }
 
@@ -459,6 +504,7 @@ async function resolveMillwrightOptions(argv, env = process.env, cwd = process.c
   }
   const envProfile = env.MILLWRIGHT_PROFILE ? String(env.MILLWRIGHT_PROFILE).trim() : undefined;
   const profile = pick(cli.profile, envProfile, fileCfg.profile, null);
+  /** @type {Config} */
   const profileCfg = profile ? resolveProfileDefaults(profile) : {};
   const profilePack = profileCfg.packRenderers || {};
   const filePack = fileCfg.packRenderers || {};
@@ -541,6 +587,7 @@ async function resolveMillwrightOptions(argv, env = process.env, cwd = process.c
 }
 
 function parsePackConfigFromEnv(env = process.env) {
+  /** @type {PackConfig} */
   let base = {
     originMode: 'passthrough',
     hostInvariantAssets: false,

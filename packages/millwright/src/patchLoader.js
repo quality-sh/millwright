@@ -32,11 +32,15 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   const chromiumArm = process.env.MILLWRIGHT_EXPERIMENT_CHROMIUM ?? (defaults ? 'chromium-combo' : '');
   const lifecycle = chromiumArm === 'page-lifecycle' || chromiumArm === 'chromium-combo';
 
-  function replaceExact(source, label, target, replacement) {
-    if (!source.includes(target)) {
-      throw new Error(`[millwright] Failed to apply patch "${label}": target snippet not found (Playwright v1.62.1 mismatch)`);
-    }
-    return source.replace(target, replacement);
+  function replaceExact(source, label, target, replacement, expectedCount = 1) {
+    let count = 0;
+    const patched = source.replaceAll(target, () => {
+      count++;
+      return replacement;
+    });
+    if (count !== expectedCount)
+      throw new Error(`[millwright] Failed to apply patch "${label}": expected ${expectedCount} target(s), found ${count} (Playwright v1.62.1 mismatch)`);
+    return patched;
   }
 
   function patchGlobalsJs(source) {
@@ -629,9 +633,10 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   function patchCoreBundleJs(source) {
     if (lifecycle || chromiumArm === 'v8-safe' || chromiumArm === 'v8-optin') {
       const pool = require('node:url').pathToFileURL(path.join(__dirname, 'browserPool.mjs')).href;
+      const pipeArgs = '\n        chromeArguments.push(`--user-data-dir=${userDataDir}`);\n        chromeArguments.push("--remote-debugging-pipe");';
       source = replaceExact(source, 'chromium-experiment-args',
-        'const chromeArguments = this._innerDefaultArgs(options);',
-        `const chromeArguments = (await import(${JSON.stringify(pool)})).experimentArgs(this._innerDefaultArgs(options), ${JSON.stringify(chromiumArm)});`);
+        'const chromeArguments = this._innerDefaultArgs(options);' + pipeArgs,
+        `const chromeArguments = (await import(${JSON.stringify(pool)})).experimentArgs(this._innerDefaultArgs(options), ${JSON.stringify(chromiumArm)});` + pipeArgs);
     }
     if (lifecycle) {
       // Subsequent documents get the utility world from the new-document script.
@@ -1246,7 +1251,10 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
     );
 
     if (strictIsolation) {
-      globalThis.__MILLWRIGHT_STRICT_ISOLATION__ = true;
+      const validate = 'function validateBrowserContextOptions(options, browserOptions) {';
+      source = replaceExact(source, 'strict-context-tls', validate, `${validate}
+  if (options.ignoreHTTPSErrors || options.clientCertificates?.length)
+    throw new Error("[millwright] --strict-isolation forbids ignoreHTTPSErrors and clientCertificates");`);
     }
 
     return source;
@@ -1310,9 +1318,13 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '    this._checkFinished();',
         '    try {',
         '      await this._finished;',
+        '      if (this._bwError) throw this._bwError;',
         '    } finally {',
         '      __bwSched.shutdown();',
-        '      if (__bwWs.isEnabled()) __bwWs.stopHeartbeat();',
+        '      if (__bwWs.isEnabled()) {',
+        '        __bwWs.stopHeartbeat();',
+        '        await __bwWs.releaseAll();',
+        '      }',
         '    }',
       ].join('\n'),
     );
@@ -1354,6 +1366,11 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       ].join('\n'),
     );
 
+    // Only an explicitly skipped or executed group can acknowledge its lease.
+    source = replaceExact(source, 'worksteal-skipped',
+      '    if (jobDispatcher.skipWholeJob())\n      return;',
+      '    if (jobDispatcher.skipWholeJob())\n      return true;');
+
     // Keep retries/remaining jobs bound to their work-stealing lease until all local attempts complete
     source = replaceExact(
       source,
@@ -1388,13 +1405,8 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '        this._updateCounterForWorkerHash(result.isolatedRetriesJob.workerHash, 1);',
         '      }',
         '    }',
-        '    if (job.__bwLease) {',
-        '      job.__bwLease.pendingLocalJobs--;',
-        '      if (job.__bwLease.pendingLocalJobs <= 0) {',
-        '        const __wsRes = await __bwWs.finishLease(job.__bwLease);',
-        '        if (__wsRes && __wsRes.stop) void this.stop().catch(() => {});',
-        '      }',
-        '    }',
+        '    if (startError && job.__bwLease) this._bwError = new Error(startError.message || "Worker failed to start");',
+        '    return !startError && !this._isStopped;',
       ].join('\n'),
     );
 
@@ -1422,7 +1434,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '      return;',
         '    if (this._workerSlots.some((w) => !!w.jobDispatcher))',
         '      return;',
-        '    if (__bwWs.isEnabled() && !this._isStopped && (!__bwWs.isDrained() || __bwWs.hasInFlightClaims()))',
+        '    if (__bwWs.isEnabled() && ((!this._isStopped && !__bwWs.isDrained()) || __bwWs.hasInFlightClaims()))',
         '      return;',
         '    this._finished.resolve();',
         '  }',
@@ -1482,13 +1494,15 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '            } else if (res.action === "stop") {',
         '              void this.stop().catch(() => {});',
         '            } else if (res.action === "wait") {',
-        '              __bwWs.scheduleWaitRetry(res.retry_after_ms, () => this._scheduleJob());',
+        '              __bwWs.scheduleWaitRetry(res.retry_after_ms, () => { this._scheduleJob(); this._checkFinished(); });',
+        '              this._checkFinished();',
         '            } else {',
         '              this._checkFinished();',
         '            }',
         '          }).catch((err) => {',
-        '            console.error("[millwright-coord] claim failed:", err?.message || err);',
+        '            this._bwError ??= err;',
         '            void this.stop().catch(() => {});',
+        '            this._checkFinished();',
         '          });',
         '        }',
         '      }',
@@ -1510,13 +1524,36 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '    __bwSlot.bwStarted = true;',
         '    const __bwStart = Date.now() + __bwDelay;',
         '    __bwSched.onDispatch(workerIndex, this._workerSlots[workerIndex].worker?.workerIndex);',
-        '    const __bwRun = () => this._isStopped ? Promise.resolve() : this._runJobInWorker(workerIndex, jobDispatcher);',
-        '    void (__bwDelay ? new Promise(resolve => setTimeout(resolve, __bwDelay)).then(__bwRun) : __bwRun()).then(() => {',
-        '      this._workerSlots[workerIndex].jobDispatcher = void 0;',
-        '      __bwSched.onComplete(workerIndex, Date.now() - __bwStart);',
-        '      this._checkFinished();',
-        '      this._scheduleJob();',
-        '    });',
+        '    const __bwRun = async () => {',
+        '      let executed = false;',
+        '      try {',
+        '        if (__bwDelay) await new Promise(resolve => setTimeout(resolve, __bwDelay));',
+        '        if (!this._isStopped) executed = await this._runJobInWorker(workerIndex, jobDispatcher);',
+        '      } finally {',
+        '        const lease = job.__bwLease;',
+        '        if (lease) {',
+        '          if (!executed) lease.aborted = true;',
+        '          if (--lease.pendingLocalJobs === 0) {',
+        '            if (lease.aborted) await __bwWs.releaseLease(lease);',
+        '            else if ((await __bwWs.finishLease(lease)).stop) void this.stop().catch(() => {});',
+        '          }',
+        '        }',
+        '      }',
+        '    };',
+        '    void (async () => {',
+        '      try {',
+        '        await __bwRun();',
+        '      } catch (err) {',
+        '        this._bwError ??= err || new Error("Dispatcher job rejected");',
+        '      } finally {',
+        '        __bwSlot.jobDispatcher = void 0;',
+        '        try { __bwSched.onComplete(workerIndex, Date.now() - __bwStart); }',
+        '        catch (err) { this._bwError ??= err; }',
+        '        if (this._bwError) void this.stop().catch(() => {});',
+        '        this._checkFinished();',
+        '        this._scheduleJob();',
+        '      }',
+        '    })();',
         '  }',
       ].join('\n'),
     );

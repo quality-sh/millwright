@@ -38,9 +38,11 @@ jobs:
           node-version: ${{ matrix.node-version }}
           cache: npm
       - run: node --version
-      - name: Install dependencies & Chromium headless shell
+      - run: PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci
+      - run: npm run typecheck
+      - run: node --test bench/runtime-hardening.test.cjs
+      - name: Install Chromium headless shell
         run: |
-          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci
           npx playwright install --with-deps chromium-headless-shell
           cargo build --release --bin millwright-sched
       - name: Run OSS unit tests and mega-stack parity (stacks, TypeScript, WebGL, Wasm)

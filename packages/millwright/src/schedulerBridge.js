@@ -13,6 +13,7 @@ function detectLinuxMusl() {
   if (process.platform !== 'linux')
     return false;
   try {
+    /** @type {{header?: {glibcVersionRuntime?: string}}} */
     const report = process.report?.getReport?.();
     if (report?.header && !report.header.glibcVersionRuntime)
       return true;
@@ -61,7 +62,7 @@ function resolveSchedBinary() {
     path.join(repoRoot, 'target/release', binName),
     process.env.CARGO_TARGET_DIR ? path.join(process.env.CARGO_TARGET_DIR, 'release', binName) : null,
     path.join(os.homedir(), '.cache/cargo-target/release', binName),
-  ].filter(Boolean);
+  ].filter(c => c != null);
   for (const c of candidates) {
     if (fs.existsSync(c))
       return c;
@@ -107,6 +108,7 @@ class SchedulerBridge {
     this._proc = null;
     this._targetWorkers = Infinity;
     this._maxWorkers = Infinity;
+    /** @type {string[]} */
     this._violations = [];
     this._onTargetIncreased = null;
     this._jobSeq = 0;
@@ -120,12 +122,17 @@ class SchedulerBridge {
     return this._targetWorkers;
   }
 
+  /** @param {number} activeSlots */
   shouldThrottle(activeSlots) {
     if (!this._adaptive || !this._proc)
       return false;
     return activeSlots >= this._targetWorkers;
   }
 
+  /**
+   * @param {number} maxWorkers
+   * @param {() => void} onTargetIncreased
+   */
   init(maxWorkers, onTargetIncreased) {
     if (!this._enabled)
       return;
@@ -189,16 +196,25 @@ class SchedulerBridge {
     }
   }
 
+  /**
+   * @param {number} slot
+   * @param {number | undefined} workerIndex
+   */
   onDispatch(slot, workerIndex) {
     if (!this._proc)
       return;
     const job = `j${++this._jobSeq}`;
+    /** @type {{cmd: string, slot: number, job: string, worker_index?: number}} */
     const payload = { cmd: 'dispatch', slot, job };
     if (typeof workerIndex === 'number')
       payload.worker_index = workerIndex;
     this._send(payload);
   }
 
+  /**
+   * @param {number} slot
+   * @param {number} durationMs
+   */
   onComplete(slot, durationMs) {
     if (!this._proc)
       return;
@@ -226,6 +242,7 @@ class SchedulerBridge {
     this._proc = null;
   }
 
+  /** @param {Record<string, string | number>} obj */
   _send(obj) {
     if (!this._proc || this._proc.killed || !this._proc.stdin.writable)
       return;

@@ -10,8 +10,6 @@ import { BrowserPool, resolveChromiumExecutable } from '../src/browserPool.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
 
-// Apply Millwright's in-memory Tier-1 security & defect patches before loading Playwright
-require(path.join(__dirname, '../src/patchLoader.js'));
 const { resolveMillwrightOptions } = require(path.join(__dirname, '../src/configLoader.js'));
 
 async function main() {
@@ -91,6 +89,22 @@ async function main() {
     printBudget,
     passthrough,
   } = await resolveMillwrightOptions(process.argv.slice(2), process.env, process.cwd());
+  // Resolve once before patch installation; child coordinators inherit explicit false too.
+  Object.assign(process.env, {
+    MILLWRIGHT_STRICT_ISOLATION: strictIsolation ? '1' : '0',
+    MILLWRIGHT_ADAPTIVE: adaptive ? '1' : '0',
+    MILLWRIGHT_SCHED_VERIFY: schedVerify ? '1' : '0',
+    MILLWRIGHT_WAIT_FOR_RECLAIM: waitForReclaim ? '1' : '0',
+    MILLWRIGHT_WARM_CONTEXTS: warmContexts ? '1' : '0',
+    MILLWRIGHT_FAST_HEADLESS: fastHeadless ? '1' : '0',
+    MILLWRIGHT_LAZY_PAINT: lazyPaint ? '1' : '0',
+    MILLWRIGHT_ASSET_CACHE: assetCache ? '1' : '0',
+    MILLWRIGHT_V8_CODE_CACHE: v8CodeCache ? '1' : '0',
+    MILLWRIGHT_PACK_RENDERERS: packRenderers ? '1' : '0',
+    MILLWRIGHT_PACK_HOST_INVARIANT_ASSETS: packHostInvariantAssets ? '1' : '0',
+  });
+  if (!timewarp) delete process.env.MILLWRIGHT_TIMEWARP;
+  require('../src/patchLoader.js');
   const budget = detectResourceBudget();
 
   if (printBudget) {
@@ -128,24 +142,12 @@ async function main() {
       process.env.MILLWRIGHT_EXPLICIT_BROWSER_ROOTS = String(rootCount);
     else
       delete process.env.MILLWRIGHT_EXPLICIT_BROWSER_ROOTS;
-    process.env.MILLWRIGHT_STRICT_ISOLATION = strictIsolation ? '1' : '0';
-    process.env.MILLWRIGHT_ASSET_CACHE = assetCache ? '1' : '0';
-    process.env.MILLWRIGHT_WARM_CONTEXTS = warmContexts ? '1' : '0';
-    process.env.MILLWRIGHT_FAST_HEADLESS = fastHeadless ? '1' : '0';
-    process.env.MILLWRIGHT_LAZY_PAINT = lazyPaint ? '1' : '0';
-    process.env.MILLWRIGHT_V8_CODE_CACHE = v8CodeCache ? '1' : '0';
-    process.env.MILLWRIGHT_PACK_RENDERERS = packRenderers ? '1' : '0';
     process.env.MILLWRIGHT_PACK_ORIGIN_MODE = packOriginMode;
-    process.env.MILLWRIGHT_PACK_HOST_INVARIANT_ASSETS = packHostInvariantAssets ? '1' : '0';
     process.env.MILLWRIGHT_PACK_CONFIG = serializedPackConfig;
     if (rendererLimit)
       process.env.MILLWRIGHT_RENDERER_LIMIT = String(rendererLimit);
     if (timewarp)
       process.env.MILLWRIGHT_TIMEWARP = String(timewarp);
-    if (adaptive)
-      process.env.MILLWRIGHT_ADAPTIVE = '1';
-    if (schedVerify)
-      process.env.MILLWRIGHT_SCHED_VERIFY = '1';
     if (coordinatorUrl)
       process.env.MILLWRIGHT_COORDINATOR_URL = coordinatorUrl;
     if (runId)
@@ -154,8 +156,6 @@ async function main() {
       process.env.MILLWRIGHT_RUNNER_ID = runnerId;
     if (authToken)
       process.env.MILLWRIGHT_COORD_TOKEN = authToken;
-    if (waitForReclaim)
-      process.env.MILLWRIGHT_WAIT_FOR_RECLAIM = '1';
     if (chromeBin && !process.env.CHROME_BIN)
       process.env.CHROME_BIN = chromeBin;
 
@@ -187,22 +187,14 @@ async function main() {
     ...process.env,
     MILLWRIGHT_WORKER_ISOLATION: workerIsolation,
     MILLWRIGHT_BROWSER_ENDPOINTS: JSON.stringify(endpoints),
-    MILLWRIGHT_STRICT_ISOLATION: strictIsolation ? '1' : '0',
-    MILLWRIGHT_LAZY_PAINT: lazyPaint ? '1' : '0',
-    MILLWRIGHT_V8_CODE_CACHE: v8CodeCache ? '1' : '0',
-    MILLWRIGHT_PACK_RENDERERS: packRenderers ? '1' : '0',
     MILLWRIGHT_PACK_ORIGIN_MODE: packOriginMode,
-    MILLWRIGHT_PACK_HOST_INVARIANT_ASSETS: packHostInvariantAssets ? '1' : '0',
     MILLWRIGHT_PACK_CONFIG: serializedPackConfig,
     ...(rendererLimit ? { MILLWRIGHT_RENDERER_LIMIT: String(rendererLimit) } : {}),
     ...(timewarp ? { MILLWRIGHT_TIMEWARP: String(timewarp) } : {}),
-    ...(adaptive ? { MILLWRIGHT_ADAPTIVE: '1' } : {}),
-    ...(schedVerify ? { MILLWRIGHT_SCHED_VERIFY: '1' } : {}),
     ...(coordinatorUrl ? { MILLWRIGHT_COORDINATOR_URL: coordinatorUrl } : {}),
     ...(runId ? { MILLWRIGHT_RUN_ID: runId } : {}),
     ...(runnerId ? { MILLWRIGHT_RUNNER_ID: runnerId } : {}),
     ...(authToken ? { MILLWRIGHT_COORD_TOKEN: authToken } : {}),
-    ...(waitForReclaim ? { MILLWRIGHT_WAIT_FOR_RECLAIM: '1' } : {}),
     ...(chromeBin && !process.env.CHROME_BIN ? { CHROME_BIN: chromeBin } : {}),
   };
 

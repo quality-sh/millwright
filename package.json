@@ -14,9 +14,14 @@
     "test:conformance": "node conformance/run-suite.mjs",
     "bench:4arm": "python3 bench/run-4arm.py",
     "bench:cuj": "python3 bench/cuj/run-cuj-bench.py",
-    "bench:spa": "python3 bench/spa-wait/run-spa-bench.py"
+    "bench:spa": "python3 bench/spa-wait/run-spa-bench.py",
+    "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
     "@playwright/test": "1.62.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "5.9"
   }
 }

@@ -5,6 +5,10 @@ import path from 'node:path';
 
 // Chromium only honors the last occurrence of a valued switch. Merge after
 // Playwright has assembled its defaults, keeping caller V8 overrides last.
+/**
+ * @param {string[]} args
+ * @param {string} arm
+ */
 export function experimentArgs(args, arm) {
   const lifecycle = arm === 'page-lifecycle' || arm === 'chromium-combo';
   const v8 = arm === 'v8-optin'
@@ -34,6 +38,7 @@ export function experimentArgs(args, arm) {
   return merged;
 }
 
+/** @param {string | undefined} explicitPath */
 export function resolveChromiumExecutable(explicitPath) {
   if (explicitPath && fs.existsSync(explicitPath))
     return explicitPath;
@@ -69,12 +74,18 @@ export function resolveChromiumExecutable(explicitPath) {
 }
 
 export class BrowserPool {
+  /**
+   * @param {import('playwright').BrowserType} chromium
+   * @param {{rootCount?: number, executablePath?: string, launchOptions?: import('playwright').LaunchOptions}} options
+   */
   constructor(chromium, options = {}) {
     this._chromium = chromium;
     this._rootCount = options.rootCount ?? 1;
     this._executablePath = resolveChromiumExecutable(options.executablePath);
     this._launchOptions = options.launchOptions ?? {};
+    /** @type {import('playwright').BrowserServer[]} */
     this._servers = [];
+    /** @type {string[]} */
     this._endpoints = [];
   }
 
@@ -94,8 +105,16 @@ export class BrowserPool {
       });
       return server;
     });
-    this._servers = await Promise.all(launches);
-    this._endpoints = this._servers.map(s => s.wsEndpoint());
+    const results = await Promise.allSettled(launches);
+    this._servers = results.flatMap(r => r.status === 'fulfilled' ? [r.value] : []);
+    try {
+      const failure = results.find(r => r.status === 'rejected');
+      if (failure) throw failure.reason;
+      this._endpoints = this._servers.map(s => s.wsEndpoint());
+    } catch (error) {
+      await this.close();
+      throw error;
+    }
     return this._endpoints;
   }
 

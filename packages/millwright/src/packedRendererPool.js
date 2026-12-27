@@ -1,5 +1,19 @@
 'use strict';
 
+/**
+ * @typedef {import('playwright').Browser} Browser
+ * @typedef {import('playwright').BrowserContext} Context
+ * @typedef {import('playwright').BrowserContextOptions} ContextOptions
+ * @typedef {import('playwright').Page} Page
+ * @typedef {import('playwright').Frame} Frame
+ * @typedef {import('@playwright/test').TestInfo} TestInfo
+ * @typedef {import('./configLoader').PackConfig} PackConfig
+ * @typedef {import('./configLoader').Pattern} Pattern
+ * @typedef {Parameters<Page['route']>} RouteArgs
+ * @typedef {{expectedText?: {string?: string}[]}} ExpectOptions
+ * @typedef {(expression: string, options: ExpectOptions) => Promise<{received?: unknown}>} FrameExpect
+ */
+
 // Phase 3A: Zero-Fork Single-Renderer Multi-Test Packing (--pack-renderers).
 //
 // Packs 16-96 concurrent isolated tests onto a small fixed pool of K warm Chromium
@@ -32,6 +46,10 @@ const DISQUALIFYING_KEYS = new Set([
   'geolocation',
 ]);
 
+/**
+ * @param {Pattern} pattern
+ * @param {string} targetText
+ */
 function matchesIsolatePattern(pattern, targetText) {
   if (!targetText)
     return false;
@@ -45,7 +63,7 @@ function matchesIsolatePattern(pattern, targetText) {
     }
     return targetText.toLowerCase().includes(pattern.toLowerCase());
   }
-  if (pattern && typeof pattern === 'object' && typeof pattern.__re === 'string') {
+  if (pattern && typeof pattern === 'object' && '__re' in pattern && typeof pattern.__re === 'string') {
     try {
       return new RegExp(pattern.__re, pattern.flags || '').test(targetText);
     } catch {
@@ -57,6 +75,10 @@ function matchesIsolatePattern(pattern, targetText) {
   return false;
 }
 
+/**
+ * @param {TestInfo} testInfo
+ * @param {PackConfig} packConfig
+ */
 function isTestExplicitlyIsolated(testInfo, packConfig) {
   const patterns = packConfig && Array.isArray(packConfig.isolateTests) ? packConfig.isolateTests : [];
   if (patterns.length === 0 || !testInfo)
@@ -72,6 +94,13 @@ function isTestExplicitlyIsolated(testInfo, packConfig) {
   return false;
 }
 
+/**
+ * @param {string} browserName
+ * @param {ContextOptions} options
+ * @param {boolean} captureVideo
+ * @param {boolean} traceActive
+ * @param {TestInfo} testInfo
+ */
 function evaluatePackEligibility(browserName, options, captureVideo, traceActive, testInfo, packConfig = parsePackConfigFromEnv(process.env)) {
   if (process.env.MILLWRIGHT_PACK_RENDERERS !== '1')
     return { eligible: false, reason: 'disabled' };
@@ -85,7 +114,7 @@ function evaluatePackEligibility(browserName, options, captureVideo, traceActive
     return { eligible: false, reason: 'trace' };
   if (options && typeof options === 'object') {
     for (const key of Object.keys(options)) {
-      if (DISQUALIFYING_KEYS.has(key) && options[key] !== undefined && options[key] !== null)
+      if (DISQUALIFYING_KEYS.has(key) && Reflect.get(options, key) !== undefined && Reflect.get(options, key) !== null)
         return { eligible: false, reason: `option:${key}` };
     }
     if (options.offline === true)
@@ -100,18 +129,27 @@ function evaluatePackEligibility(browserName, options, captureVideo, traceActive
   return { eligible: true, reason: null };
 }
 
+/**
+ * @param {string} browserName
+ * @param {ContextOptions} options
+ * @param {boolean} captureVideo
+ * @param {boolean} traceActive
+ * @param {TestInfo} testInfo
+ */
 function canPackContext(browserName, options, captureVideo, traceActive, testInfo) {
   return evaluatePackEligibility(browserName, options, captureVideo, traceActive, testInfo).eligible;
 }
 
+/** @param {ContextOptions} options */
 function sharedBucketSignature(options) {
   if (!options || typeof options !== 'object')
     return '{}';
+  /** @type {Record<string, unknown>} */
   const clean = {};
   for (const k of Object.keys(options).sort()) {
     if (k === 'baseURL')
       continue;
-    const v = options[k];
+    const v = Reflect.get(options, k);
     if (v === undefined)
       continue;
     if (typeof v === 'function')
@@ -126,6 +164,11 @@ function sharedBucketSignature(options) {
 }
 
 // @provenance rule: rule_mw_sharded_syn_origin_isolation
+/**
+ * @param {number} slotId
+ * @param {number} originIdx
+ * @param {string} portSuffix
+ */
 function buildSyntheticHostName(slotId, originIdx, portSuffix) {
   const bridge = globalThis.__MILLWRIGHT_HOST_BRIDGE__;
   if (bridge) {
@@ -135,12 +178,20 @@ function buildSyntheticHostName(slotId, originIdx, portSuffix) {
 }
 
 class PackedContextSession {
+  /**
+   * @param {number} slotId
+   * @param {Context & {_options?: ContextOptions}} sharedContext
+   * @param {string | null} baseURL
+   * @param {TestInfo} testInfo
+   */
   constructor(slotId, sharedContext, baseURL, testInfo) {
     this.slotId = slotId;
     this.sharedContext = sharedContext;
+    /** @type {Context | null} */
     this.facade = null;
     this.baseURL = baseURL || null;
     this.testInfo = testInfo || null;
+    /** @type {Set<Page>} */
     this.ownedPages = new Set();
     // Monotonic per-slot origin counter so multiple real origins on the same port
     // (e.g. http://localhost:3000 and http://127.0.0.1:3000) get distinct 1-to-1 aliases.
@@ -149,13 +200,20 @@ class PackedContextSession {
     this.realToSyn = new Map();
     // syntheticOrigin -> realOrigin
     this.synToReal = new Map();
+    /** @type {{url: RouteArgs[0], handler: RouteArgs[1], options?: RouteArgs[2]}[]} */
     this.routes = [];
+    /** @type {{script: Parameters<Page['addInitScript']>[0], arg?: unknown}[]} */
     this.initScripts = [];
+    /** @type {Map<string, (page: Page) => Promise<import('playwright').Disposable>>} */
+    this.bindings = new Map();
+    /** @type {number | undefined} */
     this.defaultTimeout = undefined;
+    /** @type {number | undefined} */
     this.defaultNavigationTimeout = undefined;
     this.closed = false;
   }
 
+  /** @param {string} rawUrl */
   toSyntheticUrl(rawUrl) {
     if (typeof rawUrl !== 'string' || !rawUrl)
       return rawUrl;
@@ -193,6 +251,7 @@ class PackedContextSession {
     return `${rec.syntheticOrigin}${parsed.pathname}${parsed.search}${parsed.hash}`;
   }
 
+  /** @param {string} rawUrl */
   async ensureSyntheticUrl(rawUrl) {
     const mapped = this.toSyntheticUrl(rawUrl);
     if (typeof rawUrl !== 'string' || !rawUrl)
@@ -211,6 +270,7 @@ class PackedContextSession {
     return mapped;
   }
 
+  /** @param {string} rawUrl */
   toRealUrl(rawUrl) {
     if (typeof rawUrl !== 'string' || !rawUrl)
       return rawUrl;
@@ -222,6 +282,11 @@ class PackedContextSession {
     return rawUrl;
   }
 
+  /**
+   * @template {{url(): string, __mwUrlWrapped?: boolean} | null} T
+   * @param {T} obj
+   * @returns {T}
+   */
   _wrapUrlAccessor(obj) {
     if (!obj || typeof obj.url !== 'function' || obj.__mwUrlWrapped)
       return obj;
@@ -231,6 +296,7 @@ class PackedContextSession {
     return obj;
   }
 
+  /** @param {Frame & {__mwPackedWrapped?: boolean, _expect?: FrameExpect}} frame */
   _wrapFrame(frame) {
     if (!frame || frame.__mwPackedWrapped)
       return frame;
@@ -267,10 +333,10 @@ class PackedContextSession {
     return frame;
   }
 
+  /** @param {Page} page */
   wrapPage(page) {
-    if (!page || page.__mwPackedSession === this)
+    if (!page || this.ownedPages.has(page))
       return page;
-    page.__mwPackedSession = this;
     this.ownedPages.add(page);
     page.once('close', () => {
       this.ownedPages.delete(page);
@@ -291,8 +357,9 @@ class PackedContextSession {
     }
 
     // Ensure page.context() returns the test-scoped PackedContextFacade, never raw sharedContext
-    if (this.facade) {
-      page.context = () => this.facade;
+    const facade = this.facade;
+    if (facade) {
+      page.context = () => facade;
     }
 
     const origUrl = page.url.bind(page);
@@ -318,6 +385,7 @@ class PackedContextSession {
   async newPage() {
     const page = await workerStorage.exit(() => this.sharedContext.newPage());
     this.wrapPage(page);
+    for (const install of this.bindings.values()) await install(page);
     if (this.initScripts.length > 0) {
       for (const s of this.initScripts) {
         await page.addInitScript(s.script, s.arg).catch(() => {});
@@ -377,119 +445,155 @@ class PackedContextSession {
   }
 }
 
+/** @param {PackedContextSession} session */
 function createPackedContextFacade(session) {
   const shared = session.sharedContext;
   const facadeOptions = { ...(shared._options || {}), ...(session.baseURL ? { baseURL: session.baseURL } : {}) };
   let ownerTestInfo = session.testInfo;
+  /** @type {Page | null} */
   let warmPage = null;
+  const events = new (require('node:events').EventEmitter)();
 
-  const facade = new Proxy(shared, {
-    get(target, prop) {
-      if (prop === '__bwPackedSession') return session;
+  /** @param {string} url */
+  function cookieUrl(url) {
+    const mapped = session.toSyntheticUrl(url);
+    if (!session.synToReal.has(new URL(mapped).origin))
+      throw new Error('[millwright] Unscoped cookies require packRenderers.isolateTests');
+    return mapped;
+  }
+
+  // Never use the shared context as the Proxy target: writes and reflection
+  // must not expose shared state or newly added Playwright methods.
+  /** @type {Context} */
+  const facade = new Proxy(Object.create(null), {
+    get(local, prop) {
+      if (prop === '__bwPackedSession') return true;
       if (prop === '__bwOwnerTestInfo') return ownerTestInfo;
       if (prop === '__bwWarmPage') return warmPage;
       if (prop === '_options') return facadeOptions;
-      if (prop === 'newPage') return () => session.newPage();
+      if (prop === 'newPage') return async () => {
+        const page = await session.newPage();
+        events.emit('page', page);
+        return page;
+      };
       if (prop === 'pages') return () => Array.from(session.ownedPages);
-      if (prop === 'close') return () => session.close();
+      if (prop === 'close') return async () => {
+        if (session.closed) return;
+        await session.close();
+        events.emit('close', facade);
+        events.removeAllListeners();
+      };
       if (prop === 'setDefaultTimeout') {
-        return (timeout) => {
+        return /** @type {Context['setDefaultTimeout']} */ ((timeout) => {
           session.defaultTimeout = timeout;
           for (const p of session.ownedPages) p.setDefaultTimeout(timeout);
-        };
+        });
       }
       if (prop === 'setDefaultNavigationTimeout') {
-        return (timeout) => {
+        return /** @type {Context['setDefaultNavigationTimeout']} */ ((timeout) => {
           session.defaultNavigationTimeout = timeout;
           for (const p of session.ownedPages) p.setDefaultNavigationTimeout(timeout);
-        };
+        });
       }
       if (prop === 'addInitScript') {
-        return async (script, arg) => {
+        return /** @type {(...args: Parameters<Page['addInitScript']>) => Promise<void>} */ (async (script, arg) => {
           session.initScripts.push({ script, arg });
           await Promise.all(Array.from(session.ownedPages).map(p => p.addInitScript(script, arg).catch(() => {})));
-        };
+        });
       }
-      if (prop === 'exposeFunction') {
-        return async (name, callback) => {
-          await Promise.all(Array.from(session.ownedPages).map(p => p.exposeFunction(name, callback).catch(() => {})));
-        };
-      }
-      if (prop === 'exposeBinding') {
-        return async (name, callback, opts) => {
-          await Promise.all(Array.from(session.ownedPages).map(p => p.exposeBinding(name, callback, opts).catch(() => {})));
-        };
+      if (prop === 'exposeFunction' || prop === 'exposeBinding') {
+        return /** @type {(name: string, callback: (...args: unknown[]) => unknown) => Promise<void>} */ (async (name, callback) => {
+          if (session.bindings.has(name)) throw new Error(`Binding already registered: ${name}`);
+          /** @type {(page: Page) => Promise<import('playwright').Disposable>} */
+          const install = prop === 'exposeFunction'
+            ? page => page.exposeFunction(name, callback)
+            : page => page.exposeBinding(name, (source, ...args) => callback({ ...source, context: facade }, ...args));
+          session.bindings.set(name, install);
+          await Promise.all(Array.from(session.ownedPages, install));
+        });
       }
       if (prop === 'route') {
-        return async (url, handler, options) => {
+        return /** @type {(...args: RouteArgs) => Promise<void>} */ (async (url, handler, options) => {
           session.routes.push({ url, handler, options });
           await Promise.all(Array.from(session.ownedPages).map(p => p.route(url, handler, options).catch(() => {})));
-        };
+        });
       }
       if (prop === 'unroute') {
-        return async (url, handler) => {
+        return /** @type {Context['unroute']} */ (async (url, handler) => {
           session.routes = session.routes.filter(r => r.url !== url || (handler && r.handler !== handler));
           await Promise.all(Array.from(session.ownedPages).map(p => p.unroute(url, handler).catch(() => {})));
-        };
+        });
       }
       if (prop === 'unrouteAll') {
-        return async (opts) => {
+        return /** @type {Context['unrouteAll']} */ (async (opts) => {
           session.routes.length = 0;
           await Promise.all(Array.from(session.ownedPages).map(p => p.unrouteAll(opts).catch(() => {})));
-        };
+        });
       }
       if (prop === 'cookies') {
-        return async (urls) => {
+        return /** @type {Context['cookies']} */ (async (urls) => {
           if (urls) {
             const list = Array.isArray(urls) ? urls : [urls];
-            return await target.cookies(list.map(u => session.toSyntheticUrl(u)));
+            return list.length ? shared.cookies(list.map(cookieUrl)) : [];
           }
           const origins = Array.from(session.synToReal.keys());
           if (origins.length === 0)
             return [];
-          return await target.cookies(origins);
-        };
+          return await shared.cookies(origins);
+        });
       }
       if (prop === 'addCookies') {
-        return async (cookies) => {
+        return /** @type {Context['addCookies']} */ (async (cookies) => {
           const rewritten = (cookies || []).map((c) => {
-            if (!c) return c;
-            if (c.url) {
-              return { ...c, url: session.toSyntheticUrl(c.url) };
+            if (c.url && !c.domain) {
+              return { ...c, url: cookieUrl(c.url) };
             }
-            if (c.domain && session.baseURL) {
+            if (!c.url && c.domain && session.baseURL) {
               try {
                 const bu = new URL(session.baseURL);
                 const cleanDom = String(c.domain).replace(/^\./, '').toLowerCase();
                 if (cleanDom === bu.hostname.toLowerCase()) {
                   // Ensure synthetic origin is registered for baseURL and bind cookie to synthetic host
-                  const synUrl = session.toSyntheticUrl(session.baseURL);
+                  const synUrl = cookieUrl(session.baseURL);
                   const su = new URL(synUrl);
                   return { ...c, domain: su.hostname };
                 }
               } catch {}
             }
-            return c;
+            throw new Error('[millwright] Unscoped cookies require packRenderers.isolateTests');
           });
-          return await target.addCookies(rewritten);
-        };
+          return await shared.addCookies(rewritten);
+        });
       }
       if (prop === 'clearCookies') {
         return async () => {
           const origins = Array.from(session.synToReal.keys());
           for (const o of origins) {
             const u = new URL(o);
-            await target.clearCookies({ domain: u.hostname }).catch(() => {});
+            await shared.clearCookies({ domain: u.hostname }).catch(() => {});
           }
         };
       }
-      const val = Reflect.get(target, prop, target);
-      return typeof val === 'function' ? val.bind(target) : val;
+      // Playwright emits frame and load events via page.context().
+      if (prop === 'emit') return events.emit.bind(events);
+      if (prop === 'on' || prop === 'once' || prop === 'off' || prop === 'removeListener' || prop === 'removeAllListeners') {
+        return /** @type {(event: string, listener: (...args: unknown[]) => void) => Context} */ ((event, listener) => {
+          events[prop](event, listener);
+          return facade;
+        });
+      }
+      if (prop === 'isClosed') return () => session.closed;
+      if (prop === 'browser') return () => shared.browser();
+      if (prop === 'then' || typeof prop === 'symbol') return undefined;
+      if (prop.startsWith('__bw')) return local[prop];
+      if (prop in shared || prop === 'setHTTPCredentials')
+        throw new Error(`[millwright] context.${prop} cannot be isolated with --pack-renderers; add this test to packRenderers.isolateTests or use --no-pack-renderers`);
+      return undefined;
     },
     set(target, prop, value) {
       if (prop === '__bwOwnerTestInfo') { ownerTestInfo = value; return true; }
       if (prop === '__bwWarmPage') { warmPage = value; return true; }
-      return Reflect.set(target, prop, value, target);
+      return typeof prop === 'string' && prop.startsWith('__bw') && Reflect.set(target, prop, value);
     },
   });
   session.facade = facade;
@@ -499,7 +603,7 @@ function createPackedContextFacade(session) {
 // @provenance rule: rule_mw_pack_renderers_origin_isolation
 class PackedRendererPool {
   constructor() {
-    // WeakMap<Browser, Map<string, Promise<BrowserContext>>>
+    /** @type {WeakMap<Browser, Map<string, Promise<Context>>>} */
     this._sharedContexts = new WeakMap();
     this._allContexts = new Set();
     this._seq = 0;
@@ -514,6 +618,7 @@ class PackedRendererPool {
     return process.env.MILLWRIGHT_PACK_RENDERERS === '1';
   }
 
+  /** @param {string} reason */
   _recordFallback(reason) {
     this._stats.isolated++;
     this._stats.reasons.set(reason, (this._stats.reasons.get(reason) || 0) + 1);
@@ -528,6 +633,11 @@ class PackedRendererPool {
     };
   }
 
+  /**
+   * @param {Browser} browser
+   * @param {string} bucketSig
+   * @param {ContextOptions} sharedOpts
+   */
   async _getSharedContext(browser, bucketSig, sharedOpts) {
     let bySig = this._sharedContexts.get(browser);
     if (!bySig) {
@@ -550,11 +660,19 @@ class PackedRendererPool {
     return await ctxPromise;
   }
 
+  /**
+   * @param {Browser} browser
+   * @param {string} browserName
+   * @param {ContextOptions} combinedContextOptions
+   * @param {boolean} captureVideo
+   * @param {boolean} traceActive
+   * @param {TestInfo} testInfo
+   */
   async acquire(browser, browserName, combinedContextOptions, captureVideo, traceActive, testInfo) {
     const check = evaluatePackEligibility(browserName, combinedContextOptions, captureVideo, traceActive, testInfo);
     if (!check.eligible) {
       if (check.reason !== 'disabled')
-        this._recordFallback(check.reason);
+        this._recordFallback(check.reason ?? 'unknown');
       return null;
     }
     if (!browser || !browser.isConnected?.()) {

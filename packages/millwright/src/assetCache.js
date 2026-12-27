@@ -1,5 +1,11 @@
 'use strict';
 
+/**
+ * @typedef {http.IncomingHttpHeaders} Headers
+ * @typedef {ReturnType<SharedAssetProxy['_store']>} CacheResult
+ * @typedef {(entry: CacheResult) => void} SettleCache
+ */
+
 // Strict RFC-9111 Shared Read-Only Loopback HTTP Asset Cache Proxy (--asset-cache).
 //
 // Replaces CDP context.route() / route.fulfill() (which base64-encodes every response over
@@ -40,6 +46,7 @@ const HOP_BY_HOP_HEADERS = new Set([
   'upgrade',
 ]);
 
+/** @param {unknown} headerValue */
 function parseCacheControl(headerValue) {
   const directives = new Map();
   if (!headerValue || typeof headerValue !== 'string')
@@ -62,6 +69,7 @@ function parseCacheControl(headerValue) {
   return directives;
 }
 
+/** @param {unknown} val */
 function parsePositiveInt(val) {
   if (typeof val !== 'string' || !/^\d+$/.test(val))
     return null;
@@ -69,6 +77,7 @@ function parsePositiveInt(val) {
   return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
+/** @param {unknown} val */
 function parseNonNegativeInt(val) {
   if (typeof val !== 'string' || !/^\d+$/.test(val))
     return null;
@@ -80,6 +89,11 @@ const ASSET_DESTINATIONS = new Set(['script', 'style', 'font', 'image', 'audio',
 const ASSET_PATH = /\.(?:m?js|css|woff2?|ttf|otf|png|jpe?g|webp|gif|ico|svg|avif)$/i;
 
 // @provenance rule: rule_mw_proxy_static_assets
+/**
+ * @param {string | undefined} method
+ * @param {string} url
+ * @param {Headers} headers
+ */
 function isEligibleRequest(method, url, headers) {
   if (method !== 'GET')
     return false;
@@ -90,7 +104,7 @@ function isEligibleRequest(method, url, headers) {
   // Fetch and XHR have destination "empty", even for URLs ending in .js.
   // Plain HTTP can omit Fetch Metadata. Restrict that fallback to asset paths.
   const destination = headers['sec-fetch-dest'];
-  if (destination !== undefined ? !ASSET_DESTINATIONS.has(destination) : !ASSET_PATH.test(url.split(/[?#]/, 1)[0]))
+  if (destination !== undefined ? typeof destination !== 'string' || !ASSET_DESTINATIONS.has(destination) : !ASSET_PATH.test(url.split(/[?#]/, 1)[0]))
     return false;
   if (headers.authorization || headers.range || headers['if-none-match'] || headers['if-modified-since'])
     return false;
@@ -107,6 +121,11 @@ function isEligibleRequest(method, url, headers) {
 
 // Returns null if NOT cacheable, else { ttlSeconds, publicOrImmutable, varyAcceptEncoding }.
 // @provenance rule: rule_mw_proxy_rfc9111_cacheability
+/**
+ * @param {number} status
+ * @param {Headers} resHeaders
+ * @param {Headers} reqHeaders
+ */
 function evaluateCacheableResponse(status, resHeaders, reqHeaders = {}) {
   if (status !== 200)
     return null;
@@ -185,10 +204,19 @@ function evaluateCacheableResponse(status, resHeaders, reqHeaders = {}) {
   return { ttlSeconds, publicOrImmutable, varyAcceptEncoding };
 }
 
+/**
+ * @param {number} status
+ * @param {Headers} resHeaders
+ * @param {Headers} reqHeaders
+ */
 function isCacheableResponse(status, resHeaders, reqHeaders = {}) {
   return evaluateCacheableResponse(status, resHeaders, reqHeaders) !== null;
 }
 
+/**
+ * @param {string[]} rawHeaders
+ * @param {string[]} extraDrop
+ */
 function stripHopByHopRawHeaders(rawHeaders, extraDrop = []) {
   if (!Array.isArray(rawHeaders) || rawHeaders.length === 0)
     return [];
@@ -214,6 +242,10 @@ function stripHopByHopRawHeaders(rawHeaders, extraDrop = []) {
   return out;
 }
 
+/**
+ * @param {Headers} headers
+ * @param {string[]} extraDrop
+ */
 function stripHopByHopHeaders(headers, extraDrop = []) {
   const drop = new Set(HOP_BY_HOP_HEADERS);
   for (const h of extraDrop)
@@ -225,6 +257,7 @@ function stripHopByHopHeaders(headers, extraDrop = []) {
       if (t) drop.add(t);
     }
   }
+  /** @type {http.OutgoingHttpHeaders} */
   const clean = {};
   for (const [k, v] of Object.entries(headers)) {
     if (v === undefined)
@@ -236,12 +269,18 @@ function stripHopByHopHeaders(headers, extraDrop = []) {
   return clean;
 }
 
+/**
+ * @param {string} url
+ * @param {unknown} acceptEncoding
+ * @param {boolean} varyAcceptEncoding
+ */
 function buildCacheKey(url, acceptEncoding, varyAcceptEncoding) {
   if (!varyAcceptEncoding)
     return url;
   return `${url}\0ae=${String(acceptEncoding || '').toLowerCase()}`;
 }
 
+/** @param {string | undefined} authority */
 function parseConnectTarget(authority) {
   if (!authority || typeof authority !== 'string')
     return null;
@@ -274,12 +313,14 @@ class SharedAssetProxy {
     // key -> { status, headers, body, size, expiresAt, publicOrImmutable }
     this._entries = new Map();
     // Deduplicate concurrent unauthenticated cold fetches: url -> Promise<entry | null>
+    /** @type {Map<string, Promise<CacheResult>>} */
     this._inflight = new Map();
     // Phase 3A Synthetic-Origin Router (#1 passthrough-host -> #2 rewrite-origin fallback)
     this._router = new SyntheticOriginRouter();
     this._server = null;
     this._port = 0;
     this._startPromise = null;
+    /** @type {http.Agent | null} */
     this._agent = this._createAgent();
     this._activeSockets = new Set();
 
@@ -290,6 +331,10 @@ class SharedAssetProxy {
     this.bytesSaved = 0;
   }
 
+  /**
+   * @param {string} url
+   * @param {Headers} reqHeaders
+   */
   _lookup(url, reqHeaders) {
     const now = Date.now();
     const ae = reqHeaders['accept-encoding'];
@@ -321,6 +366,15 @@ class SharedAssetProxy {
     return null;
   }
 
+  /**
+   * @param {string} url
+   * @param {Headers} reqHeaders
+   * @param {number} status
+   * @param {string | undefined} statusMessage
+   * @param {Headers} resHeaders
+   * @param {Buffer} body
+   * @param {NonNullable<ReturnType<typeof evaluateCacheableResponse>>} policy
+   */
   _store(url, reqHeaders, status, statusMessage, resHeaders, body, policy) {
     const size = body.length;
     if (size > MAX_ENTRY_BYTES)
@@ -353,14 +407,20 @@ class SharedAssetProxy {
     return entry;
   }
 
+  /**
+   * @param {string} syntheticHost
+   * @param {string} realHost
+   */
   registerSyntheticOrigin(syntheticHost, realHost) {
     this._router.register(syntheticHost, realHost);
   }
 
+  /** @param {string} syntheticHost */
   unregisterSyntheticOrigin(syntheticHost) {
     this._router.unregister(syntheticHost);
   }
 
+  /** @param {import('./configLoader').PackConfig} packConfig */
   configurePackRouter(packConfig) {
     this._router.configure(packConfig);
   }
@@ -429,8 +489,14 @@ class SharedAssetProxy {
 
       // Tier-1 Security: bind strictly to 127.0.0.1 on an ephemeral port
       server.listen(0, '127.0.0.1', () => {
+        const address = server.address();
+        if (!address || typeof address === 'string') {
+          server.close();
+          reject(new Error('Asset proxy has no TCP address'));
+          return;
+        }
         this._server = server;
-        this._port = server.address().port;
+        this._port = address.port;
         // Never keep the Node process alive solely for the proxy
         server.unref();
         resolve(this.url());
@@ -454,16 +520,25 @@ class SharedAssetProxy {
     }
     this._activeSockets.clear();
     if (server) {
-      await new Promise((resolve) => server.close(() => resolve()));
+      await new Promise((resolve) => server.close(() => resolve(undefined)));
     }
   }
 
+  /**
+   * @param {string} host
+   * @param {number} port
+   */
   _isSelfLoop(host, port) {
     const h = String(host || '').toLowerCase();
     return port === this._port && (h === '127.0.0.1' || h === 'localhost' || h === '::1');
   }
 
   // @provenance rule: rule_mw_proxy_https_passthrough
+  /**
+   * @param {http.IncomingMessage} req
+   * @param {import('node:stream').Duplex} clientSocket
+   * @param {Buffer} head
+   */
   _handleConnect(req, clientSocket, head) {
     this.tunnels++;
     const target = parseConnectTarget(req.url);
@@ -510,6 +585,10 @@ class SharedAssetProxy {
     });
   }
 
+  /**
+   * @param {http.IncomingMessage} clientReq
+   * @param {http.ServerResponse} clientRes
+   */
   _handleHttpRequest(clientReq, clientRes) {
     let parsed;
     try {
@@ -573,8 +652,9 @@ class SharedAssetProxy {
     // 2. Coalesce concurrent unauthenticated cold fetches to prevent thundering herd
     const canCoalesce = !clientReq.headers.cookie;
     const inflightKey = `${cacheKeyUrl}\0ae=${String(clientReq.headers['accept-encoding'] || '').toLowerCase()}`;
-    if (canCoalesce && this._inflight.has(inflightKey)) {
-      this._inflight.get(inflightKey).then((entry) => {
+    const inflight = canCoalesce && this._inflight.get(inflightKey);
+    if (inflight) {
+      inflight.then((entry) => {
         if (clientRes.writableEnded || clientRes.destroyed)
           return;
         if (entry && Date.now() < entry.expiresAt) {
@@ -591,24 +671,36 @@ class SharedAssetProxy {
     }
 
     this.misses++;
+    /** @type {SettleCache | null} */
     let resolveInflight = null;
     if (canCoalesce) {
-      const p = new Promise((resolve) => { resolveInflight = resolve; });
+      /** @type {Promise<CacheResult>} */
+      const p = new Promise(resolve => {
+        let settled = false;
+        resolveInflight = val => {
+          if (settled) return;
+          settled = true;
+          this._inflight.delete(inflightKey);
+          resolve(val);
+        };
+      });
       this._inflight.set(inflightKey, p);
-      // Guarantee cleanup when resolved
-      const origResolve = resolveInflight;
-      let settled = false;
-      resolveInflight = (val) => {
-        if (settled) return;
-        settled = true;
-        this._inflight.delete(inflightKey);
-        origResolve(val);
-      };
     }
 
     this._streamForward(parsed, cacheKeyUrl, targetHost, targetPort, clientReq, clientRes, true, resolveInflight, syn);
   }
 
+  /**
+   * @param {URL} parsed
+   * @param {string} canonicalUrl
+   * @param {string} targetHost
+   * @param {number} targetPort
+   * @param {http.IncomingMessage} clientReq
+   * @param {http.ServerResponse} clientRes
+   * @param {boolean} tryCache
+   * @param {SettleCache | null} resolveInflight
+   * @param {import('./syntheticOriginRouter').Route} syn
+   */
   _streamForward(parsed, canonicalUrl, targetHost, targetPort, clientReq, clientRes, tryCache, resolveInflight, syn) {
     const baseReqHeaders = stripHopByHopHeaders(clientReq.headers);
     let reqHeaders;
@@ -627,7 +719,7 @@ class SharedAssetProxy {
         method: clientReq.method,
         path: parsed.pathname + parsed.search,
         headers: reqHeaders,
-        agent: this._agent,
+        agent: this._agent ?? false,
       },
       (upstreamRes) => {
         const status = upstreamRes.statusCode || 502;
@@ -644,6 +736,7 @@ class SharedAssetProxy {
 
           // Dynamic HTML/JSON origin rewrite for packed-renderer synthetic origins
           if (this._router.shouldInspectBody(syn, status, upstreamRes.headers, false, parsed.pathname)) {
+            /** @type {Buffer[]} */
             const chunks = [];
             let total = 0;
             let overflowed = false;
@@ -704,6 +797,7 @@ class SharedAssetProxy {
         }
 
         // Buffer cacheable response up to MAX_ENTRY_BYTES, falling back to streaming if exceeded
+        /** @type {Buffer[]} */
         const chunks = [];
         let total = 0;
         let overflowed = false;

@@ -1,5 +1,11 @@
 'use strict';
 
+/**
+ * @typedef {{leaseId: number, groupKey: string, startMs: number, failedCount: number, pendingLocalJobs: number, aborted?: boolean}} Lease
+ * @typedef {{id?: string, title?: string, titlePath?: () => string[], location?: {file: string}}} GroupTest
+ * @typedef {{projectId: string, workerHash: string, tests: GroupTest[], requireFile?: string, __bwLease?: Lease}} TestGroup
+ */
+
 // HTTP client connecting Playwright's live Dispatcher to Millwright's zero-dependency
 // Rust dynamic cross-runner work-stealing coordinator (`millwright-sched serve`).
 
@@ -9,6 +15,10 @@ const https = require('node:https');
 const os = require('node:os');
 const path = require('node:path');
 
+/**
+ * @param {TestGroup} group
+ * @param {string} rootDir
+ */
 function computeGroupKey(group, rootDir) {
   const projectId = String(group.projectId || '');
   const firstTest = group.tests && group.tests[0];
@@ -23,11 +33,19 @@ function computeGroupKey(group, rootDir) {
   return `${projectId}:${relFile}:${digest}`;
 }
 
+/**
+ * @param {string} baseUrl
+ * @param {string} method
+ * @param {string} routePath
+ * @param {object} bodyObj
+ * @param {string} authToken
+ */
 function requestJson(baseUrl, method, routePath, bodyObj, authToken, timeoutMs = 15000) {
   return new Promise((resolve, reject) => {
     const target = new URL(routePath, baseUrl.endsWith('/') ? baseUrl : baseUrl + '/');
     const transport = target.protocol === 'https:' ? https : http;
     const payload = bodyObj !== undefined ? Buffer.from(JSON.stringify(bodyObj), 'utf8') : null;
+    /** @type {http.OutgoingHttpHeaders} */
     const headers = {
       accept: 'application/json',
     };
@@ -49,6 +67,7 @@ function requestJson(baseUrl, method, routePath, bodyObj, authToken, timeoutMs =
         timeout: timeoutMs,
       },
       (res) => {
+        /** @type {Buffer[]} */
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
         res.on('end', () => {
@@ -60,7 +79,7 @@ function requestJson(baseUrl, method, routePath, bodyObj, authToken, timeoutMs =
           try {
             resolve(text ? JSON.parse(text) : {});
           } catch (err) {
-            reject(new Error(`[millwright-coord] invalid JSON from ${routePath}: ${err.message}`));
+            reject(new Error(`[millwright-coord] invalid JSON from ${routePath}: ${err instanceof Error ? err.message : String(err)}`));
           }
         });
       },
@@ -85,7 +104,9 @@ class WorkStealClient {
     this._authToken = process.env.MILLWRIGHT_COORD_TOKEN || '';
     this._waitForReclaim = process.env.MILLWRIGHT_WAIT_FOR_RECLAIM === '1';
 
+    /** @type {Map<string, TestGroup>} */
     this._groupByKey = new Map();
+    /** @type {Map<number, Lease>} */
     this._activeLeases = new Map(); // leaseId -> leaseMeta
     this._drained = false;
     this._stoppedByCoord = false;
@@ -108,6 +129,11 @@ class WorkStealClient {
     return this._inFlightClaims > 0 || this._waitTimer !== null;
   }
 
+  /**
+   * @param {TestGroup[]} testGroups
+   * @param {string} rootDir
+   * @param {number} maxFailures
+   */
   async register(testGroups, rootDir, maxFailures) {
     this._phaseSeq++;
     this._runId = this._phaseSeq === 1 ? this._baseRunId : `${this._baseRunId}:p${this._phaseSeq}`;
@@ -145,6 +171,7 @@ class WorkStealClient {
     );
   }
 
+  /** @param {() => void} onStop */
   startHeartbeat(onStop) {
     if (this._heartbeatTimer)
       return;
@@ -184,6 +211,7 @@ class WorkStealClient {
     }
   }
 
+  /** @param {string[]} preferredWorkerHashes */
   async claimNext(preferredWorkerHashes) {
     if (this.isDrained())
       return { action: 'done' };
@@ -206,12 +234,9 @@ class WorkStealClient {
       if (res.action === 'run' && res.group_key) {
         const group = this._groupByKey.get(res.group_key);
         if (!group) {
-          // Group missing locally (version skew); complete immediately with 0ms so the lease is not stranded until TTL
-          await this.finishLease(
-            { leaseId: res.lease_id, groupKey: res.group_key, startMs: Date.now() },
-            0,
-          );
-          return { action: 'wait', retry_after_ms: 50 };
+          this._drained = true;
+          await this.releaseLease({ leaseId: res.lease_id, groupKey: res.group_key });
+          throw new Error(`[millwright-coord] Unknown local group: ${res.group_key}; check runner catalogs`);
         }
         const lease = {
           leaseId: res.lease_id,
@@ -242,6 +267,10 @@ class WorkStealClient {
     }
   }
 
+  /**
+   * @param {number} delayMs
+   * @param {() => void} callback
+   */
   scheduleWaitRetry(delayMs, callback) {
     if (this._waitTimer || this.isDrained())
       return;
@@ -252,6 +281,19 @@ class WorkStealClient {
     this._waitTimer.unref?.();
   }
 
+  /** @param {{leaseId: number, groupKey: string}} lease */
+  async releaseLease(lease) {
+    this._activeLeases.delete(lease.leaseId);
+    await requestJson(this._coordUrl, 'POST', `/v1/runs/${encodeURIComponent(this._runId)}/release`, {
+      runner_id: this._runnerId, lease_id: lease.leaseId, group_key: lease.groupKey,
+    }, this._authToken);
+  }
+
+  async releaseAll() {
+    await Promise.all(Array.from(this._activeLeases.values(), lease => this.releaseLease(lease)));
+  }
+
+  /** @param {Lease} lease */
   async finishLease(lease) {
     if (!lease)
       return { accepted: true, stop: false };

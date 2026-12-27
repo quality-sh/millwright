@@ -359,6 +359,29 @@ impl WorkStealCoordinator {
         (renewed, run.stopped)
     }
 
+    /// Return an unexecuted group without recording a result or duration.
+    pub fn release(
+        &mut self,
+        run_id: &str,
+        runner_id: &str,
+        lease_id: u64,
+        group_key: &str,
+        now_ms: u64,
+    ) -> bool {
+        let Some(run) = self.runs.get_mut(run_id) else { return false };
+        Self::reclaim_expired(run, now_ms);
+        if let Some(entry) = run.groups.get_mut(group_key) {
+            if matches!(&entry.status, GroupStatus::Leased { runner_id: holder, lease_id: id, .. }
+                if holder == runner_id && *id == lease_id)
+            {
+                entry.status = GroupStatus::Pending;
+                return true;
+            }
+        }
+        run.stale_rejected_count += 1;
+        false
+    }
+
     /// Completes a leased group if and only if `(runner_id, lease_id)` matches the live lease.
     // @provenance rule: rule_mw_ws_lease_fencing
     pub fn complete(
@@ -526,6 +549,23 @@ mod tests {
         fn range(&mut self, n: usize) -> usize {
             (self.next() as usize) % n
         }
+    }
+
+    // @provenance verification: examples
+    // @provenance rule: rule_mw_ws_lease_fencing
+    #[test]
+    fn missing_local_group_is_released_not_completed() {
+        let mut coord = WorkStealCoordinator::new(1000);
+        let specs = [GroupSpec { key: "missing".into(), worker_hash: "h".into(), estimated_ms: 500 }];
+        coord.register_groups("run", &specs, 0, 0);
+        let ClaimDecision::Run { lease_id, .. } = coord.claim("run", "old", &[], false, 1) else { panic!() };
+        assert!(!coord.release("run", "other", lease_id, "missing", 2));
+        assert!(coord.release("run", "old", lease_id, "missing", 3));
+        let snapshot = coord.snapshot_run("run", 4);
+        assert_eq!((snapshot.pending, snapshot.completed), (1, 0));
+        assert!(matches!(coord.claim("run", "new", &[], false, 5), ClaimDecision::Run { .. }));
+        assert!(!coord.release("run", "old", lease_id, "missing", 6));
+        assert!(!coord.complete("run", "old", lease_id, "missing", 1, 0, 7).accepted);
     }
 
     // @provenance verification: examples

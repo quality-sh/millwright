@@ -1,5 +1,11 @@
 'use strict';
 
+/**
+ * @typedef {import('./configLoader').PackConfig} PackConfig
+ * @typedef {ReturnType<SyntheticOriginRouter['register']>} Route
+ * @typedef {import('node:http').OutgoingHttpHeaders} Headers
+ */
+
 // Explicit, declarative Synthetic-Origin Router for Millwright's --pack-renderers mode.
 //
 // Separates three distinct concepts for every packed HTTP origin:
@@ -35,13 +41,19 @@ const REWRITABLE_CONTENT_TYPES = [
   'text/event-stream',
 ];
 
+/** @overload @param {string} setCookieHeader @returns {string} */
+/** @overload @param {string[]} setCookieHeader @returns {string[]} */
+/** @overload @param {string | string[]} setCookieHeader @returns {string | string[]} */
+/** @param {string | string[]} setCookieHeader */
 function stripCookieDomain(setCookieHeader) {
+  /** @type {(val: string) => string} */
   const stripOne = (val) => String(val).replace(/;\s*domain\s*=\s*[^;]*/gi, '');
   if (Array.isArray(setCookieHeader))
     return setCookieHeader.map(stripOne);
   return stripOne(setCookieHeader);
 }
 
+/** @param {unknown} contentType */
 function isRewritableContentType(contentType) {
   if (!contentType || typeof contentType !== 'string')
     return false;
@@ -51,12 +63,14 @@ function isRewritableContentType(contentType) {
   return lower.endsWith('+json');
 }
 
+/** @param {string} pathname */
 function isStaticAssetPath(pathname) {
   return /\.(?:js|mjs|cjs|css|woff2?|ttf|otf|png|jpe?g|gif|webp|avif|svg|ico|wasm|mp4|webm|map)$/i.test(pathname || '');
 }
 
 // @provenance rule: rule_mw_pack_renderers_origin_routing
 class SyntheticOriginRouter {
+  /** @param {PackConfig | null} initialConfig */
   constructor(initialConfig = null) {
     // syntheticHostLower -> route record
     this._bySyntheticHost = new Map();
@@ -66,6 +80,7 @@ class SyntheticOriginRouter {
     this._passthroughMismatches = new Map();
   }
 
+  /** @param {PackConfig} packConfig */
   configure(packConfig) {
     this._explicitConfig = packConfig || null;
     // Refresh policy flags on already-registered routes
@@ -80,6 +95,7 @@ class SyntheticOriginRouter {
     return this._explicitConfig || parsePackConfigFromEnv(process.env);
   }
 
+  /** @param {string} applicationOrigin */
   getOriginPolicy(applicationOrigin) {
     const cfg = this._activeConfig();
     const override = cfg.origins && cfg.origins[applicationOrigin];
@@ -93,6 +109,10 @@ class SyntheticOriginRouter {
     };
   }
 
+  /**
+   * @param {string} syntheticHost
+   * @param {string} realHost
+   */
   register(syntheticHost, realHost) {
     const synKey = String(syntheticHost || '').toLowerCase();
     if (!synKey || !realHost)
@@ -125,16 +145,22 @@ class SyntheticOriginRouter {
     return rec;
   }
 
+  /** @param {string} syntheticHost */
   unregister(syntheticHost) {
     this._bySyntheticHost.delete(String(syntheticHost || '').toLowerCase());
   }
 
+  /**
+   * @param {string} hostHeader
+   * @returns {Route}
+   */
   resolve(hostHeader) {
     if (!hostHeader)
       return null;
     return this._bySyntheticHost.get(String(hostHeader).toLowerCase()) || null;
   }
 
+  /** @param {string} applicationOrigin */
   getMode(applicationOrigin) {
     return this.getOriginPolicy(applicationOrigin).mode;
   }
@@ -143,6 +169,10 @@ class SyntheticOriginRouter {
   // - In 'rewrite' mode, upstream always receives the real Host -> safe to share per applicationOrigin.
   // - In 'passthrough' mode, share per applicationOrigin ONLY if hostInvariantAssets is explicitly true;
   //   otherwise keep cache key slot-scoped (parsed.href) so host-dependent assets without Vary: Host never bleed.
+  /**
+   * @param {URL} parsed
+   * @param {Route} syn
+   */
   getCacheKeyUrl(parsed, syn) {
     if (!syn)
       return parsed.href;
@@ -154,6 +184,11 @@ class SyntheticOriginRouter {
   }
 
   // Prepare outbound upstream headers according to the origin's declared mode ('passthrough' | 'rewrite')
+  /**
+   * @param {NonNullable<Route>} syn
+   * @param {Headers} cleanReqHeaders
+   * @param {string} pathname
+   */
   prepareUpstreamHeaders(syn, cleanReqHeaders, pathname) {
     const policy = this.getOriginPolicy(syn.realOrigin);
     const mode = policy.mode;
@@ -176,6 +211,7 @@ class SyntheticOriginRouter {
     return { headers: out, mode };
   }
 
+  /** @param {string} applicationOrigin */
   _recordPassthroughMismatch(applicationOrigin) {
     this._passthroughMismatches.set(
       applicationOrigin,
@@ -189,6 +225,10 @@ class SyntheticOriginRouter {
     };
   }
 
+  /**
+   * @param {Headers} headers
+   * @param {Route} syn
+   */
   rewriteResponseHeadersObj(headers, syn) {
     if (!syn || !headers)
       return headers;
@@ -210,6 +250,10 @@ class SyntheticOriginRouter {
     return out;
   }
 
+  /**
+   * @param {string[]} rawHeaders
+   * @param {Route} syn
+   */
   rewriteResponseRawHeaders(rawHeaders, syn) {
     if (!syn || !Array.isArray(rawHeaders))
       return rawHeaders;
@@ -235,6 +279,13 @@ class SyntheticOriginRouter {
     return out;
   }
 
+  /**
+   * @param {Route} syn
+   * @param {number} status
+   * @param {Headers} resHeaders
+   * @param {boolean} isCacheable
+   * @param {string} pathname
+   */
   shouldInspectBody(syn, status, resHeaders, isCacheable, pathname) {
     if (!syn || isCacheable || isStaticAssetPath(pathname))
       return false;
@@ -257,6 +308,10 @@ class SyntheticOriginRouter {
   }
 
   // Fast Buffer.indexOf check + rewrite for dynamic text/HTML/JSON in explicit 'rewrite' mode
+  /**
+   * @param {Buffer} bodyBuf
+   * @param {Route} syn
+   */
   rewriteDynamicBody(bodyBuf, syn) {
     if (!syn || !bodyBuf || bodyBuf.length === 0)
       return { body: bodyBuf, changed: false };

@@ -33,6 +33,7 @@ function getTimewarpMaxDelayMs() {
 }
 
 // @provenance rule: rule_mw_timewarp_clock_scale
+/** @param {import('playwright').CDPSession} client */
 function attachTimewarpCDP(client) {
   const factor = getTimewarpFactor();
   if (!factor || !client || typeof client.send !== 'function')
