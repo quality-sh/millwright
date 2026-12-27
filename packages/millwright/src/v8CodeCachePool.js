@@ -276,6 +276,7 @@ class V8CodeCachePool {
       userDataDir,
       context,
       realClose,
+      sessionFactory: context.newCDPSession,
       proxy,
       anchorPage: null,
       origins,
@@ -374,6 +375,13 @@ class V8CodeCachePool {
       // Start the replacement before closing old targets. Do not clear data
       // until all pagehide handlers have finished writing.
       const defaults = slot.defaultContextOptions || {};
+      const fast = process.env.MILLWRIGHT_V8_FAST_RESET === '1';
+      // On clean slots Target.createTarget and Target.closeTarget travel
+      // in order on the same browser pipe. Overlap renderer initialization
+      // with close, but never race interception/emulation changes with it.
+      const overlap = fast && ctx._routes?.length === 0 && !slot.overrides.size &&
+        !defaults.offline && !defaults.extraHTTPHeaders;
+      const closePages = () => oldPages.filter(p => !p.isClosed()).map(p => p.close());
       const [freshBlank] = await Promise.all([
         workerStorage.exit(() => ctx.newPage()),
         ctx.unrouteAll({ behavior: 'ignoreErrors' }),
@@ -381,10 +389,15 @@ class V8CodeCachePool {
         (defaults.extraHTTPHeaders || slot.overrides.has('setExtraHTTPHeaders')) && ctx.setExtraHTTPHeaders({}),
         ctx.clearPermissions(),
         slot.overrides.has('setGeolocation') && ctx.setGeolocation(defaults.geolocation ?? null),
+        ...(overlap ? closePages() : []),
       ]);
+      // Use the pinned in-process Playwright session only for stateless
+      // commands. Eviction needs a private session for the SW override.
+      const borrowed = overlap && !slot.proxy.mutable.size && ctx.newCDPSession === slot.sessionFactory &&
+        freshBlank._connection?.toImpl?.(freshBlank)?.delegate?._mainFrameSession?._client;
       const [cdp] = await Promise.all([
-        workerStorage.exit(() => ctx.newCDPSession(freshBlank)),
-        ...oldPages.filter(p => !p.isClosed()).map(p => p.close()),
+        borrowed || workerStorage.exit(() => ctx.newCDPSession(freshBlank)),
+        ...(overlap ? [] : closePages()),
       ]);
       try {
         // A tunneled response has no observable cache policy. Never reuse
@@ -396,12 +409,14 @@ class V8CodeCachePool {
           ...Array.from(slot.origins, origin => cdp.send('Storage.clearDataForOrigin', {
             origin, storageTypes: CLEARABLE_STORAGE_TYPES,
           })),
-          slot.proxy.mutable.size && cdp.send('Network.setBypassServiceWorker', { bypass: true }),
+          !borrowed && cdp.send('Network.setBypassServiceWorker', { bypass: true }),
         ]);
+        if (borrowed && slot.proxy.mutable.size)
+          throw new Error('Late mutable response during cleanup');
         if (slot.proxy.mutable.size)
           await slot.proxy.evict(freshBlank, slot.origins);
       } finally {
-        await cdp.detach();
+        if (!borrowed) await cdp.detach();
       }
 
       // Reset Playwright-level context state
