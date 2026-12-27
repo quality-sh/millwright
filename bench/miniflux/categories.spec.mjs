@@ -24,10 +24,12 @@ for (let i = 1; i <= 128; i++) {
     const category = (await list.json()).find(item => item.title === title);
     expect(category).toBeDefined();
     const url = `/v1/categories/${category.id}`;
-    expect((await page.request.put(url, { headers, data: { title: `edited-${title}` } })).ok()).toBeTruthy();
+    const put = await page.request.put(url, { headers, data: { title: `edited-${title}` } });
+    expect(put.ok(), `PUT HTTP ${put.status()}`).toBeTruthy();
     await page.reload();
     await expect(page.locator('.category-item .item-title', { hasText: `edited-${title}` })).toBeVisible();
-    expect((await page.request.delete(url, { headers })).ok()).toBeTruthy();
+    const del = await page.request.delete(url, { headers });
+    expect(del.ok(), `DELETE HTTP ${del.status()}`).toBeTruthy();
     await page.goto('/logout');
     await expect(page.locator('#form-username')).toBeVisible();
   });
