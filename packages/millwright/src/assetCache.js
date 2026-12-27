@@ -7,7 +7,7 @@
 // 127.0.0.1:0 (Tier-1 loopback security).
 //
 // Isolation & correctness guarantees:
-// 1. HTTPS CONNECT tunnels untouched except for an explicitly opted-in V8 slot origin.
+// 1. Only explicitly pinned origins and registered packed HTTPS aliases terminate locally.
 // 2. Only static HTTP GET 200 responses with EXPLICIT RFC-9111 shared-cache headers are cached:
 //    - Must contain Cache-Control with `immutable` OR positive `s-maxage`/`max-age`.
 //    - Unmarked responses (no Cache-Control) are NEVER cached.
@@ -475,28 +475,41 @@ class SharedAssetProxy {
       throw new Error('MILLWRIGHT_HTTPS_CACHE_ORIGIN must be an exact HTTPS origin');
     this.identity = localIdentity(parsed.hostname.replace(/^\[|\]$/g, ''));
     this.origin = parsed;
-    this.secureServer = http.createServer((req, res) => this._handleHttpRequest(req, res, parsed));
+  }
+
+  launchPin() {
+    if (process.env.MILLWRIGHT_PACK_RENDERERS === '1')
+      this.packedIdentity ??= localIdentity('*.localhost');
+    return [this.identity?.pin, this.packedIdentity?.pin].filter(Boolean).join(',');
   }
 
   // @provenance rule: rule_mw_proxy_https_passthrough
   _handleConnect(req, clientSocket, head) {
-    if (this.origin && req.url === `${this.origin.hostname}:${this.origin.port || 443}`) {
-      clientSocket.on('error', () => clientSocket.destroy());
-      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-      if (head.length) clientSocket.unshift(head);
-      const secure = new tls.TLSSocket(clientSocket, { isServer: true, secureContext: this.identity.context });
-      secure.on('error', () => secure.destroy());
-      this.secureServer.emit('connection', secure);
-      return;
-    }
-    if (this.resetToken) return clientSocket.destroy();
-    this.tunnels++;
     const target = parseConnectTarget(req.url);
     if (!target || this._isSelfLoop(target.host, target.port)) {
       clientSocket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
       return;
     }
 
+    const authority = target.port === 443 ? target.host : `${target.host}:${target.port}`;
+    const route = this._router.resolve(authority);
+    const packed = route?.syntheticOrigin === `https://${authority}` && this.packedIdentity;
+    const pinned = this.origin && req.url === `${this.origin.hostname}:${this.origin.port || 443}`;
+    if (packed || pinned) {
+      const identity = packed ? this.packedIdentity : this.identity;
+      clientSocket.on('error', () => clientSocket.destroy());
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head.length) clientSocket.unshift(head);
+      const secure = new tls.TLSSocket(clientSocket, { isServer: true, secureContext: identity.context });
+      secure.on('error', () => secure.destroy());
+      secure.proxyOrigin = packed ? new URL(route.syntheticOrigin) : this.origin;
+      secure.packedRoute = packed ? route : null;
+      this._tlsHttp ??= http.createServer((req, res) => this._handleHttpRequest(req, res, req.socket.proxyOrigin));
+      this._tlsHttp.emit('connection', secure);
+      return;
+    }
+    if (this.resetToken) return clientSocket.destroy();
+    this.tunnels++;
     const upstream = net.connect({ host: target.host, port: target.port });
     this._activeSockets.add(upstream);
     upstream.on('close', () => this._activeSockets.delete(upstream));
@@ -565,6 +578,11 @@ class SharedAssetProxy {
     }
 
     const syn = this._router.resolve(parsed.host);
+    if ((secureOrigin && (syn ?? null) !== clientReq.socket.packedRoute) || (syn && syn.syntheticOrigin !== parsed.origin)) {
+      clientRes.writeHead(421);
+      clientRes.end();
+      return;
+    }
     const targetHost = syn
       ? syn.realHostname
       : (parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')

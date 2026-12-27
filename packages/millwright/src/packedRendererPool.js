@@ -14,7 +14,7 @@
 // - Transparently maps `page.goto()`, `page.url()`, `toHaveURL()`, `context.route()`,
 //   `context.cookies()`, and `context.pages()` so unmodified Playwright tests work drop-in.
 // - Automatically falls back to standard isolated `browser.newContext()` for tests using
-//   `trace`, `recordVideo`, `recordHar`, `storageState`, `https://` baseURL, or custom
+//   `trace`, `recordVideo`, `recordHar`, `storageState`, or custom
 //   context-level permission/header/proxy overrides.
 
 const { sharedAssetProxy } = require('./assetCache.js');
@@ -94,7 +94,7 @@ function evaluatePackEligibility(browserName, options, captureVideo, traceActive
       return { eligible: false, reason: 'option:permissions' };
     if (options.extraHTTPHeaders && Object.keys(options.extraHTTPHeaders).length > 0)
       return { eligible: false, reason: 'option:extraHTTPHeaders' };
-    if (options.baseURL && typeof options.baseURL === 'string' && !options.baseURL.startsWith('http://'))
+    if (options.baseURL && typeof options.baseURL === 'string' && !/^https?:\/\//.test(options.baseURL))
       return { eligible: false, reason: 'non-http-baseURL' };
   }
   return { eligible: true, reason: null };
@@ -167,7 +167,7 @@ class PackedContextSession {
     } catch {
       return rawUrl;
     }
-    if (parsed.protocol !== 'http:')
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
       return rawUrl;
     if (/^(?:h\d+g\d+-)?t\d+(?:-o\d+)?\.localhost$/i.test(parsed.hostname))
       return parsed.href;
@@ -178,13 +178,13 @@ class PackedContextSession {
       const originIdx = this._originSeq++;
       const portSuffix = parsed.port ? `:${parsed.port}` : '';
       const syntheticHost = buildSyntheticHostName(this.slotId, originIdx, portSuffix);
-      const syntheticOrigin = `http://${syntheticHost}`;
+      const syntheticOrigin = `${parsed.protocol}//${syntheticHost}`;
       const bridge = globalThis.__MILLWRIGHT_HOST_BRIDGE__;
       let readyPromise = null;
       if (bridge) {
-        readyPromise = bridge.registerSyntheticOriginAsync(syntheticHost, parsed.host);
+        readyPromise = bridge.registerSyntheticOriginAsync(syntheticHost, realOrigin);
       } else {
-        sharedAssetProxy.registerSyntheticOrigin(syntheticHost, parsed.host);
+        sharedAssetProxy.registerSyntheticOrigin(syntheticHost, realOrigin);
       }
       rec = { syntheticOrigin, syntheticHost, realHost: parsed.host, realOrigin, readyPromise };
       this.realToSyn.set(realOrigin, rec);
@@ -579,7 +579,7 @@ class PackedRendererPool {
     const slotId = ++this._seq;
     this._stats.packed++;
     const session = new PackedContextSession(slotId, sharedContext, testBaseURL, testInfo);
-    if (testBaseURL && testBaseURL.startsWith('http://')) {
+    if (testBaseURL) {
       await session.ensureSyntheticUrl(testBaseURL);
     }
     return createPackedContextFacade(session);

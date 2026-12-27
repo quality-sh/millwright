@@ -276,8 +276,8 @@ class WorkerHostPool {
 
     if (this._sharedProxyUrl) {
       env.MILLWRIGHT_SHARED_PROXY_URL = this._sharedProxyUrl;
-      if (sharedAssetProxy.identity)
-        env.MILLWRIGHT_SHARED_PROXY_PIN = sharedAssetProxy.identity.pin;
+      const pin = sharedAssetProxy.launchPin();
+      if (pin) env.MILLWRIGHT_SHARED_PROXY_PIN = pin;
     }
 
     // Partition soft Chromium --renderer-process-limit target across M hosts
