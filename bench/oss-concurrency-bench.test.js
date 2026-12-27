@@ -162,6 +162,39 @@ test(`${target}: an unreachable host reports the underlying error before discove
   ]), { code: 1, stderr: /UND_ERR_SOCKET|ECONNRESET/ });
 });
 
+test('stacked treatments start warm with only stock and shipping controls', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-stack-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const specs = path.join(dir, 'tests/playwright/e2e');
+  fs.mkdirSync(specs, { recursive: true });
+  fs.writeFileSync(path.join(specs, 'stack.spec.ts'), `
+    const { test } = require('@playwright/test');
+    test('stack', async ({ page }) => { await page.title(); });
+  `);
+  const preload = path.join(dir, 'check.cjs');
+  fs.writeFileSync(preload, `
+    if (process.argv[1]?.endsWith('/millwright.mjs')) {
+      const fs = require('node:fs');
+      const warm = process.env.MILLWRIGHT_PATCH_CACHE === '1' &&
+        fs.readdirSync(require('node:module').getCompileCacheDir()).some(f => f.endsWith('.mwpatch'));
+      fs.appendFileSync(__dirname + '/seen', process.env.MILLWRIGHT_MEGA_STACK + ':' + warm + '\\n');
+    }
+  `);
+  const origin = http.createServer((_, res) => res.end('{"assetRequests":0}'));
+  await new Promise(resolve => origin.listen(0, '127.0.0.1', resolve));
+  t.after(() => origin.close());
+  await promisify(execFile)(process.execPath, [
+    fileURLToPath(new URL('./oss-concurrency-bench.mjs', import.meta.url)),
+    '--target-app', 'xyflow', '--app-dir', dir, '--target-url', `http://127.0.0.1:${origin.address().port}`,
+    '--workers', '1', '--no-profile', '--out-dir', 'reports', '--spec-filter', 'ALL',
+  ], { cwd: dir, env: { ...process.env, NODE_OPTIONS: `--require=${preload}`, BENCH_PROTOCOL_SWEEP: 'true',
+    BENCH_PROTOCOL_CANDIDATES: 'v8cc-20ms-pc,packed-v8cc-pc', BENCH_PROBE: 'true', BENCH_SKIP_PSS: 'true', GITHUB_STEP_SUMMARY: '' } });
+  const { rows } = JSON.parse(fs.readFileSync(path.join(dir, 'reports/results.json')));
+  assert.deepEqual(rows.map(r => r.arm), ['stock', 'millwright', 'v8cc-20ms-pc', 'packed-v8cc-pc']);
+  assert.ok(rows.every(r => r.strictPass));
+  assert.equal(fs.readFileSync(path.join(dir, 'seen'), 'utf8'), '1:false\n1:true\n1:true\n');
+});
+
 test('direct comparison fetches the same static assets as stock across isolated contexts', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-direct-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

@@ -47,6 +47,11 @@ const supportsAcf = process.versions.node.startsWith('22.') && process.allowedNo
 const nodeFastpath = { stacks: true, race: true, nodeFastpath: true };
 const wave0Pace = { focusedOnly: true, env: { MILLWRIGHT_WAVE0_PACE: '1' } };
 const megaStack = { ...nodeFastpath, ...wave0Pace, chromium: 'chromium-combo' };
+const strictSlots = { cache: true, httpsCache: true,
+  env: { MILLWRIGHT_MEGA_STACK: '1', MILLWRIGHT_V8_IN_PLACE: '1' } };
+const packedModules = { shipping: true, focusedOnly: true, packed: true,
+  env: { MILLWRIGHT_PACK_V8CC: '1' } };
+const warmPatch = variant => ({ ...variant, env: { ...variant.env, MILLWRIGHT_PATCH_CACHE: '1' } });
 const cpuVariants = protocolSweep ? {
   v8cc: { cache: true, httpsCache: true },
   'https-cache': { httpsCache: true },
@@ -70,11 +75,12 @@ const cpuVariants = protocolSweep ? {
   'mega-stack': megaStack,
   'v8cc-fast': { cache: true, httpsCache: true,
     env: { MILLWRIGHT_MEGA_STACK: '1', MILLWRIGHT_V8_IN_PLACE: '0' } },
-  'v8cc-20ms': { cache: true, httpsCache: true,
-    env: { MILLWRIGHT_MEGA_STACK: '1', MILLWRIGHT_V8_IN_PLACE: '1' } },
+  'v8cc-20ms': strictSlots,
+  'v8cc-20ms-pc': warmPatch(strictSlots),
   'mega-https-cache': { ...megaStack, httpsCache: true },
   'packed-https': { ...megaStack, packed: true },
-  'packed-v8cc': { ...megaStack, packed: true, env: { ...megaStack.env, MILLWRIGHT_PACK_V8CC: '1' } },
+  'packed-v8cc': packedModules,
+  'packed-v8cc-pc': warmPatch(packedModules),
   'mega-stack-acf': { ...megaStack, acf: supportsAcf },
   'adaptive-knee': { focusedOnly: true, adaptive: true },
   direct: { assetCache: false },
@@ -1771,7 +1777,8 @@ function comparisonArms(opts) {
   if (selection) {
     const candidates = selection.split(',').map(name => name.trim());
     // Native product comparisons use one shipping control and only the requested treatments.
-    if (nativeFour && protocolSweep && candidates.every(name => ['packed-https', 'v8cc-fast'].includes(name))) {
+    const stacked = candidates.every(name => ['v8cc-20ms', 'v8cc-20ms-pc', 'packed-v8cc', 'packed-v8cc-pc'].includes(name));
+    if (protocolSweep && (stacked || (nativeFour && candidates.every(name => ['packed-https', 'v8cc-fast'].includes(name))))) {
       if (new Set(candidates).size !== candidates.length || opts.workersList.some(w => w > opts.stockMaxWorkers))
         throw Error('Expected distinct candidates and stock at every worker count');
       cpuVariants.millwright = { shipping: true };
@@ -1876,6 +1883,19 @@ async function main() {
 
   // Discover exact test suite & subset
   const suite = discoverSuiteSubset(adapter, chromeBin, opts, opts.outDir);
+  // Prime only the Node loader, before timing or contacting the app from any arm.
+  if (cpuSweep && arms.some(arm => cpuVariants[arm].env?.MILLWRIGHT_PATCH_CACHE === '1')) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-warm-'));
+    process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
+    const env = { MILLWRIGHT_MEGA_STACK: '1', MILLWRIGHT_PATCH_CACHE: '1', NODE_COMPILE_CACHE: dir };
+    const prime = spawnSync(process.execPath, ['-e',
+      `require('./packages/millwright/src/patchLoader'); require('playwright-core')`],
+      { cwd: REPO_ROOT, env: buildCleanEnv(adapter, chromeBin, env), encoding: 'utf8' });
+    if (prime.status !== 0 || !fs.readdirSync(dir, { recursive: true }).some(f => f.endsWith('.mwpatch')))
+      throw Error(`Patch cache warmup failed: ${prime.stderr}`);
+    for (const arm of arms)
+      if (cpuVariants[arm].env?.MILLWRIGHT_PATCH_CACHE === '1') cpuVariants[arm].env.NODE_COMPILE_CACHE = dir;
+  }
   console.log(
     `[setup] Suite ready: ${suite.filterDescription} (expectedUniqueTests=${suite.expectedUniqueTests}, mode=${suite.mode})`,
   );
