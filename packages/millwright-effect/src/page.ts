@@ -1,7 +1,8 @@
 import { expect, type Browser, type Page } from "@playwright/test"
-import { Context, Data, Effect, Exit, Layer, Result } from "effect"
+import { Context, Effect, Exit, Layer, Result, Schema } from "effect"
+import type { HttpApiEndpoint } from "effect/http-api"
 import { EffectBridge } from "./bridge.js"
-import { type EffectApiFailureError, NavigationError, PageCrashError, PlaywrightActionError, PlaywrightTimeoutError } from "./errors.js"
+import { NavigationError, PageCrashError, PlaywrightActionError, PlaywrightTimeoutError } from "./errors.js"
 
 const actionError = (cause: unknown) => new PlaywrightActionError({ message: String(cause) })
 
@@ -22,49 +23,64 @@ export class MillwrightContext extends Context.Service<MillwrightContext, { read
   }
 }
 
-type Action = Data.TaggedEnum<{ Navigation: {}; Interaction: {}; Assertion: {} }>
-const Action = Data.taggedEnum<Action>()
-
 function make(page: Page, bridge: EffectBridge["Service"]) {
-  const withTimeoutDiagnostics = Effect.fn("MillwrightPage.withTimeoutDiagnostics")(function* (
-    operation: (signal: AbortSignal) => Promise<unknown>, kind: Action = Action.Interaction()
-  ) {
-    const result = yield* Effect.tryPromise({ try: operation, catch: cause => cause }).pipe(Effect.result)
-    if (Result.isSuccess(result)) return
-    const cause = result.failure
-    const message = String(cause)
-    if (/page crashed|target crashed/i.test(message)) return yield* new PageCrashError({ message })
-    if ((cause instanceof Error && cause.name === "TimeoutError") ||
-      (kind._tag === "Assertion" && /timeout|timed out/i.test(message))) {
-      const snapshot = yield* bridge.getSnapshot().pipe(
-        Effect.timeout(250), Effect.catch(() => Effect.succeed(undefined))
-      )
-      return yield* new PlaywrightTimeoutError({
-        message: snapshot ? `${message}\nEffect: ${JSON.stringify(snapshot)}` : message, snapshot
-      })
-    }
-    if (kind._tag === "Navigation") return yield* new NavigationError({ message })
-    return yield* new PlaywrightActionError({ message })
-  })
-  const failFast = Effect.fn("MillwrightPage.failFast")(function* <A, E, R>(operation: Effect.Effect<A, E, R>) {
-    const result: Exit.Exit<A, E | PlaywrightActionError | EffectApiFailureError> = yield* Effect.race(
-      Effect.exit(operation), Effect.exit(bridge.failOnUnexpectedApiError())
+  const use = <A>(label: string, operation: (page: Page, signal: AbortSignal) => Promise<A>) =>
+    Effect.fn(`Playwright.${label}`)(function* () {
+      const result = yield* Effect.tryPromise({
+        try: signal => operation(page, signal), catch: cause => cause
+      }).pipe(Effect.result)
+      if (Result.isSuccess(result)) return result.success
+      const cause = result.failure
+      const message = String(cause)
+      if (/page crashed|target crashed/i.test(message)) return yield* new PageCrashError({ message })
+      if ((cause instanceof Error && cause.name === "TimeoutError") || /timed out|timeout \d+ms/i.test(message)) {
+        const snapshot = yield* bridge.getSnapshot().pipe(
+          Effect.timeout(250), Effect.catch(() => Effect.succeed(undefined))
+        )
+        return yield* new PlaywrightTimeoutError({
+          message: snapshot ? `${message}\nEffect: ${JSON.stringify(snapshot)}` : message, snapshot
+        })
+      }
+      return yield* new PlaywrightActionError({ message })
+    })()
+
+  const race = <A, E, R, F>(operation: Effect.Effect<A, E, R>, monitor: Effect.Effect<never, F>) => Effect.gen(function* () {
+    const result: Exit.Exit<A, E | F> = yield* Effect.race(
+      Effect.exit(operation), Effect.exit(monitor)
     )
     if (Exit.isFailure(result)) return yield* Effect.failCause(result.cause)
     return result.value
   })
+  const failFast = Effect.fn("MillwrightPage.failFast")(<A, E, R>(operation: Effect.Effect<A, E, R>) =>
+    race(operation, bridge.failOnUnexpectedApiError()))
+
+  const apiAction = <EP extends HttpApiEndpoint.Constraint>(
+    group: string, endpoint: EP, decoder: Schema.Decoder<NoInfer<HttpApiEndpoint.Error<EP>["Type"]>>
+  ) => Effect.fn(`Playwright.${group}.${endpoint.identifier}`)(function* <A, E, R>(operation: Effect.Effect<A, E, R>) {
+    const { failureCount } = yield* bridge.getSnapshot()
+    const monitor = bridge.failOnUnexpectedApiError(failureCount).pipe(Effect.catchTag("EffectApiFailureError", error => {
+      const { failure } = error
+      if (failure.group !== group || failure.endpoint !== endpoint.identifier) return Effect.fail(error)
+      return Schema.decodeUnknownEffect(decoder)(failure.payload).pipe(
+        Effect.matchEffect({ onFailure: () => Effect.fail(error), onSuccess: Effect.fail })
+      )
+    }))
+    return yield* race(operation, monitor)
+  })
+
   return {
-    withTimeoutDiagnostics, failFast,
-    goto: Effect.fn("MillwrightPage.goto")((url: string, timeout: number = 5000) =>
-      withTimeoutDiagnostics(signal => page.goto(url, { timeout, signal }), Action.Navigation())),
-    click: Effect.fn("MillwrightPage.click")((selector: string, timeout: number = 5000) =>
-      withTimeoutDiagnostics(signal => page.locator(selector).click({ timeout, signal }))),
-    fill: Effect.fn("MillwrightPage.fill")((selector: string, value: string, timeout: number = 5000) =>
-      withTimeoutDiagnostics(signal => page.locator(selector).fill(value, { timeout, signal }))),
-    expectVisible: Effect.fn("MillwrightPage.expectVisible")((selector: string, timeout: number = 5000) =>
-      withTimeoutDiagnostics(signal => page.locator(selector).waitFor({ state: "visible", timeout, signal }), Action.Assertion())),
-    expectText: Effect.fn("MillwrightPage.expectText")((selector: string, text: string, timeout: number = 5000) =>
-      withTimeoutDiagnostics(signal => expect(page.locator(selector)).toHaveText(text, { timeout, signal }), Action.Assertion()))
+    use, failFast, apiAction,
+    goto: (url: string, timeout = 5000) =>
+      use("goto", (raw, signal) => raw.goto(url, { timeout, signal })).pipe(
+        Effect.asVoid, Effect.mapError(e => e._tag === "PlaywrightActionError" ? new NavigationError({ message: e.message }) : e)),
+    click: (selector: string, timeout = 5000) =>
+      use("click", (raw, signal) => raw.locator(selector).click({ timeout, signal })),
+    fill: (selector: string, value: string, timeout = 5000) =>
+      use("fill", (raw, signal) => raw.locator(selector).fill(value, { timeout, signal })),
+    expectVisible: (selector: string, timeout = 5000) =>
+      use("expectVisible", (raw, signal) => raw.locator(selector).waitFor({ state: "visible", timeout, signal })),
+    expectText: (selector: string, text: string, timeout = 5000) =>
+      use("expectText", (raw, signal) => expect(raw.locator(selector)).toHaveText(text, { timeout, signal }))
   }
 }
 

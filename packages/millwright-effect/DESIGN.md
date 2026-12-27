@@ -2,7 +2,7 @@
 
 `packages/millwright` stays a drop-in Playwright runner. No fixture patch,
 browser injection, scheduler change, or Effect dependency lives there. A test
-opts in by passing a Playwright `Browser` to `@millwright/effect`. A test build
+opts in with `testEffect`, or passes a Playwright `Browser` to `layer(browser)`. A test build
 of the app opts in independently by attaching its **actual** registry. Both
 sides use Effect 4.1.3; Playwright 1.62.1 supplies abortable operations.
 
@@ -12,7 +12,7 @@ sides use Effect 4.1.3; Playwright 1.62.1 supplies abortable operations.
 | --- | --- |
 | `@millwright/effect` | `layer(browser)`, `MillwrightContext`, `MillwrightPage`, `EffectBridge`, errors and wire schemas |
 | `@millwright/effect/browser` | `attachAtomRegistry`, `createHttpApiObserver`, `instrumentAtomHttpApi`; no runner imports at runtime |
-| `@millwright/effect/test` | `allowEffectErrors(tags)` and `expectApiError(tag)` |
+| `@millwright/effect/test` | `testEffect(name, effect, options?)`, `allowEffectErrors(tags)` and `expectApiError(tag)` |
 
 Each authority is a `Context.Service`. `MillwrightContext.layer(browser)`
 borrows the browser and owns a fresh context and its page. **4.1.3 has no
@@ -23,11 +23,61 @@ one page between the exposed services:
 
 * `EffectBridge.layer(page)` owns cross-realm reads, schema validation,
   settlement, failure policy and reset. `getSnapshot` is a single evaluation.
-* `MillwrightPage.layer` closes over context and bridge. Its named `Effect.fn`
-  actions (`goto`, `click`, `fill`, `expectVisible`, `expectText`) translate
-  Playwright promises, propagate cancellation and add timeout diagnostics.
-  `withTimeoutDiagnostics(signal => promise)` extends that policy to other
-  operations. No service is needed for a selector, endpoint or failure record.
+* `MillwrightPage.layer` closes over context and bridge. One promise boundary,
+  `page.use(label, (raw, signal) => promise)`, preserves the result, adds a
+  `Playwright.<label>` span and enriches timeouts. `goto`, `click`, `fill`,
+  `expectVisible` and `expectText` use that boundary. Forward `signal` to
+  cancellable Playwright calls; interruption cannot stop an arbitrary promise.
+
+```ts
+const title = yield* page.use("title", (raw, signal) =>
+  raw.getByRole("heading").innerText({ signal }))
+```
+
+## Test runner and typed actions
+
+`testEffect` borrows Playwright's browser fixture and supplies `MillwrightPage`
+plus `EffectBridge`. An optional Layer consumes those services and supplies
+application capabilities. Failures attach `millwright.json` with the complete
+cause and a bounded snapshot before the browser context closes. Playwright
+reports the first error with Effect call sites. The example in `test/users.ts`
+uses an Effect service because it owns navigation, selectors, and the policy for
+what counts as a successful save. The endpoint and schemas are ordinary values.
+
+```ts
+const options = { layer: UsersPage.layer.pipe(Layer.provide(TestServer.layer)) }
+
+testEffect("save user", Effect.gen(function* () {
+  yield* (yield* UsersPage).save("ok@example.com")
+}), options)
+
+testEffect("invalid email", Effect.gen(function* () {
+  const users = yield* UsersPage
+  yield* users.save("bad").pipe(
+    Effect.catchTag("ValidationError", err => users.expectErrorBanner(err.message))
+  )
+}), options)
+```
+
+`page.apiAction("users", save, SaveError)` wraps the whole fill/click/wait
+sequence. It samples the failure counter before starting, so the next action
+ignores earlier failures even when the history buffer rolls over. It monitors
+all new failures on the page, not just the selected endpoint. For matching
+routes it decodes the JSON payload with the shared `Schema.Union` from
+`test/api.ts`. The endpoint supplies the error **type**; its runtime `error`
+set erases schema types in 4.1.3, so the shared decoder supplies the checked
+conversion back to error instances. This example uses JSON-stable fields.
+Other routes, malformed payloads, defects and undeclared statuses retain
+`EffectApiFailureError`. Playwright failures remain in the error channel too.
+`catchTag` handles only the selected rejection; no global allowlist changes.
+The monitor ends with the action. Use a fresh action for a new request; do not
+navigate or replace the attached registry during one.
+
+`TestServer.layer` owns the loopback listener with `Effect.acquireRelease`.
+The runner builds the custom layer inside its browser scope. For an explicit
+server-first graph, `layer(browser).pipe(Layer.provideMerge(TestServer.layer))`
+acquires the server before the context. The teardown tests observe page close
+before listener close on success, typed failure and interruption.
 
 ## App contract
 
@@ -51,7 +101,7 @@ One attachment per document installs `window.__millwright.effect`:
 type Endpoint = { group: string; endpoint: string }
 type Failure = Endpoint & { _tag: string; status: number | null; payload: unknown }
 interface Bridge {
-  getSnapshot(): { waiting: string[]; inFlight: Endpoint[]; failures: Failure[] }
+  getSnapshot(): { waiting: string[]; inFlight: Endpoint[]; failureCount: number; failures: Failure[] }
   resetRegistry(): void
 }
 ```
@@ -123,13 +173,10 @@ globals, preloaded serialization or backend state. Fresh contexts are the
 default isolation boundary.
 
 From this directory run `npm ci`, `npm run typecheck`, then
-`CHROMIUM=/path/to/chrome-headless-shell npm test` (omit `CHROMIUM` for
-Playwright's installed Chromium). The local server gates the first response
-to prove the pending condition, then returns a declared 422. Later calls model
-80 ms latency. The test verifies failure details, abort propagation, a 300 ms
-ceiling against a 5 s wait, the allowed banner, a fresh counter on the same
-page and context cleanup.
-
-Future work: drive an app-provided `TestClock` separately from runner deadlines,
-seed serializable atoms via `Hydration` after reset, and propagate `Tracer`
-span context across the bridge for a single action-to-request trace.
+`PLAYWRIGHT_BROWSERS_PATH=/path/to/browsers taskset -c 4,5 npm test`.
+The suite gates a request to verify pending diagnostics, then uses 80 ms
+responses. It measures both request-to-error and full action latency against
+a 5 s locator timeout (250 ms full-action ceiling). The fixture explicitly
+turns an undeclared 500 into a defect; the client normally reports an
+`HttpClientError`. `test/users.types.ts` checks endpoint coverage at compile
+time, including a negative case for a missing handler.
