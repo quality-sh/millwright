@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { test, expect } from '@playwright/test';
 
-for (let i = 1; i <= 64; i++) {
+for (let i = 1; i <= 128; i++) {
   test(`reader ${i} manages a category`, async ({ page }) => {
     const username = `reader${i}`;
     const password = `bench-${process.env.GITHUB_RUN_ID}-${i}`;

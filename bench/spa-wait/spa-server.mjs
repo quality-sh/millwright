@@ -163,7 +163,7 @@ export function startSpaServer(port = 0) {
       return;
     }
 
-    if (req.method === 'GET' && url.pathname === '/login') {
+    if (req.method === 'GET' && (url.pathname === '/login' || url.pathname === '/')) {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end(loginHtml);
       return;

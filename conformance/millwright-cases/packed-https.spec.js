@@ -7,6 +7,19 @@ async function upstream() {
   const server = https.createServer({
     cert: fs.readFileSync(cert), key: fs.readFileSync(cert + '.key'),
   }, (req, res) => {
+    if (req.url === '/login') {
+      if (req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        return res.end('<form method="post"><button>Login</button></form>');
+      }
+      if (req.headers.origin !== `https://${req.headers.host}`) {
+        res.writeHead(403);
+        return res.end();
+      }
+      res.writeHead(303, { Location: '/unread', 'Set-Cookie': 'reader=yes; Secure; HttpOnly; SameSite=Lax; Path=/' });
+      return res.end();
+    }
+    if (req.url === '/unread') return res.end(req.headers.cookie);
     if (req.url.startsWith('/start/')) {
       res.writeHead(302, {
         Location: `https://${req.headers.host}/app`,
@@ -33,6 +46,16 @@ async function upstream() {
 
 test.describe.configure({ mode: 'parallel' });
 test.use({ baseURL: 'https://127.0.0.1' });
+// @provenance verification: examples
+// @provenance rule: rule_mw_pack_renderers_origin_isolation
+test('packed HTTPS matches a completed login redirect against a leading glob', async ({ page }) => {
+  const base = await (globalThis.__packedTLS ??= upstream());
+  await page.goto(`${base}/login`);
+  await page.click('button');
+  expect(page.url()).toBe(`${base}/unread`);
+  await expect(page.locator('body')).toHaveText('reader=yes');
+  await page.waitForURL('**/unread', { timeout: 1500 });
+});
 // @provenance verification: examples
 // @provenance rule: rule_mw_pack_renderers_origin_isolation
 // @provenance rule: rule_mw_proxy_https_passthrough

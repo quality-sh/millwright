@@ -352,7 +352,9 @@ class PackedContextSession {
     if (typeof page.waitForURL === 'function') {
       const origWaitForURL = page.waitForURL.bind(page);
       page.waitForURL = (url, options) => {
-        const mapped = typeof url === 'string' ? this.toSyntheticUrl(url) : url;
+        // Like Playwright, leave leading globs independent of baseURL. They
+        // match both the real frame.url() and synthetic navigation events.
+        const mapped = typeof url === 'string' && !url.startsWith('*') ? this.toSyntheticUrl(url) : url;
         return origWaitForURL(mapped, options);
       };
     }

@@ -23,6 +23,13 @@ test('codec profile accumulates user and system CPU for each phase', async () =>
   }
 });
 
+test('Miniflux lists one journey for each of 128 readers', async () => {
+  const { stdout } = await promisify(execFile)(process.execPath,
+    ['node_modules/@playwright/test/cli.js', 'test', '--list', '--reporter=list', 'categories.spec.mjs'],
+    { cwd: fileURLToPath(new URL('..', import.meta.url)) });
+  assert.equal(new Set(stdout.match(/reader \d+ manages a category/g)).size, 128);
+});
+
 test('curated Grafana suite exposes 64 distinct parallel cases without a live host', async () => {
   const { stdout } = await promisify(execFile)(process.execPath,
     ['node_modules/@playwright/test/cli.js', 'test', '--list', '--reporter=list', 'grafana.spec.cjs'],

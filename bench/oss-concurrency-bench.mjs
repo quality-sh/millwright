@@ -176,7 +176,7 @@ function parseCliArgs(argv) {
     else if (arg === '--no-live-profile') opts.runLiveProfile = false;
     else if (arg === '--help' || arg === '-h') {
       console.log(`Usage: node bench/oss-concurrency-bench.mjs [options]
-  --target-app <xyflow|lexical|miniflux|grafana|super-productivity>
+  --target-app <xyflow|lexical|miniflux|spa-wait|grafana|super-productivity>
   --app-dir <path>
   --target-url <http(s)://...>
   --tunnel-mode <bore|cloudflared|local>
@@ -305,6 +305,14 @@ function getRunnerHardware() {
 
 function getAppAdapter(targetApp, appDir, targetUrl) {
   switch (targetApp) {
+    case 'spa-wait':
+      return {
+        ...getAppAdapter('miniflux', appDir, targetUrl),
+        id: targetApp,
+        repoUrl: 'bench/spa-wait',
+        testTimeoutMs: 30_000,
+        extraEnv: { SPA_TESTS: '256', SPA_BASE_URL: targetUrl },
+      };
     case 'grafana':
     case 'miniflux':
       return {
@@ -1136,7 +1144,7 @@ async function runSingleSweepArm({
       ...(arm === 'two-hosts' ? ['--node-hosts=2'] : []),
       ...(arm === 'four-roots' ? ['--browser-roots=4'] : []),
       ...(variant.cache ? ['--v8-code-cache'] : []),
-      ...(variant.packed ? ['--pack-renderers', '--renderer-limit=4', '--pack-origin-mode=rewrite'] : []),
+      ...(variant.packed ? ['--pack-renderers', `--renderer-limit=${nativeFour ? 8 : 4}`, '--pack-origin-mode=rewrite'] : []),
       ...(variant.adaptive ? ['--adaptive'] : []),
       'test',
       '-c', adapter.configPath,
@@ -1153,7 +1161,7 @@ async function runSingleSweepArm({
     fs.mkdirSync(traceDir, { recursive: true });
     nodeArgs.unshift('--cpu-prof', `--cpu-prof-dir=${traceDir}`);
   }
-  const fullStack = ['grafana', 'miniflux'].includes(adapter.id);
+  const fullStack = ['grafana', 'miniflux', 'spa-wait'].includes(adapter.id);
   const originBefore = fullStack ? null : await fetchOriginStats(targetUrl);
   const measured = Boolean(process.env.BENCH_CGROUP);
   const oomBefore = oomKills();
@@ -1180,12 +1188,21 @@ async function runSingleSweepArm({
   let stderrBuf = '';
 
   const pin = diagnose && arm !== 'four-cpu';
-  const child = spawn(pin ? 'taskset' : process.execPath, pin ? ['-c', '0,1', process.execPath, ...nodeArgs] : nodeArgs, {
+  // Keep the recorder outside the arm's OOM domain. Chromium can start
+  // detached process groups, so clean the whole leaf before the next arm.
+  const armGroup = measured && process.env.BENCH_ARM_CGROUP === '1';
+  const command = pin ? ['taskset', '-c', '0,1', process.execPath, ...nodeArgs] : [process.execPath, ...nodeArgs];
+  if (armGroup)
+    command.unshift('bash', '-ec', 'echo $$ | sudo tee "$BENCH_CGROUP/cgroup.procs" >/dev/null; exec "$@"', 'arm');
+  const child = spawn(command[0], command.slice(1), {
     cwd: adapter.testCwd,
     env: buildCleanEnv(adapter, chromeBin, {
       // Keep isolated sweep arms and their legacy controls comparable.
       ...(cpuSweep ? { MILLWRIGHT_MEGA_STACK: variant.shipping ? '1' : '0' } : {}),
       ...variant.env,
+      ...(variant.packed && adapter.id === 'spa-wait' ? {
+        MILLWRIGHT_WAVE0_PACE: '1', MILLWRIGHT_PACK_ADMIT_MS: '10', MILLWRIGHT_PACK_WAVE_ONLY: '0', CHECK_PACK: '1',
+      } : {}),
       // This pinned Lexical entry only compares import.meta.url against WorkerUrl.
       // The separate factory chunk computing WorkerUrl must stay document-local.
       ...(variant.env?.MILLWRIGHT_PACK_V8CC && adapter.id === 'lexical' ? {
@@ -1271,6 +1288,7 @@ async function runSingleSweepArm({
   clearTimeout(timeoutTimer);
   // Ensure no stragglers remain in the child's process group
   try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+  if (armGroup) fs.writeFileSync(path.join(process.env.BENCH_CGROUP, 'cgroup.kill'), '1');
 
   const wallSec = round(Number(process.hrtime.bigint() - t0) / 1e9, 2);
   const cpuSec = cpuBefore === null ? null : (cpuUsec() - cpuBefore) / 1e6;
@@ -1781,7 +1799,7 @@ function comparisonArms(opts) {
     if (protocolSweep && (stacked || (nativeFour && candidates.every(name => ['packed-https', 'v8cc-fast'].includes(name))))) {
       if (new Set(candidates).size !== candidates.length || opts.workersList.some(w => w > opts.stockMaxWorkers))
         throw Error('Expected distinct candidates and stock at every worker count');
-      cpuVariants.millwright = { shipping: true };
+      cpuVariants.millwright = { shipping: true, bin: process.env.BENCH_MAIN_BIN };
       cpuVariants['packed-https'] = { shipping: true, packed: true };
       return ['stock', 'millwright', ...candidates];
     }
@@ -1820,8 +1838,8 @@ async function main() {
     if (lexicalSmoke) opts.specFilter = 'e2e/Clear\\.spec\\.mjs$';
   }
   const runner = getRunnerHardware();
-  if (protocolSweep && (!['lexical', 'xyflow', 'miniflux', 'grafana'].includes(opts.targetApp) || process.env.BENCH_CPU_SWEEP === 'true'))
-    throw new Error('Protocol sweep requires xyflow, Lexical, Miniflux or Grafana and cannot run with the original CPU sweep');
+  if (protocolSweep && (!['lexical', 'xyflow', 'miniflux', 'grafana', 'spa-wait'].includes(opts.targetApp) || process.env.BENCH_CPU_SWEEP === 'true'))
+    throw new Error('Unsupported app or concurrent CPU sweep for protocol sweep');
   if (cpuSweep && (!probe || !skipPss || diagnose || opts.comparePaint || opts.millwrightMode !== 'default-virtual'))
     throw new Error('CPU sweep requires timing probes, default-virtual and no other comparisons');
   if (diagnose && (!probe || opts.millwrightMode !== 'default-virtual' || !process.env.BENCH_CGROUP))
@@ -1850,7 +1868,7 @@ async function main() {
   const image = adapter.id === 'grafana' ? process.env.GRAFANA_DIGEST || process.env.GRAFANA_IMAGE : process.env.MINIFLUX_VERSION;
   const appGit = ['miniflux', 'grafana'].includes(adapter.id)
     ? { sha: image || 'unknown', branch: 'official Docker image, curated specs' }
-    : getGitHeadInfo(opts.appDir);
+    : getGitHeadInfo(adapter.id === 'spa-wait' ? REPO_ROOT : opts.appDir);
   const originalPlaywrightVersions = detectOriginalPlaywrightVersions(adapter.playwrightPkgJsonPaths);
   const pinInfo = pinPlaywrightToMillwright(adapter);
   if (lexical) {

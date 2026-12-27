@@ -45,6 +45,7 @@ on:
           - xyflow
           - lexical
           - miniflux
+          - spa-wait
           - grafana
           - super-productivity
       tunnel_mode:
@@ -140,7 +141,7 @@ jobs:
           bash bench/grafana/start.sh
           echo HEALTH_PATH=api/health >> "$GITHUB_ENV"
       - name: Clone & build target OSS app
-        if: inputs.target_app != 'miniflux' && inputs.target_app != 'grafana'
+        if: inputs.target_app != 'miniflux' && inputs.target_app != 'grafana' && inputs.target_app != 'spa-wait'
         env:
           TARGET_APP: ${{ inputs.target_app }}
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
@@ -216,8 +217,14 @@ jobs:
       - name: Start Miniflux and PostgreSQL and seed isolated readers
         if: inputs.target_app == 'miniflux'
         run: bash bench/miniflux/start.sh
+      - name: Start wait-heavy SPA
+        if: inputs.target_app == 'spa-wait'
+        run: |
+          nohup env SPA_PORT=3000 node bench/spa-wait/spa-server.mjs </dev/null >/tmp/app-server.log 2>&1 &
+          echo $! >/tmp/app-server.pid
+          echo HEALTH_PATH=_stats >> "$GITHUB_ENV"
       - name: Start high-concurrency static HTTP server on 127.0.0.1:3000
-        if: inputs.target_app != 'miniflux' && inputs.target_app != 'grafana'
+        if: inputs.target_app != 'miniflux' && inputs.target_app != 'grafana' && inputs.target_app != 'spa-wait'
         run: |
           set -euo pipefail
 
@@ -417,6 +424,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Pin main control for high-W comparisons
+        if: inputs.protocol_candidates == 'packed-v8cc-pc'
+        uses: actions/checkout@v4
+        with:
+          ref: 2157ed989cc82fffd0c10df34fc273a91acd564c
+          path: main-control
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         if: inputs.target_app != 'lexical'
       - uses: actions/setup-node@v4
@@ -455,6 +469,10 @@ jobs:
           rm -rf /tmp/target-app
 
           case "$TARGET_APP" in
+            spa-wait)
+              mkdir -p /tmp/target-app/e2e
+              cp bench/spa-wait/spa-wait.spec.mjs /tmp/target-app/e2e/
+              ;;
             miniflux)
               mkdir -p /tmp/target-app/e2e
               cp bench/miniflux/*.spec.mjs /tmp/target-app/e2e/
@@ -608,6 +626,12 @@ jobs:
           echo 8589934592 | sudo tee "$BENCH_CGROUP/memory.max"
           echo 0 | sudo tee "$BENCH_CGROUP/memory.swap.max"
           sudo chown "$USER" "$BENCH_CGROUP/memory.peak"
+          if [[ "$BENCH_PROTOCOL_CANDIDATES" == packed-v8cc-pc ]]; then
+            export BENCH_MAIN_BIN="$PWD/main-control/packages/millwright/bin/millwright.mjs"
+            ln -s "$PWD/node_modules" main-control/node_modules
+            export BENCH_ARM_CGROUP=1
+            sudo chown "$USER" "$BENCH_CGROUP/cgroup.kill"
+          fi
           export BENCH_CPUS=0-3
           quota=max
           if [[ "$TWO_CPU" == true && "$BENCH_DIAGNOSE" != true ]]; then
@@ -626,7 +650,9 @@ jobs:
           fi
           mkdir -p bench/results/oss-two-runner
           "${driver[@]}" bash -euo pipefail -c '
-            echo "$$" | sudo tee "$BENCH_CGROUP/cgroup.procs"
+            if [[ -z "${BENCH_ARM_CGROUP:-}" ]]; then
+              echo "$$" | sudo tee "$BENCH_CGROUP/cgroup.procs"
+            fi
             taskset -pc "$BENCH_CPUS" "$$"
             exec node bench/oss-concurrency-bench.mjs "$@"
           ' bench \
