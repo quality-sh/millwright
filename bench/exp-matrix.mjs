@@ -30,6 +30,7 @@ function matrix(env) {
 const metrics = {
   wallSec: r => r.wallSec,
   workloadCpuSec: r => r.diagnostics.workloadCpuSec,
+  sampledPeakCgroupMiB: r => r.sampledPeakCgroupMiB,
   'roles.node': r => r.diagnostics.sampledCpuSec.node,
   'roles.renderer': r => r.diagnostics.sampledCpuSec.renderer,
   p50Ms: r => r.p50Ms,
