@@ -311,8 +311,7 @@ test(`${comparison} comparisons preserve boxed and API step locations and CDP pa
     test('location', async ({ page }) => {
       await test.step('boxed', async () => {
         const payload = '🏭\\0'.repeat(30000);
-        if (process.env.MILLWRIGHT_V8_CODE_CACHE === '1' && process.env.MILLWRIGHT_MEGA_STACK === '1')
-          expect(page.context().__bwV8Slot?.prewarmed).toBe(true);
+        if (process.env.MILLWRIGHT_V8_CODE_CACHE === '1' && process.env.MILLWRIGHT_MEGA_STACK === '1') expect(page.context().__bwV8Slot?.prewarmed).toBe(true);
         expect(await page.evaluate(s => s, payload)).toBe(payload);
       }, { box: true });
       await page.setContent('<button>Ready</button>');

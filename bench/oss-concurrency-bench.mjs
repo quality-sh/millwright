@@ -1507,7 +1507,7 @@ function buildMarkdownSummary(payload) {
 
   if (meta.tunnelMode === 'local') {
     lines.push(`## Local ${meta.targetApp} — ${candidate?.name ?? 'sweep'}`,
-      'Loopback HTTP origin. Screening only; no capacity inference.',
+      `Loopback ${meta.targetUrlProtocol.toUpperCase()} origin. Screening only; no capacity inference.`,
       ...(meta.cpuTrace ? ['CPU traces enabled for attribution only.'] : []), '');
     for (const r of rows)
       lines.push(`- ${r.arm} W=${r.workers}: ${r.strictPass ? 'PASS' : r.failureReason}, ${r.wallSec}s, p95 ${r.p95Ms} ms`);

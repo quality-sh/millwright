@@ -44,7 +44,7 @@ jobs:
           npx playwright install --with-deps chromium-headless-shell
           cargo build --release --bin millwright-sched
       - name: Run OSS unit tests and mega-stack parity (stacks, TypeScript, WebGL, Wasm)
-        run: node --test bench/oss-concurrency-bench.test.js
+        run: node --test packages/millwright/src/cgroup.test.mjs bench/oss-concurrency-bench.test.js
       - name: Run full 3-engine conformance matrix + defect/security witnesses
         if: ${{ !cancelled() }}
         run: npm run test:conformance
