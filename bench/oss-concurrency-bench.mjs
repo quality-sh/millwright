@@ -81,6 +81,7 @@ const cpuVariants = protocolSweep ? {
   'packed-https': { ...megaStack, packed: true },
   'packed-v8cc': packedModules,
   'packed-v8cc-pc': warmPatch({ ...packedModules, env: { ...packedModules.env, MILLWRIGHT_UPSTREAM_STATS: '1' } }),
+  'packed-v8cc-h2': warmPatch({ ...packedModules, env: { ...packedModules.env, MILLWRIGHT_UPSTREAM_STATS: '1', MILLWRIGHT_UPSTREAM_H2: '1' } }),
   'mega-stack-acf': { ...megaStack, acf: supportsAcf },
   'adaptive-knee': { focusedOnly: true, adaptive: true },
   direct: { assetCache: false },
@@ -1794,6 +1795,7 @@ function comparisonArms(opts) {
   }
   if (selection) {
     const candidates = selection.split(',').map(name => name.trim());
+    if (protocolSweep && selection === 'packed-v8cc-pc,packed-v8cc-h2') return candidates;
     // Native product comparisons use one shipping control and only the requested treatments.
     const stacked = candidates.every(name => ['v8cc-20ms', 'v8cc-20ms-pc', 'packed-v8cc', 'packed-v8cc-pc'].includes(name));
     if (protocolSweep && (stacked || (nativeFour && candidates.every(name => ['packed-https', 'v8cc-fast'].includes(name))))) {
