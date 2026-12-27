@@ -318,6 +318,12 @@ test(`${comparison} comparisons preserve boxed and API step locations and CDP pa
           const pixel = new Uint8Array(4);
           gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
           if (pixel.join() !== '255,0,0,255') throw new Error('WebGL readback: ' + pixel);
+          // (module (func (export "answer") (result i32) i32.const 42))
+          const wasm = new WebAssembly.Module(new Uint8Array([
+            0,97,115,109,1,0,0,0, 1,5,1,96,0,1,127, 3,2,1,0,
+            7,10,1,6,97,110,115,119,101,114,0,0, 10,6,1,4,0,65,42,11,
+          ]));
+          if (new WebAssembly.Instance(wasm).exports.answer() !== 42) throw new Error('Wasm execution failed');
       });` : ''}
     });
   `);

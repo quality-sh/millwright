@@ -1,9 +1,14 @@
 name: Two-Runner OSS Concurrency Capacity Benchmark
-run-name: ${{ inputs.target_app }} / ${{ inputs.protocol_candidates || inputs.millwright_mode }} / W=${{ inputs.workers_list }} / repeat=${{ inputs.repeat_each }}
+run-name: ${{ inputs.target_app }} / ${{ inputs.protocol_candidates || inputs.millwright_mode }} / Node ${{ inputs.node_version || 'default' }} / W=${{ inputs.workers_list }} / repeat=${{ inputs.repeat_each }}
 
 on:
   workflow_dispatch:
     inputs:
+      node_version:
+        description: "Bench runner Node version (blank uses the app default)"
+        type: string
+        required: false
+        default: ""
       protocol_sweep:
         description: "Compare fresh-context JSON, binary CDP, locator reads and stacks on xyflow or Lexical"
         type: boolean
@@ -364,7 +369,7 @@ jobs:
         if: inputs.target_app != 'lexical'
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ inputs.target_app == 'lexical' && '24.24.0' || '22' }}
+          node-version: ${{ inputs.node_version || (inputs.target_app == 'lexical' && '24.24.0' || '22') }}
           cache: npm
 
       - name: Install benchmark dependencies and Chromium headless shell
