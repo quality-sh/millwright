@@ -46,6 +46,7 @@ window.__APP_BOOT = function() {
         li.textContent = p.name;
         ul.append(li);
       }
+      (window.readyTimes ??= []).push(Date.now());
       document.getElementById('project-count').textContent = data.projects.length + ' projects';
     }
     createForm.addEventListener('submit', async (e) => {

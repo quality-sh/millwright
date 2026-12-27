@@ -627,6 +627,63 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   }
 
   function patchCoreBundleJs(source) {
+    source = source.replace('async expect(progress2, selector, options) {', '$& progress2.__assert = true;');
+    if (process.env.QUIET === '1') {
+      // Only selector backoffs. Keep the Node deadline even for frozen pages,
+      // CSS-only transitions, shadow trees and navigation. At most one extra
+      // normal Playwright attempt per interval, even on mutation-heavy pages.
+      source = replaceExact(source, 'smart-wait-enable',
+        'return await this.retryWithProgressAndTimeouts(progress2, backoffScale, action);',
+        'return await this.retryWithProgressAndTimeouts(progress2, backoffScale, action, true);');
+      source = replaceExact(source, 'smart-wait-state',
+        'async retryWithProgressAndTimeouts(progress2, timeouts, action) {',
+        `async retryWithProgressAndTimeouts(progress2, timeouts, action, observe = false) {
+        let resumeAt;`);
+      source = replaceExact(source, 'smart-wait-wake',
+        `const timeout = timeouts[Math.min(timeoutIndex++, timeouts.length - 1)];
+          if (timeout) {
+            const actionPromise = new Promise((f) => setTimeout(f, timeout));
+            await progress2.race(LongStandingScope.raceMultiple([
+              this._page.openScope,
+              this._detachedScope
+            ], actionPromise));`,
+        `const resumed = resumeAt !== undefined;
+          const timeout = resumed ? Math.max(0, resumeAt - performance.now()) : timeouts[Math.min(timeoutIndex++, timeouts.length - 1)];
+          resumeAt = undefined;
+          if (timeout) {
+            const deadline = performance.now() + timeout;
+            let timer;
+            const sleep = new Promise(f => { timer = setTimeout(() => f(false), timeout); });
+            const context = observe && !resumed && timeout >= 100 && this._contextData.get("utility")?.context;
+            const wake = context && context.evaluate(ms => new Promise(resolve => {
+              const observer = new MutationObserver(() => finish(true));
+              const timer = setTimeout(() => finish(false), ms);
+              function finish(changed) {
+                observer.disconnect();
+                clearTimeout(timer);
+                resolve(changed);
+              }
+              observer.observe(document, { subtree: true, attributes: true, childList: true, characterData: true });
+            }), timeout).catch(() => sleep);
+            const parkedAt = Date.now();
+            if (progress2.__assert) this._page.__park = true;
+            try {
+              const changed = await progress2.race(LongStandingScope.raceMultiple([
+                this._page.openScope,
+                this._detachedScope
+              ], wake ? Promise.race([sleep, wake]) : sleep));
+              if (changed && deadline - performance.now() > 20)
+                resumeAt = deadline;
+            } finally {
+              this._page.__park = false;
+              (this._page.__sleeps ??= []).push([parkedAt, Date.now()]);
+              clearTimeout(timer);
+            }`);
+    }
+    else {
+      source = source.replace('const actionPromise = new Promise((f) => setTimeout(f, timeout));', 'const parkedAt = Date.now(); $&')
+        .replace('], actionPromise));', '$& (this._page.__sleeps ??= []).push([parkedAt, Date.now()]);');
+    }
     if (lifecycle || chromiumArm === 'v8-safe' || chromiumArm === 'v8-optin') {
       const pool = require('node:url').pathToFileURL(path.join(__dirname, 'browserPool.mjs')).href;
       source = replaceExact(source, 'chromium-experiment-args',

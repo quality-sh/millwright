@@ -1,0 +1,48 @@
+name: Wait cost
+on:
+  push:
+    branches: [exp/high-w-wait-cost]
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [park,spa,miniflux]
+        w: [32,64,128]
+        include:
+          - {app: park, w: 1}
+          - {app: park, w: 16}
+    env:
+      APP: ${{ matrix.app }}
+      PARALLEL: ${{ matrix.w }}
+      MINIFLUX_VERSION: 2.2.12
+      SPA_BASE_URL: http://127.0.0.1:3017
+      SPA_TESTS: 256
+      BENCH_PROBE: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: |
+          npm ci
+          npx playwright install --with-deps chromium-headless-shell
+          python3 bench/instrument.py
+      - if: matrix.app != 'park'
+        run: cargo build --release --bin millwright-sched
+      - if: matrix.app == 'miniflux'
+        run: bash bench/miniflux/start.sh
+      - run: bash bench/wait-cost.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wait-${{ matrix.app }}-${{ matrix.w }}
+          path: results/
+          if-no-files-found: error

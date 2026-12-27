@@ -163,6 +163,8 @@ class LazyPaintDriver {
   _isDue(now, activeMs, idleMs) {
     if (this._paintDemand > 0)
       return (now - this._lastFrameAt) >= activeMs;
+    if (process.env.QUIET === '1' && (this._page?.__park || this._navigation) && now >= (this._awakeUntil || 0))
+      return now - this._lastFrameAt >= 250;
     const recentlyActive = (now - this._lastActivityAt) < 500;
     const interval = (recentlyActive || this._idleStreak < 5) ? activeMs : idleMs;
     return (now - this._lastFrameAt) >= interval;
@@ -205,6 +207,7 @@ class LazyPaintDriver {
     client.send = (method, params) => {
       if (typeof method === 'string' && !method.startsWith('HeadlessExperimental.')) {
         this.noteActivity();
+        if (/^(Input\.|DOM\.|Page.captureScreenshot)/.test(method)) this._awakeUntil = Date.now() + 500;
         if (method === 'DOM.getBoxModel' && this._enabled && !this._closed)
           return this._flushGeometry().then(() => orig(method, params));
         if (requiresCompositorCommit(method, params))
@@ -229,7 +232,15 @@ class LazyPaintDriver {
     // Also wake immediately on browser-pushed navigation/network/DOM events so hydration
     // and requestAnimationFrame ticks never wait on idle backoff after server responses.
     if (typeof this._client.on === 'function') {
-      const wake = () => this.noteActivity();
+      this._client.on('Network.requestWillBeSent', e => {
+        if (e.type === 'Document') this._navigation = e.requestId;
+      });
+      const done = e => {
+        if (this._navigation === e.requestId) this._navigation = null;
+      };
+      this._client.on('Network.responseReceived', done);
+      this._client.on('Network.loadingFailed', done);
+      const wake = () => { this.noteActivity(); this._awakeUntil = Date.now() + 35; };
       for (const evt of [
         'Page.frameNavigated',
         'Page.domContentEventFired',
