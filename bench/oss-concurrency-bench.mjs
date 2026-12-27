@@ -159,7 +159,7 @@ function parseCliArgs(argv) {
     else if (arg === '--no-live-profile') opts.runLiveProfile = false;
     else if (arg === '--help' || arg === '-h') {
       console.log(`Usage: node bench/oss-concurrency-bench.mjs [options]
-  --target-app <xyflow|lexical|super-productivity>
+  --target-app <xyflow|lexical|grafana|super-productivity>
   --app-dir <path>
   --target-url <http(s)://...>
   --tunnel-mode <bore|cloudflared|local>
@@ -282,6 +282,22 @@ function getRunnerHardware() {
 
 function getAppAdapter(targetApp, appDir, targetUrl) {
   switch (targetApp) {
+    case 'grafana':
+      return {
+        id: 'grafana',
+        repoUrl: 'https://hub.docker.com/r/grafana/grafana-oss',
+        testCwd: appDir,
+        configPath: path.join(appDir, 'mw-bench.config.mjs'),
+        testDirRel: './e2e',
+        baseURL: `${targetUrl}/`,
+        testTimeoutMs: 120_000,
+        viewport: { width: 1280, height: 720 },
+        testIgnore: [],
+        defaultExcludePatterns: [],
+        playwrightPkgJsonPaths: [],
+        linkNodeModulesDirs: [path.join(appDir, 'node_modules')],
+        patchRepo: () => [],
+      };
     case 'xyflow': {
       const testCwd = path.join(appDir, 'tests/playwright');
       return {
@@ -396,7 +412,7 @@ function getAppAdapter(targetApp, appDir, targetUrl) {
     }
 
     default:
-      throw new Error(`Unsupported --target-app "${targetApp}". Expected: xyflow, lexical, super-productivity`);
+      throw new Error(`Unsupported --target-app "${targetApp}". Expected: xyflow, lexical, grafana, super-productivity`);
   }
 }
 
@@ -1102,7 +1118,22 @@ async function runSingleSweepArm({
     fs.mkdirSync(traceDir, { recursive: true });
     nodeArgs.unshift('--cpu-prof', `--cpu-prof-dir=${traceDir}`);
   }
-  const originBefore = await fetchOriginStats(targetUrl);
+  const grafana = adapter.id === 'grafana';
+  const originBefore = grafana ? null : await fetchOriginStats(targetUrl);
+  const oomCount = () => Number(benchStat('memory.events').match(/^oom_kill (\d+)/m)[1]);
+  const measured = grafana && process.env.BENCH_CGROUP;
+  const oomBefore = measured ? oomCount() : null;
+  let peakFd, peakBytes = 0;
+  if (measured) {
+    // Linux 6.12+ resets memory.peak for this open file description only.
+    try {
+      peakFd = fs.openSync(path.join(process.env.BENCH_CGROUP, 'memory.peak'), 'r+');
+      fs.writeSync(peakFd, '0');
+    } catch {
+      if (peakFd !== undefined) fs.closeSync(peakFd);
+      peakFd = undefined;
+    }
+  }
   const stalls = probe ? pressure() : null;
   const samplerStart = process.cpuUsage();
   const cpuBefore = cpuUsec();
@@ -1155,8 +1186,8 @@ async function runSingleSweepArm({
       probeRequest = null;
     });
   }
-  const originTimer = probe ? setInterval(sampleOrigin, 1000) : null;
-  if (probe) sampleOrigin();
+  const originTimer = probe && !grafana ? setInterval(sampleOrigin, 1000) : null;
+  if (originTimer) sampleOrigin();
 
   child.stdout.on('data', (chunk) => {
     if (stdoutBuf.length < 4 * 1024 * 1024) stdoutBuf += chunk.toString('utf8');
@@ -1165,7 +1196,10 @@ async function runSingleSweepArm({
     if (stderrBuf.length < 1 * 1024 * 1024) stderrBuf += chunk.toString('utf8');
   });
 
-  const sampler = setInterval(() => tracker.sample(), SAMPLE_INTERVAL_MS);
+  const sampler = setInterval(() => {
+    tracker.sample();
+    if (measured && peakFd === undefined) peakBytes = Math.max(peakBytes, Number(benchStat('memory.current')));
+  }, SAMPLE_INTERVAL_MS);
   const timeoutTimer = setTimeout(() => {
     timedOut = true;
     killProcessGroup(child.pid);
@@ -1211,7 +1245,14 @@ async function runSingleSweepArm({
         [resource, before === null ? null : round((after[resource] - before) / 1e4 / wallSec, 2)])),
     };
   }
-  const originAfter = await fetchOriginStats(targetUrl);
+  if (peakFd !== undefined) {
+    const buf = Buffer.alloc(64);
+    const size = fs.readSync(peakFd, buf, 0, buf.length, 0);
+    peakBytes = Number(buf.toString('utf8', 0, size));
+    fs.closeSync(peakFd);
+  }
+  const oomKills = measured ? oomCount() - oomBefore : null;
+  const originAfter = grafana ? null : await fetchOriginStats(targetUrl);
   const originAssetFetches =
     originBefore && originAfter
       ? Math.max(0, originAfter.assetRequests - originBefore.assetRequests)
@@ -1229,6 +1270,7 @@ async function runSingleSweepArm({
 
   const expected = suite.expectedUniqueTests * suite.repeatEach;
   const reasons = [];
+  if (oomKills) reasons.push(`oom-kills=${oomKills}`);
   if (adapter.id === 'lexical') {
     if (diagnostics.coordinator?.cpus !== 2) reasons.push('cpu-affinity-mismatch');
     if (!(originAssetFetches > 0)) reasons.push('no-remote-assets');
@@ -1302,6 +1344,8 @@ async function runSingleSweepArm({
     peakMs: timing?.peakMs ?? null,
     spanMs: timing?.spanMs ?? null,
     meanCpuCores,
+    cpuSec,
+    ...(measured ? { oomKills, peakBytes, peakSource: peakFd === undefined ? 'memory.current (150ms)' : 'memory.peak' } : {}),
     diagnostics,
     strictPass,
     failureReason: reasons.join(', ') || null,
@@ -1729,6 +1773,10 @@ async function main() {
 
   const adapter = getAppAdapter(opts.targetApp, opts.appDir, opts.targetUrl);
   const appGit = getGitHeadInfo(opts.appDir);
+  if (adapter.id === 'grafana') {
+    appGit.sha = process.env.GRAFANA_DIGEST || process.env.GRAFANA_IMAGE;
+    if (!opts.specFilter) opts.specFilter = 'ALL';
+  }
   const originalPlaywrightVersions = detectOriginalPlaywrightVersions(adapter.playwrightPkgJsonPaths);
   const pinInfo = pinPlaywrightToMillwright(adapter);
   if (lexical) {
@@ -1752,7 +1800,8 @@ async function main() {
   console.log(`[setup] chromeBin=${chromeBin || 'playwright-default'} patchedFiles=${patchedFiles.join(', ') || 'none'}`);
 
   // Quick reachability check against Job 1 tunnel URL
-  const response = await fetch(opts.targetUrl, { signal: AbortSignal.timeout(15_000) });
+  const response = await fetch(adapter.id === 'grafana' ? `${opts.targetUrl}/api/health` : opts.targetUrl,
+    { signal: AbortSignal.timeout(15_000) });
   if (!response.ok) {
     throw new Error(`Target URL ${opts.targetUrl} returned HTTP ${response.status}`);
   }

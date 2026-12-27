@@ -9,6 +9,14 @@ import { fileURLToPath } from 'node:url';
 import { promisify, stripVTControlCharacters } from 'node:util';
 import { resolveChromiumExecutable } from '../packages/millwright/src/browserPool.mjs';
 
+test('curated Grafana suite exposes 64 distinct parallel cases without a live host', async () => {
+  const { stdout } = await promisify(execFile)(process.execPath,
+    ['node_modules/@playwright/test/cli.js', 'test', '--list', '--reporter=list', 'grafana.spec.cjs'],
+    { cwd: fileURLToPath(new URL('..', import.meta.url)) });
+  const cases = stdout.split('\n').filter(line => line.includes('› Grafana '));
+  assert.equal(new Set(cases.map(line => line.split('› ').at(-1))).size, 64);
+});
+
 test('fast source maps preserve V8 async Promise.all and native frames', async () => {
   const script = `
     require('./packages/millwright/src/patchLoader.js');
