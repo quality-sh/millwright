@@ -60,7 +60,7 @@ async function warmNavigation(context, url, navigate) {
     await previous;
     return navigate();
   }
-  const last = --gate.remaining === 0;
+  const remaining = --gate.remaining;
   /** @type {() => void} */
   let release = () => {};
   gate.ready = new Promise(resolve => { release = resolve; });
@@ -72,8 +72,10 @@ async function warmNavigation(context, url, navigate) {
     clearTimeout(timer);
     // CodeCacheHost writes are asynchronous even after the load event.
     // A 1.4 MB xyflow module still missed every W=64 load at 100 ms.
-    if (last) setTimeout(release, 300);
-    else release();
+    // Keep the generating document alive: immediate teardown can cancel
+    // Blink's posted ProduceCacheModuleTreeTopLevel task.
+    if (remaining < 2) await new Promise(resolve => setTimeout(resolve, remaining ? 100 : 400));
+    release();
   }
 }
 
