@@ -24,6 +24,7 @@ on:
         options: ['1', '2', '3', '5']
         default: '3'
       spec_filter:
+        description: 'Blank selects the xyflow subset or the 31-test Lexical comparison suite'
         type: string
         default: ''
       cpu_trace:
@@ -175,7 +176,12 @@ jobs:
           BENCH_ASSET_CACHE: ${{ inputs.asset_cache }}
           BENCH_CPU_TRACE: ${{ inputs.cpu_trace }}
           SPEC_FILTER: ${{ inputs.spec_filter }}
-        run: bash bench/exp-local.sh
+        run: |
+          # The standalone Lexical smoke test uses a single slot at every W.
+          if [[ "$TARGET_APP" == lexical && -z "$SPEC_FILTER" ]]; then
+            export SPEC_FILTER='e2e/(Clear|ClearFormatting|TextFormatting|Toolbar|History)\.spec\.mjs$'
+          fi
+          bash bench/exp-local.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
