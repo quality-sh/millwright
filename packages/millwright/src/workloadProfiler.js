@@ -15,6 +15,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { validateAndNormalizeConfig } = require('./configLoader.js');
+const { runAutotune, formatAutotune } = require('./autotuner.js');
 
 const CLK_TCK = 100; // Linux USER_HZ
 const SAMPLE_INTERVAL_MS = 200;
@@ -72,6 +73,8 @@ function parseProfileCliArgs(argv, defaultSampleWorkers = Math.min(4, Math.max(2
   let jsonOutput = false;
   let sampleWorkers = defaultSampleWorkers;
   let staticOnly = false;
+  let autotune = false;
+  let sampleTests;
   const playwrightArgs = [];
 
   for (let i = 0; i < argv.length; i++) {
@@ -82,6 +85,12 @@ function parseProfileCliArgs(argv, defaultSampleWorkers = Math.min(4, Math.max(2
     }
     if (arg === '--json') {
       jsonOutput = true;
+    } else if (arg === '--autotune') {
+      autotune = true;
+    } else if (arg === '--sample-tests' || arg.startsWith('--sample-tests=')) {
+      sampleTests = Number(arg === '--sample-tests' ? argv[++i] : arg.slice('--sample-tests='.length));
+      if (!Number.isSafeInteger(sampleTests) || sampleTests < 1)
+        throw new Error('Expected a positive integer for --sample-tests');
     } else if (arg === '--static-only') {
       staticOnly = true;
     } else if (arg === '--write-config') {
@@ -114,7 +123,11 @@ function parseProfileCliArgs(argv, defaultSampleWorkers = Math.min(4, Math.max(2
     }
   }
 
+  if (autotune && staticOnly) throw new Error('--autotune cannot run with --static-only');
+  if (sampleTests && !autotune) throw new Error('--sample-tests requires --autotune');
   return {
+    autotune,
+    sampleTests,
     writeConfigPath,
     jsonOutput,
     sampleWorkers,
@@ -532,7 +545,7 @@ function buildCompatibilityAudit({
     ? Math.round((packableFilesCount / specFilesCount) * 100)
     : 100;
 
-  const configBlocksPacking = targetProtocol === 'https' || configMerged.nonPackableReasons.length > 0;
+  const configBlocksPacking = configMerged.nonPackableReasons.length > 0;
   const effectivePackablePct = configBlocksPacking ? 0 : packableFilePct;
   const isolateTests = Array.from(isolateSet).sort();
   const hasProcessChdir = processChdirFiles.length > 0;
@@ -578,7 +591,7 @@ function buildCompatibilityAudit({
     processChdirFiles,
     targetProtocol,
     baseUrlProtocol,
-    detectedOriginMode: 'passthrough',
+    detectedOriginMode: targetProtocol === 'https' ? 'rewrite' : 'passthrough',
     originModeProbe: null,
     hasHttpUrls,
     hasHttpsUrls,
@@ -878,9 +891,10 @@ function resolveReportedSpecFile(rawFile, { rootDir, projectTestDir, allTestDirs
   return null;
 }
 
-function parsePlaywrightJsonReport(rawStdout, cwd = process.cwd()) {
+function parsePlaywrightJsonReport(rawStdout, cwd = process.cwd(), strict = false) {
   const empty = {
     parsed: false,
+    testList: [],
     testsTotal: 0,
     testsPassed: 0,
     testsFailed: 0,
@@ -962,6 +976,7 @@ function parsePlaywrightJsonReport(rawStdout, cwd = process.cwd()) {
   let testsFailed = 0;
   let testsSkipped = 0;
   const testRecords = [];
+  const testList = [];
   const failedTests = [];
 
   function walk(suite, parentTitles = [], inheritedFile = '') {
@@ -976,6 +991,7 @@ function parsePlaywrightJsonReport(rawStdout, cwd = process.cwd()) {
       const fullTitle = [...nextTitles, specTitle].filter(Boolean).join(' › ');
 
       for (const t of spec.tests || []) {
+        testList.push(`[${t.projectName || ''}] › ${rawSpecFile} › ${fullTitle}`);
         testsTotal++;
         const projTestDir = projectTestDirById.get(t.projectId)
           || projectTestDirByName.get(t.projectName)
@@ -990,7 +1006,8 @@ function parsePlaywrightJsonReport(rawStdout, cwd = process.cwd()) {
 
         const results = Array.isArray(t.results) ? t.results : [];
         const finalRes = results[results.length - 1];
-        const status = finalRes?.status || t.status || 'unknown';
+        const status = strict && (results.length !== 1 || !Number.isFinite(finalRes?.duration) || !finalRes?.status)
+          ? 'failed' : finalRes?.status || t.status || 'unknown';
         if (status === 'passed' || status === 'expected') {
           testsPassed++;
         } else if (status === 'skipped') {
@@ -1047,6 +1064,7 @@ function parsePlaywrightJsonReport(rawStdout, cwd = process.cwd()) {
 
   return {
     parsed: true,
+    testList,
     testsTotal,
     testsPassed,
     testsFailed,
@@ -1138,7 +1156,21 @@ process.on('exit', () => {
   );
 }
 
+// A renderer can be killed even if the coordinator survives. A shared
+// cgroup can over-report kills, so conservatively reject that measurement.
+function oomKillCount() {
+  try {
+    const group = fs.readFileSync('/proc/self/cgroup', 'utf8').match(/^0::(.*)$/m)?.[1] || '/';
+    const events = fs.readFileSync(path.join('/sys/fs/cgroup', group, 'memory.events'), 'utf8');
+    return Number(events.match(/^oom_kill (\d+)/m)?.[1] || 0);
+  } catch {
+    return 0;
+  }
+}
+
 async function runSampleMeasurement({
+  flags = ['--asset-cache', '--lazy-paint'],
+  includeTestDetails = false,
   cwd,
   playwrightArgs,
   sampleWorkers,
@@ -1152,13 +1184,13 @@ async function runSampleMeasurement({
   writeCoordinatorProbeScript(probeScriptPath);
 
   const samplePwArgs = stripConflictingSampleArgs(playwrightArgs);
+  const initialKills = includeTestDetails ? oomKillCount() : 0;
   const nodeArgs = [
     '--require', probeScriptPath,
     millwrightBin,
     '--no-config',
     `--worker-isolation=${workerIsolation}`,
-    '--asset-cache',
-    '--lazy-paint',
+    ...flags,
     'test',
     ...samplePwArgs,
     `--workers=${sampleWorkers}`,
@@ -1174,7 +1206,7 @@ async function runSampleMeasurement({
 
   const cleanEnv = {};
   for (const [k, v] of Object.entries(env || {})) {
-    if (k.startsWith('MILLWRIGHT_') || k === 'TEST_WORKER_INDEX' || k === 'TEST_PARALLEL_INDEX') {
+    if (k.startsWith('MILLWRIGHT_') || k.startsWith('PLAYWRIGHT_JSON_OUTPUT_') || k === 'TEST_WORKER_INDEX' || k === 'TEST_PARALLEL_INDEX') {
       continue;
     }
     cleanEnv[k] = v;
@@ -1206,7 +1238,7 @@ async function runSampleMeasurement({
     });
 
     exitCode = await new Promise((resolve, reject) => {
-      child.on('exit', (code, signal) => resolve(code ?? (signal ? 1 : 0)));
+      child.on('close', (code, signal) => resolve(code ?? (signal === 'SIGKILL' ? 137 : 1)));
       child.on('error', reject);
     });
   } finally {
@@ -1239,7 +1271,7 @@ async function runSampleMeasurement({
     totalCpuSec: 0,
   };
 
-  const reportStats = parsePlaywrightJsonReport(stdout, cwd);
+  const reportStats = parsePlaywrightJsonReport(stdout, cwd, includeTestDetails && !samplePwArgs.includes('--list'));
 
   const coordinatorCpuSec = probeData && typeof probeData.cpuSec === 'number'
     ? Math.max(probeData.cpuSec, procStats.coordinatorCpuSec)
@@ -1292,6 +1324,10 @@ async function runSampleMeasurement({
   return {
     exitCode,
     reportParsed: reportStats.parsed,
+    ...(includeTestDetails ? {
+      testList: reportStats.testList, durationsMs: reportStats.durationsMs,
+      oomKills: Math.max(0, oomKillCount() - initialKills),
+    } : {}),
     sampleWorkers,
     workerIsolation,
     wallSec,
@@ -1506,8 +1542,6 @@ function probeOriginMode(baseUrl, timeoutMs = 2000) {
 }
 
 function buildRecommendations(audit, sample) {
-  const protocol = audit.targetProtocol || audit.baseUrlProtocol || 'unknown';
-  const httpEligible = protocol !== 'https' && !(protocol === 'unknown' && audit.hasHttpsUrls && !audit.hasHttpUrls);
   const packablePct = audit.effectivePackablePct;
   const detectedOriginMode = audit.detectedOriginMode === 'rewrite' ? 'rewrite' : 'passthrough';
   const reasons = [];
@@ -1521,10 +1555,10 @@ function buildRecommendations(audit, sample) {
     const hasHeavyCachedBundles = Boolean(sample.assetCache && sample.assetCache.cachedBytes >= 256 * 1024);
     const isChromiumHeavy = sample.chromiumCpuSec >= Math.max(0.4, sample.coordinatorCpuSec * 2.5);
 
-    if (httpEligible && packablePct >= 50 && isIoBound) {
+    if (packablePct >= 50 && isIoBound) {
       recommendedProfile = 'io-dense';
       reasons.push(
-        `HTTP-eligible suite (${packablePct}% packable) with high I/O wait (${sample.ioWaitPct}% I/O wait, ${sample.testWallToCpuRatio}x test-wall/CPU ratio) — packed renderers maximize safe concurrency density.`,
+        `Suite is ${packablePct}% packable with high I/O wait (${sample.ioWaitPct}% I/O wait, ${sample.testWallToCpuRatio}x test-wall/CPU ratio) — use --autotune to verify packed throughput.`,
       );
       if (detectedOriginMode === 'rewrite') {
         reasons.push(
@@ -1538,9 +1572,7 @@ function buildRecommendations(audit, sample) {
       );
     } else {
       recommendedProfile = 'balanced';
-      if (!httpEligible) {
-        reasons.push('HTTPS target — using "balanced" virtual-worker high-density preset; packed TLS aliases require explicit opt-in.');
-      } else if (packablePct < 50) {
+      if (packablePct < 50) {
         reasons.push(`Packable qualification is ${packablePct}% (due to config/spec context options) — using "balanced" virtual-worker preset.`);
       } else {
         reasons.push('Mixed CPU/I/O workload — using "balanced" virtual-worker + asset-cache + lazy-paint preset.');
@@ -1604,13 +1636,6 @@ function buildRecommendations(audit, sample) {
     }
 
     const estimatedPeakMiB = Math.round(baseMiB + safeWorkers * effectiveMiBPerWorker);
-    let projectedTestsPerMin = null;
-    let projectedTestsPerMinPerGiB = null;
-    if (sample && sample.testsPerMin > 0 && sample.sampleWorkers > 0) {
-      const concurrencyGain = Math.min(safeWorkers / sample.sampleWorkers, recommendedProfile === 'io-dense' ? 8 : 4);
-      projectedTestsPerMin = Number((sample.testsPerMin * concurrencyGain).toFixed(1));
-      projectedTestsPerMinPerGiB = Number((projectedTestsPerMin / Math.max(0.1, estimatedPeakMiB / 1024)).toFixed(1));
-    }
 
     return {
       vcpus,
@@ -1625,8 +1650,9 @@ function buildRecommendations(audit, sample) {
       rendererLimit,
       estimatedPeakMiB,
       projectedNodeUtilPct,
-      projectedTestsPerMin,
-      projectedTestsPerMinPerGiB,
+      // Keep the schema, but do not extrapolate throughput from one worker count.
+      projectedTestsPerMin: null,
+      projectedTestsPerMinPerGiB: null,
     };
   }
 
@@ -1696,6 +1722,7 @@ function formatRunnerBottleneck(runner, sample) {
 }
 
 function formatProfileReport(report) {
+  if (report.mode === 'autotune') return formatAutotune(report);
   const { compatibility: c, sample: s, recommendations: r, writtenConfigPath } = report;
   const lines = [];
   const protocol = c.targetProtocol || c.baseUrlProtocol || 'unknown';
@@ -1788,6 +1815,9 @@ function formatProfileReport(report) {
 
 // @provenance rule: rule_mw_workload_profiler_audit
 async function runWorkloadProfile({
+  autotune = false,
+  sampleTests = 12,
+  budget,
   cwd = process.cwd(),
   playwrightArgs = [],
   sampleWorkers = Math.min(4, Math.max(2, os.cpus().length || 2)),
@@ -1796,6 +1826,17 @@ async function runWorkloadProfile({
   millwrightBin = path.resolve(__dirname, '../bin/millwright.mjs'),
   env = process.env,
 } = {}) {
+  if (autotune) {
+    const { effectiveCpus, effectiveMemGiB } = budget || (await import('./cgroup.mjs')).detectResourceBudget();
+    return runAutotune({
+      cwd, sampleTests, sampleWorkers, writeConfigPath, cpus: effectiveCpus,
+      memoryMiB: Math.floor(effectiveMemGiB * 1024 * 0.65),
+      playwrightArgs: stripConflictingSampleArgs(playwrightArgs),
+    }, (flags, args) => runSampleMeasurement({
+      cwd, flags, playwrightArgs: args, sampleWorkers, workerIsolation: 'virtual', millwrightBin, env,
+      includeTestDetails: true,
+    }));
+  }
   let compatibility = auditSuiteCompatibility(cwd, playwrightArgs);
 
   let sample = null;

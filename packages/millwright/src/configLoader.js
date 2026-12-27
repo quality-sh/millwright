@@ -5,7 +5,7 @@
  * @typedef {{mode?: string, hostInvariantAssets?: boolean}} OriginPolicy
  * @typedef {{enabled?: boolean, rendererLimit?: string, originMode?: string, hostInvariantAssets?: boolean, origins?: Record<string, OriginPolicy>, isolateTests?: Pattern[]}} PackConfig
  * @typedef {{url?: string, runId?: string, runnerId?: string, authToken?: string, waitForReclaim?: boolean}} CoordinatorConfig
- * @typedef {'strictIsolation'|'adaptive'|'schedVerify'|'assetCache'|'warmContexts'|'fastHeadless'|'lazyPaint'|'v8CodeCache'} Flag
+ * @typedef {'strictIsolation'|'adaptive'|'schedVerify'|'assetCache'|'warmContexts'|'fastHeadless'|'lazyPaint'|'v8CodeCache'|'packV8cc'} Flag
  * @typedef {Partial<Record<Flag, boolean>> & {profile?: string, workerIsolation?: string, nodeHosts?: string, browserRoots?: string, timewarp?: string, packRenderers?: PackConfig, coordinator?: CoordinatorConfig}} Config
  * @typedef {Omit<Config, 'nodeHosts'|'browserRoots'|'timewarp'|'packRenderers'> & {nodeHosts?: number|'auto', browserRoots?: number|'auto', timewarp?: number|boolean, packRenderers?: boolean | (Omit<PackConfig, 'rendererLimit'> & {rendererLimit?: number})}} FileConfig
  */
@@ -44,6 +44,7 @@ const VALID_TOP_LEVEL_KEYS = new Set([
   'fastHeadless',
   'lazyPaint',
   'v8CodeCache',
+  'packV8cc',
   'timewarp',
   'packRenderers',
   'coordinator',
@@ -167,7 +168,7 @@ function validateAndNormalizeConfig(raw, sourceLabel = 'config') {
     }
   }
 
-  for (const boolKey of /** @type {Flag[]} */ (['strictIsolation', 'adaptive', 'schedVerify', 'assetCache', 'warmContexts', 'fastHeadless', 'lazyPaint', 'v8CodeCache'])) {
+  for (const boolKey of /** @type {Flag[]} */ (['strictIsolation', 'adaptive', 'schedVerify', 'assetCache', 'warmContexts', 'fastHeadless', 'lazyPaint', 'v8CodeCache', 'packV8cc'])) {
     if (boolKey in raw && raw[boolKey] !== undefined) {
       assertBoolean(boolKey, raw[boolKey]);
       out[boolKey] = raw[boolKey];
@@ -388,6 +389,8 @@ function parseCliOverrides(argv) {
       cli.v8CodeCache = true;
     } else if (arg === '--no-v8-code-cache') {
       cli.v8CodeCache = false;
+    } else if (arg === '--pack-v8cc' || arg === '--no-pack-v8cc') {
+      cli.packV8cc = arg === '--pack-v8cc';
     } else if (arg === '--pack-renderers') {
       cli.packRenderers = true;
     } else if (arg === '--no-pack-renderers') {
@@ -570,6 +573,7 @@ async function resolveMillwrightOptions(argv, env = process.env, cwd = process.c
     fastHeadless,
     lazyPaint,
     v8CodeCache,
+    packV8cc: pick(cli.packV8cc, parseBoolEnv(env.MILLWRIGHT_PACK_V8CC), fileCfg.packV8cc, false),
     packRenderers,
     rendererLimit,
     packOriginMode,
@@ -622,6 +626,7 @@ module.exports = {
   validateAndNormalizeConfig,
   findConfigFile,
   loadConfigFile,
+  parseCliOverrides,
   resolveMillwrightOptions,
   parsePackConfigFromEnv,
 };
