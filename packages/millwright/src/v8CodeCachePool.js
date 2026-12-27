@@ -8,18 +8,18 @@
 // Between tests on a slot, Millwright resets browser state:
 // - Opens a fresh untouched about:blank anchor page and closes every page touched by the prior test.
 // - Clears all cookies via Playwright + CDP Network.clearBrowserCookies.
-// - Clears Chromium's HTTP response cache; CacheStorage is a separate store.
+// - Evicts mutable HTTP responses through the slot's loopback proxy.
 // - Clears localStorage, sessionStorage, IndexedDB, CacheStorage, WebSQL, ServiceWorkers,
 //   shared storage, and interest groups for every origin touched during the test via
 //   CDP Storage.clearDataForOrigin.
 // - Clears permissions, unroutes custom handlers, and resets context overrides.
 //
-// launchPersistentContext adds one Chromium browser per slot. On the pinned
-// shell, clearing the HTTP cache also removed the observed bytecode benefit.
+// launchPersistentContext adds one Chromium browser per slot.
 
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { SlotProxy } = require('./slotProxy.js');
 
 const {
   workerStorage,
@@ -158,7 +158,8 @@ class V8CodeCachePool {
   }
 
   async acquire(playwright, browserName, slotId, launchOptions, combinedContextOptions, captureVideo, traceActive) {
-    if (!canUsePersistentSlot(browserName, combinedContextOptions, captureVideo, traceActive))
+    if (launchOptions?.proxy || launchOptions?.args?.some(arg => /^--(?:no-proxy|proxy-|ignore-certificate-errors)/.test(arg)) ||
+        !canUsePersistentSlot(browserName, combinedContextOptions, captureVideo, traceActive))
       return null;
 
     const ctxSig = stableContextSignature(combinedContextOptions);
@@ -200,17 +201,20 @@ class V8CodeCachePool {
     this._createdDirs.add(userDataDir);
     globalThis.__MILLWRIGHT_HOST_BRIDGE__?.notifyV8DirAdd(userDataDir);
 
-    const effectiveLaunch = await applyMillwrightChromiumLaunchOptions(launchOptions);
-    const mergedOpts = {
-      ...(combinedContextOptions || {}),
-      ...effectiveLaunch,
-    };
-
     const origins = new Set();
-    let context;
+    let context, proxy;
     try {
+      proxy = new SlotProxy(process.env.MILLWRIGHT_HTTPS_CACHE_ORIGIN);
+      const args = [...(launchOptions?.args || []), '--disable-features=BackgroundResourceFetch'];
+      if (proxy.identity)
+        args.push(`--ignore-certificate-errors-spki-list=${proxy.identity.pin}`);
+      const effectiveLaunch = await applyMillwrightChromiumLaunchOptions({
+        ...launchOptions, args, proxy: { server: await proxy.ensureStarted() },
+      });
+      const mergedOpts = { ...combinedContextOptions, ...effectiveLaunch };
       context = await workerStorage.exit(() => playwright.chromium.launchPersistentContext(userDataDir, mergedOpts));
     } catch (err) {
+      await proxy?.close();
       this._removeDir(userDataDir);
       throw err;
     }
@@ -232,6 +236,7 @@ class V8CodeCachePool {
       userDataDir,
       context,
       realClose,
+      proxy,
       anchorPage: null,
       origins,
       defaultContextOptions: combinedContextOptions ? { ...combinedContextOptions } : {},
@@ -262,6 +267,7 @@ class V8CodeCachePool {
     };
 
     context.once('close', () => {
+      void proxy.close();
       slot.alive = false;
       slot.leased = false;
       if (this._slots.get(key) === slot)
@@ -315,11 +321,12 @@ class V8CodeCachePool {
         for (const f of p.frames())
           recordOriginFromUrl(f.url(), slot.origins);
       }
+      const cookieOrigins = new Set();
       for (const c of await ctx.cookies()) {
         const host = c.domain?.replace(/^\./, '');
         if (host) {
-          slot.origins.add(`http://${host}`);
-          slot.origins.add(`https://${host}`);
+          cookieOrigins.add(`http://${host}`);
+          cookieOrigins.add(`https://${host}`);
         }
       }
 
@@ -332,24 +339,31 @@ class V8CodeCachePool {
           await p.close();
       }
 
-      // CacheStorage does not include the browser's HTTP response cache.
-      // Each persistent slot has its own browser, so this cannot evict a sibling's responses.
+      await ctx.unrouteAll({ behavior: 'ignoreErrors' });
+      await ctx.setOffline(false);
+      await ctx.setExtraHTTPHeaders({});
       const cdp = await workerStorage.exit(() => ctx.newCDPSession(freshBlank));
       try {
         await cdp.send('Network.clearBrowserCookies');
-        for (const origin of slot.origins) {
+        for (const origin of new Set([...slot.origins, ...cookieOrigins])) {
           await cdp.send('Storage.clearDataForOrigin', {
             origin,
             storageTypes: CLEARABLE_STORAGE_TYPES,
           });
         }
-        await cdp.send('Network.clearBrowserCache');
+        // A tunneled response has no observable cache policy. Never reuse
+        // its profile, or issue an eviction through an untrusted path.
+        if ([...slot.origins].some(origin => origin.startsWith('https:') && origin !== slot.proxy.origin?.origin))
+          throw new Error('Untracked HTTPS partition');
+        if (slot.proxy.mutable.size) {
+          await cdp.send('Network.setBypassServiceWorker', { bypass: true });
+          await slot.proxy.evict(freshBlank, slot.origins);
+        }
       } finally {
         await cdp.detach();
       }
 
       // Reset Playwright-level context state
-      await ctx.unrouteAll({ behavior: 'ignoreErrors' });
       await ctx.clearCookies();
       await ctx.clearPermissions();
       const defaults = slot.defaultContextOptions || {};
@@ -357,10 +371,15 @@ class V8CodeCachePool {
       await ctx.setGeolocation(defaults.geolocation ?? null);
       await ctx.setOffline(Boolean(defaults.offline));
 
-      if (freshBlank.isClosed() || ctx.pages().length !== 1 || freshBlank.url() !== 'about:blank')
+      let anchor = freshBlank;
+      if (freshBlank.url() !== 'about:blank') {
+        anchor = await workerStorage.exit(() => ctx.newPage());
+        await freshBlank.close();
+      }
+      if (anchor.isClosed() || ctx.pages().length !== 1 || anchor.url() !== 'about:blank')
         throw new Error('Expected one untouched blank page after cleanup');
       slot.origins.clear();
-      slot.anchorPage = freshBlank;
+      slot.anchorPage = anchor;
     };
 
     const doRelease = async () => {

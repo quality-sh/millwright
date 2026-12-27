@@ -643,6 +643,26 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       );
     }
 
+    // Fold slot-specific switches into Playwright's defaults; Chromium only
+    // honors the last occurrence of --disable-features.
+    source = replaceExact(
+      source,
+      'v8-slot-features',
+      '        const chromeArguments = [...chromiumSwitches()];',
+      `        const chromeArguments = [...chromiumSwitches()];
+        if (args.includes("--disable-features=BackgroundResourceFetch")) {
+          const prefix = "--disable-features=";
+          const index = chromeArguments.findIndex(arg => arg.startsWith(prefix));
+          const features = new Set(disabledFeatures);
+          for (let i = args.length - 1; i >= 0; --i) {
+            if (!args[i].startsWith(prefix)) continue;
+            for (const name of args[i].slice(prefix.length).split(",")) features.add(name);
+            args.splice(i, 1);
+          }
+          chromeArguments[index] = prefix + [...features].join(",");
+        }`,
+    );
+
     if (process.env.MILLWRIGHT_EXPERIMENT_NO_STREAM === '1') {
       // Append to the pinned feature list. A second --disable-features
       // argument would replace Playwright's defaults.

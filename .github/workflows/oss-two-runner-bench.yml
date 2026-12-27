@@ -5,11 +5,11 @@ on:
   workflow_dispatch:
     inputs:
       protocol_sweep:
-        description: "Compare fresh-context JSON, binary CDP, locator reads and stacks on xyflow or Lexical"
+        description: "Compare protocol or V8 cache candidates on xyflow or Lexical"
         type: boolean
         default: false
       protocol_candidates:
-        description: "Candidates: one-write,cbor,locator,window,stacks,protocol-combined,direct (no asset proxy),cbor-profile. Controls included."
+        description: "Candidates: v8cc (pinned HTTPS),one-write,cbor,locator,window,stacks,protocol-combined,direct,cbor-profile. Controls included."
         type: string
         default: ""
       cpu_sweep:

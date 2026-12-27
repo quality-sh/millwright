@@ -42,6 +42,7 @@ const protocolSweep = process.env.BENCH_PROTOCOL_SWEEP === 'true';
 const candidate = process.env.BENCH_CANDIDATE && JSON.parse(process.env.BENCH_CANDIDATE);
 const cpuSweep = protocolSweep || process.env.BENCH_CPU_SWEEP === 'true';
 const cpuVariants = protocolSweep ? {
+  v8cc: { cache: true, httpsCache: true },
   stock: {},
   millwright: {},
   'one-write': { pipe: 'one-write' },
@@ -1101,6 +1102,8 @@ async function runSingleSweepArm({
     cwd: adapter.testCwd,
     env: buildCleanEnv(adapter, chromeBin, {
       ...variant.env,
+      ...(variant.httpsCache && targetUrl.startsWith('https:') ?
+        { MILLWRIGHT_HTTPS_CACHE_ORIGIN: new URL(targetUrl).origin } : {}),
       BENCH_CHROME_ARGS: JSON.stringify(variant.flags ?? []),
       PLAYWRIGHT_JSON_OUTPUT_FILE: jsonReportPath,
       ...(variant.pipe ? { BENCH_PIPE: variant.pipe } : {}),
@@ -1493,7 +1496,7 @@ function buildMarkdownSummary(payload) {
   }
   if (meta.tunnelMode === 'cloudflared' || meta.targetUrlProtocol === 'https') {
     lines.push(
-      `- **HTTPS Tunnel Note:** Over \`https://\`, \`--asset-cache\` tunnels TLS untouched (zero MITM) and \`--pack-renderers\` safely falls back to native isolated contexts; virtual workers, \`--lazy-paint\`, \`--v8-code-cache\`, and \`--node-hosts\` remain active.`,
+      `- **HTTPS:** The asset proxy tunnels TLS by default. The v8cc candidate terminates TLS for the target origin using an ephemeral CA pinned in Chromium.`,
     );
   }
   lines.push('');
@@ -1535,7 +1538,7 @@ function buildMarkdownSummary(payload) {
 
   // Full sweep table
   lines.push('### Concurrency Sweep Results');
-  if (meta.protocolSweep) lines.push(`Fresh-context protocol comparison: ${Object.keys(meta.cpuVariants).join(', ')}. Repeat-control repeats baseline Millwright.`);
+  if (meta.protocolSweep) lines.push(`Protocol comparison: ${Object.keys(meta.cpuVariants).join(', ')}. Repeat-control repeats baseline Millwright.`);
   else if (meta.cpuSweep) lines.push('CPU comparison: stacks combines step and race optimizations; no-stream disables Chromium script streaming. Combined uses both with persistent V8 slots. Repeat-control repeats baseline Millwright.');
   if (meta.skipPss) lines.push('Timing run: process memory sampling disabled. No memory or density estimates.');
   if (diagnose) lines.push('All test processes use two CPUs except four-cpu. Each diagnostic changes one setting from millwright. Direct bypasses the asset proxy; repeat-control repeats millwright.');
@@ -1661,7 +1664,7 @@ function comparisonArms(opts) {
     return arms;
   }
   if (opts.targetApp === 'lexical' && !protocolSweep) return ['stock', 'millwright', 'stacks', 'repeat-control'];
-  if (cpuSweep) return Object.keys(cpuVariants).filter(name => !cpuVariants[name].codecProfile && name !== 'direct');
+  if (cpuSweep) return Object.keys(cpuVariants).filter(name => !cpuVariants[name].codecProfile && name !== 'direct' && name !== 'v8cc');
   if (diagnose) return ['stock', 'millwright', 'four-cpu', 'native-paint', 'two-hosts', 'four-roots', 'direct', 'repeat-control'];
   return opts.comparePaint ? ['stock', 'native-paint', 'millwright'] : ['stock', 'millwright'];
 }
