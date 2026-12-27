@@ -10,10 +10,15 @@ import path from 'node:path';
  * @param {string} arm
  */
 export function experimentArgs(args, arm) {
-  const lifecycle = arm === 'page-lifecycle' || arm === 'chromium-combo';
-  const v8 = arm === 'v8-optin'
+  const trial = new Map([
+    ['st-only', '--single-threaded'],
+    ['st-notf', '--single-threaded --no-turbofan'],
+    ['st-bs-notf', '--single-threaded --battery-saver-mode --no-turbofan'],
+  ]);
+  const lifecycle = arm === 'page-lifecycle' || arm === 'chromium-combo' || trial.has(arm);
+  const v8 = trial.get(arm) ?? (arm === 'v8-optin'
     ? '--disable-optimizing-compilers --single-threaded --min-semi-space-size=8 --max-semi-space-size=16'
-    : arm === 'v8-safe' || arm === 'chromium-combo' ? '--single-threaded --battery-saver-mode' : '';
+    : arm === 'v8-safe' || arm === 'chromium-combo' ? '--single-threaded --battery-saver-mode' : '');
   const js = [v8];
   const features = new Set([
     'BackForwardCache', 'AcceptCHFrame', 'AutofillServerCommunication',

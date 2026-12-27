@@ -52,7 +52,19 @@ const strictSlots = { cache: true, httpsCache: true,
 const packedModules = { shipping: true, focusedOnly: true, packed: true,
   env: { MILLWRIGHT_PACK_V8CC: '1' } };
 const warmPatch = variant => ({ ...variant, env: { ...variant.env, MILLWRIGHT_PATCH_CACHE: '1' } });
+const semi32 = { shipping: true, focusedOnly: true, semi32: true };
+const semiOptions = () => [process.env.NODE_OPTIONS, '--max-semi-space-size=32'].filter(Boolean).join(' ');
+const combo = { ...semi32, chromium: 'st-bs-notf' };
+const w7b = {
+  semi32,
+  'st-only': { shipping: true, chromium: 'st-only' },
+  'st-notf': { shipping: true, chromium: 'st-notf' },
+  'st-bs-notf': { shipping: true, chromium: 'st-bs-notf' },
+  'w7b-combo': combo,
+  'packed-w7b-combo': warmPatch({ ...packedModules, ...combo }),
+};
 const cpuVariants = protocolSweep ? {
+  ...w7b,
   v8cc: { cache: true, httpsCache: true },
   'https-cache': { httpsCache: true },
   'v8cc-preseed': { cache: true, httpsCache: true, preseed: true },
@@ -1225,6 +1237,7 @@ async function runSingleSweepArm({
       ...(variant.race ? { MILLWRIGHT_EXPERIMENT_RACE_STACKS: '1' } : {}),
       ...(variant.nodeFastpath ? { MILLWRIGHT_EXP_STACK_FASTPATH: '1', MILLWRIGHT_EXP_CHANNEL_FASTPATH: '1' } : {}),
       ...(variant.acf ? { NODE_OPTIONS: [variant.env?.NODE_OPTIONS ?? process.env.NODE_OPTIONS, acfFlag].filter(Boolean).join(' ') } : {}),
+      ...(variant.semi32 ? { NODE_OPTIONS: semiOptions() } : {}),
       ...(variant.noStream ? { MILLWRIGHT_EXPERIMENT_NO_STREAM: '1' } : {}),
       ...(cpuTrace ? {
         CHROME_BIN: path.join(__dirname, 'trace-chromium.sh'),
@@ -1779,7 +1792,7 @@ function comparisonArms(opts) {
       throw Error(`Invalid candidate variant: ${variant}`);
     const bin = root => root ? path.resolve(root, 'packages/millwright/bin/millwright.mjs') : MILLWRIGHT_BIN;
     // Compare product modes against the shipping CLI, keeping isolated protocol sweeps opt-in.
-    const shipping = ['millwright', 'v8cc-fast', 'v8cc-20ms', 'packed-https'].includes(variant);
+    const shipping = Object.hasOwn(w7b, variant) || ['millwright', 'v8cc-fast', 'v8cc-20ms', 'packed-https'].includes(variant);
     const control = { shipping, assetCache: process.env.BENCH_ASSET_CACHE === 'true', bin: bin(process.env.BENCH_CONTROL_ROOT) };
     if (process.env.BENCH_ORIGIN_PIN)
       control.flags = [`--ignore-certificate-errors-spki-list=${process.env.BENCH_ORIGIN_PIN}`];
@@ -1795,7 +1808,7 @@ function comparisonArms(opts) {
   if (selection) {
     const candidates = selection.split(',').map(name => name.trim());
     // Native product comparisons use one shipping control and only the requested treatments.
-    const stacked = candidates.every(name => ['v8cc-20ms', 'v8cc-20ms-pc', 'packed-v8cc', 'packed-v8cc-pc'].includes(name));
+    const stacked = candidates.every(name => Object.hasOwn(w7b, name) || ['v8cc-20ms', 'v8cc-20ms-pc', 'packed-v8cc', 'packed-v8cc-pc'].includes(name));
     if (protocolSweep && (stacked || (nativeFour && candidates.every(name => ['packed-https', 'v8cc-fast'].includes(name))))) {
       if (new Set(candidates).size !== candidates.length || opts.workersList.some(w => w > opts.stockMaxWorkers))
         throw Error('Expected distinct candidates and stock at every worker count');
@@ -1902,17 +1915,20 @@ async function main() {
   // Discover exact test suite & subset
   const suite = discoverSuiteSubset(adapter, chromeBin, opts, opts.outDir);
   // Prime only the Node loader, before timing or contacting the app from any arm.
-  if (cpuSweep && arms.some(arm => cpuVariants[arm].env?.MILLWRIGHT_PATCH_CACHE === '1')) {
+  for (const arm of cpuSweep ? arms : []) {
+    const variant = cpuVariants[arm];
+    if (variant.env?.MILLWRIGHT_PATCH_CACHE !== '1') continue;
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-warm-'));
     process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
     const env = { MILLWRIGHT_MEGA_STACK: '1', MILLWRIGHT_PATCH_CACHE: '1', NODE_COMPILE_CACHE: dir };
+    if (variant.chromium) env.MILLWRIGHT_EXPERIMENT_CHROMIUM = variant.chromium;
+    if (variant.semi32) env.NODE_OPTIONS = semiOptions();
     const prime = spawnSync(process.execPath, ['-e',
       `require('./packages/millwright/src/patchLoader'); require('playwright-core')`],
       { cwd: REPO_ROOT, env: buildCleanEnv(adapter, chromeBin, env), encoding: 'utf8' });
     if (prime.status !== 0 || !fs.readdirSync(dir, { recursive: true }).some(f => f.endsWith('.mwpatch')))
       throw Error(`Patch cache warmup failed: ${prime.stderr}`);
-    for (const arm of arms)
-      if (cpuVariants[arm].env?.MILLWRIGHT_PATCH_CACHE === '1') cpuVariants[arm].env.NODE_COMPILE_CACHE = dir;
+    variant.env.NODE_COMPILE_CACHE = dir;
   }
   console.log(
     `[setup] Suite ready: ${suite.filterDescription} (expectedUniqueTests=${suite.expectedUniqueTests}, mode=${suite.mode})`,

@@ -30,7 +30,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   const enabled = value => value === undefined ? defaults : value === '1';
   const fastStacks = enabled(process.env.MILLWRIGHT_EXP_STACK_FASTPATH);
   const chromiumArm = process.env.MILLWRIGHT_EXPERIMENT_CHROMIUM ?? (defaults ? 'chromium-combo' : '');
-  const lifecycle = chromiumArm === 'page-lifecycle' || chromiumArm === 'chromium-combo';
+  const lifecycle = ['page-lifecycle', 'chromium-combo', 'st-only', 'st-notf', 'st-bs-notf'].includes(chromiumArm);
 
   // Keep executable source in Node's own compile-cache trust boundary.
   let cacheDir, loaderHash;
