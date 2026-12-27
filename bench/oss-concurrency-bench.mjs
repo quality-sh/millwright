@@ -64,6 +64,7 @@ const cpuVariants = protocolSweep ? {
   'page-lifecycle': { chromium: 'page-lifecycle' },
   'chromium-combo': { chromium: 'chromium-combo' },
   'mega-stack': megaStack,
+  'packed-https': { ...megaStack, packed: true },
   'mega-stack-acf': { ...megaStack, acf: supportsAcf },
   'adaptive-knee': { focusedOnly: true, adaptive: true },
   direct: { assetCache: false },
@@ -1086,6 +1087,7 @@ async function runSingleSweepArm({
       ...(arm === 'two-hosts' ? ['--node-hosts=2'] : []),
       ...(arm === 'four-roots' ? ['--browser-roots=4'] : []),
       ...(variant.cache ? ['--v8-code-cache'] : []),
+      ...(variant.packed ? ['--pack-renderers', '--renderer-limit=4', '--pack-origin-mode=rewrite'] : []),
       ...(variant.adaptive ? ['--adaptive'] : []),
       'test',
       '-c', adapter.configPath,
@@ -1165,7 +1167,12 @@ async function runSingleSweepArm({
     if (stderrBuf.length < 1 * 1024 * 1024) stderrBuf += chunk.toString('utf8');
   });
 
-  const sampler = setInterval(() => tracker.sample(), SAMPLE_INTERVAL_MS);
+  let peakGroupBytes = 0;
+  const sampler = setInterval(() => {
+    tracker.sample();
+    if (probe && process.env.BENCH_CGROUP)
+      peakGroupBytes = Math.max(peakGroupBytes, Number(benchStat('memory.current')));
+  }, SAMPLE_INTERVAL_MS);
   const timeoutTimer = setTimeout(() => {
     timedOut = true;
     killProcessGroup(child.pid);
@@ -1200,6 +1207,7 @@ async function runSingleSweepArm({
     const sampledCpuSec = tracker.cpuByRole();
     await probeRequest;
     diagnostics = {
+      peakGroupBytes: peakGroupBytes || null,
       originMs,
       coordinator: readJsonSafe(stepsPath),
       sampledCpuSec,
@@ -1234,6 +1242,8 @@ async function runSingleSweepArm({
     if (!(originAssetFetches > 0)) reasons.push('no-remote-assets');
   }
   if (timedOut) reasons.push(`timeout>${perRunTimeoutSec}s`);
+  if (variant.packed && (coordinator?.pack?.packed !== expected || coordinator.pack.isolated))
+    reasons.push('packing-count-mismatch');
   if (protocolSweep && arm !== 'stock' && coordinator?.assetCache !== (variant.assetCache ?? true))
     reasons.push('asset-cache-mode-mismatch');
   if (signal) reasons.push(`signal=${signal}`);
@@ -1515,7 +1525,7 @@ function buildMarkdownSummary(payload) {
   }
   if (meta.tunnelMode === 'cloudflared' || meta.targetUrlProtocol === 'https') {
     lines.push(
-      `- **HTTPS Tunnel Note:** Over \`https://\`, \`--asset-cache\` tunnels TLS untouched (zero MITM) and \`--pack-renderers\` safely falls back to native isolated contexts; virtual workers, \`--lazy-paint\`, \`--v8-code-cache\`, and \`--node-hosts\` remain active.`,
+      `- **HTTPS:** Only registered packed aliases terminate TLS locally. Other CONNECT requests tunnel unchanged.`,
     );
   }
   lines.push('');
@@ -1676,6 +1686,8 @@ function comparisonArms(opts) {
   }
   if (selection) {
     const candidates = selection.split(',').map(name => name.trim());
+    if (candidates.includes('packed-https') && !candidates.includes('mega-stack'))
+      candidates.unshift('mega-stack');
     const arms = ['stock', 'millwright', ...candidates, 'repeat-control'];
     if (!protocolSweep || new Set(arms).size !== arms.length || arms.some(name => !Object.hasOwn(cpuVariants, name)))
       throw Error(`Invalid protocol candidates: ${selection}. Select distinct experiments with protocol_sweep enabled.`);

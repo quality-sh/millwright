@@ -7,7 +7,7 @@
 // 127.0.0.1:0 (Tier-1 loopback security).
 //
 // Isolation & correctness guarantees:
-// 1. HTTPS CONNECT requests are tunneled untouched at TCP level (never MITMs TLS).
+// 1. CONNECT tunnels untouched except for registered HTTPS packing aliases.
 // 2. Only static HTTP GET 200 responses with EXPLICIT RFC-9111 shared-cache headers are cached:
 //    - Must contain Cache-Control with `immutable` OR positive `s-maxage`/`max-age`.
 //    - Unmarked responses (no Cache-Control) are NEVER cached.
@@ -21,6 +21,9 @@
 //    so user route mocks ALWAYS take precedence with zero LIFO hacks.
 
 const http = require('node:http');
+const https = require('node:https');
+const tls = require('node:tls');
+const { localIdentity } = require('./localIdentity.js');
 const net = require('node:net');
 const { SyntheticOriginRouter, MAX_REWRITE_BODY_BYTES } = require('./syntheticOriginRouter.js');
 
@@ -80,10 +83,10 @@ const ASSET_DESTINATIONS = new Set(['script', 'style', 'font', 'image', 'audio',
 const ASSET_PATH = /\.(?:m?js|css|woff2?|ttf|otf|png|jpe?g|webp|gif|ico|svg|avif)$/i;
 
 // @provenance rule: rule_mw_proxy_static_assets
-function isEligibleRequest(method, url, headers) {
+function isEligibleRequest(method, url, headers, secure = false) {
   if (method !== 'GET')
     return false;
-  if (!url || !url.startsWith('http://'))
+  if (!url || !url.startsWith(secure ? 'https://' : 'http://'))
     return false;
   if (!headers)
     return false;
@@ -463,6 +466,11 @@ class SharedAssetProxy {
     return port === this._port && (h === '127.0.0.1' || h === 'localhost' || h === '::1');
   }
 
+  packedPin() {
+    this._identity ??= localIdentity('*.localhost');
+    return this._identity.pin;
+  }
+
   // @provenance rule: rule_mw_proxy_https_passthrough
   _handleConnect(req, clientSocket, head) {
     this.tunnels++;
@@ -472,6 +480,19 @@ class SharedAssetProxy {
       return;
     }
 
+    const authority = target.port === 443 ? target.host : `${target.host}:${target.port}`;
+    const route = this._router.resolve(authority);
+    if (route?.syntheticOrigin === `https://${authority}` && this._identity) {
+      clientSocket.on('error', () => clientSocket.destroy());
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head.length) clientSocket.unshift(head);
+      const secure = new tls.TLSSocket(clientSocket, { isServer: true, secureContext: this._identity.context });
+      secure.on('error', () => secure.destroy());
+      secure.packedRoute = route;
+      this._tlsHttp ??= http.createServer((req, res) => this._handleHttpRequest(req, res, req.socket.packedRoute));
+      this._tlsHttp.emit('connection', secure);
+      return;
+    }
     const upstream = net.connect({ host: target.host, port: target.port });
     this._activeSockets.add(upstream);
     upstream.on('close', () => this._activeSockets.delete(upstream));
@@ -510,11 +531,15 @@ class SharedAssetProxy {
     });
   }
 
-  _handleHttpRequest(clientReq, clientRes) {
+  _handleHttpRequest(clientReq, clientRes, secureRoute) {
     let parsed;
     try {
       const rawUrl = clientReq.url || '';
-      if (rawUrl.startsWith('http://') || rawUrl.startsWith('https://')) {
+      if (secureRoute) {
+        if (!rawUrl.startsWith('/') || clientReq.headers.host !== secureRoute.syntheticHost)
+          throw new Error('Unexpected CONNECT authority');
+        parsed = new URL(secureRoute.syntheticOrigin + rawUrl);
+      } else if (rawUrl.startsWith('http://') || rawUrl.startsWith('https://')) {
         parsed = new URL(rawUrl);
       } else if (clientReq.headers.host) {
         parsed = new URL(rawUrl, `http://${clientReq.headers.host}`);
@@ -529,13 +554,18 @@ class SharedAssetProxy {
       return;
     }
 
-    if (parsed.protocol !== 'http:') {
+    if (parsed.protocol !== (secureRoute ? 'https:' : 'http:')) {
       clientRes.writeHead(501);
       clientRes.end('Unsupported proxy protocol');
       return;
     }
 
     const syn = this._router.resolve(parsed.host);
+    if ((secureRoute && syn !== secureRoute) || (syn && syn.syntheticOrigin !== parsed.origin)) {
+      clientRes.writeHead(421);
+      clientRes.end();
+      return;
+    }
     const targetHost = syn
       ? syn.realHostname
       : (parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')
@@ -554,7 +584,7 @@ class SharedAssetProxy {
     //   host-dependent assets without Vary: Host can never leak across tests.
     const cacheKeyUrl = this._router.getCacheKeyUrl(parsed, syn);
     const cacheEnabled = process.env.MILLWRIGHT_ASSET_CACHE === '1' || !syn;
-    const eligible = cacheEnabled && isEligibleRequest(clientReq.method, cacheKeyUrl, clientReq.headers);
+    const eligible = cacheEnabled && isEligibleRequest(clientReq.method, cacheKeyUrl, clientReq.headers, !!secureRoute);
 
     if (!eligible) {
       this.bypassed++;
@@ -620,20 +650,22 @@ class SharedAssetProxy {
       reqHeaders.host = parsed.host;
     }
 
-    const upstreamReq = http.request(
+    const transport = parsed.protocol === 'https:' ? https : http;
+    const upstreamReq = transport.request(
       {
         hostname: targetHost,
         port: targetPort,
         method: clientReq.method,
         path: parsed.pathname + parsed.search,
         headers: reqHeaders,
-        agent: this._agent,
+        agent: transport === https ? https.globalAgent : this._agent,
       },
       (upstreamRes) => {
         const status = upstreamRes.statusCode || 502;
         const statusMessage = upstreamRes.statusMessage;
 
-        const policy = tryCache ? evaluateCacheableResponse(status, upstreamRes.headers, clientReq.headers) : null;
+        const immutable = transport === http || parseCacheControl(upstreamRes.headers['cache-control']).has('immutable');
+        const policy = tryCache && immutable ? evaluateCacheableResponse(status, upstreamRes.headers, clientReq.headers) : null;
         const contentLength = parseNonNegativeInt(String(upstreamRes.headers['content-length'] || ''));
         const tooLarge = contentLength !== null && contentLength > MAX_ENTRY_BYTES;
 

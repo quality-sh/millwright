@@ -273,6 +273,9 @@ const packRenderersRun = spawnSync(
 );
 if (packRenderersRun.status !== 0)
   failed = true;
+if (spawnSync(process.execPath, [path.join(__dirname, 'packed-https.mjs')], {
+  stdio: 'inherit', env: { ...process.env, ...(chromeBin ? { CHROME_BIN: chromeBin } : {}) },
+}).status !== 0) failed = true;
 
 // Verify declarative millwright.config.json, explicit rewrite mode, host-dependent cache isolation,
 // and declarative isolateTests native-context fallback

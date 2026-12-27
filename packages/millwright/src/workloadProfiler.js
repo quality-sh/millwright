@@ -550,7 +550,7 @@ function buildCompatibilityAudit({
     notes.push('No process.chdir() calls detected — safe for virtual workers (workerIsolation: "virtual").');
   }
   if (targetProtocol === 'https' || targetProtocol === 'mixed') {
-    notes.push('HTTPS traffic detected — --asset-cache and --pack-renderers are HTTP-only; HTTPS traffic passes through safely via TCP CONNECT tunnel without breaking.');
+    notes.push('HTTPS traffic uses a CONNECT tunnel unless --pack-renderers assigns a local TLS alias.');
   }
   if (configMerged.nonPackableReasons.length > 0) {
     notes.push(`Playwright config defines project/global non-packable options (${configMerged.nonPackableReasons.join(', ')}) — packed renderers would fall back to native contexts for affected projects.`);
@@ -1539,7 +1539,7 @@ function buildRecommendations(audit, sample) {
     } else {
       recommendedProfile = 'balanced';
       if (!httpEligible) {
-        reasons.push('HTTPS target — using "balanced" virtual-worker high-density preset (HTTPS tunnels cleanly; packed renderers are HTTP-only).');
+        reasons.push('HTTPS target — using "balanced" virtual-worker high-density preset; packed TLS aliases require explicit opt-in.');
       } else if (packablePct < 50) {
         reasons.push(`Packable qualification is ${packablePct}% (due to config/spec context options) — using "balanced" virtual-worker preset.`);
       } else {
@@ -1707,7 +1707,7 @@ function formatProfileReport(report) {
   lines.push(`   Config:               ${c.configPath || '(not found; scanned cwd)'}${c.baseConfigPath ? ` (base: ${c.baseConfigPath})` : ''}`);
   lines.push(`   Specs scanned:        ${c.specFilesCount} spec(s), ${c.setupFilesCount} setup(s) under ${c.scanRoot}${c.scopedToExecuted ? ' (executed specs)' : ''}`);
   lines.push(`   Virtual workers:      ${c.hasProcessChdir ? `BLOCKED (process.chdir in ${c.processChdirFiles.join(', ')})` : 'COMPATIBLE (no process.chdir)'}`);
-  lines.push(`   Target protocol:      ${protocol}${(protocol === 'https' || protocol === 'mixed') ? ' (HTTPS passes through safely; asset-cache & pack-renderers are HTTP-only)' : ''}`);
+  lines.push(`   Target protocol:      ${protocol}${(protocol === 'https' || protocol === 'mixed') ? ' (HTTPS tunnels by default)' : ''}`);
   lines.push(`   Pack origin mode:     ${originMode}${c.originModeProbe ? ` (${c.originModeProbe.reason})` : ''}`);
   lines.push(`   Pack qualification:   ${c.packableFilePct}% files packable (${c.packableFilesCount}/${c.specFilesCount}), effective=${c.effectivePackablePct}%`);
   if (c.configNonPackableReasons.length > 0) {

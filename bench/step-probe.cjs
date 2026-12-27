@@ -43,6 +43,7 @@ module.exports = class StepProbe {
     fs.writeFileSync(process.env.BENCH_STEPS, JSON.stringify({
       assetCache: process.env.MILLWRIGHT_ASSET_CACHE === undefined ? null : process.env.MILLWRIGHT_ASSET_CACHE === '1',
       slotReuse: slots ? { hits: slots.hits, misses: slots.misses } : null,
+      pack: require.cache[require.resolve('../packages/millwright/src/packedRendererPool.js')]?.exports.packedRendererPool.getStats(),
       cpus: os.availableParallelism(),
       processCpuSec: (cpu.user + cpu.system) / 1e6,
       loopBusy: performance.eventLoopUtilization(this.start).utilization,

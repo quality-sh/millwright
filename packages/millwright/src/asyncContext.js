@@ -99,6 +99,8 @@ async function applyMillwrightChromiumLaunchOptions(launchOptions) {
     const limit = Math.max(1, Number(process.env.MILLWRIGHT_RENDERER_LIMIT || Math.min(4, Math.max(2, os.cpus().length))));
     const filtered = args.filter(a => !String(a).startsWith('--renderer-process-limit='));
     filtered.push(`--renderer-process-limit=${limit}`);
+    const pin = process.env.MILLWRIGHT_SHARED_PROXY_PIN || sharedAssetProxy.packedPin();
+    filtered.push(`--ignore-certificate-errors-spki-list=${pin}`);
     effectiveOpts.args = filtered;
   }
   applyFastHeadlessLaunchArgs(effectiveOpts);

@@ -1,0 +1,61 @@
+name: High W SPA
+on:
+  push:
+    branches: [exp/packed-https-128]
+    paths: ['.github/workflows/highw.yml', 'bench/spa-wait/**', 'bench/highw*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sweep:
+    strategy:
+      fail-fast: false
+      matrix:
+        w: [32,64,128]
+    runs-on: ubuntu-latest
+    timeout-minutes: 23
+    env:
+      PARALLEL: ${{ matrix.w }}
+      SPA_BASE_URL: http://127.0.0.1:3017
+      SPA_TESTS: 256
+      BENCH_PROBE: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: |
+          npm ci
+          npx playwright install --with-deps chromium-headless-shell
+          cargo build --release --bin millwright-sched
+          bash bench/highw-group.sh pack4 ramp4 paced4 paced6 paced8
+      - run: |
+          mkdir -p results
+          SPA_PORT=3017 taskset -c 2,3 node bench/spa-wait/spa-server.mjs >results/server.log 2>&1 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          curl --retry 6 --retry-connrefused -fsS "$SPA_BASE_URL/login" >/dev/null
+          taskset -pc "$server"
+          cat "/proc/$server/cgroup"
+          modes=(pack4 ramp4 paced4 paced6 paced8)
+          for mode in "${modes[@]}"; do
+            prefix="$PWD/results/$mode-$PARALLEL"
+            export BENCH_STEPS="$prefix.steps" PLAYWRIGHT_JSON_OUTPUT_FILE="$prefix.json"
+            export CHECK_PACK=1 MILLWRIGHT_WAVE0_PACE=1
+            export MILLWRIGHT_PACK_ADMIT_MS=200 MILLWRIGHT_PACK_WAVE_ONLY=0
+            if [[ "$mode" == pack4 ]]; then export MILLWRIGHT_PACK_ADMIT_MS=0; fi
+            if [[ "$mode" == ramp4 ]]; then export MILLWRIGHT_PACK_WAVE_ONLY=1; fi
+            args=(node packages/millwright/bin/millwright.mjs --no-config --worker-isolation=virtual --lazy-paint --asset-cache
+              --pack-renderers --renderer-limit="${mode: -1}" --pack-origin-mode=passthrough)
+            python3 bench/highw.py "$prefix.resources" "/sys/fs/cgroup/highw-$mode" "${args[@]}" test -c bench/spa-wait/playwright.config.mjs --workers="$PARALLEL" >"$prefix.log" 2>&1 || tail -30 "$prefix.log"
+            cat "$prefix.resources"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: spa-${{ matrix.w }}
+          path: results/
+          if-no-files-found: error
