@@ -1810,7 +1810,8 @@ function comparisonArms(opts) {
     // Native product comparisons use one shipping control and only the requested treatments.
     const stacked = candidates.every(name => Object.hasOwn(w7b, name) || ['v8cc-20ms', 'v8cc-20ms-pc', 'packed-v8cc', 'packed-v8cc-pc'].includes(name));
     if (protocolSweep && (stacked || (nativeFour && candidates.every(name => ['packed-https', 'v8cc-fast'].includes(name))))) {
-      if (new Set(candidates).size !== candidates.length || opts.workersList.some(w => w > opts.stockMaxWorkers))
+      // Keep the low-W stock baseline but avoid an OOM ahead of the W64 control.
+      if (new Set(candidates).size !== candidates.length || (!candidates.includes('w7b-combo') && opts.workersList.some(w => w > opts.stockMaxWorkers)))
         throw Error('Expected distinct candidates and stock at every worker count');
       cpuVariants.millwright = { shipping: true, bin: process.env.BENCH_MAIN_BIN };
       cpuVariants['packed-https'] = { shipping: true, packed: true };
