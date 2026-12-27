@@ -103,3 +103,22 @@ navigation). Omitting MW's required `--disable-threaded-animation` in an
 initial manual launch allowed a click during motion. Keep the real flags.
 `node --test bench/oss-concurrency-bench.test.js` passed 17/17 before and
 with the experiment. Passing probes are not proof of universal equivalence.
+
+## GitHub Actions, two CPUs
+
+- [xyflow](https://github.com/quality-sh/millwright/actions/runs/52076759662):
+  W6, 58/58 in all arms. Wall stock 19.95 s, MW 14.78 s, smart 14.57 s,
+  repeat MW 14.70 s. Smart p95 2053 ms vs 2291/2200 ms. One sweep only.
+- [SPA](https://github.com/quality-sh/millwright/actions/runs/52076761028):
+  W8 one-root cached, 48 journeys, three successful runs per arm. MW wall
+  34.83/34.81/35.08 s, smart 33.46/34.87/32.89 s, median -3.9%. Same run's
+  conformance reached the profiler after passing Chromium capture parity 4/4;
+  duration skew 2.27 vs required >=3 and mixed vs HTTP stopped the suite.
+- [Profiler isolation](https://github.com/quality-sh/millwright/actions/runs/52077424699):
+  both arms failed the same two assertions. Duration skew was 1.26 disabled
+  vs 2.45 enabled, and both reported mixed. These reproduce without the patch;
+  full conformance remains unverified.
+- [Lexical smoke](https://github.com/quality-sh/millwright/actions/runs/52076760270):
+  only one Clear test by default, passed all arms. The first attempt at the
+  full historical filter hit ERR_EMPTY_RESPONSE in relay verification before
+  any test (52077046328).
