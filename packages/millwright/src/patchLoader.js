@@ -676,13 +676,13 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
                 resumeAt = deadline;
             } finally {
               this._page.__park = false;
-              process.__meter.sleep += Date.now() - parkedAt; (this._page.__sleeps ??= []).push([parkedAt, Date.now()]);
+              if (process.__meter) { process.__meter.sleep += Date.now() - parkedAt; (this._page.__sleeps ??= []).push([parkedAt, Date.now()]); }
               clearTimeout(timer);
             }`);
     }
-    else {
+    else if (process.__meter) {
       source = source.replace('const actionPromise = new Promise((f) => setTimeout(f, timeout));', 'const parkedAt = Date.now(); if(progress2.__assert) this._page.__park=true; $&')
-        .replace('], actionPromise));', '$& this._page.__park=false; process.__meter.sleep += Date.now() - parkedAt; (this._page.__sleeps ??= []).push([parkedAt, Date.now()]);');
+        .replace('], actionPromise));', '$& this._page.__park=false; if (process.__meter) { process.__meter.sleep += Date.now() - parkedAt; (this._page.__sleeps ??= []).push([parkedAt, Date.now()]); }');
     }
     if (lifecycle || chromiumArm === 'v8-safe' || chromiumArm === 'v8-optin') {
       const pool = require('node:url').pathToFileURL(path.join(__dirname, 'browserPool.mjs')).href;

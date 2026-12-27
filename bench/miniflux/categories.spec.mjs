@@ -27,12 +27,12 @@ for (let i = 1; i <= Math.max(64, Number(process.env.PARALLEL)); i++) {
     expect(category).toBeDefined();
     const url = `http://127.0.0.1:3000/v1/categories/${category.id}`;
     expect((await page.request.put(url, { headers, data: { title: `edited-${title}` } })).ok()).toBeTruthy();
-    process.__meter.api += Date.now() - api;
+    if (process.__meter) process.__meter.api += Date.now() - api;
     await page.reload();
     await expect(page.locator('.category-item .item-title', { hasText: `edited-${title}` })).toBeVisible();
     const del = Date.now();
     expect((await page.request.delete(url, { headers })).ok()).toBeTruthy();
-    process.__meter.api += Date.now() - del;
+    if (process.__meter) process.__meter.api += Date.now() - del;
     await page.goto('/logout');
     await expect(page.locator('#form-username')).toBeVisible();
   });

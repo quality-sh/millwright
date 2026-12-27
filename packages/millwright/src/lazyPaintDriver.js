@@ -177,7 +177,7 @@ class LazyPaintDriver {
     try {
       const wantDisplay = Boolean(forceDisplay || this._paintDemand > 0);
       const sendFn = this._origSend || this._client.send.bind(this._client);
-      if (this._page?.__park || this._navigation) process.__meter.parkedFrames++;
+      if (process.__meter && (this._page?.__park || this._navigation)) process.__meter.parkedFrames++;
       const res = await sendFn('HeadlessExperimental.beginFrame', {
         noDisplayUpdates: !wantDisplay,
       });

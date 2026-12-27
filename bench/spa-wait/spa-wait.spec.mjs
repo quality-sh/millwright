@@ -30,12 +30,14 @@ for (let i = 0; i < Number(process.env.SPA_TESTS || 48); i++) {
     await expect(page.getByRole('status')).toHaveText('2 projects');
     await expect(page.getByText(proj)).toBeVisible();
 
-    const impl = page._connection.toImpl(page);
-    const ready = await page.evaluate(() => window.readyTimes);
-    for (const t of ready) {
-      const sleep = impl.__sleeps?.find(([a,b]) => a <= t && t <= b);
-      process.__meter.tail += sleep ? sleep[1] - t : 0;
-      process.__meter.ready++;
+    if (process.__meter) {
+      const impl = page._connection.toImpl(page);
+      const ready = await page.evaluate(() => window.readyTimes);
+      for (const t of ready) {
+        const sleep = impl.__sleeps?.find(([a,b]) => a <= t && t <= b);
+        process.__meter.tail += sleep ? sleep[1] - t : 0;
+        process.__meter.ready++;
+      }
     }
     // 4. Sign out and verify isolated session teardown
     await page.getByRole('button', { name: 'Sign out' }).click();
