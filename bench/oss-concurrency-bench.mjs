@@ -1155,6 +1155,7 @@ async function runSingleSweepArm({
 
   if (variant.pipe || variant.locator || variant.overlap)
     nodeArgs.unshift('--require', path.join(__dirname, 'protocol-experiment.cjs'));
+  if (variant.semi) nodeArgs.unshift(`--max-semi-space-size=${variant.semi}`);
   const traceDir = path.join(outDir, `cpu-${safeArm}-w${workers}`);
   if (cpuTrace) {
     if (!chromeBin) throw new Error('CPU tracing requires a Chromium executable');
@@ -1771,6 +1772,20 @@ function buildMarkdownSummary(payload) {
 
 function comparisonArms(opts) {
   const selection = process.env.BENCH_PROTOCOL_CANDIDATES?.trim();
+  if (protocolSweep && selection === 'w6-profile')
+    return opts.targetApp === 'grafana' ? ['v8cc-20ms-pc', 'packed-v8cc-pc'] : ['packed-v8cc-pc'];
+  if (protocolSweep && /^w6-(16|32|64|stock|maglev)$/.test(selection)) {
+    if (cpuTrace) throw Error('Timing only');
+    const value = selection.slice(3);
+    const arms = ['control-1', 'treatment-1', 'treatment-2', 'control-2'];
+    for (const arm of arms) {
+      const variant = cpuVariants[arm] = warmPatch(packedModules);
+      if (arm.startsWith('control')) continue;
+      if (Number(value)) variant.semi = Number(value);
+      else variant.env.MW_BENCH_TIER = value;
+    }
+    return arms;
+  }
   if (candidate) {
     if (opts.tunnelMode !== 'local' || !protocolSweep || selection || opts.runProfile || opts.workersList.length !== 1)
       throw Error('ABBA requires a local single-worker-count protocol sweep without profiling or other candidates');

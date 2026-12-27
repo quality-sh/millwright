@@ -11,7 +11,9 @@ import path from 'node:path';
  */
 export function experimentArgs(args, arm) {
   const lifecycle = arm === 'page-lifecycle' || arm === 'chromium-combo';
-  const v8 = arm === 'v8-optin'
+  const v8 = process.env.MW_BENCH_TIER === 'stock' ? ''
+    : process.env.MW_BENCH_TIER === 'maglev' ? '--single-threaded --sparkplug --maglev --no-turbofan'
+    : arm === 'v8-optin'
     ? '--disable-optimizing-compilers --single-threaded --min-semi-space-size=8 --max-semi-space-size=16'
     : arm === 'v8-safe' || arm === 'chromium-combo' ? '--single-threaded --battery-saver-mode' : '';
   const js = [v8];

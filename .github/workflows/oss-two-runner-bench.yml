@@ -629,6 +629,8 @@ jobs:
           if [[ "$BENCH_PROTOCOL_CANDIDATES" == packed-v8cc-pc ]]; then
             export BENCH_MAIN_BIN="$PWD/main-control/packages/millwright/bin/millwright.mjs"
             ln -s "$PWD/node_modules" main-control/node_modules
+          fi
+          if [[ "$BENCH_PROTOCOL_CANDIDATES" == packed-v8cc-pc || "$BENCH_PROTOCOL_CANDIDATES" == w6-* ]]; then
             export BENCH_ARM_CGROUP=1
             sudo chown "$USER" "$BENCH_CGROUP/cgroup.kill"
           fi
