@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
 
 const rootDir = path.resolve(process.env.STATIC_DIR || '/tmp/target-app/dist');
@@ -69,7 +70,11 @@ function serveFile(req, res, filePath, isSpaFallback = false) {
   });
 }
 
-const server = http.createServer((req, res) => {
+const server = process.env.BENCH_TLS_KEY ? https.createServer({
+  key: fs.readFileSync(process.env.BENCH_TLS_KEY),
+  cert: fs.readFileSync(process.env.NODE_EXTRA_CA_CERTS),
+}) : http.createServer();
+server.on('request', (req, res) => {
   const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
   const pathname = decodeURIComponent(urlObj.pathname);
 
@@ -119,5 +124,5 @@ const server = http.createServer((req, res) => {
 server.keepAliveTimeout = 65_000;
 server.headersTimeout = 66_000;
 server.listen(port, '127.0.0.1', () => {
-  console.log(`[mw-static-server] Serving ${rootDir} on http://127.0.0.1:${server.address().port}`);
+  console.log(`[mw-static-server] Serving ${rootDir} on ${process.env.BENCH_TLS_KEY ? 'https' : 'http'}://127.0.0.1:${server.address().port}`);
 });

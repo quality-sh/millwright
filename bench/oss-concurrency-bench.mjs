@@ -68,7 +68,7 @@ const cpuVariants = protocolSweep ? {
   'chromium-combo': { chromium: 'chromium-combo' },
   'mega-stack': megaStack,
   'v8cc-fast': { cache: true, httpsCache: true,
-    env: { MILLWRIGHT_MEGA_STACK: '1', MILLWRIGHT_V8_FAST_RESET: '1' } },
+    env: { MILLWRIGHT_MEGA_STACK: '1' } },
   'mega-https-cache': { ...megaStack, httpsCache: true },
   'packed-https': { ...megaStack, packed: true },
   'mega-stack-acf': { ...megaStack, acf: supportsAcf },
@@ -1136,7 +1136,7 @@ async function runSingleSweepArm({
     cwd: adapter.testCwd,
     env: buildCleanEnv(adapter, chromeBin, {
       // Keep isolated sweep arms and their legacy controls comparable.
-      ...(cpuSweep ? { MILLWRIGHT_MEGA_STACK: '0' } : {}),
+      ...(cpuSweep ? { MILLWRIGHT_MEGA_STACK: variant.shipping ? '1' : '0' } : {}),
       ...variant.env,
       ...(variant.chromium ? { MILLWRIGHT_EXPERIMENT_CHROMIUM: variant.chromium } : {}),
       ...(variant.preseed ? {
@@ -1696,7 +1696,11 @@ function comparisonArms(opts) {
     if (!Object.hasOwn(cpuVariants, variant) || ['stock', 'repeat-control'].includes(variant))
       throw Error(`Invalid candidate variant: ${variant}`);
     const bin = root => root ? path.resolve(root, 'packages/millwright/bin/millwright.mjs') : MILLWRIGHT_BIN;
-    const control = { assetCache: process.env.BENCH_ASSET_CACHE === 'true', bin: bin(process.env.BENCH_CONTROL_ROOT) };
+    // Compare product modes against the shipping CLI, keeping isolated protocol sweeps opt-in.
+    const shipping = ['millwright', 'v8cc-fast', 'packed-https'].includes(variant);
+    const control = { shipping, assetCache: process.env.BENCH_ASSET_CACHE === 'true', bin: bin(process.env.BENCH_CONTROL_ROOT) };
+    if (process.env.BENCH_ORIGIN_PIN)
+      control.flags = [`--ignore-certificate-errors-spki-list=${process.env.BENCH_ORIGIN_PIN}`];
     if (candidate.ref && !process.env.BENCH_CANDIDATE_ROOT) throw Error('Missing candidate checkout');
     const treatment = { ...control, ...cpuVariants[variant], flags: candidate.flags,
       env: { ...cpuVariants[variant].env, ...candidate.env },
