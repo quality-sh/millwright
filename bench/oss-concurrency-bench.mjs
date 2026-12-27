@@ -65,6 +65,7 @@ const cpuVariants = protocolSweep ? {
   'chromium-combo': { chromium: 'chromium-combo' },
   'mega-stack': megaStack,
   'mega-stack-one-root': { ...megaStack, browserRoots: 1 },
+  'mega-stack-one-root-locator': { ...megaStack, browserRoots: 1, locator: true },
   'mega-stack-acf': { ...megaStack, acf: supportsAcf },
   'adaptive-knee': { focusedOnly: true, adaptive: true },
   direct: { assetCache: false },
