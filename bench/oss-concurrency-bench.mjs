@@ -71,6 +71,7 @@ const cpuVariants = protocolSweep ? {
     env: { MILLWRIGHT_MEGA_STACK: '1' } },
   'mega-https-cache': { ...megaStack, httpsCache: true },
   'packed-https': { ...megaStack, packed: true },
+  'packed-v8cc': { ...megaStack, packed: true, env: { ...megaStack.env, MILLWRIGHT_PACK_V8CC: '1' } },
   'mega-stack-acf': { ...megaStack, acf: supportsAcf },
   'adaptive-knee': { focusedOnly: true, adaptive: true },
   direct: { assetCache: false },
@@ -1138,6 +1139,11 @@ async function runSingleSweepArm({
       // Keep isolated sweep arms and their legacy controls comparable.
       ...(cpuSweep ? { MILLWRIGHT_MEGA_STACK: variant.shipping ? '1' : '0' } : {}),
       ...variant.env,
+      // This pinned Lexical entry only compares import.meta.url against WorkerUrl.
+      // The separate factory chunk computing WorkerUrl must stay document-local.
+      ...(variant.env?.MILLWRIGHT_PACK_V8CC && adapter.id === 'lexical' ? {
+        MILLWRIGHT_PACK_REVIEWED_SHA256: '266045bfeec91f39add6d336f6bb61f538fd26206a008d5132bb7b9c3aa55a3a',
+      } : {}),
       ...(variant.chromium ? { MILLWRIGHT_EXPERIMENT_CHROMIUM: variant.chromium } : {}),
       ...(variant.preseed ? {
         MILLWRIGHT_V8_PRESEED_URL: adapter.id === 'lexical' ? 'http://localhost:4000/' : targetUrl,
@@ -1718,6 +1724,8 @@ function comparisonArms(opts) {
       for (const arm of ['millwright', 'repeat-control'])
         cpuVariants[arm] = { env: { MILLWRIGHT_MEGA_STACK: '1' } };
     }
+    if (candidates.includes('packed-v8cc') && !candidates.includes('packed-https'))
+      candidates.unshift('packed-https');
     if (candidates.includes('packed-https') && !candidates.includes('mega-stack'))
       candidates.unshift('mega-stack');
     const arms = ['stock', 'millwright', ...candidates, 'repeat-control'];

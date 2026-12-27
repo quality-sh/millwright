@@ -13,6 +13,8 @@ const { AsyncLocalStorage } = require('node:async_hooks');
 const { sharedAssetProxy } = require('./assetCache.js');
 
 const workerStorage = new AsyncLocalStorage();
+/** @type {WeakMap<Browser, {context: import('playwright').BrowserContext, options: import('playwright').BrowserContextOptions}>} */
+const packedProfiles = new WeakMap();
 
 class VirtualWorkerExitError extends Error {
   /** @param {number | string} code */
@@ -119,6 +121,8 @@ async function applyMillwrightChromiumLaunchOptions(launchOptions) {
     const limit = Math.max(1, Number(process.env.MILLWRIGHT_RENDERER_LIMIT || Math.min(4, Math.max(2, os.cpus().length))));
     const filtered = args.filter(a => !String(a).startsWith('--renderer-process-limit='));
     filtered.push(`--renderer-process-limit=${limit}`);
+    if (process.env.MILLWRIGHT_PACK_V8CC === '1')
+      filtered.push('--disable-features=SplitCodeCacheByNetworkIsolationKey', '--disable-features=BackgroundResourceFetch');
     effectiveOpts.args = filtered;
   }
   applyFastHeadlessLaunchArgs(effectiveOpts);
@@ -173,7 +177,7 @@ class SharedBrowserPool {
     // A speculative failure should be reported by the actual browser fixture.
     /** @type {Promise<Browser | void>[]} */
     const launches = Array.from({ length: roots }, (_, index) =>
-      this.acquire(require('playwright'), 'chromium', index, options));
+      this.acquire(require('playwright'), 'chromium', index, options, Reflect.get(use, 'viewport')));
     if (process.env.MILLWRIGHT_V8_FAST_RESET === '1' && process.env.MILLWRIGHT_V8_CODE_CACHE === '1') {
       const { v8CodeCachePool } = require('./v8CodeCachePool.js');
       launches.push(v8CodeCachePool.prewarm(use, options, Math.min(config.config.workers, groups.length)));
@@ -187,9 +191,10 @@ class SharedBrowserPool {
    * @param {'chromium' | 'webkit' | 'firefox'} browserName
    * @param {number} rootIdx
    * @param {LaunchOptions} launchOptions
+   * @param {import('playwright').BrowserContextOptions['viewport']} [viewport]
    * @returns {Promise<Browser>}
    */
-  async acquire(playwright, browserName, rootIdx, launchOptions) {
+  async acquire(playwright, browserName, rootIdx, launchOptions, viewport) {
     const sig = launchOptionsSignature(launchOptions);
     const key = `${browserName}:${rootIdx}:${sig}`;
     const entry = this._browsers.get(key);
@@ -197,7 +202,7 @@ class SharedBrowserPool {
       const existing = await entry;
       if (existing.isConnected()) return existing;
       if (this._browsers.get(key) === entry) this._browsers.delete(key);
-      return this.acquire(playwright, browserName, rootIdx, launchOptions);
+      return this.acquire(playwright, browserName, rootIdx, launchOptions, viewport);
     }
 
     // Publish the entire flight before option preparation can yield or re-enter.
@@ -205,6 +210,21 @@ class SharedBrowserPool {
       const options = browserName === 'chromium'
         ? await applyMillwrightChromiumLaunchOptions(launchOptions)
         : { ...launchOptions };
+      if (browserName === 'chromium' && process.env.MILLWRIGHT_PACK_RENDERERS === '1' &&
+          process.env.MILLWRIGHT_PACK_V8CC === '1' && !launchOptions.proxy) {
+        // Empty path requests a fresh, Playwright-owned temporary profile per root.
+        /** @type {import('playwright').BrowserContextOptions} */
+        const defaults = {
+          acceptDownloads: true, bypassCSP: false, colorScheme: 'light', hasTouch: false,
+          ignoreHTTPSErrors: false, isMobile: false, javaScriptEnabled: true, locale: 'en-US',
+          offline: false, serviceWorkers: 'allow', viewport: viewport ?? { width: 1280, height: 720 },
+        };
+        const context = await playwright.chromium.launchPersistentContext('', { ...options, ...defaults });
+        const browser = context.browser();
+        if (!browser) throw Error('Missing packed Chromium root');
+        packedProfiles.set(browser, { context, options: defaults });
+        return browser;
+      }
       return playwright[browserName].launch(options);
     }));
     this._browsers.set(key, launchPromise);
@@ -415,6 +435,7 @@ function installProcessHooks() {
 }
 
 module.exports = {
+  packedProfiles,
   workerStorage,
   VirtualWorkerExitError,
   sharedBrowserPool,
