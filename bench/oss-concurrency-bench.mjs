@@ -555,15 +555,15 @@ function buildCleanEnv(adapter, chromeBin, extra = {}) {
   };
 }
 
-function walkPlaywrightSuites(suites, parentTitles = [], visitor) {
+function walkPlaywrightSuites(suites, parentTitles = [], visitor, repeatIds) {
   if (!Array.isArray(suites)) return;
   for (const suite of suites) {
     const nextTitles = suite.title ? [...parentTitles, suite.title] : parentTitles;
     for (const spec of suite.specs || []) {
       const file = spec.file || suite.file || '';
-      for (const testObj of spec.tests || []) {
+      for (const [index, testObj] of (spec.tests || []).entries()) {
         visitor({
-          id: spec.id,
+          id: index ? repeatIds?.[spec.id]?.[index] : spec.id,
           file,
           suiteTitles: nextTitles,
           title: spec.title || '',
@@ -572,11 +572,11 @@ function walkPlaywrightSuites(suites, parentTitles = [], visitor) {
         });
       }
     }
-    walkPlaywrightSuites(suite.suites, nextTitles, visitor);
+    walkPlaywrightSuites(suite.suites, nextTitles, visitor, repeatIds);
   }
 }
 
-function parsePlaywrightJsonReport(jsonFilePath, fallbackStdout = '') {
+function parsePlaywrightJsonReport(jsonFilePath, fallbackStdout = '', repeatIds) {
   const empty = {
     parsed: false,
     topLevelErrors: [],
@@ -644,7 +644,7 @@ function parsePlaywrightJsonReport(jsonFilePath, fallbackStdout = '') {
       seenKeys.set(key, { file, title, status, durationMs, outcome: testObj.status || status, finalRes });
       byFile[file] = (byFile[file] || 0) + 1;
     }
-  });
+  }, repeatIds);
 
   let uniquePassed = 0;
   let failed = 0;
@@ -732,13 +732,14 @@ function parsePlainTextListOutput(stdout) {
 
 function listTests(adapter, chromeBin, extraPwArgs, outDir, label) {
   const listJsonPath = path.join(outDir, `list-${label}.json`);
+  const repeated = extraPwArgs.some(arg => /^--repeat-each=/.test(arg) && arg !== '--repeat-each=1');
   try { fs.unlinkSync(listJsonPath); } catch {}
   const args = [
     STOCK_PW_CLI,
     'test',
     '-c', adapter.configPath,
     '--list',
-    '--reporter=json',
+    repeated ? `--reporter=json,${path.join(__dirname, 'repeat-ids.cjs')}` : '--reporter=json',
     ...extraPwArgs,
   ];
   const res = spawnSync(process.execPath, args, {
@@ -753,9 +754,10 @@ function listTests(adapter, chromeBin, extraPwArgs, outDir, label) {
       `Playwright --list (${label}) exited ${res.status}:\n${(res.stderr || res.stdout || '').slice(-2000)}`,
     );
   }
-  const parsed = parsePlaywrightJsonReport(listJsonPath, res.stdout);
+  const repeatIds = repeated ? JSON.parse(fs.readFileSync(`${listJsonPath}.ids`, 'utf8')) : undefined;
+  const parsed = parsePlaywrightJsonReport(listJsonPath, res.stdout, repeatIds);
   if (parsed.parsed && parsed.uniqueTotal > 0) {
-    return parsed;
+    return { ...parsed, repeatIds };
   }
   const textParsed = parsePlainTextListOutput(res.stdout);
   if (textParsed.parsed && textParsed.uniqueTotal > 0) {
@@ -1209,7 +1211,7 @@ async function runSingleSweepArm({
     'utf8',
   );
 
-  const parsed = parsePlaywrightJsonReport(jsonReportPath);
+  const parsed = parsePlaywrightJsonReport(jsonReportPath, '', suite.repeatIds);
   const coordinator = probe ? diagnostics.coordinator : readJsonSafe(stepsPath);
   const mem = tracker.summary();
 
@@ -1781,6 +1783,7 @@ async function main() {
     throw new Error('Playwright did not list a distinct ID for each expected execution');
   if (lexicalSmoke && suite.expectedUniqueTests !== 1) throw Error('Expected one Lexical Clear smoke test');
   suite.ids = manifest.ids;
+  suite.repeatIds = manifest.repeatIds;
   const rows = [];
   for (const w of opts.workersList) {
     for (const arm of arms) {

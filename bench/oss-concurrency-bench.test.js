@@ -346,7 +346,7 @@ test('ALL includes upstream exclusions and captures each repeat from both runner
       await page.setContent('<button>Click</button>');
       await page.locator('button').click();
     });
-    test('two', async () => {});
+    test.describe('nested', () => { test('two', async () => {}); });
   `);
   const probe = http.createServer((_, res) => res.end('{"assetRequests":0}'));
   await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve));
