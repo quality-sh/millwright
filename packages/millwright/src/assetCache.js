@@ -37,6 +37,23 @@ const { SyntheticOriginRouter, MAX_REWRITE_BODY_BYTES } = require('./syntheticOr
 const MAX_ENTRY_BYTES = 10 * 1024 * 1024; // 10 MiB per asset
 const MAX_TOTAL_BYTES = 128 * 1024 * 1024; // 128 MiB bounded LRU
 const DEFAULT_IMMUTABLE_TTL_SEC = 3600;
+const HASHED_MODULE = /^\/assets\/[\w.-]+-[\w-]{8,}\.js$/;
+
+/** @param {string} url @param {Headers} request @param {Headers} response @param {Buffer} body */
+function shareableModule(url, request, response, body) {
+  if (process.env.MILLWRIGHT_PACK_V8CC !== '1' || request.cookie || request.authorization ||
+      request['sec-fetch-dest'] !== 'script' || request['sec-fetch-mode'] !== 'cors' ||
+      response['content-encoding'] || response['cross-origin-resource-policy'] ||
+      !/^(?:application|text)\/javascript(?:;|$)/i.test(String(response['content-type']))) return false;
+  const cc = parseCacheControl(response['cache-control']);
+  const parsed = new URL(url);
+  if (!cc.has('public') || !cc.has('immutable') || parsed.search || !HASHED_MODULE.test(parsed.pathname)) return false;
+  // Fail closed on origin-sensitive chunks, including comments between import and .meta.
+  if (!/\b(?:Worker\b|SharedWorker\b|import\s*(?:\.\s*meta\b|\/[/*]|\.\s*\/))/.test(body.toString('utf8')))
+    return true;
+  const reviewed = process.env.MILLWRIGHT_PACK_REVIEWED_SHA256;
+  return !!reviewed && require('node:crypto').createHash('sha256').update(body).digest('hex') === reviewed;
+}
 
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
@@ -333,6 +350,8 @@ class SharedAssetProxy {
     // Map preserves insertion order for O(1) LRU eviction:
     // key -> { status, headers, body, size, expiresAt, publicOrImmutable }
     this._entries = new Map();
+    /** @type {Map<string, string>} */
+    this._moduleHosts = new Map();
     // Deduplicate concurrent unauthenticated cold fetches: url -> Promise<entry | null>
     /** @type {Map<string, Promise<CacheResult>>} */
     this._inflight = new Map();
@@ -415,6 +434,7 @@ class SharedAssetProxy {
     const cleanHeaders = stripHopByHopHeaders(resHeaders, ['content-length', 'set-cookie']);
     cleanHeaders['content-length'] = String(size);
     const entry = {
+      moduleUrl: shareableModule(url, reqHeaders, resHeaders, body) ? new URL(url) : null,
       status,
       statusMessage: statusMessage || undefined,
       headers: cleanHeaders,
@@ -434,6 +454,40 @@ class SharedAssetProxy {
    */
   registerSyntheticOrigin(syntheticHost, realHost) {
     this._router.register(syntheticHost, realHost);
+  }
+
+  /**
+   * Use only modules already inspected during a normal, unmodified load. A prefix
+   * mapping sends unknown, mutable and origin-sensitive relative imports back to
+   * the document; exact entries override it for reviewed immutable dependencies.
+   * @param {Buffer} body @param {NonNullable<import('./syntheticOriginRouter').Route>} syn
+   */
+  _mapModules(body, syn) {
+    const html = body.toString('utf8');
+    if (!html.includes('<head>') || !html.includes('<script type="module" crossorigin src="/assets/') ||
+        /<base\b|importmap|content-security-policy/i.test(html)) return body;
+    const paths = new Set();
+    for (const entry of this._entries.values()) {
+      if (entry.moduleUrl?.origin === syn.realOrigin && entry.expiresAt > Date.now())
+        paths.add(entry.moduleUrl.pathname);
+    }
+    if (!paths.size) return body;
+    let host = this._moduleHosts.get(syn.realOrigin);
+    if (!host) {
+      host = `assets-${require('node:crypto').randomUUID()}.localhost`;
+      this._moduleHosts.set(syn.realOrigin, host);
+      this._router.register(host, syn.realOrigin);
+    }
+    const origin = `${new URL(syn.realOrigin).protocol}//${host}`;
+    /** @type {Record<string, string>} */
+    const imports = { [`${origin}/`]: '/' };
+    for (const path of paths) {
+      imports[path] = origin + path;
+      imports[origin + path] = origin + path;
+    }
+    const mapped = html.replace(/(<(?:script type="module" crossorigin src|link rel="modulepreload" crossorigin href)=")(\/assets\/[\w.-]+\.js)(">)/g,
+      (_, start, path, end) => start + (imports[path] || path) + end);
+    return Buffer.from(mapped.replace('<head>', `<head><script type="importmap">${JSON.stringify({ imports })}</script>`));
   }
 
   /** @param {string} syntheticHost */
@@ -685,6 +739,19 @@ class SharedAssetProxy {
       clientRes.end();
       return;
     }
+    // This alias is cache-only. Never forward a miss, credentials or an API call.
+    if (syn && this._moduleHosts.get(syn.realOrigin) === syn.syntheticHost) {
+      const source = this._router.resolve(String(clientReq.headers.origin || '').split('/')[2]);
+      const entry = source?.realOrigin === syn.realOrigin && source.syntheticOrigin === clientReq.headers.origin &&
+        !clientReq.headers.cookie && clientReq.headers['sec-fetch-dest'] === 'script' &&
+        clientReq.headers['sec-fetch-mode'] === 'cors' && !parsed.search &&
+        isEligibleRequest(clientReq.method, parsed.href, clientReq.headers, !!secureOrigin) &&
+        this._lookup(syn.realOrigin + parsed.pathname, clientReq.headers);
+      if (!entry || !entry.moduleUrl) return void clientRes.writeHead(403).end();
+      clientRes.writeHead(200, { ...entry.headers, 'access-control-allow-origin': '*' });
+      clientRes.end(entry.body);
+      return;
+    }
     const targetHost = syn
       ? syn.realHostname
       : (parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')
@@ -778,6 +845,8 @@ class SharedAssetProxy {
     if (syn) {
       const prepared = this._router.prepareUpstreamHeaders(syn, baseReqHeaders, parsed.pathname);
       reqHeaders = prepared.headers;
+      if (process.env.MILLWRIGHT_PACK_V8CC === '1' && syn.mode === 'rewrite' && HASHED_MODULE.test(parsed.pathname))
+        reqHeaders['accept-encoding'] = 'identity';
     } else {
       reqHeaders = baseReqHeaders;
       reqHeaders.host = parsed.host;
@@ -798,7 +867,8 @@ class SharedAssetProxy {
         const statusMessage = upstreamRes.statusMessage;
 
         let policy = tryCache ? evaluateCacheableResponse(status, upstreamRes.headers, clientReq.headers) : null;
-        if (policy && parsed.protocol === 'https:' && !parseCacheControl(upstreamRes.headers['cache-control']).has('immutable'))
+        if (policy && (parsed.protocol === 'https:' || (syn && process.env.MILLWRIGHT_PACK_V8CC === '1')) &&
+            !parseCacheControl(upstreamRes.headers['cache-control']).has('immutable'))
           policy = null;
         if (this.slotCache && !this.retainResponse(clientReq, upstreamRes, canonicalUrl))
           policy = null;
@@ -844,7 +914,12 @@ class SharedAssetProxy {
                 return;
               }
               const rawBody = Buffer.concat(chunks, total);
-              const { body, changed } = this._router.rewriteDynamicBody(rawBody, syn);
+              const rewritten = this._router.rewriteDynamicBody(rawBody, syn);
+              const body = syn && process.env.MILLWRIGHT_PACK_V8CC === '1' && status === 200 &&
+                clientReq.headers['sec-fetch-dest'] === 'document' && !upstreamRes.headers['content-security-policy'] &&
+                /^text\/html(?:;|$)/i.test(String(upstreamRes.headers['content-type']))
+                ? this._mapModules(rewritten.body, syn) : rewritten.body;
+              const changed = rewritten.changed || body !== rewritten.body;
               if (!clientRes.writableEnded && !clientRes.destroyed) {
                 if (!clientRes.headersSent) {
                   if (changed) {
