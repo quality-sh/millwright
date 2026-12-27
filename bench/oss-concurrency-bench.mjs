@@ -68,7 +68,9 @@ const cpuVariants = protocolSweep ? {
   'chromium-combo': { chromium: 'chromium-combo' },
   'mega-stack': megaStack,
   'v8cc-fast': { cache: true, httpsCache: true,
-    env: { MILLWRIGHT_MEGA_STACK: '1' } },
+    env: { MILLWRIGHT_MEGA_STACK: '1', MILLWRIGHT_V8_IN_PLACE: '0' } },
+  'v8cc-20ms': { cache: true, httpsCache: true,
+    env: { MILLWRIGHT_MEGA_STACK: '1', MILLWRIGHT_V8_IN_PLACE: '1' } },
   'mega-https-cache': { ...megaStack, httpsCache: true },
   'packed-https': { ...megaStack, packed: true },
   'mega-stack-acf': { ...megaStack, acf: supportsAcf },
@@ -1698,7 +1700,7 @@ function comparisonArms(opts) {
       throw Error(`Invalid candidate variant: ${variant}`);
     const bin = root => root ? path.resolve(root, 'packages/millwright/bin/millwright.mjs') : MILLWRIGHT_BIN;
     // Compare product modes against the shipping CLI, keeping isolated protocol sweeps opt-in.
-    const shipping = ['millwright', 'v8cc-fast', 'packed-https'].includes(variant);
+    const shipping = ['millwright', 'v8cc-fast', 'v8cc-20ms', 'packed-https'].includes(variant);
     const control = { shipping, assetCache: process.env.BENCH_ASSET_CACHE === 'true', bin: bin(process.env.BENCH_CONTROL_ROOT) };
     if (process.env.BENCH_ORIGIN_PIN)
       control.flags = [`--ignore-certificate-errors-spki-list=${process.env.BENCH_ORIGIN_PIN}`];
@@ -1714,7 +1716,7 @@ function comparisonArms(opts) {
   if (selection) {
     const candidates = selection.split(',').map(name => name.trim());
     // Pair the standalone slot sweep with shipping defaults on both sides.
-    if (selection === 'v8cc-fast' && protocolSweep) {
+    if (protocolSweep && candidates.every(name => ['v8cc-fast', 'v8cc-20ms'].includes(name))) {
       for (const arm of ['millwright', 'repeat-control'])
         cpuVariants[arm] = { env: { MILLWRIGHT_MEGA_STACK: '1' } };
     }
