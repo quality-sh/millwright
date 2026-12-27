@@ -63,6 +63,9 @@ async function applyAssetProxyLaunchOption(effectiveOpts) {
   if ((process.env.MILLWRIGHT_ASSET_CACHE === '1' || process.env.MILLWRIGHT_PACK_RENDERERS === '1') && !effectiveOpts.proxy) {
     const proxyUrl = process.env.MILLWRIGHT_SHARED_PROXY_URL || await sharedAssetProxy.ensureStarted();
     effectiveOpts.proxy = { server: proxyUrl };
+    const pin = process.env.MILLWRIGHT_SHARED_PROXY_URL ? process.env.MILLWRIGHT_SHARED_PROXY_PIN : sharedAssetProxy.identity?.pin;
+    if (pin)
+      effectiveOpts.args = [...(effectiveOpts.args || []), `--ignore-certificate-errors-spki-list=${pin}`];
   }
 }
 
