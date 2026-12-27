@@ -13,6 +13,11 @@ module.exports = class StepProbe {
     this.start = performance.eventLoopUtilization();
   }
 
+  onStepBegin(test, result, step) {
+    if (step.category === 'hook' && step.title === 'Before Hooks')
+      fs.appendFileSync(process.env.BENCH_STEPS + '.journal', JSON.stringify({id:test.id, start:+step.startTime}) + '\n');
+  }
+
   onTestEnd(test, result) {
     const hooks = result.steps.filter(step => step.category === 'hook');
     const before = hooks.filter(step => step.title === 'Before Hooks');
@@ -30,6 +35,7 @@ module.exports = class StepProbe {
       duration: result.duration,
       steps: this.loop && result.steps.map(({ category, title, duration, location }) => ({ category, title, duration, location })),
     });
+    fs.appendFileSync(process.env.BENCH_STEPS + '.journal', JSON.stringify({...this.tests.at(-1), steps:undefined}) + '\n');
   }
 
   onEnd() {

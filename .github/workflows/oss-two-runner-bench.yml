@@ -546,9 +546,9 @@ jobs:
             driver=(taskset -c 2,3 node bench/lexical-relay.mjs --)
           fi
           mkdir -p bench/results/oss-two-runner
+          bash bench/highw-group.sh {stock,mega-stack}-{8,16,32}
           "${driver[@]}" bash -euo pipefail -c '
             if [[ -n "${BENCH_CGROUP:-}" ]]; then
-              echo "$$" | sudo tee "$BENCH_CGROUP/cgroup.procs"
               if [[ "$BENCH_DIAGNOSE" != true ]]; then taskset -pc 0,1 "$$"; fi
             fi
             exec node bench/oss-concurrency-bench.mjs "$@"

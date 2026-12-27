@@ -1103,6 +1103,7 @@ async function runSingleSweepArm({
     nodeArgs.unshift('--cpu-prof', `--cpu-prof-dir=${traceDir}`);
   }
   const originBefore = await fetchOriginStats(targetUrl);
+  process.env.BENCH_CGROUP = `/sys/fs/cgroup/highw-${arm}-${workers}`;
   const stalls = probe ? pressure() : null;
   const samplerStart = process.cpuUsage();
   const cpuBefore = cpuUsec();
@@ -1114,7 +1115,7 @@ async function runSingleSweepArm({
   let stderrBuf = '';
 
   const pin = diagnose && arm !== 'four-cpu';
-  const child = spawn(pin ? 'taskset' : process.execPath, pin ? ['-c', '0,1', process.execPath, ...nodeArgs] : nodeArgs, {
+  const child = spawn('python3', [path.join(__dirname, 'highw.py'), `${stepsPath}.resources`, process.env.BENCH_CGROUP, process.execPath, ...nodeArgs], {
     cwd: adapter.testCwd,
     env: buildCleanEnv(adapter, chromeBin, {
       ...variant.env,
@@ -1673,7 +1674,7 @@ function comparisonArms(opts) {
   }
   if (selection) {
     const candidates = selection.split(',').map(name => name.trim());
-    const arms = ['stock', 'millwright', ...candidates, 'repeat-control'];
+    const arms = ['stock', ...candidates];
     if (!protocolSweep || new Set(arms).size !== arms.length || arms.some(name => !Object.hasOwn(cpuVariants, name)))
       throw Error(`Invalid protocol candidates: ${selection}. Select distinct experiments with protocol_sweep enabled.`);
     if (opts.workersList.some(w => w > opts.stockMaxWorkers))
