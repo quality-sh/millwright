@@ -53,10 +53,18 @@ class WarmContextPool {
     this._buckets = new WeakMap();
     this._inFlight = new WeakMap();
     this._allWarm = new Set();
+    // Only the in-process dispatcher knows the local test budget. Separate
+    // hosts and work stealing retain the unbounded refill policy.
+    this.remainingTests = Infinity;
+    this._pendingPages = 0;
     this.hits = 0;
     this.misses = 0;
 
     sharedBrowserPool.onDisconnect((browser) => this.purgeBrowser(browser));
+  }
+
+  testStarted() {
+    this.remainingTests = Math.max(0, this.remainingTests - 1);
   }
 
   _getBrowserMap(browser, map) {
@@ -135,10 +143,18 @@ class WarmContextPool {
     if (currentReady + currentInFlight >= this._maxPerBucket)
       return;
 
-    const needed = this._maxPerBucket - (currentReady + currentInFlight);
+    let needed = this._maxPerBucket - (currentReady + currentInFlight);
+    if (withBlankPage && Number.isFinite(this.remainingTests)) {
+      let available = this._pendingPages;
+      for (const entry of this._allWarm)
+        if (entry.page) available++;
+      needed = Math.min(needed, this.remainingTests - available);
+      if (needed <= 0) return;
+    }
     const optionsClone = options ? { ...options } : {};
 
     for (let i = 0; i < needed; i++) {
+      if (withBlankPage) this._pendingPages++;
       inFlightMap.set(bucketKey, (inFlightMap.get(bucketKey) || 0) + 1);
       // Exit AsyncLocalStorage before scheduling so background pre-warm NEVER fires
       // any live test's csiListener (runBeforeCreateBrowserContext / artifactsRecorder).
@@ -176,6 +192,7 @@ class WarmContextPool {
           } catch {
             // Browser may have closed while pre-warming; ignore cleanly
           } finally {
+            if (withBlankPage) this._pendingPages--;
             const cur = inFlightMap.get(bucketKey) || 1;
             inFlightMap.set(bucketKey, Math.max(0, cur - 1));
           }

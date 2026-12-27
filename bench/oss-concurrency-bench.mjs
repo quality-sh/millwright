@@ -41,6 +41,11 @@ const cpuTrace = process.env.BENCH_CPU_TRACE === 'true';
 const protocolSweep = process.env.BENCH_PROTOCOL_SWEEP === 'true';
 const candidate = process.env.BENCH_CANDIDATE && JSON.parse(process.env.BENCH_CANDIDATE);
 const cpuSweep = protocolSweep || process.env.BENCH_CPU_SWEEP === 'true';
+const acfFlag = '--experimental-async-context-frame';
+const supportsAcf = process.versions.node.startsWith('22.') && process.allowedNodeEnvironmentFlags.has(acfFlag);
+const nodeFastpath = { stacks: true, race: true, nodeFastpath: true };
+const wave0Pace = { focusedOnly: true, env: { MILLWRIGHT_WAVE0_PACE: '1' } };
+const megaStack = { ...nodeFastpath, ...wave0Pace, chromium: 'chromium-combo' };
 const cpuVariants = protocolSweep ? {
   stock: {},
   millwright: {},
@@ -49,8 +54,18 @@ const cpuVariants = protocolSweep ? {
   locator: { locator: true },
   window: { overlap: true },
   stacks: { stacks: true, race: true },
+  'node-fastpath': nodeFastpath,
+  ...(supportsAcf ? { 'node-fastpath-acf': { ...nodeFastpath, acf: true } } : {}),
   'protocol-combined': { pipe: 'cbor', locator: true, stacks: true, race: true },
   'cbor-profile': { pipe: 'cbor', codecProfile: true },
+  'wave0-pace': wave0Pace,
+  'v8-safe': { chromium: 'v8-safe' },
+  'v8-optin': { chromium: 'v8-optin' },
+  'page-lifecycle': { chromium: 'page-lifecycle' },
+  'chromium-combo': { chromium: 'chromium-combo' },
+  'mega-stack': megaStack,
+  'mega-stack-acf': { ...megaStack, acf: supportsAcf },
+  'adaptive-knee': { focusedOnly: true, adaptive: true },
   direct: { assetCache: false },
   'repeat-control': {},
 } : {
@@ -930,7 +945,8 @@ class ProcessTreeTracker {
     for (const pid of aliveTree) {
       this.knownTreePids.add(pid);
       let role = this.roleCache.get(pid);
-      if (!role) {
+      // A freshly forked renderer briefly retains the zygote's command line.
+      if (!role || role === 'utility') {
         try {
           const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
           role = classifyCmdline(cmd);
@@ -1070,6 +1086,7 @@ async function runSingleSweepArm({
       ...(arm === 'two-hosts' ? ['--node-hosts=2'] : []),
       ...(arm === 'four-roots' ? ['--browser-roots=4'] : []),
       ...(variant.cache ? ['--v8-code-cache'] : []),
+      ...(variant.adaptive ? ['--adaptive'] : []),
       'test',
       '-c', adapter.configPath,
       `--workers=${workers}`,
@@ -1101,6 +1118,7 @@ async function runSingleSweepArm({
     cwd: adapter.testCwd,
     env: buildCleanEnv(adapter, chromeBin, {
       ...variant.env,
+      ...(variant.chromium ? { MILLWRIGHT_EXPERIMENT_CHROMIUM: variant.chromium } : {}),
       BENCH_CHROME_ARGS: JSON.stringify(variant.flags ?? []),
       PLAYWRIGHT_JSON_OUTPUT_FILE: jsonReportPath,
       ...(variant.pipe ? { BENCH_PIPE: variant.pipe } : {}),
@@ -1109,6 +1127,8 @@ async function runSingleSweepArm({
       ...(variant.overlap ? { BENCH_WINDOW: '1' } : {}),
       ...(variant.stacks ? { MILLWRIGHT_EXPERIMENT_STEP_STACKS: '1' } : {}),
       ...(variant.race ? { MILLWRIGHT_EXPERIMENT_RACE_STACKS: '1' } : {}),
+      ...(variant.nodeFastpath ? { MILLWRIGHT_EXP_STACK_FASTPATH: '1', MILLWRIGHT_EXP_CHANNEL_FASTPATH: '1' } : {}),
+      ...(variant.acf ? { NODE_OPTIONS: [variant.env?.NODE_OPTIONS ?? process.env.NODE_OPTIONS, acfFlag].filter(Boolean).join(' ') } : {}),
       ...(variant.noStream ? { MILLWRIGHT_EXPERIMENT_NO_STREAM: '1' } : {}),
       ...(cpuTrace ? {
         CHROME_BIN: path.join(__dirname, 'trace-chromium.sh'),
@@ -1661,7 +1681,8 @@ function comparisonArms(opts) {
     return arms;
   }
   if (opts.targetApp === 'lexical' && !protocolSweep) return ['stock', 'millwright', 'stacks', 'repeat-control'];
-  if (cpuSweep) return Object.keys(cpuVariants).filter(name => !cpuVariants[name].codecProfile && name !== 'direct');
+  if (cpuSweep) return Object.keys(cpuVariants).filter(name =>
+    !cpuVariants[name].codecProfile && !cpuVariants[name].focusedOnly && !cpuVariants[name].nodeFastpath && !cpuVariants[name].chromium && name !== 'direct');
   if (diagnose) return ['stock', 'millwright', 'four-cpu', 'native-paint', 'two-hosts', 'four-roots', 'direct', 'repeat-control'];
   return opts.comparePaint ? ['stock', 'native-paint', 'millwright'] : ['stock', 'millwright'];
 }

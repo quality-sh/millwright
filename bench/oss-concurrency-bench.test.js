@@ -9,6 +9,25 @@ import { fileURLToPath } from 'node:url';
 import { promisify, stripVTControlCharacters } from 'node:util';
 import { resolveChromiumExecutable } from '../packages/millwright/src/browserPool.mjs';
 
+test('fast source maps preserve V8 async Promise.all and native frames', async () => {
+  const script = `
+    require('./packages/millwright/src/patchLoader.js');
+    require('playwright-core/lib/utilsBundle').sourceMapSupport.install();
+    async function sample() {
+      await Promise.resolve();
+      [1].map(() => console.log(new Error('sample').stack));
+    }
+    Promise.all([sample()]);
+  `;
+  const run = async enabled => (await promisify(execFile)(process.execPath, ['-e', script], {
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
+    env: { ...process.env, MILLWRIGHT_EXP_STACK_FASTPATH: enabled },
+  })).stdout;
+  const [stock, fast] = await Promise.all([run('0'), run('1')]);
+  assert.match(stock, /async Promise\.all/);
+  assert.equal(fast, stock);
+});
+
 for (const mode of ['cloudflared', 'local'])
 test(`Lexical CPU tracing reaches the sweep probe checks over ${mode}`, async t => {
   const group = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-budget-'));
@@ -249,7 +268,8 @@ test('ESM failures keep stock TypeScript locations across virtual worker restart
     const report = path.join(cwd, `${name}.json`);
     await assert.rejects(promisify(execFile)(process.execPath, [...args, 'test', '--output', name], {
       cwd, env: { ...process.env, PLAYWRIGHT_JSON_OUTPUT_FILE: report, CHROME_BIN: resolveChromiumExecutable(),
-        MILLWRIGHT_EXPERIMENT_STEP_STACKS: '1', MILLWRIGHT_EXPERIMENT_RACE_STACKS: '1' },
+        MILLWRIGHT_EXPERIMENT_STEP_STACKS: '1', MILLWRIGHT_EXPERIMENT_RACE_STACKS: '1',
+        ...(name === 'fast' ? { MILLWRIGHT_EXP_STACK_FASTPATH: '1', MILLWRIGHT_EXP_CHANNEL_FASTPATH: '1' } : {}) },
     }), { code: 1 });
     const { suites, stats } = JSON.parse(fs.readFileSync(report));
     assert.equal(stats.unexpected, 3);
@@ -267,6 +287,9 @@ test('ESM failures keep stock TypeScript locations across virtual worker restart
   const virtual = await run('virtual', [path.join(root, 'packages/millwright/bin/millwright.mjs'),
     '--no-config', '--worker-isolation=virtual', '--lazy-paint']);
   assert.deepEqual(virtual, stock);
+  const fast = await run('fast', [path.join(root, 'packages/millwright/bin/millwright.mjs'),
+    '--no-config', '--worker-isolation=virtual', '--lazy-paint']);
+  assert.deepEqual(fast, stock);
 });
 
 // @provenance verification: examples
@@ -288,6 +311,14 @@ test(`${comparison} comparisons preserve boxed and API step locations and CDP pa
       }, { box: true });
       await page.setContent('<button>Ready</button>');
       await page.locator('button').click();
+      ${focused ? `await page.evaluate(() => {
+          const gl = document.createElement('canvas').getContext('webgl');
+          gl.clearColor(1, 0, 0, 1);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          const pixel = new Uint8Array(4);
+          gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+          if (pixel.join() !== '255,0,0,255') throw new Error('WebGL readback: ' + pixel);
+      });` : ''}
     });
   `);
   const origin = http.createServer((_, res) => res.end('{"assetRequests":0}'));
@@ -299,11 +330,11 @@ test(`${comparison} comparisons preserve boxed and API step locations and CDP pa
     '--target-url', `http://127.0.0.1:${origin.address().port}`,
     '--workers', '1', '--no-profile', '--out-dir', 'reports', '--spec-filter', 'ALL',
   ], { cwd: dir, env: { ...process.env, BENCH_CPU_SWEEP: String(!protocol), BENCH_PROTOCOL_SWEEP: String(protocol), BENCH_PROBE: 'true',
-    BENCH_PROTOCOL_CANDIDATES: focused ? 'protocol-combined,stacks,cbor-profile' : '',
+    BENCH_PROTOCOL_CANDIDATES: focused ? 'protocol-combined,stacks,node-fastpath,cbor-profile,wave0-pace,v8-safe,page-lifecycle,chromium-combo,v8-optin,mega-stack,mega-stack-acf' : '',
     BENCH_SKIP_PSS: 'true', GITHUB_STEP_SUMMARY: '' } });
   const { rows, meta } = JSON.parse(fs.readFileSync(path.join(dir, 'reports/results.json')));
   assert.deepEqual(rows.map(r => r.arm), focused ? [
-    'stock', 'millwright', 'protocol-combined', 'stacks', 'cbor-profile', 'repeat-control',
+    'stock', 'millwright', 'protocol-combined', 'stacks', 'node-fastpath', 'cbor-profile', 'wave0-pace', 'v8-safe', 'page-lifecycle', 'chromium-combo', 'v8-optin', 'mega-stack', 'mega-stack-acf', 'repeat-control',
   ] : protocol ? [
     'stock', 'millwright', 'one-write', 'cbor', 'locator', 'window', 'stacks', 'protocol-combined', 'repeat-control',
   ] : [
@@ -312,7 +343,7 @@ test(`${comparison} comparisons preserve boxed and API step locations and CDP pa
   assert.deepEqual(Object.keys(meta.cpuVariants), rows.map(r => r.arm));
   const locations = row => row.diagnostics.coordinator.tests[0].steps
     .filter(s => s.category !== 'hook').map(s => [s.title, s.location?.line, s.location?.column, s.location?.file]);
-  assert.deepEqual(locations(rows[0]).map(([, line]) => line), [4, 8, 9]);
+  assert.deepEqual(locations(rows[0]).map(([, line]) => line), focused ? [4, 8, 9, 10] : [4, 8, 9]);
   for (const row of rows) {
     assert.ok(row.strictPass);
     assert.equal(row.timingSource, 'worker-hooks');

@@ -9,7 +9,7 @@ on:
         type: boolean
         default: false
       protocol_candidates:
-        description: "Candidates: one-write,cbor,locator,window,stacks,protocol-combined,direct (no asset proxy),cbor-profile. Controls included."
+        description: "Comma-separated candidates, e.g. mega-stack,mega-stack-acf (ACF flag on Node 22 only). Controls included."
         type: string
         default: ""
       cpu_sweep:
@@ -379,6 +379,7 @@ jobs:
             echo "CHROME_BIN=$HEADLESS_BIN" >> "$GITHUB_ENV"
             echo "Resolved CHROME_BIN=$HEADLESS_BIN"
           fi
+          cargo build --release --bin millwright-sched
           if [[ "$LEXICAL_SMOKE" == true ]]; then
             shell="$HOME/.cache/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-linux64/chrome-headless-shell"
             test -x "$shell"
@@ -386,7 +387,6 @@ jobs:
             echo "CHROME_BIN=$shell" >> "$GITHUB_ENV"
             exit 0
           fi
-          cargo build --release --bin millwright-sched
           node packages/millwright/bin/millwright.mjs --print-budget
 
       - name: Clone target OSS repo & install test workspace dependencies
