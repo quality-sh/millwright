@@ -3,11 +3,11 @@
 //! Calibrated for constrained GitHub Actions Linux runners (2 vCPU / 8 GiB and 4 vCPU / 16 GiB)
 //! per `docs/research/github-runner-optimizations.md`:
 //! - Memory gate: hold >= 0.65, multiplicative shed >= 0.78
-//! - CPU gate: hold >= 0.80, multiplicative shed >= 0.90
+//! - CPU gate: hold >= 0.86, shed one above 0.94
 //! - Latency gate (p95 / baseline_p95): hold >= 1.8, multiplicative shed >= 2.5
 //! - Additive increase (+1) only when all 3 gates are green and slots are saturated.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -34,8 +34,8 @@ impl AimdConfig {
             initial_workers: max_w,
             mem_hold: 0.65,
             mem_shed: 0.78,
-            cpu_hold: 0.80,
-            cpu_shed: 0.90,
+            cpu_hold: 0.86,
+            cpu_shed: 0.94,
             lat_hold: 1.8,
             lat_shed: 2.5,
             window_size: 24,
@@ -85,9 +85,7 @@ impl AimdController {
     pub fn new(mut cfg: AimdConfig) -> Self {
         cfg.min_workers = cfg.min_workers.max(1);
         cfg.max_workers = cfg.max_workers.max(cfg.min_workers);
-        let target = cfg
-            .initial_workers
-            .clamp(cfg.min_workers, cfg.max_workers);
+        let target = cfg.initial_workers.clamp(cfg.min_workers, cfg.max_workers);
         Self {
             cfg,
             target_workers: target,
@@ -140,15 +138,18 @@ impl AimdController {
     // @provenance rule: rule_mw_aimd_three_gate
     pub fn step(&mut self, sample: ResourceSample) -> AimdDecision {
         let lat_ratio = self.latency_ratio();
-        let must_shed = sample.mem_ratio >= self.cfg.mem_shed
-            || sample.cpu_ratio >= self.cfg.cpu_shed
-            || lat_ratio >= self.cfg.lat_shed;
+        let emergency = sample.mem_ratio >= self.cfg.mem_shed || lat_ratio >= self.cfg.lat_shed;
         let must_hold = sample.mem_ratio >= self.cfg.mem_hold
             || sample.cpu_ratio >= self.cfg.cpu_hold
             || lat_ratio >= self.cfg.lat_hold;
 
-        let action = if must_shed {
-            self.target_workers = (self.target_workers / 2).max(self.cfg.min_workers);
+        let action = if emergency || sample.cpu_ratio > self.cfg.cpu_shed {
+            let reduced = if emergency {
+                self.target_workers / 2
+            } else {
+                self.target_workers - 1
+            };
+            self.target_workers = reduced.max(self.cfg.min_workers);
             self.shed_events += 1;
             AimdAction::Shed
         } else if must_hold {
@@ -224,86 +225,100 @@ pub fn allowed_cpu_count() -> usize {
         .unwrap_or(2)
 }
 
-/// Affinity-aware Linux `/proc/stat` CPU utilization sampler.
-/// Only aggregates CPUs in `Cpus_allowed_list` so `taskset` and container cpusets are accurate.
+/// Use the workload cgroup, never the host-wide root counters. Otherwise
+/// count the coordinator (our parent) and its Chromium/worker descendants.
 #[derive(Debug, Clone)]
 pub struct LinuxCpuSampler {
-    allowed: BTreeSet<usize>,
-    last_busy: u64,
-    last_total: u64,
-    has_prev: bool,
-    last_ratio: f64,
+    stat: Option<std::path::PathBuf>,
+    capacity: f64,
+    previous: Option<(std::time::Instant, u64)>,
 }
 
 impl LinuxCpuSampler {
     pub fn new() -> Self {
-        let allowed: BTreeSet<usize> = allowed_cpu_ids().into_iter().collect();
-        let mut s = Self {
-            allowed,
-            last_busy: 0,
-            last_total: 0,
-            has_prev: false,
-            last_ratio: 0.0,
+        let stat = fs::read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|text| {
+                let group = text.lines().find_map(|l| l.strip_prefix("0::/"))?;
+                // Desktop user slices can include unrelated shells and builds.
+                if group.is_empty() || group.starts_with("user.slice/") {
+                    return None;
+                }
+                Some(
+                    std::path::Path::new("/sys/fs/cgroup")
+                        .join(group)
+                        .join("cpu.stat"),
+                )
+            })
+            .filter(|path| path.is_file());
+        let mut sampler = Self {
+            stat,
+            capacity: allowed_cpu_count() as f64,
+            previous: None,
         };
-        let _ = s.sample();
-        s
+        sampler.sample();
+        sampler
     }
 
-    fn read_counters(&self) -> Option<(u64, u64)> {
-        let stat = fs::read_to_string("/proc/stat").ok()?;
-        let mut busy = 0u64;
-        let mut total = 0u64;
-        let mut matched = false;
-        for line in stat.lines() {
-            let mut parts = line.split_whitespace();
-            let Some(label) = parts.next() else { continue };
-            if !label.starts_with("cpu") {
-                continue;
-            }
-            let suffix = &label[3..];
-            if self.allowed.is_empty() {
-                if !suffix.is_empty() {
-                    continue;
-                }
-            } else {
-                let Ok(cpu_id) = suffix.parse::<usize>() else { continue };
-                if !self.allowed.contains(&cpu_id) {
-                    continue;
-                }
-            }
-            let vals: Vec<u64> = parts.filter_map(|v| v.parse::<u64>().ok()).collect();
-            if vals.len() < 4 {
-                continue;
-            }
-            let idle = vals[3] + vals.get(4).copied().unwrap_or(0);
-            let sum: u64 = vals.iter().copied().sum();
-            busy = busy.saturating_add(sum.saturating_sub(idle));
-            total = total.saturating_add(sum);
-            matched = true;
+    fn usage_usec(&self) -> Option<u64> {
+        if let Some(stat) = &self.stat {
+            return fs::read_to_string(stat)
+                .ok()?
+                .lines()
+                .find_map(|line| line.strip_prefix("usage_usec ")?.parse().ok());
         }
-        if matched { Some((busy, total)) } else { None }
+        let mut children = HashMap::<u32, Vec<u32>>::new();
+        let mut ticks = HashMap::new();
+        let mut root = None;
+        for entry in fs::read_dir("/proc").ok()?.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some((_, fields)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            let mut fields = fields.split_whitespace();
+            let Some(parent) = fields.nth(1).and_then(|p| p.parse::<u32>().ok()) else {
+                continue;
+            };
+            if pid == std::process::id() {
+                root = Some(parent);
+            }
+            children.entry(parent).or_default().push(pid);
+            // Fields 14..17 include CPU of reaped children. Linux USER_HZ is 100 on x86/arm.
+            ticks.insert(
+                pid,
+                fields
+                    .skip(9)
+                    .take(4)
+                    .filter_map(|t| t.parse::<u64>().ok())
+                    .sum::<u64>(),
+            );
+        }
+        let mut pending = vec![root?];
+        let mut total = 0;
+        while let Some(pid) = pending.pop() {
+            total += ticks.get(&pid)?;
+            if let Some(ids) = children.remove(&pid) {
+                pending.extend(ids);
+            }
+        }
+        Some(total * 10_000)
     }
 
     pub fn sample(&mut self) -> f64 {
-        let Some((busy, total)) = self.read_counters() else {
-            return self.last_ratio;
-        };
-        if !self.has_prev {
-            self.last_busy = busy;
-            self.last_total = total;
-            self.has_prev = true;
+        let Some(usage) = self.usage_usec() else {
             return 0.0;
-        }
-        let d_total = total.saturating_sub(self.last_total);
-        let d_busy = busy.saturating_sub(self.last_busy);
-        // Ignore ultra-short intervals (< 20 jiffies ~ 200ms across 1 core) to avoid jitter
-        if d_total < 20 {
-            return self.last_ratio;
-        }
-        self.last_busy = busy;
-        self.last_total = total;
-        self.last_ratio = (d_busy as f64 / d_total as f64).clamp(0.0, 1.0);
-        self.last_ratio
+        };
+        let now = std::time::Instant::now();
+        let Some((then, prev)) = self.previous.replace((now, usage)) else {
+            return 0.0;
+        };
+        let available = now.duration_since(then).as_secs_f64() * 1e6 * self.capacity;
+        (usage.saturating_sub(prev) as f64 / available.max(1.0)).min(1.0)
     }
 }
 
@@ -347,6 +362,19 @@ pub fn read_linux_memory_ratio() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_knee_holds_inclusive_band_and_sheds_one() {
+        let mut ctrl = AimdController::new(AimdConfig::for_max_workers(8));
+        for (cpu_ratio, expected) in [(0.86, 8), (0.94, 8), (0.941, 7), (1.0, 6), (0.859, 7)] {
+            let d = ctrl.step(ResourceSample {
+                cpu_ratio,
+                mem_ratio: 0.2,
+                active_slots: 8,
+            });
+            assert_eq!(d.target_workers, expected);
+        }
+    }
 
     // @provenance verification: examples
     // @provenance rule: rule_mw_aimd_three_gate

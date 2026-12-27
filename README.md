@@ -48,6 +48,12 @@ npm run test:conformance
 npm run stage:npm-binary
 ```
 
+Millwright enables the Node stack and channel fast paths, paced pooled Chromium
+startup, and Chromium lifecycle and V8 optimizations by default. To compare
+against the previous behavior, run `MILLWRIGHT_MEGA_STACK=0 npx millwright test`.
+CPU and protocol sweeps use that baseline and enable only the selected
+optimizations. Use `mega-stack` for the combined treatment.
+
 ## Real GitHub Actions `ubuntu-latest` Benchmark Results
 
 Measured on hosted GitHub Actions `ubuntu-latest` (`4 vCPU / 16 GiB`, 2-vCPU runs pinned via `taskset -c 0,1`, Chrome headless shell, whole-process-tree PSS, 2 reps per arm, 100% pass rate — [Run 51848758961](https://github.com/quality-sh/millwright/actions/runs/51848758961)):

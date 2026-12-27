@@ -25,6 +25,12 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__ = true;
 
   const strictIsolation = process.env.MILLWRIGHT_STRICT_ISOLATION === '1';
+  // Sweeps can turn off the defaults and re-enable just the arm under test.
+  const defaults = process.env.MILLWRIGHT_MEGA_STACK !== '0';
+  const enabled = value => value === undefined ? defaults : value === '1';
+  const fastStacks = enabled(process.env.MILLWRIGHT_EXP_STACK_FASTPATH);
+  const chromiumArm = process.env.MILLWRIGHT_EXPERIMENT_CHROMIUM ?? (defaults ? 'chromium-combo' : '');
+  const lifecycle = chromiumArm === 'page-lifecycle' || chromiumArm === 'chromium-combo';
 
   function replaceExact(source, label, target, replacement) {
     if (!source.includes(target)) {
@@ -238,10 +244,14 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   // @provenance rule: rule_mw_step_locations
   function patchWorkerProcessEntryJs(source) {
     const prelude = `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});\n`;
+    if (lifecycle) {
+      source = replaceExact(source, 'warm-test-start', 'entries.delete(tests[i].id);',
+        `entries.delete(tests[i].id);\n        require(${JSON.stringify(warmPoolPath)}).warmContextPool.testStarted();`);
+    }
 
     // Internal steps have no reporter or trace location. Keep the original
     // capture for boxed steps and whenever a public location needs inference.
-    if (process.env.MILLWRIGHT_EXPERIMENT_STEP_STACKS === '1') {
+    if (enabled(process.env.MILLWRIGHT_EXPERIMENT_STEP_STACKS)) {
       source = replaceExact(
         source,
         'experiment-step-stacks',
@@ -617,6 +627,39 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   }
 
   function patchCoreBundleJs(source) {
+    if (lifecycle || chromiumArm === 'v8-safe' || chromiumArm === 'v8-optin') {
+      const pool = require('node:url').pathToFileURL(path.join(__dirname, 'browserPool.mjs')).href;
+      source = replaceExact(source, 'chromium-experiment-args',
+        'const chromeArguments = this._innerDefaultArgs(options);',
+        `const chromeArguments = (await import(${JSON.stringify(pool)})).experimentArgs(this._innerDefaultArgs(options), ${JSON.stringify(chromiumArm)});`);
+    }
+    if (lifecycle) {
+      // Subsequent documents get the utility world from the new-document script.
+      source = replaceExact(source, 'blank-world-init',
+        '              this._client._sendMayFail("Page.createIsolatedWorld", {',
+        `              const createWorld = () => this._client._sendMayFail("Page.createIsolatedWorld", {`);
+      source = replaceExact(source, 'blank-world-defer',
+        '                worldName: this._crPage.utilityWorldName\n              });\n            }\n            const isInitialEmptyPage',
+        `                worldName: this._crPage.utilityWorldName
+              });
+              if (this._isMainFrame() && localFrames.length === 1 && ["", ":", "about:blank"].includes(frame.url()))
+                frame.__mwCreateWorld = createWorld;
+              else
+                createWorld();
+            }
+            const isInitialEmptyPage`);
+      source = replaceExact(source, 'blank-world-demand',
+        'return this._contextData.get(world).contextPromise.then(',
+        `if (world === "utility" && this.__mwCreateWorld) {
+          const createWorld = this.__mwCreateWorld;
+          this.__mwCreateWorld = undefined;
+          if (!this._contextData.get(world).context)
+            createWorld();
+        }
+        return this._contextData.get(world).contextPromise.then(`);
+      source = replaceExact(source, 'blank-world-clear', 'contextCreated(world, context2) {',
+        'contextCreated(world, context2) {\n        if (world === "utility") this.__mwCreateWorld = undefined;');
+    }
     // Treat the virtual worker's dispatch frame like Playwright's own runner
     // frames. Otherwise test.step({box:true}) can point at runtimeBootstrap.
     source = replaceExact(
@@ -626,7 +669,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       `_boxedStackPrefixes = [...prefixes, ${JSON.stringify(__dirname + path.sep)}];`,
     );
 
-    if (process.env.MILLWRIGHT_EXPERIMENT_RACE_STACKS === '1') {
+    if (enabled(process.env.MILLWRIGHT_EXPERIMENT_RACE_STACKS)) {
       // Capture at the call site, but only pay for source mapping when
       // LongStandingScope.close actually needs to clone the error.
       source = replaceExact(
@@ -640,6 +683,366 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         'experiment-race-stack-format',
         'function cloneError(error, frames) {\n  const clone = new Error();',
         'function cloneError(error, capture) {\n  const frames = (capture.stack || "").split("\\n");\n  const clone = new Error();',
+      );
+    }
+
+    if (fastStacks) {
+      // 1. Direct V8 CallSite extraction in captureLibraryStackTrace() — avoids formatting,
+      //    joining, splitting, and regex-parsing ~45 internal/node frames per Playwright API call.
+      source = replaceExact(
+        source,
+        'exp-captureLibraryStackTrace-direct',
+        'function captureLibraryStackTrace() {',
+        [
+          'const __mwApiNameRe = /(API|JS|CDP|[A-Z])([^\\d]+)\\d?\\.(.*)/;',
+          'function __mwNormalizeAPIName(name) {',
+          '  if (!name) return "";',
+          '  const match = name.match(__mwApiNameRe);',
+          '  if (!match) return name;',
+          '  return match[1].toLowerCase() + match[2] + "." + match[3];',
+          '}',
+          'function __mwExtractCallSiteFn(frame, nextName) {',
+          '  const functionName = nextName || frame.getFunctionName();',
+          '  const isConstructor = frame.isConstructor();',
+          '  const isMethodCall = !(frame.isToplevel() || isConstructor);',
+          '  let fname = "";',
+          '  if (isMethodCall) {',
+          '    let typeName = frame.getTypeName();',
+          '    if (typeName === "[object Object]") typeName = "null";',
+          '    const methodName = frame.getMethodName();',
+          '    if (functionName) {',
+          '      if (typeName && functionName.indexOf(typeName) !== 0) fname = typeName + "." + functionName;',
+          '      else fname = functionName;',
+          '    } else {',
+          '      fname = typeName + "." + (methodName || "<anonymous>");',
+          '    }',
+          '  } else if (isConstructor) {',
+          '    fname = functionName || "<anonymous>";',
+          '  } else if (functionName) {',
+          '    fname = functionName;',
+          '  }',
+          '  return fname;',
+          '}',
+          'let __mwSmsRef = null;',
+          'function captureLibraryStackTrace() {',
+          '  const origPrepare = Error.prepareStackTrace;',
+          '  if (showInternalStackFrames() || (origPrepare && !origPrepare.__mwFastSourceMap)) return __mwCaptureLibraryStackTraceSlow();',
+          '  const prevLimit = Error.stackTraceLimit;',
+          '  let callSites;',
+          '  try {',
+          '    Error.stackTraceLimit = 50;',
+          '    Error.prepareStackTrace = (_, s) => s;',
+          '    callSites = new Error().stack;',
+          '  } finally {',
+          '    Error.prepareStackTrace = origPrepare;',
+          '    Error.stackTraceLimit = prevLimit;',
+          '  }',
+          '  if (!Array.isArray(callSites)) return __mwCaptureLibraryStackTraceSlow();',
+          '  if (!__mwSmsRef) __mwSmsRef = require("./utilsBundle").sourceMapSupport;',
+          '  const mapFast = origPrepare ? __mwSmsRef._fastMapPosition : null;',
+          '  const playwrightCoreDir = coreDir();',
+          '  const len = callSites.length;',
+          '  // First pass: skip internal/node frames & detect eval fallback + find apiName boundary',
+          '  let apiName = "";',
+          '  let prevIsLib = false;',
+          '  let prevSite = null;',
+          '  const kept = [];',
+          '  for (let i = 0; i < len; i++) {',
+          '    const cs = callSites[i];',
+          '    if (cs.isNative()) continue;',
+          '    if (cs.isEval()) return __mwCaptureLibraryStackTraceSlow();',
+          '    const rawFile = cs.getFileName() || cs.getScriptNameOrSourceURL();',
+          '    if (!rawFile) continue;',
+          '    if (rawFile.startsWith("internal") || rawFile.startsWith("node:")) continue;',
+          '    let file = rawFile;',
+          '    let line = cs.getLineNumber() || 0;',
+          '    let column = cs.getColumnNumber() || 0;',
+          '    let mappedPos = null;',
+          '    // Only check source maps if the raw file could be a user file (or not coreBundle)',
+          '    const rawNorm = rawFile.startsWith("file://") ? fileURLToPath(rawFile) : rawFile;',
+          '    const isRawLib = !!playwrightCoreDir && rawNorm.startsWith(playwrightCoreDir);',
+          '    if (!isRawLib && mapFast) {',
+          '      mappedPos = mapFast(rawFile, line, column - 1);',
+          '      if (mappedPos) {',
+          '        file = mappedPos.source;',
+          '        line = mappedPos.line;',
+          '        column = mappedPos.column + 1;',
+          '      }',
+          '    }',
+          '    if (file.startsWith("file://")) file = fileURLToPath(file);',
+          '    const isLib = isRawLib || (!!playwrightCoreDir && file.startsWith(playwrightCoreDir));',
+          '    if (!apiName && prevIsLib && !isLib && prevSite) {',
+          '      apiName = __mwNormalizeAPIName(__mwExtractCallSiteFn(prevSite, null));',
+          '    }',
+          '    prevIsLib = isLib;',
+          '    prevSite = cs;',
+          '    if (!isLib && filterStackFile(file)) kept.push({ cs, file, line, column, rawIdx: i });',
+          '  }',
+          '  const frames = new Array(kept.length);',
+          '  for (let i = 0; i < kept.length; i++) {',
+          '    const item = kept[i];',
+          '    let nextName = null;',
+          '    if (mapFast && item.rawIdx + 1 < len) {',
+          '      const caller = callSites[item.rawIdx + 1];',
+          '      if (!caller.isNative()) {',
+          '        const cf = caller.getFileName() || caller.getScriptNameOrSourceURL();',
+          '        if (cf && !cf.startsWith("node:") && !(playwrightCoreDir && cf.startsWith(playwrightCoreDir))) {',
+          '          const cp = mapFast(cf, caller.getLineNumber() || 0, (caller.getColumnNumber() || 1) - 1);',
+          '          if (cp && cp.name) nextName = cp.name;',
+          '        }',
+          '      }',
+          '    }',
+          '    const fname = __mwExtractCallSiteFn(item.cs, nextName);',
+          '    frames[i] = fname ? { file: item.file, line: item.line, column: item.column, function: fname } : { file: item.file, line: item.line, column: item.column };',
+          '  }',
+          '  return { frames, apiName };',
+          '}',
+          'function __mwCaptureLibraryStackTraceSlow() {',
+        ].join('\n'),
+      );
+
+      // 2. Skip 200-frame V8 stack walk in CRSession.send() when ProtocolError is never surfaced.
+      //    On error or disconnect, construct the exact ProtocolError lazily.
+      source = replaceExact(
+        source,
+        'exp-protocol-error-lazy',
+        [
+          '      async send(method, params2) {',
+          '        if (this._crashed || this._closed || this._connection._closed || this._connection._browserDisconnectedLogs)',
+          '          throw new ProtocolError(this._crashed ? "crashed" : "closed", void 0, this._connection._browserDisconnectedLogs);',
+          '        const id = this._connection._rawSend(this._sessionId, method, params2);',
+          '        return new Promise((resolve, reject) => {',
+          '          this._callbacks.set(id, { resolve, reject, error: new ProtocolError("error", method) });',
+          '        });',
+          '      }',
+          '      _sendMayFail(method, params2) {',
+          '        return this.send(method, params2).catch((error) => debugLogger.log("error", error));',
+          '      }',
+          '      _onMessage(object) {',
+          '        if (object.id && this._callbacks.has(object.id)) {',
+          '          const callback = this._callbacks.get(object.id);',
+          '          this._callbacks.delete(object.id);',
+          '          if (object.error) {',
+          '            callback.error.setMessage(object.error.message);',
+          '            callback.reject(callback.error);',
+          '          } else {',
+          '            callback.resolve(object.result);',
+          '          }',
+        ].join('\n'),
+        [
+          '      async send(method, params2) {',
+          '        if (this._crashed || this._closed || this._connection._closed || this._connection._browserDisconnectedLogs)',
+          '          throw new ProtocolError(this._crashed ? "crashed" : "closed", void 0, this._connection._browserDisconnectedLogs);',
+          '        const id = this._connection._rawSend(this._sessionId, method, params2);',
+          '        const eagerErr = (showInternalStackFrames() || isUnderTest()) ? new ProtocolError("error", method) : null;',
+          '        return new Promise((resolve, reject) => {',
+          '          this._callbacks.set(id, { resolve, reject, error: eagerErr, method });',
+          '        });',
+          '      }',
+          '      _sendMayFail(method, params2) {',
+          '        return this.send(method, params2).catch((error) => debugLogger.log("error", error));',
+          '      }',
+          '      _onMessage(object) {',
+          '        if (object.id && this._callbacks.has(object.id)) {',
+          '          const callback = this._callbacks.get(object.id);',
+          '          this._callbacks.delete(object.id);',
+          '          if (object.error) {',
+          '            const err = callback.error || new ProtocolError("error", callback.method);',
+          '            err.setMessage(object.error.message);',
+          '            callback.reject(err);',
+          '          } else {',
+          '            callback.resolve(object.result);',
+          '          }',
+        ].join('\n'),
+      );
+
+      source = replaceExact(
+        source,
+        'exp-protocol-error-lazy-reject',
+        [
+          '      _rejectPendingCallbacks(message) {',
+          '        for (const callback of this._callbacks.values()) {',
+          '          callback.error.setMessage(message);',
+          '          callback.error.type = this._crashed ? "crashed" : "closed";',
+          '          callback.error.logs = this._connection._browserDisconnectedLogs;',
+          '          callback.reject(callback.error);',
+          '        }',
+          '        this._callbacks.clear();',
+          '      }',
+        ].join('\n'),
+        [
+          '      _rejectPendingCallbacks(message) {',
+          '        for (const callback of this._callbacks.values()) {',
+          '          const err = callback.error || new ProtocolError(this._crashed ? "crashed" : "closed", callback.method, this._connection._browserDisconnectedLogs);',
+          '          err.setMessage(message);',
+          '          err.type = this._crashed ? "crashed" : "closed";',
+          '          err.logs = this._connection._browserDisconnectedLogs;',
+          '          callback.reject(err);',
+          '        }',
+          '        this._callbacks.clear();',
+          '      }',
+        ].join('\n'),
+      );
+    }
+
+    if (enabled(process.env.MILLWRIGHT_EXP_CHANNEL_FASTPATH)) {
+      // 1. Pooled CSPRNG createGuid() — 256x fewer OpenSSL randomFillSync crossings, 100% CSPRNG hex.
+      source = replaceExact(
+        source,
+        'exp-pooled-createGuid',
+        'function createGuid() {\n  return import_crypto.default.randomBytes(16).toString("hex");\n}',
+        [
+          'let __mwGuidPool = null;',
+          'let __mwGuidOff = 4096;',
+          'function createGuid() {',
+          '  if (__mwGuidOff >= 4096) {',
+          '    if (!__mwGuidPool) __mwGuidPool = Buffer.allocUnsafe(4096);',
+          '    import_crypto.default.randomFillSync(__mwGuidPool);',
+          '    __mwGuidOff = 0;',
+          '  }',
+          '  const hex = __mwGuidPool.toString("hex", __mwGuidOff, __mwGuidOff + 16);',
+          '  __mwGuidOff += 16;',
+          '  return hex;',
+          '}',
+        ].join('\n'),
+      );
+
+      // 2. Cache maybeFindValidator lookups + hoist Object.entries(s) in tObject(s).
+      source = replaceExact(
+        source,
+        'exp-maybeFindValidator-cache',
+        [
+          'function maybeFindValidator(type3, method, kind) {',
+          '  const schemeName = type3 + (kind === "Initializer" ? "" : method[0].toUpperCase() + method.substring(1)) + kind;',
+          '  return scheme[schemeName];',
+          '}',
+        ].join('\n'),
+        [
+          'const __mwValCache = Object.create(null);',
+          'function maybeFindValidator(type3, method, kind) {',
+          '  let byKind = __mwValCache[kind];',
+          '  if (!byKind) byKind = __mwValCache[kind] = Object.create(null);',
+          '  let byType = byKind[type3];',
+          '  if (!byType) byType = byKind[type3] = Object.create(null);',
+          '  const cached = byType[method];',
+          '  if (cached) return cached;',
+          '  const schemeName = type3 + (kind === "Initializer" ? "" : method[0].toUpperCase() + method.substring(1)) + kind;',
+          '  const v = scheme[schemeName];',
+          '  if (v) { byType[method] = v; return v; }',
+          '  return void 0;',
+          '}',
+        ].join('\n'),
+      );
+
+      source = replaceExact(
+        source,
+        'exp-tObject-hoist-entries',
+        [
+          '    tObject = (s) => {',
+          '      return (arg, path66, context2) => {',
+          '        if (Object.is(arg, null))',
+          '          throw new ValidationError(`${path66}: expected object, got null`);',
+          '        if (typeof arg !== "object")',
+          '          throw new ValidationError(`${path66}: expected object, got ${typeof arg}`);',
+          '        const result2 = {};',
+          '        for (const [key, v] of Object.entries(s)) {',
+          '          const value2 = v(arg[key], path66 ? path66 + "." + key : key, context2);',
+          '          if (!Object.is(value2, void 0))',
+          '            result2[key] = value2;',
+          '        }',
+        ].join('\n'),
+        [
+          '    tObject = (s) => {',
+          '      const __entries = Object.entries(s);',
+          '      const __len = __entries.length;',
+          '      return (arg, path66, context2) => {',
+          '        if (arg === null)',
+          '          throw new ValidationError(`${path66}: expected object, got null`);',
+          '        if (typeof arg !== "object")',
+          '          throw new ValidationError(`${path66}: expected object, got ${typeof arg}`);',
+          '        const result2 = {};',
+          '        for (let __i = 0; __i < __len; __i++) {',
+          '          const __pair = __entries[__i];',
+          '          const key = __pair[0];',
+          '          const value2 = __pair[1](arg[key], path66 ? path66 + "." + key : key, context2);',
+          '          if (value2 !== void 0)',
+          '            result2[key] = value2;',
+          '        }',
+        ].join('\n'),
+      );
+
+      // 3. Cache validated channel method closures per owner in _createChannel().
+      source = replaceExact(
+        source,
+        'exp-createChannel-cache',
+        [
+          '      _createChannel(base) {',
+          '        const channel = new Proxy(base, {',
+          '          get: (obj, prop) => {',
+          '            if (typeof prop === "string") {',
+          '              const validator = maybeFindValidator(this._type, prop, "Params");',
+          '              const { internal } = getMetainfo({ type: this._type, method: prop }) || {};',
+          '              if (validator) {',
+          '                return async (params2, options = {}) => {',
+          '                  return await this._wrapApiCall(async (apiZone) => {',
+          '                    const validatedParams = validator(params2, "", this._validatorToWireContext());',
+          '                    const { signal, timeout = 0 } = options;',
+          '                    if (!apiZone.internal && !apiZone.reported) {',
+          '                      apiZone.reported = true;',
+          '                      this._instrumentation.onApiCallBegin(apiZone, { type: this._type, method: prop, params: params2 });',
+          '                      logApiCall(this._logger, `=> ${apiZone.apiName} started`);',
+          '                      return await this._connection.sendMessageToServer(this, prop, validatedParams, { ...apiZone, signal, timeout });',
+          '                    }',
+          '                    return await this._connection.sendMessageToServer(this, prop, validatedParams, { internal: true, signal, timeout });',
+          '                  }, { internal });',
+          '                };',
+          '              }',
+          '            }',
+          '            return obj[prop];',
+          '          }',
+          '        });',
+          '        channel._object = this;',
+          '        return channel;',
+          '      }',
+        ].join('\n'),
+        [
+          '      _createChannel(base) {',
+          '        const owner = this;',
+          '        const ownerType = this._type;',
+          '        const __cache = Object.create(null);',
+          '        const channel = new Proxy(base, {',
+          '          get: (obj, prop) => {',
+          '            if (typeof prop === "string") {',
+          '              const cached = __cache[prop];',
+          '              if (cached !== void 0) return cached || obj[prop];',
+          '              const validator = maybeFindValidator(ownerType, prop, "Params");',
+          '              if (validator) {',
+          '                const { internal } = getMetainfo({ type: ownerType, method: prop }) || {};',
+          '                const fn = async (params2, options = {}) => {',
+          '                  return await owner._wrapApiCall(async (apiZone) => {',
+          '                    const validatedParams = validator(params2, "", owner._validatorToWireContext());',
+          '                    const { signal, timeout = 0 } = options;',
+          '                    if (!apiZone.internal && !apiZone.reported) {',
+          '                      apiZone.reported = true;',
+          '                      owner._instrumentation.onApiCallBegin(apiZone, { type: ownerType, method: prop, params: params2 });',
+          '                      logApiCall(owner._logger, `=> ${apiZone.apiName} started`);',
+          '                      return await owner._connection.sendMessageToServer(owner, prop, validatedParams, { ...apiZone, signal, timeout });',
+          '                    }',
+          '                    return await owner._connection.sendMessageToServer(owner, prop, validatedParams, { internal: true, signal, timeout });',
+          '                  }, { internal });',
+          '                };',
+          '                __cache[prop] = fn;',
+          '                return fn;',
+          '              }',
+          '              __cache[prop] = false;',
+          '            }',
+          '            return obj[prop];',
+          '          }',
+          '        });',
+          '        channel._object = this;',
+          '        return channel;',
+          '      }',
+        ].join('\n'),
       );
     }
 
@@ -882,6 +1285,8 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       ].join('\n'),
       [
         '    await __bwHostPool.prepare(this._testRun.config.config.workers);',
+        `    this._bwPace = ${enabled(process.env.MILLWRIGHT_WAVE0_PACE)} && !__bwHostPool.isSharded() && Number(process.env.MILLWRIGHT_SHARED_BROWSER_ROOTS) > 0;`,
+        '    if (this._bwPace) await __bwAsyncCtx.sharedBrowserPool.prewarm(this._testRun.config, testGroups);',
         '    __bwSched.init(this._testRun.config.config.workers, () => this._scheduleJob());',
         '    if (__bwWs.isEnabled()) {',
         '      await __bwWs.register(testGroups, this._testRun.config.config.rootDir, this._ignoreMaxFailures ? 0 : this._testRun.config.config.maxFailures);',
@@ -889,6 +1294,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '      this._queue = [];',
         '    } else {',
         '      this._queue = testGroups;',
+        ...(lifecycle ? ['      __bwWarmPool.remainingTests = testGroups.reduce((n, group) => n + group.tests.length, 0);'] : []),
         '      for (const group of testGroups)',
         '        this._updateCounterForWorkerHash(group.workerHash, 1);',
         '    }',
@@ -905,6 +1311,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '    try {',
         '      await this._finished;',
         '    } finally {',
+        '      __bwSched.shutdown();',
         '      if (__bwWs.isEnabled()) __bwWs.stopHeartbeat();',
         '    }',
       ].join('\n'),
@@ -1098,9 +1505,13 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '    const jobDispatcher = new JobDispatcher(job, this._testRun, this._ignoreMaxFailures ? void 0 : () => this.stop().catch(() => {',
         '    }));',
         '    this._workerSlots[workerIndex].jobDispatcher = jobDispatcher;',
-        '    const __bwStart = Date.now();',
+        '    const __bwSlot = this._workerSlots[workerIndex];',
+        '    const __bwDelay = this._bwPace && !__bwSlot.bwStarted && this._workerSlots.length >= 4 ? Math.min(500, workerIndex * 80) : 0;',
+        '    __bwSlot.bwStarted = true;',
+        '    const __bwStart = Date.now() + __bwDelay;',
         '    __bwSched.onDispatch(workerIndex, this._workerSlots[workerIndex].worker?.workerIndex);',
-        '    void this._runJobInWorker(workerIndex, jobDispatcher).then(() => {',
+        '    const __bwRun = () => this._isStopped ? Promise.resolve() : this._runJobInWorker(workerIndex, jobDispatcher);',
+        '    void (__bwDelay ? new Promise(resolve => setTimeout(resolve, __bwDelay)).then(__bwRun) : __bwRun()).then(() => {',
         '      this._workerSlots[workerIndex].jobDispatcher = void 0;',
         '      __bwSched.onComplete(workerIndex, Date.now() - __bwStart);',
         '      this._checkFinished();',
@@ -1150,6 +1561,142 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
     return prelude + source;
   }
 
+  function patchUtilsBundleJs(source) {
+    if (!fastStacks) {
+      return source;
+    }
+    // Zero-clone source-map-support prepareStackTrace + fast _fastMapPosition export.
+    // Format mapped frames directly instead of allocating a wrapper and closures per frame.
+    source = replaceExact(
+      source,
+      'exp-sms-zero-clone-prepareStackTrace',
+      [
+        '    function prepareStackTrace(error51, stack) {',
+        '      if (emptyCacheBetweenOperations) {',
+        '        fileContentsCache = {};',
+        '        sourceMapCache = {};',
+        '      }',
+        '      var name = error51.name || "Error";',
+        '      var message = error51.message || "";',
+        '      var errorString = name + ": " + message;',
+        '      var state = { nextPosition: null, curPosition: null };',
+        '      var processedStack = [];',
+        '      for (var i2 = stack.length - 1; i2 >= 0; i2--) {',
+        '        processedStack.push("\\n    at " + wrapCallSite(stack[i2], state));',
+        '        state.nextPosition = state.curPosition;',
+        '      }',
+        '      state.curPosition = state.nextPosition = null;',
+        '      return errorString + processedStack.reverse().join("");',
+        '    }',
+      ].join('\n'),
+      [
+        '    var __mwHeaderLenCached = -1;',
+        '    function __mwGetHeaderLen() {',
+        '      if (__mwHeaderLenCached === -1) {',
+        '        var noHeader = /^v(10\\.1[6-9]|10\\.[2-9][0-9]|10\\.[0-9]{3,}|1[2-9]\\d*|[2-9]\\d|\\d{3,}|11\\.11)/;',
+        '        __mwHeaderLenCached = noHeader.test(globalProcessVersion()) ? 0 : 62;',
+        '      }',
+        '      return __mwHeaderLenCached;',
+        '    }',
+        '    function __mwFastMapPosition(source, line, column) {',
+        '      var sm = sourceMapCache[source];',
+        '      if (sm && !sm.map) return null;',
+        '      var hdr = __mwGetHeaderLen();',
+        '      if (line === 1 && column > hdr && !isInBrowser()) column -= hdr;',
+        '      var pos = mapSourcePosition({ source, line, column });',
+        '      if (pos.source === source && pos.line === line && pos.column === column && !pos.name) return null;',
+        '      return pos;',
+        '    }',
+        '    function __mwFormatCallSite(frame, state) {',
+        '      if (frame.isNative()) {',
+        '        state.curPosition = null;',
+        '        return String(frame);',
+        '      }',
+        '      var source = frame.getFileName() || frame.getScriptNameOrSourceURL();',
+        '      if (!source) return String(wrapCallSite(frame, state));',
+        '      var lineNum = frame.getLineNumber();',
+        '      var colRaw = frame.getColumnNumber();',
+        '      var column = colRaw - 1;',
+        '      var hdr = __mwGetHeaderLen();',
+        '      if (lineNum === 1 && column > hdr && !isInBrowser() && !frame.isEval()) column -= hdr;',
+        '      var sm = sourceMapCache[source];',
+        '      var mappedSource = source;',
+        '      var mappedLine = lineNum;',
+        '      var mappedCol = column + 1;',
+        '      if (sm && !sm.map) {',
+        '        state.curPosition = null;',
+        '      } else {',
+        '        var position = mapSourcePosition({ source, line: lineNum, column });',
+        '        state.curPosition = position.name ? position : null;',
+        '        mappedSource = position.source;',
+        '        mappedLine = position.line;',
+        '        mappedCol = position.column + 1;',
+        '      }',
+        '      var fileLocation = mappedSource || "<anonymous>";',
+        '      if (mappedLine != null) {',
+        '        fileLocation += ":" + mappedLine;',
+        '        if (mappedCol) fileLocation += ":" + mappedCol;',
+        '      }',
+        '      var nextName = state.nextPosition && state.nextPosition.name;',
+        '      var functionName = nextName || frame.getFunctionName();',
+        '      var out = "";',
+        '      var addSuffix = true;',
+        '      var isConstructor = frame.isConstructor();',
+        '      var isMethodCall = !(frame.isToplevel() || isConstructor);',
+        '      if (isMethodCall) {',
+        '        var typeName = frame.getTypeName();',
+        '        if (typeName === "[object Object]") typeName = "null";',
+        '        var methodName = frame.getMethodName();',
+        '        if (functionName) {',
+        '          if (typeName && functionName.indexOf(typeName) != 0) out += typeName + ".";',
+        '          out += functionName;',
+        '          if (methodName && functionName.indexOf("." + methodName) != functionName.length - methodName.length - 1) out += " [as " + methodName + "]";',
+        '        } else {',
+        '          out += typeName + "." + (methodName || "<anonymous>");',
+        '        }',
+        '      } else if (isConstructor) {',
+        '        out += "new " + (functionName || "<anonymous>");',
+        '      } else if (functionName) {',
+        '        out += functionName;',
+        '      } else {',
+        '        out += fileLocation;',
+        '        addSuffix = false;',
+        '      }',
+        '      if (addSuffix) out += " (" + fileLocation + ")";',
+        '      return out;',
+        '    }',
+        '    function prepareStackTrace(error51, stack) {',
+        '      if (emptyCacheBetweenOperations) {',
+        '        fileContentsCache = {};',
+        '        sourceMapCache = {};',
+        '      }',
+        '      var name = error51.name || "Error";',
+        '      var message = error51.message || "";',
+        '      var errorString = name + ": " + message;',
+        '      var state = { nextPosition: null, curPosition: null };',
+        '      var len = stack.length;',
+        '      var processedStack = new Array(len);',
+        '      for (var i2 = len - 1; i2 >= 0; i2--) {',
+        '        processedStack[i2] = "\\n    at " + __mwFormatCallSite(stack[i2], state);',
+        '        state.nextPosition = state.curPosition;',
+        '      }',
+        '      state.curPosition = state.nextPosition = null;',
+        '      return errorString + processedStack.join("");',
+        '    }',
+        '    prepareStackTrace.__mwFastSourceMap = true;',
+      ].join('\n'),
+    );
+
+    source = replaceExact(
+      source,
+      'exp-sms-export-fastmap',
+      '    exports2.mapSourcePosition = mapSourcePosition;',
+      '    exports2.mapSourcePosition = mapSourcePosition;\n    exports2._fastMapPosition = __mwFastMapPosition;',
+    );
+
+    return source;
+  }
+
   // Hook Module.prototype._compile so Playwright's own transform/pirates hook on Module._extensions['.js']
   // can never bypass Millwright's in-memory patches.
   const origCompile = Module.prototype._compile;
@@ -1170,6 +1717,8 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       patcher = patchPlaywrightIndexJs;
     } else if (normalized.endsWith('/playwright-core/lib/coreBundle.js')) {
       patcher = patchCoreBundleJs;
+    } else if (normalized.endsWith('/playwright-core/lib/utilsBundle.js')) {
+      patcher = patchUtilsBundleJs;
     }
     if (!patcher) {
       return origCompile.call(this, content, filename);

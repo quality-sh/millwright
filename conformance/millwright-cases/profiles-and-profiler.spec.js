@@ -210,7 +210,8 @@ test('workload-profiler: end-to-end compatibility audit, skew & work-stealing de
       setTimeout(() => {
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify({ ok: true, mode: 'slow' }));
-      }, 1700);
+      // The measured p50 includes cold browser and fixture setup on CI.
+      }, 6000);
       return;
     }
     if (u.pathname === '/passkey') {
@@ -280,7 +281,7 @@ test('fast http test #${i}', async ({ page }) => {
     fs.writeFileSync(path.join(specsDir, 'slow-tail.spec.mjs'), `import { test, expect } from '@playwright/test';
 test('slow skewed http test', async ({ page }) => {
   await page.goto('/slow');
-  await expect(page.locator('#status')).toHaveText('slow:ok-v1');
+  await expect(page.locator('#status')).toHaveText('slow:ok-v1', { timeout: 12000 });
 });
 `);
 
@@ -444,7 +445,9 @@ test('workload-profiler: wrapper config resolution, strict-Host 403 rewrite prob
       setTimeout(() => {
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify({ ok: true, signCount: 42 }));
-      }, 1200);
+      // Make the two concurrent waits dominate whole-process startup CPU,
+      // which counts toward the profiler's wall/CPU ratio even on cold CI.
+      }, 4500);
       return;
     }
     res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
@@ -521,7 +524,7 @@ describe('unrelated unit test', () => {
       fs.writeFileSync(path.join(e2eDir, `strict-${i}.spec.mjs`), `import { test, expect } from '@playwright/test';
 test('strict-host io flow #${i}', async ({ page }) => {
   await page.goto('/');
-  await expect(page.locator('#out')).toHaveText('42:ok-strict');
+  await expect(page.locator('#out')).toHaveText('42:ok-strict', { timeout: 10000 });
   const signCount = 42;
   expect(signCount).toBeGreaterThan(0);
 });
@@ -582,7 +585,7 @@ test('strict-host io flow #${i}', async ({ page }) => {
     expect(liveReport.compatibility.originModeProbe?.statusCode).toBe(403);
     expect(liveReport.compatibility.detectedOriginMode).toBe('rewrite');
     expect(liveReport.recommendations.detectedOriginMode).toBe('rewrite');
-    expect(liveReport.recommendations.recommendedProfile).toBe('io-dense');
+    expect(liveReport.recommendations.recommendedProfile, JSON.stringify(liveReport.sample)).toBe('io-dense');
     expect(liveReport.recommendedConfig.packRenderers?.originMode).toBe('rewrite');
 
     for (const r of [

@@ -9,6 +9,89 @@ import { fileURLToPath } from 'node:url';
 import { promisify, stripVTControlCharacters } from 'node:util';
 import { resolveChromiumExecutable } from '../packages/millwright/src/browserPool.mjs';
 
+test('fast source maps preserve V8 async Promise.all and native frames', async () => {
+  const script = `
+    require('./packages/millwright/src/patchLoader.js');
+    const sms = require('playwright-core/lib/utilsBundle').sourceMapSupport;
+    if (typeof sms._fastMapPosition !== (process.env.MILLWRIGHT_MEGA_STACK === '0' ? 'undefined' : 'function'))
+      throw Error('Unexpected source map fast path');
+    sms.install();
+    async function sample() {
+      await Promise.resolve();
+      [1].map(() => console.log(new Error('sample').stack));
+    }
+    Promise.all([sample()]);
+  `;
+  const run = async enabled => (await promisify(execFile)(process.execPath, ['-e', script], {
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
+    env: { ...process.env, MILLWRIGHT_MEGA_STACK: enabled },
+  })).stdout;
+  const [stock, fast] = await Promise.all([run('0'), run(undefined)]);
+  assert.match(stock, /async Promise\.all/);
+  assert.equal(fast, stock);
+});
+
+for (const mode of ['cloudflared', 'local'])
+test(`Lexical CPU tracing reaches the sweep probe checks over ${mode}`, async t => {
+  const group = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-budget-'));
+  t.after(() => fs.rmSync(group, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(group, 'memory.max'), '8589934592');
+  await assert.rejects(promisify(execFile)(process.execPath, [
+    fileURLToPath(new URL('./oss-concurrency-bench.mjs', import.meta.url)),
+    '--target-app', 'lexical', '--target-url', mode === 'local' ? 'http://127.0.0.1:4000' : 'https://example.org',
+    '--no-profile', '--tunnel-mode', mode,
+  ], { env: { ...process.env, BENCH_PROTOCOL_SWEEP: 'true', BENCH_CPU_TRACE: 'true',
+    BENCH_CGROUP: group, BENCH_PROBE: 'false' } }), /CPU sweep requires timing probes/);
+});
+
+test('local ABBA isolates candidate CLI, Chromium arguments and environment', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-abba-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const origin = http.createServer((_, res) => res.end('{"assetRequests":0}'));
+  await new Promise(resolve => origin.listen(0, '127.0.0.1', resolve));
+  t.after(() => origin.close());
+  const specs = path.join(dir, 'tests/playwright/e2e');
+  fs.mkdirSync(specs, { recursive: true });
+  fs.writeFileSync(path.join(specs, 'candidate.spec.ts'), `
+    const { test } = require('@playwright/test');
+    test('paired', async ({ page }) => {
+      const exposed = await page.evaluate(() => typeof gc === 'function');
+      require('fs').appendFileSync(${JSON.stringify(path.join(dir, 'seen'))},
+        [process.env.CANDIDATE, process.env.REF_MARK, exposed].join(',') + '\\n');
+    });
+  `);
+  const checkout = path.join(dir, 'candidate');
+  fs.cpSync(new URL('../packages/millwright', import.meta.url), path.join(checkout, 'packages/millwright'), { recursive: true });
+  fs.symlinkSync(fileURLToPath(new URL('../node_modules', import.meta.url)), path.join(checkout, 'node_modules'));
+  const cli = path.join(checkout, 'packages/millwright/bin/millwright.mjs');
+  fs.writeFileSync(cli, fs.readFileSync(cli, 'utf8').replace('const __dirname', `process.env.REF_MARK='yes';\nconst __dirname`));
+  const candidate = { name: 'flags', ref: 'exp/test', flags: ['--js-flags=--expose-gc'], env: { CANDIDATE: 'yes' } };
+  await promisify(execFile)(process.execPath, [
+    fileURLToPath(new URL('./oss-concurrency-bench.mjs', import.meta.url)),
+    '--target-app', 'xyflow', '--app-dir', dir, '--tunnel-mode', 'local',
+    '--target-url', `http://127.0.0.1:${origin.address().port}`,
+    '--workers', '1', '--no-profile', '--out-dir', 'reports', '--spec-filter', 'ALL',
+  ], { cwd: dir, env: { ...process.env, BENCH_PROTOCOL_SWEEP: 'true', BENCH_CANDIDATE: JSON.stringify(candidate),
+    BENCH_CANDIDATE_ROOT: checkout, BENCH_PROBE: 'true', BENCH_SKIP_PSS: 'true', GITHUB_STEP_SUMMARY: '' } });
+  const { rows } = JSON.parse(fs.readFileSync(path.join(dir, 'reports/results.json')));
+  assert.deepEqual(rows.map(r => r.arm), ['control-1', 'treatment-1', 'treatment-2', 'control-2']);
+  assert.ok(rows.every(r => r.strictPass && r.diagnostics.coordinator.assetCache === false));
+  assert.equal(fs.readFileSync(path.join(dir, 'seen'), 'utf8'), ',,false\nyes,yes,true\nyes,yes,true\n,,false\n');
+});
+
+test('matrix summaries weight VMs equally and reject incomplete or failed pairs', async () => {
+  const { summarize } = await import('./exp-matrix.mjs');
+  const cell = values => ({ meta: { candidate: { name: 'fast' }, workersList: [6] },
+    rows: ['control-1', 'treatment-1', 'treatment-2', 'control-2'].map((arm, i) =>
+      ({ arm, strictPass: true, wallSec: values[i], diagnostics: { sampledCpuSec: {} } })) });
+  const failed = cell([1, 2, 3, 4]);
+  failed.rows[2].strictPass = false;
+  const partial = cell([1, 2, 3, 4]);
+  partial.rows.pop();
+  const text = summarize([cell([8, 9, 7, 12]), cell([100, 90, 90, 100]), failed, partial]);
+  assert.match(text, /fast \| 6 \| wallSec \| 2\/4 \| -15.00% \| -17.50% … -12.50% \| -20.00% … -10.00%/);
+});
+
 test('diagnostics reject a missing CPU budget before running the suite', async () => {
   await assert.rejects(promisify(execFile)(process.execPath, [
     fileURLToPath(new URL('./oss-concurrency-bench.mjs', import.meta.url)),
@@ -38,6 +121,45 @@ test('an unreachable host reports the underlying error before discovery', async 
     '--target-app', 'xyflow', '--app-dir', dir, '--out-dir', path.join(dir, 'reports'),
     '--target-url', `http://127.0.0.1:${origin.address().port}`,
   ]), { code: 1, stderr: /UND_ERR_SOCKET|ECONNRESET/ });
+});
+
+test('direct comparison fetches the same static assets as stock across isolated contexts', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-direct-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let assetRequests = 0;
+  const origin = http.createServer((req, res) => {
+    if (req.url === '/__mw_stats') return res.end(JSON.stringify({ assetRequests }));
+    if (req.url === '/app.js') {
+      assetRequests++;
+      res.writeHead(200, { 'Content-Type': 'text/javascript', 'Cache-Control': 'public, max-age=3600' });
+      return res.end('document.title = "loaded"');
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end('<script src="/app.js"></script>');
+  });
+  await new Promise(resolve => origin.listen(0, '127.0.0.1', resolve));
+  t.after(() => origin.close());
+  const url = `http://127.0.0.1:${origin.address().port}`;
+  const specs = path.join(dir, 'tests/playwright/e2e');
+  fs.mkdirSync(specs, { recursive: true });
+  fs.writeFileSync(path.join(specs, 'loads.spec.ts'), `
+    const { test, expect } = require('@playwright/test');
+    for (const name of ['first', 'second']) test(name, async ({ page }) => {
+      await page.goto('${url}/');
+      expect(await page.title()).toBe('loaded');
+    });
+  `);
+  await promisify(execFile)(process.execPath, [
+    fileURLToPath(new URL('./oss-concurrency-bench.mjs', import.meta.url)),
+    '--target-app', 'xyflow', '--app-dir', dir, '--target-url', url,
+    '--workers', '1', '--no-profile', '--out-dir', 'reports', '--spec-filter', 'ALL',
+  ], { cwd: dir, env: { ...process.env, BENCH_PROTOCOL_SWEEP: 'true', BENCH_PROTOCOL_CANDIDATES: 'direct',
+    BENCH_PROBE: 'true', BENCH_SKIP_PSS: 'true', GITHUB_STEP_SUMMARY: '' } });
+  const { rows } = JSON.parse(fs.readFileSync(path.join(dir, 'reports/results.json')));
+  assert.deepEqual(rows.map(r => [r.arm, r.strictPass, r.originAssetFetches, r.diagnostics.coordinator.assetCache]), [
+    ['stock', true, 2, null], ['millwright', true, 1, true],
+    ['direct', true, 2, false], ['repeat-control', true, 1, true],
+  ]);
 });
 
 test('counts overlap by elapsed time including gaps, but not touching endpoints', async () => {
@@ -149,7 +271,7 @@ test('ESM failures keep stock TypeScript locations across virtual worker restart
     const report = path.join(cwd, `${name}.json`);
     await assert.rejects(promisify(execFile)(process.execPath, [...args, 'test', '--output', name], {
       cwd, env: { ...process.env, PLAYWRIGHT_JSON_OUTPUT_FILE: report, CHROME_BIN: resolveChromiumExecutable(),
-        MILLWRIGHT_EXPERIMENT_STEP_STACKS: '1', MILLWRIGHT_EXPERIMENT_RACE_STACKS: '1' },
+        MILLWRIGHT_MEGA_STACK: name === 'virtual' ? '0' : undefined },
     }), { code: 1 });
     const { suites, stats } = JSON.parse(fs.readFileSync(report));
     assert.equal(stats.unexpected, 3);
@@ -167,6 +289,9 @@ test('ESM failures keep stock TypeScript locations across virtual worker restart
   const virtual = await run('virtual', [path.join(root, 'packages/millwright/bin/millwright.mjs'),
     '--no-config', '--worker-isolation=virtual', '--lazy-paint']);
   assert.deepEqual(virtual, stock);
+  const fast = await run('fast', [path.join(root, 'packages/millwright/bin/millwright.mjs'),
+    '--no-config', '--worker-isolation=virtual', '--lazy-paint']);
+  assert.deepEqual(fast, stock);
 });
 
 // @provenance verification: examples
@@ -188,6 +313,25 @@ test(`${comparison} comparisons preserve boxed and API step locations and CDP pa
       }, { box: true });
       await page.setContent('<button>Ready</button>');
       await page.locator('button').click();
+      ${focused ? `await page.evaluate(() => {
+          const gl = document.createElement('canvas').getContext('webgl');
+          gl.clearColor(1, 0, 0, 1);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          const pixel = new Uint8Array(4);
+          gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+          if (pixel.join() !== '255,0,0,255') throw new Error('WebGL readback: ' + pixel);
+          // (module (func (export "answer") (result i32) i32.const 42))
+          const wasm = new WebAssembly.Module(new Uint8Array([
+            0,97,115,109,1,0,0,0, 1,5,1,96,0,1,127, 3,2,1,0,
+            7,10,1,6,97,110,115,119,101,114,0,0, 10,6,1,4,0,65,42,11,
+          ]));
+          if (new WebAssembly.Instance(wasm).exports.answer() !== 42) throw new Error('Wasm execution failed');
+      });
+      const fs = require('node:fs');
+      const reference = ${JSON.stringify(path.join(dir, 'stock.png'))};
+      const png = await page.screenshot();
+      if (!fs.existsSync(reference)) fs.writeFileSync(reference, png);
+      if (!png.equals(fs.readFileSync(reference))) throw Error('PNG differs from stock');` : ''}
     });
   `);
   const origin = http.createServer((_, res) => res.end('{"assetRequests":0}'));
@@ -199,11 +343,11 @@ test(`${comparison} comparisons preserve boxed and API step locations and CDP pa
     '--target-url', `http://127.0.0.1:${origin.address().port}`,
     '--workers', '1', '--no-profile', '--out-dir', 'reports', '--spec-filter', 'ALL',
   ], { cwd: dir, env: { ...process.env, BENCH_CPU_SWEEP: String(!protocol), BENCH_PROTOCOL_SWEEP: String(protocol), BENCH_PROBE: 'true',
-    BENCH_PROTOCOL_CANDIDATES: focused ? 'protocol-combined,stacks,cbor-profile' : '',
+    BENCH_PROTOCOL_CANDIDATES: focused ? 'protocol-combined,stacks,node-fastpath,cbor-profile,wave0-pace,v8-safe,page-lifecycle,chromium-combo,v8-optin,mega-stack,mega-stack-acf' : '',
     BENCH_SKIP_PSS: 'true', GITHUB_STEP_SUMMARY: '' } });
   const { rows, meta } = JSON.parse(fs.readFileSync(path.join(dir, 'reports/results.json')));
   assert.deepEqual(rows.map(r => r.arm), focused ? [
-    'stock', 'millwright', 'protocol-combined', 'stacks', 'cbor-profile', 'repeat-control',
+    'stock', 'millwright', 'protocol-combined', 'stacks', 'node-fastpath', 'cbor-profile', 'wave0-pace', 'v8-safe', 'page-lifecycle', 'chromium-combo', 'v8-optin', 'mega-stack', 'mega-stack-acf', 'repeat-control',
   ] : protocol ? [
     'stock', 'millwright', 'one-write', 'cbor', 'locator', 'window', 'stacks', 'protocol-combined', 'repeat-control',
   ] : [
@@ -212,7 +356,7 @@ test(`${comparison} comparisons preserve boxed and API step locations and CDP pa
   assert.deepEqual(Object.keys(meta.cpuVariants), rows.map(r => r.arm));
   const locations = row => row.diagnostics.coordinator.tests[0].steps
     .filter(s => s.category !== 'hook').map(s => [s.title, s.location?.line, s.location?.column, s.location?.file]);
-  assert.deepEqual(locations(rows[0]).map(([, line]) => line), [4, 8, 9]);
+  assert.deepEqual(locations(rows[0]).map(([, line]) => line), focused ? [4, 8, 9, 10, 26] : [4, 8, 9]);
   for (const row of rows) {
     assert.ok(row.strictPass);
     assert.equal(row.timingSource, 'worker-hooks');

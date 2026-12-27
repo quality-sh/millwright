@@ -1,0 +1,212 @@
+name: Parallel Experiment Matrix Benchmark
+# String candidates select protocol variants on control_ref. Objects may combine
+# name, variant, ref, flags (Chromium argv), env (strings), and assetCache.
+# Example cache comparison: asset_cache=true, candidates_json=["direct"].
+on:
+  workflow_dispatch:
+    inputs:
+      target_app:
+        type: choice
+        options: [xyflow, lexical]
+        default: xyflow
+      workers_json:
+        type: string
+        default: '[6]'
+      candidates_json:
+        description: 'Protocol names or objects: [{"name":"trial","ref":"exp/trial","flags":["--foo"],"env":{"X":"1"}}]'
+        type: string
+        default: '["stacks"]'
+      control_ref:
+        type: string
+        default: main
+      replications:
+        type: choice
+        options: ['1', '2', '3', '5']
+        default: '3'
+      spec_filter:
+        type: string
+        default: ''
+      cpu_trace:
+        type: boolean
+        default: false
+      asset_cache:
+        description: Enable asset proxy in both arms (candidate.assetCache overrides treatment)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  LEXICAL_REV: 327711e55dbcfa616772ca849fd38aace4eeb4b0
+  XYFLOW_REV: 69efc8ec49fd8521326898377a568ece0870da7b
+  TARGET_APP: ${{ inputs.target_app }}
+  CONTROL_REF: ${{ inputs.control_ref }}
+  WORKERS_JSON: ${{ inputs.workers_json }}
+  CANDIDATES_JSON: ${{ inputs.candidates_json }}
+  REPLICATIONS: ${{ inputs.replications }}
+
+jobs:
+  prep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.target_app == 'lexical' && '24.24.0' || '22' }}
+      - id: plan
+        run: node bench/exp-matrix.mjs prep > /tmp/refs
+      - name: Pin comparison refs
+        id: versions
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/schedulers /tmp/versions
+          while read -r ref; do
+            git fetch --depth=1 origin "$ref"
+            sha=$(git rev-parse 'FETCH_HEAD^{commit}')
+            key=$(git ls-tree "$sha" Cargo.toml Cargo.lock crates | sha256sum | cut -d' ' -f1)
+            echo "$ref $sha $key" >> /tmp/versions/refs
+            root="/tmp/versions/$sha"
+            if [[ -d "$root" ]]; then continue; fi
+            mkdir -p "$root/target/release"
+            git archive "$sha" packages package.json package-lock.json Cargo.toml Cargo.lock crates | tar -x -C "$root"
+            # One Playwright module identity across harness, app and both CLIs.
+            cmp package-lock.json "$root/package-lock.json"
+          done < /tmp/refs
+          echo "key=$(cut -d' ' -f3 /tmp/versions/refs | sort -u | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/schedulers
+          key: sched-v1-${{ runner.arch }}-${{ steps.versions.outputs.key }}
+      - name: Build each distinct scheduler once
+        run: |
+          set -euo pipefail
+          while read -r ref sha key; do
+            echo "Preparing $ref at $sha"
+            root="/tmp/versions/$sha"
+            if [[ -L "$root/node_modules" ]]; then continue; fi
+            if [[ ! -x "/tmp/schedulers/$key" ]]; then
+              cargo build --locked --release --bin millwright-sched --manifest-path "$root/Cargo.toml" --target-dir /tmp/build
+              cp /tmp/build/release/millwright-sched "/tmp/schedulers/$key"
+            fi
+            cp "/tmp/schedulers/$key" "$root/target/release/millwright-sched"
+            ln -s "$GITHUB_WORKSPACE/node_modules" "$root/node_modules"
+          done < /tmp/versions/refs
+          tar -C /tmp -cf versions.tar versions
+      - uses: actions/cache@v4
+        id: app
+        with:
+          path: app.tar.zst
+          key: app-v1-${{ runner.arch }}-${{ inputs.target_app }}-${{ inputs.target_app == 'lexical' && env.LEXICAL_REV || env.XYFLOW_REV }}
+      - name: Prepare pinned app, dependencies and static files
+        if: steps.app.outputs.cache-hit != 'true'
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+        run: |
+          set -euo pipefail
+          git init /tmp/target-app
+          cd /tmp/target-app
+          if [[ "$TARGET_APP" == lexical ]]; then
+            git fetch --depth=1 https://github.com/facebook/lexical.git "$LEXICAL_REV"
+            git checkout --detach FETCH_HEAD
+            npm install --global pnpm@11.24.0
+            pnpm install --frozen-lockfile
+            pnpm run prepare-ci
+            git diff --exit-code HEAD -- packages/lexical-playground/__tests__ playwright.config.mjs
+            test -f packages/lexical-playground/build/index.html
+          else
+            git fetch --depth=1 https://github.com/xyflow/xyflow.git "$XYFLOW_REV"
+            git checkout --detach FETCH_HEAD
+            corepack enable
+            pnpm install --frozen-lockfile || pnpm install --no-frozen-lockfile
+            pnpm --filter=react-examples... build
+            test -f examples/react/dist/index.html
+          fi
+          tar -C /tmp --zstd -cf "$GITHUB_WORKSPACE/app.tar.zst" target-app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prep-bundle
+          path: |
+            app.tar.zst
+            versions.tar
+          compression-level: 0
+          retention-days: 1
+
+  bench:
+    needs: prep
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 18
+      matrix: ${{ fromJSON(needs.prep.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.target_app == 'lexical' && '24.24.0' || '22' }}
+          cache: npm
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: shell-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: prep-bundle
+      - name: Restore app and both CLIs
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium-headless-shell
+          tar -C /tmp -xf versions.tar
+          tar -C /tmp --zstd -xf app.tar.zst
+          cat /tmp/versions/refs
+      - name: Run paired ABBA on split cores
+        env:
+          WORKERS_LIST: ${{ matrix.workers }}
+          BENCH_CANDIDATE: ${{ toJSON(matrix.candidate) }}
+          CANDIDATE_REF: ${{ matrix.candidate.ref || inputs.control_ref }}
+          BENCH_ASSET_CACHE: ${{ inputs.asset_cache }}
+          BENCH_CPU_TRACE: ${{ inputs.cpu_trace }}
+          SPEC_FILTER: ${{ inputs.spec_filter }}
+        run: bash bench/exp-local.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: raw-${{ matrix.candidate.name }}-w${{ matrix.workers }}-r${{ matrix.rep }}
+          path: bench/results/paired/
+          retention-days: 3
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exp-${{ matrix.candidate.name }}-w${{ matrix.workers }}-r${{ matrix.rep }}
+          path: bench/results/paired/results.json
+          retention-days: 3
+
+  summarize:
+    needs: [prep, bench]
+    if: always() && needs.prep.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: exp-*
+          path: cells
+      - env:
+          TRACE: ${{ inputs.cpu_trace }}
+        run: |
+          if [[ "$TRACE" == true ]]; then echo '**Traced runs: attribution only.**' >> "$GITHUB_STEP_SUMMARY"; fi
+          node bench/exp-matrix.mjs cells >> "$GITHUB_STEP_SUMMARY"

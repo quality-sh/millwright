@@ -84,7 +84,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   try {
     const count = await verifyBuild(new URL('http://localhost:4000/'), '/tmp/target-app/packages/lexical-playground/build');
     console.log(`[setup] ${count} browser responses matched the host build`);
-    const child = spawn(process.execPath, process.argv.slice(2), { stdio: 'inherit' });
+    const [command, ...args] = process.argv[2] === '--' ? process.argv.slice(3) : [process.execPath, ...process.argv.slice(2)];
+    const child = spawn(command, args, { stdio: 'inherit' });
     const [code] = await once(child, 'exit');
     process.exitCode = code ?? 1;
   } finally {

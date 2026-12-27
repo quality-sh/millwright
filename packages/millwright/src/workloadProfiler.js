@@ -504,7 +504,9 @@ function buildCompatibilityAudit({
     if (/^http:\/\//i.test(u)) sawHttp = true;
     else if (/^https:\/\//i.test(u)) sawHttps = true;
   }
-  if (assetCache) {
+  // The proxy also sees browser background traffic and third-party assets.
+  // Only infer the target from aggregate counts when no base URL is known.
+  if (!baseUrls.length && assetCache) {
     if ((assetCache.hits || 0) + (assetCache.misses || 0) + (assetCache.bypassed || 0) > 0) {
       sawHttp = true;
     }
