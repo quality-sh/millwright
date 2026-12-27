@@ -283,6 +283,25 @@ Uninstrumented CBOR used 0.04% more CPU than the mean of the two controls
 and its test p95 rose 8.1%. The savings from the longer runs did not
 repeat here. Keep JSON as the default and stop the native codec work.
 
+Two four-worker Lexical comparisons at `fcbcad1` tested the same seven
+configurations with different candidate orders. Both source checks passed.
+The reported step categories, titles and locations matched stock for every
+execution ID. The table compares each uninstrumented candidate with the
+mean of the two Millwright controls on that machine.
+
+| Lexical selection | CBOR CPU | Stacks CPU | Combined CPU | Combined p95 | Profiled codec share |
+|---|---:|---:|---:|---:|---:|
+| [Editing and formatting](https://github.com/quality-sh/millwright/actions/runs/52039305020) | +5.2% | +0.8% | +2.7% | +16.1% | 0.31% |
+| [Links, code, rules and dates](https://github.com/quality-sh/millwright/actions/runs/52038873635) | −1.6% | −2.1% | −6.5% | −10.4% | 0.34% |
+
+Editing and formatting passed all 217 executions. Its two controls differed
+by 8.7% of their mean CPU. The other selection matched stock in all seven
+rows: 53 passed and one skipped per row. The pinned `CodeActionMenu.spec.mjs`
+calls `test.skip(true)` before its copy test. The strict check rejected those
+rows. Do not pool the two workloads or infer a general speedup. Stacks alone
+reduced sampled Node CPU on both (9.0% and 16.9%), but that did not
+consistently reduce whole-workload CPU.
+
 ## Stack compatibility beyond xyflow
 
 Stock, the combined stack experiment and two Millwright controls produced
