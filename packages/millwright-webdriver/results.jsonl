@@ -1,0 +1,12 @@
+{"mode": "fresh", "w": 4, "n": 32, "pass": 32, "p95": 2452, "assetFetches": 96, "wall": 19.257, "perMinute": 99.7, "cpu": 21.323, "peakRSSMiB": 2123}
+{"mode": "pool", "w": 4, "n": 32, "pass": 32, "p95": 2231, "assetFetches": 3, "wall": 16.157, "perMinute": 118.8, "cpu": 15.769, "peakRSSMiB": 1146}
+{"mode": "packed", "w": 4, "n": 32, "pass": 32, "p95": 2500, "assetFetches": 3, "wall": 14.922, "perMinute": 128.7, "cpu": 14.409, "peakRSSMiB": 1216}
+{"mode": "pool", "w": 8, "n": 32, "pass": 32, "p95": 2788, "assetFetches": 3, "wall": 10.463, "perMinute": 183.5, "cpu": 13.286, "peakRSSMiB": 1594}
+{"mode": "packed", "w": 8, "n": 32, "pass": 32, "p95": 3263, "assetFetches": 3, "wall": 9.998, "perMinute": 192.0, "cpu": 12.133, "peakRSSMiB": 1234}
+{"mode": "fresh", "w": 8, "n": 32, "pass": 32, "p95": 3541, "assetFetches": 96, "wall": 14.261, "perMinute": 134.6, "cpu": 20.659, "peakRSSMiB": 4052}
+{"mode": "packed", "w": 16, "n": 32, "pass": 32, "p95": 4493, "assetFetches": 3, "wall": 7.394, "perMinute": 259.7, "cpu": 10.965, "peakRSSMiB": 1253}
+{"mode": "fresh", "w": 16, "n": 32, "pass": 32, "p95": 6775, "assetFetches": 96, "wall": 11.601, "perMinute": 165.5, "cpu": 20.146, "peakRSSMiB": 7900}
+{"mode": "pool", "w": 16, "n": 32, "pass": 32, "p95": 4261, "assetFetches": 3, "wall": 7.787, "perMinute": 246.6, "cpu": 11.919, "peakRSSMiB": 2520}
+{"mode": "fresh", "w": 32, "n": 32, "pass": 32, "p95": 10639, "assetFetches": 96, "wall": 11.169, "perMinute": 171.9, "cpu": 20.37, "peakRSSMiB": 15630}
+{"mode": "pool", "w": 32, "n": 32, "pass": 32, "p95": 6152, "assetFetches": 3, "wall": 6.687, "perMinute": 287.1, "cpu": 11.347, "peakRSSMiB": 4346}
+{"mode": "packed", "w": 32, "n": 32, "pass": 32, "p95": 5697, "assetFetches": 3, "wall": 6.291, "perMinute": 305.2, "cpu": 10.107, "peakRSSMiB": 1260}

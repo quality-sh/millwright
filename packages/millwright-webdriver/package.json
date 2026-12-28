@@ -1,0 +1,21 @@
+{
+  "name": "millwright-webdriver",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.22.0" },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/server.js",
+    "test": "node --test interop.mjs"
+  },
+  "dependencies": {
+    "millwright": "file:../millwright",
+    "playwright-core": "1.62.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22",
+    "selenium-webdriver": "4.36.0",
+    "typescript": "5.9.3"
+  }
+}
