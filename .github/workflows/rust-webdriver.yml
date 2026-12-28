@@ -1,0 +1,71 @@
+name: WebDriver three-way
+on:
+  push:
+    branches: [exp/rust-webdriver-poc]
+permissions:
+  contents: read
+env:
+  MW_NO_SANDBOX: '1'
+  VERSION: 151.0.7922.34
+  RUST_WD: ${{ github.workspace }}/target/release/millwright-webdriver
+  CHROME_BIN: ${{ github.workspace }}/chrome-headless-shell-linux64/chrome-headless-shell
+  CHROMEDRIVER: ${{ github.workspace }}/chromedriver-linux64/chromedriver
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          cargo test --locked -p millwright-webdriver
+          cargo build --locked --release -p millwright-webdriver
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-server
+          path: target/release/millwright-webdriver
+  benchmark:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: [2, 4]
+        width: [4, 8, 16, 32, 64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-server
+          path: target/release
+      - name: Install and verify matched CfT binaries
+        run: |
+          chmod +x "$RUST_WD"
+          for tool in chrome-headless-shell chromedriver; do
+            curl -fsSL --retry 4 "https://storage.googleapis.com/chrome-for-testing-public/$VERSION/linux64/$tool-linux64.zip" -o "$tool.zip"
+            unzip -q "$tool.zip"
+          done
+          "$CHROME_BIN" --version | tee versions.txt
+          "$CHROMEDRIVER" --version | tee -a versions.txt
+          test "$("$CHROME_BIN" --version | awk '{print $NF}')" = "$VERSION"
+          test "$("$CHROMEDRIVER" --version | awk '{print $2}')" = "$VERSION"
+          bash crates/millwright-webdriver/bench/prepare.sh "$RUNNER_TEMP/pinned"
+      - name: Selenium 4.36.0 and measured journeys
+        run: |
+          cd "$RUNNER_TEMP/pinned/packages/millwright-webdriver"
+          node --test rust-interop.mjs
+          python3 "$GITHUB_WORKSPACE/crates/millwright-webdriver/bench/run.py" ${{ matrix.cpu }} ${{ matrix.width }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cell-${{ matrix.cpu }}-${{ matrix.width }}
+          path: |
+            versions.txt
+            webdrivers.jsonl
