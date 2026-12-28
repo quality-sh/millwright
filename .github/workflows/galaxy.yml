@@ -48,3 +48,70 @@ jobs:
         with:
           name: driver
           path: target/release/millwright-webdriver
+  measure:
+    needs: [client, driver]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        width: [16, 32, 64]
+        arm: [chromedriver, rust]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: galaxyproject/galaxy
+          ref: ${{ env.REV }}
+          path: upstream
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: driver
+      - uses: actions/download-artifact@v4
+        with:
+          name: client
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: '3.11'
+      - run: |
+          test "$(nproc)" = 4
+          sudo swapoff -a
+          mkdir results
+          cat /proc/meminfo > results/meminfo
+          test "$(git -C upstream rev-parse HEAD)" = "$REV"
+          tar xf client.tar -C upstream
+          chmod +x millwright-webdriver
+          for tool in chrome-headless-shell chromedriver; do
+            curl -fsSL --retry 4 "https://storage.googleapis.com/chrome-for-testing-public/$VERSION/linux64/$tool-linux64.zip" -o "$tool.zip"
+            unzip -q "$tool.zip"
+          done
+          test "$(chrome-headless-shell-linux64/chrome-headless-shell --version | awk '{print $NF}')" = "$VERSION"
+          test "$(chromedriver-linux64/chromedriver --version | awk '{print $2}')" = "$VERSION"
+          cd upstream
+          uv sync --frozen --group test --python 3.11
+          uv pip install 'psycopg[binary]'
+          uv pip freeze > ../results/dependencies.txt
+      - run: |
+          export PATH="$(pg_config --bindir):$PATH"
+          ulimit -n 65536
+          upstream/.venv/bin/python crates/millwright-webdriver/bench/galaxy/run.py ${{ matrix.arm }} ${{ matrix.width }}
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+          GALAXY_TEST_DRIVER_BACKEND: selenium
+          GALAXY_TEST_HOST: 127.0.0.1
+          GALAXY_TEST_PORT: '8088'
+          GALAXY_TEST_DBURI: postgresql+psycopg://runner@127.0.0.1:5433/galaxy?client_encoding=utf8
+          GALAXY_CONFIG_OVERRIDE_CONDA_AUTO_INIT: 'false'
+          GALAXY_CONFIG_OVERRIDE_METADATA_STRATEGY: extended
+          GALAXY_CONFIG_OVERRIDE_OUTPUTS_TO_WORKING_DIRECTORY: 'true'
+          GALAXY_TEST_TIMEOUT_MULTIPLIER: '4'
+      - if: always()
+        run: git -C upstream diff --exit-code HEAD -- lib
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: galaxy-${{ matrix.arm }}-${{ matrix.width }}
+          path: results
