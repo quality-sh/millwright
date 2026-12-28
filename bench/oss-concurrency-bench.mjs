@@ -53,6 +53,8 @@ const packedModules = { shipping: true, focusedOnly: true, packed: true,
   env: { MILLWRIGHT_PACK_V8CC: '1' } };
 const warmPatch = variant => ({ ...variant, env: { ...variant.env, MILLWRIGHT_PATCH_CACHE: '1' } });
 const cpuVariants = protocolSweep ? {
+  semi32: { shipping: true, focusedOnly: true, env: { MILLWRIGHT_NODE_SEMI_SPACE_MB: '32' } },
+  'st-bs-notf': { shipping: true, focusedOnly: true, chromium: 'st-bs-notf' },
   v8cc: { cache: true, httpsCache: true },
   'https-cache': { httpsCache: true },
   'v8cc-preseed': { cache: true, httpsCache: true, preseed: true },
@@ -82,6 +84,8 @@ const cpuVariants = protocolSweep ? {
   'packed-v8cc': packedModules,
   'packed-v8cc-pc': warmPatch({ ...packedModules, env: { ...packedModules.env, MILLWRIGHT_UPSTREAM_STATS: '1' } }),
   'packed-v8cc-h2': warmPatch({ ...packedModules, env: { ...packedModules.env, MILLWRIGHT_UPSTREAM_STATS: '1', MILLWRIGHT_UPSTREAM_H2: '1' } }),
+  'packed-v8cc-zero-churn': warmPatch({ ...packedModules,
+    env: { ...packedModules.env, MILLWRIGHT_PACK_ZERO_CHURN: '1' } }),
   'mega-stack-acf': { ...megaStack, acf: supportsAcf },
   'adaptive-knee': { focusedOnly: true, adaptive: true },
   direct: { assetCache: false },
@@ -1201,6 +1205,12 @@ async function runSingleSweepArm({
       // Keep isolated sweep arms and their legacy controls comparable.
       ...(cpuSweep ? { MILLWRIGHT_MEGA_STACK: variant.shipping ? '1' : '0' } : {}),
       ...variant.env,
+      ...(variant.env?.MILLWRIGHT_PACK_ZERO_CHURN && adapter.id === 'grafana' ? {
+        MILLWRIGHT_PACK_MANIFEST: '/tmp/tunnel-handoff/build.sha256',
+        MILLWRIGHT_PACK_MANIFEST_ORIGIN: new URL(targetUrl).origin,
+        // Grafana 11.4.0 runtime.4cca0eee7c58070d5f08.js, reviewed webpack d.src=a loader.
+        MILLWRIGHT_PACK_LOADER_SHA256: '05b816d43bb490885c2f7ff0fb20ac601f6ddb6ac8b486ab1be20ef9ceefcf9d',
+      } : {}),
       ...(variant.packed && adapter.id === 'spa-wait' ? {
         MILLWRIGHT_WAVE0_PACE: '1', MILLWRIGHT_PACK_ADMIT_MS: '10', MILLWRIGHT_PACK_WAVE_ONLY: '0', CHECK_PACK: '1',
       } : {}),
@@ -1780,7 +1790,7 @@ function comparisonArms(opts) {
       throw Error(`Invalid candidate variant: ${variant}`);
     const bin = root => root ? path.resolve(root, 'packages/millwright/bin/millwright.mjs') : MILLWRIGHT_BIN;
     // Compare product modes against the shipping CLI, keeping isolated protocol sweeps opt-in.
-    const shipping = ['millwright', 'v8cc-fast', 'v8cc-20ms', 'packed-https'].includes(variant);
+    const shipping = ['millwright', 'v8cc-fast', 'v8cc-20ms', 'packed-https', 'semi32', 'st-bs-notf'].includes(variant);
     const control = { shipping, assetCache: process.env.BENCH_ASSET_CACHE === 'true', bin: bin(process.env.BENCH_CONTROL_ROOT) };
     if (process.env.BENCH_ORIGIN_PIN)
       control.flags = [`--ignore-certificate-errors-spki-list=${process.env.BENCH_ORIGIN_PIN}`];
@@ -1796,8 +1806,17 @@ function comparisonArms(opts) {
   if (selection) {
     const candidates = selection.split(',').map(name => name.trim());
     if (protocolSweep && selection === 'packed-v8cc-pc,packed-v8cc-h2') return candidates;
+    if (protocolSweep && candidates.includes('packed-v8cc-zero-churn')) {
+      const controls = opts.targetApp === 'grafana' ? ['millwright', 'v8cc-20ms-pc'] : ['packed-v8cc-pc'];
+      const arms = [...controls, 'packed-v8cc-zero-churn'];
+      if (!process.env.BENCH_MAIN_BIN || candidates.join(',') !== arms.slice(controls[0] === 'millwright' ? 1 : 0).join(','))
+        throw Error('Expected pinned main control and paired zero-churn candidates');
+      for (const name of controls)
+        cpuVariants[name] = { ...cpuVariants[name], ...(name === 'millwright' ? { shipping: true } : {}), bin: process.env.BENCH_MAIN_BIN };
+      return arms;
+    }
     // Native product comparisons use one shipping control and only the requested treatments.
-    const stacked = candidates.every(name => ['v8cc-20ms', 'v8cc-20ms-pc', 'packed-v8cc', 'packed-v8cc-pc'].includes(name));
+    const stacked = candidates.every(name => ['v8cc-20ms', 'v8cc-20ms-pc', 'packed-v8cc', 'packed-v8cc-pc', 'semi32', 'st-bs-notf'].includes(name));
     if (protocolSweep && (stacked || (nativeFour && candidates.every(name => ['packed-https', 'v8cc-fast'].includes(name))))) {
       if (new Set(candidates).size !== candidates.length || opts.workersList.some(w => w > opts.stockMaxWorkers))
         throw Error('Expected distinct candidates and stock at every worker count');

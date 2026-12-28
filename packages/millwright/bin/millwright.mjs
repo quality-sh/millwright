@@ -13,6 +13,24 @@ const require = createRequire(import.meta.url);
 const { resolveMillwrightOptions } = require(path.join(__dirname, '../src/configLoader.js'));
 
 async function main() {
+  // V8 sizes the young generation at startup, before the virtual coordinator runs.
+  const semi = process.env.MILLWRIGHT_NODE_SEMI_SPACE_MB;
+  if (semi !== undefined) {
+    if (!/^[1-9]\d*$/.test(semi) || !Number.isSafeInteger(Number(semi)))
+      throw new Error('MILLWRIGHT_NODE_SEMI_SPACE_MB must be a positive integer');
+    const flag = `--max-semi-space-size=${semi}`;
+    if (!process.execArgv.includes(flag)) {
+      const child = spawn(process.execPath, [...process.execArgv, flag, ...process.argv.slice(1)], {
+        stdio: 'inherit',
+        env: { ...process.env, NODE_OPTIONS: [process.env.NODE_OPTIONS, flag].filter(Boolean).join(' ') },
+      });
+      process.exitCode = await new Promise((resolve, reject) => {
+        child.once('error', reject);
+        child.once('exit', (code, signal) => resolve(code ?? (signal ? 1 : 0)));
+      });
+      return;
+    }
+  }
   // Subcommand: `millwright coord [args...]` launches the Rust work-stealing HTTP coordinator
   if (process.argv[2] === 'coord') {
     const { resolveSchedBinary } = require(path.join(__dirname, '../src/schedulerBridge.js'));

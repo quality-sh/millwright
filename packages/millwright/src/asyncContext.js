@@ -121,6 +121,8 @@ async function applyMillwrightChromiumLaunchOptions(launchOptions) {
     const limit = Math.max(1, Number(process.env.MILLWRIGHT_RENDERER_LIMIT || (os.availableParallelism() >= 4 ? 8 : 4)));
     const filtered = args.filter(a => !String(a).startsWith('--renderer-process-limit='));
     filtered.push(`--renderer-process-limit=${limit}`);
+    if (process.env.MILLWRIGHT_PACK_ZERO_CHURN === '1')
+      filtered.push('--v8-cache-options=code-without-heat-check');
     if (process.env.MILLWRIGHT_PACK_V8CC === '1')
       filtered.push('--disable-features=SplitCodeCacheByNetworkIsolationKey', '--disable-features=BackgroundResourceFetch');
     effectiveOpts.args = filtered;
@@ -177,7 +179,9 @@ class SharedBrowserPool {
     // A speculative failure should be reported by the actual browser fixture.
     /** @type {Promise<Browser | void>[]} */
     const launches = Array.from({ length: roots }, (_, index) =>
-      this.acquire(require('playwright'), 'chromium', index, options, Reflect.get(use, 'viewport')));
+      this.acquire(require('playwright'), 'chromium', index, options, Reflect.get(use, 'viewport'), {
+        userAgent: Reflect.get(use, 'userAgent'), deviceScaleFactor: Reflect.get(use, 'deviceScaleFactor'),
+      }));
     if (process.env.MILLWRIGHT_V8_FAST_RESET === '1' && process.env.MILLWRIGHT_V8_CODE_CACHE === '1') {
       const { v8CodeCachePool } = require('./v8CodeCachePool.js');
       launches.push(v8CodeCachePool.prewarm(use, options, Math.min(config.config.workers, groups.length)));
@@ -192,9 +196,10 @@ class SharedBrowserPool {
    * @param {number} rootIdx
    * @param {LaunchOptions} launchOptions
    * @param {import('playwright').BrowserContextOptions['viewport']} [viewport]
+   * @param {Pick<import('playwright').BrowserContextOptions, 'userAgent' | 'deviceScaleFactor'>} [device]
    * @returns {Promise<Browser>}
    */
-  async acquire(playwright, browserName, rootIdx, launchOptions, viewport) {
+  async acquire(playwright, browserName, rootIdx, launchOptions, viewport, device) {
     const sig = launchOptionsSignature(launchOptions);
     const key = `${browserName}:${rootIdx}:${sig}`;
     const entry = this._browsers.get(key);
@@ -202,7 +207,7 @@ class SharedBrowserPool {
       const existing = await entry;
       if (existing.isConnected()) return existing;
       if (this._browsers.get(key) === entry) this._browsers.delete(key);
-      return this.acquire(playwright, browserName, rootIdx, launchOptions, viewport);
+      return this.acquire(playwright, browserName, rootIdx, launchOptions, viewport, device);
     }
 
     // Publish the entire flight before option preparation can yield or re-enter.
@@ -215,6 +220,9 @@ class SharedBrowserPool {
         // Empty path requests a fresh, Playwright-owned temporary profile per root.
         /** @type {import('playwright').BrowserContextOptions} */
         const defaults = {
+          ...(process.env.MILLWRIGHT_PACK_ZERO_CHURN === '1' ? {
+            userAgent: device?.userAgent, deviceScaleFactor: device?.deviceScaleFactor,
+          } : {}),
           acceptDownloads: true, bypassCSP: false, colorScheme: 'light', hasTouch: false,
           ignoreHTTPSErrors: false, isMobile: false, javaScriptEnabled: true, locale: 'en-US',
           offline: false, serviceWorkers: 'allow', viewport: viewport ?? { width: 1280, height: 720 },

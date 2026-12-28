@@ -30,7 +30,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   const enabled = value => value === undefined ? defaults : value === '1';
   const fastStacks = enabled(process.env.MILLWRIGHT_EXP_STACK_FASTPATH);
   const chromiumArm = process.env.MILLWRIGHT_EXPERIMENT_CHROMIUM ?? (defaults ? 'chromium-combo' : '');
-  const lifecycle = chromiumArm === 'page-lifecycle' || chromiumArm === 'chromium-combo';
+  const lifecycle = ['page-lifecycle', 'chromium-combo', 'st-bs-notf'].includes(chromiumArm);
 
   // Keep executable source in Node's own compile-cache trust boundary.
   let cacheDir, loaderHash;
@@ -587,8 +587,9 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '    const __bwStore = __bwAsyncCtx.workerStorage.getStore();',
         '    if (__bwStore && __bwStore.sharedBrowserRootCount > 0) {',
         '      const __bwRootIdx = workerInfo.parallelIndex % __bwStore.sharedBrowserRootCount;',
-        '      __bwStore.browserAcquireArgs = { playwright, browserName, rootIdx: __bwRootIdx, launchOptions: _browserOptions };',
-        '      const __bwBrowser = await __bwAsyncCtx.sharedBrowserPool.acquire(playwright, browserName, __bwRootIdx, _browserOptions, workerInfo.project.use.viewport);',
+        '      const __bwDevice = workerInfo.project.use;',
+        '      __bwStore.browserAcquireArgs = { playwright, browserName, rootIdx: __bwRootIdx, launchOptions: _browserOptions, device: __bwDevice };',
+        '      const __bwBrowser = await __bwAsyncCtx.sharedBrowserPool.acquire(playwright, browserName, __bwRootIdx, _browserOptions, __bwDevice.viewport, __bwDevice);',
         '      await use(__bwBrowser);',
         '      return;',
         '    }',
@@ -612,7 +613,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '      let __bwLiveBrowser = browser;',
         '      if (__bwStoreCtx && __bwStoreCtx.sharedBrowserRootCount > 0 && !__bwLiveBrowser.isConnected() && __bwStoreCtx.browserAcquireArgs) {',
         '        const __a = __bwStoreCtx.browserAcquireArgs;',
-        '        __bwLiveBrowser = await __bwAsyncCtx.sharedBrowserPool.acquire(__a.playwright, __a.browserName, __a.rootIdx, __a.launchOptions);',
+        '        __bwLiveBrowser = await __bwAsyncCtx.sharedBrowserPool.acquire(__a.playwright, __a.browserName, __a.rootIdx, __a.launchOptions, __a.device.viewport, __a.device);',
         '      }',
         '      const __bwFullOpts = { ..._combinedContextOptions, ...videoOptions, ...options };',
         '      const __bwTraceActive = !!testInfo._tracing.traceOptions();',

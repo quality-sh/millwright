@@ -10,8 +10,9 @@ import path from 'node:path';
  * @param {string} arm
  */
 export function experimentArgs(args, arm) {
-  const lifecycle = arm === 'page-lifecycle' || arm === 'chromium-combo';
-  const v8 = arm === 'v8-optin'
+  const lifecycle = ['page-lifecycle', 'chromium-combo', 'st-bs-notf'].includes(arm);
+  const v8 = arm === 'st-bs-notf' ? '--single-threaded --battery-saver-mode --no-turbofan'
+    : arm === 'v8-optin'
     ? '--disable-optimizing-compilers --single-threaded --min-semi-space-size=8 --max-semi-space-size=16'
     : arm === 'v8-safe' || arm === 'chromium-combo' ? '--single-threaded --battery-saver-mode' : '';
   const js = [v8];

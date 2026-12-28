@@ -7,7 +7,14 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify, stripVTControlCharacters } from 'node:util';
-import { resolveChromiumExecutable } from '../packages/millwright/src/browserPool.mjs';
+import { experimentArgs, resolveChromiumExecutable } from '../packages/millwright/src/browserPool.mjs';
+
+test('W7B changes only V8 flags while preserving shipping lifecycle and caller overrides', () => {
+  const args = ['--disable-features=Caller', '--js-flags=--expose-gc'];
+  const base = experimentArgs(args, 'chromium-combo');
+  assert.deepEqual(experimentArgs(args, 'st-bs-notf'), base.map(arg =>
+    arg.startsWith('--js-flags=') ? '--js-flags=--single-threaded --battery-saver-mode --no-turbofan --expose-gc' : arg));
+});
 
 test('codec profile accumulates user and system CPU for each phase', async () => {
   const { stderr } = await promisify(execFile)(process.execPath, ['-e', `
@@ -184,7 +191,10 @@ test('stacked treatments start warm with only stock and shipping controls', asyn
       const fs = require('node:fs');
       const warm = process.env.MILLWRIGHT_PATCH_CACHE === '1' &&
         fs.readdirSync(require('node:module').getCompileCacheDir()).some(f => f.endsWith('.mwpatch'));
-      fs.appendFileSync(__dirname + '/seen', process.env.MILLWRIGHT_MEGA_STACK + ':' + warm + '\\n');
+      if (process.env.MILLWRIGHT_NODE_SEMI_SPACE_MB && !process.execArgv.includes('--max-semi-space-size=32')) return;
+      const semi = process.env.NODE_OPTIONS.includes('--max-semi-space-size=32');
+      fs.appendFileSync(__dirname + '/seen', [process.env.MILLWRIGHT_MEGA_STACK, warm, semi,
+        process.env.MILLWRIGHT_EXPERIMENT_CHROMIUM].join(':') + '\\n');
     }
   `);
   const origin = http.createServer((_, res) => res.end('{"assetRequests":0}'));
@@ -195,11 +205,14 @@ test('stacked treatments start warm with only stock and shipping controls', asyn
     '--target-app', 'xyflow', '--app-dir', dir, '--target-url', `http://127.0.0.1:${origin.address().port}`,
     '--workers', '1', '--no-profile', '--out-dir', 'reports', '--spec-filter', 'ALL',
   ], { cwd: dir, env: { ...process.env, NODE_OPTIONS: `--require=${preload}`, BENCH_PROTOCOL_SWEEP: 'true',
-    BENCH_PROTOCOL_CANDIDATES: 'v8cc-20ms-pc,packed-v8cc-pc', BENCH_PROBE: 'true', BENCH_SKIP_PSS: 'true', GITHUB_STEP_SUMMARY: '' } });
+    BENCH_PROTOCOL_CANDIDATES: 'v8cc-20ms-pc,packed-v8cc-pc,semi32,st-bs-notf', BENCH_PROBE: 'true', BENCH_SKIP_PSS: 'true', GITHUB_STEP_SUMMARY: '' } });
   const { rows } = JSON.parse(fs.readFileSync(path.join(dir, 'reports/results.json')));
-  assert.deepEqual(rows.map(r => r.arm), ['stock', 'millwright', 'v8cc-20ms-pc', 'packed-v8cc-pc']);
+  assert.deepEqual(rows.map(r => r.arm), ['stock', 'millwright', 'v8cc-20ms-pc', 'packed-v8cc-pc', 'semi32', 'st-bs-notf']);
   assert.ok(rows.every(r => r.strictPass));
-  assert.equal(fs.readFileSync(path.join(dir, 'seen'), 'utf8'), '1:false\n1:true\n1:true\n');
+  assert.deepEqual(fs.readFileSync(path.join(dir, 'seen'), 'utf8').trim().split('\n'), [
+    '1:false:false:', '1:true:false:', '1:true:false:', '1:false:true:',
+    '1:false:false:st-bs-notf',
+  ]);
 });
 
 test('direct comparison fetches the same static assets as stock across isolated contexts', async t => {

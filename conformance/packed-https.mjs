@@ -17,6 +17,10 @@ try {
     cwd: fileURLToPath(new URL('.', import.meta.url)), stdio: 'inherit',
     env: { ...process.env, NODE_EXTRA_CA_CERTS: cert },
   });
+  execFileSync(process.execPath, ['--test', '--test-name-pattern=packed concurrent', 'packed-v8cc.test.mjs'], {
+    cwd: fileURLToPath(new URL('.', import.meta.url)), stdio: 'inherit',
+    env: { ...process.env, NODE_EXTRA_CA_CERTS: cert, PACKED_TLS_FIXTURE: cert },
+  });
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });
 }
