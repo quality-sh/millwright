@@ -51,6 +51,8 @@ jobs:
   moodle:
     if: inputs.target_app == 'moodle'
     uses: ./.github/workflows/webdriver-moodle-bench.yml
+    with:
+      smoke: ${{ inputs.workers_json == '[2]' }}
   django:
     if: inputs.target_app == 'django'
     uses: ./.github/workflows/webdriver-django-bench.yml

@@ -1,6 +1,10 @@
 name: Moodle Behat WebDriver
 on:
   workflow_call:
+    inputs:
+      smoke:
+        type: boolean
+        default: false
 permissions:
   contents: read
 env:
@@ -14,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        width: [16, 32, 64]
+        width: ${{ fromJSON(inputs.smoke && '[2]' || '[16,32,64]') }}
     env:
       W: ${{ matrix.width }}
     steps:
@@ -49,6 +53,11 @@ jobs:
           php8.3 public/admin/tool/behat/cli/init.php --disable-composer --parallel="$W" --maxruns=4 2>&1 | tee ../results/init.log
           echo "$((SECONDS-start))" > ../results/init.seconds
           wait "$build"
+      - if: inputs.smoke
+        run: |
+          cp bdata/behatrun1/behat/behat.yml results/
+          cd upstream
+          php public/admin/tool/behat/cli/run.php --verbose --profile=chrome --tags=@javascript --feature="$PWD/public/mod/assign/tests/behat/relative_dates.feature:37" -vvv 2>&1 | tee ../results/probe.log || true
       - name: Matched arms
         run: /usr/bin/python3 "$BENCH/run.py"
       - if: always()

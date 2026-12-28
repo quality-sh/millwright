@@ -123,7 +123,7 @@ async def arm(mode):
                 proc = await asyncio.create_subprocess_exec(
                     *ENTER, runner, 'php', 'public/admin/tool/behat/cli/run.php',
                     '--profile=chrome', '--suite=default', '--tags=@javascript',
-                    '--verbose', '--replace=WORKER', '--format=pretty', '--out=std',
+                    '--verbose', '--replace=WORKER', '--format=moodle_progress', f'--out={dest}/WORKER.log',
                     '--format=junit', f'--out={dest}/junit-WORKER',
                     str(OUT / 'WORKER.scenarios'), cwd=APP, stdout=log, stderr=sp.STDOUT)
                 try:
@@ -162,6 +162,8 @@ async def arm(mode):
 async def main():
     write(ROOT / 'cgroup.subtree_control', '+cpu +memory')
     cases = select(APP)
+    if W == 2:
+        cases = cases[:2]
     for i in range(W):
         (OUT / f'{i+1}.scenarios').write_text(''.join(f'{APP}/{s}\n' for s in cases[i::W]))
     order = ['rust', 'stock'] if W == 32 else ['stock', 'rust']
