@@ -4,8 +4,8 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { detectResourceBudget } from '../src/cgroup.mjs';
-import { BrowserPool, resolveChromiumExecutable } from '../src/browserPool.mjs';
+import { detectResourceBudget } from '../dist/cgroup.mjs';
+import { BrowserPool, resolveChromiumExecutable } from '../dist/browserPool.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);

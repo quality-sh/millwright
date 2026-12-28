@@ -18,17 +18,28 @@ test('packed CLI loads compiled modules once through both CJS and ESM', async t 
   const [pack] = JSON.parse(execFileSync('npm', [
     'pack', '--ignore-scripts', '--json', '--pack-destination', temp,
   ], { cwd, encoding: 'utf8' }));
-  assert.deepEqual(pack.files.filter(f => f.path.endsWith('.ts') && !f.path.endsWith('.d.ts')), []);
+  assert.deepEqual(pack.files.filter(f => /\.[cm]?ts$/.test(f.path) && !/\.d\.[cm]?ts$/.test(f.path)), []);
   const root = path.join(temp, 'node_modules/millwright');
   mkdirSync(root, { recursive: true });
   execFileSync('tar', ['-xf', path.join(temp, pack.filename), '--strip-components=1', '-C', root]);
   const require = createRequire(path.join(root, 'package.json'));
-  for (const name of ['profiles', 'configLoader', 'localIdentity', 'autotuner', 'upstreamH2', 'upstreamStats']) {
+  for (const name of ['profiles', 'configLoader', 'localIdentity', 'autotuner', 'upstreamH2', 'upstreamStats',
+    'singleFlight', 'workStealClient', 'schedulerBridge', 'asyncContext', 'warmPool', 'workerHostPool']) {
     const api = require(`./src/${name}.js`);
     assert.equal(api, require(`./dist/${name}.js`));
     const esm = await import(pathToFileURL(path.join(root, `src/${name}.js`)));
     for (const key of Object.keys(api)) assert.equal(esm[key], api[key]);
     assert.ok(pack.files.some(f => f.path === `dist/${name}.d.ts`));
+  }
+  for (const name of ['workerThreadEntry', 'workerHostEntry']) {
+    assert.ok(pack.files.some(f => f.path === `dist/${name}.js`));
+    assert.ok(pack.files.some(f => f.path === `dist/${name}.d.ts`));
+  }
+  for (const name of ['browserPool', 'cgroup']) {
+    const legacy = await import(pathToFileURL(path.join(root, `src/${name}.mjs`)));
+    const compiled = await import(pathToFileURL(path.join(root, `dist/${name}.mjs`)));
+    assert.deepEqual(legacy, compiled);
+    assert.ok(pack.files.some(f => f.path === `dist/${name}.d.mts`));
   }
   execFileSync(process.execPath, [require('./package.json').bin.millwright, '--help'], { cwd: root });
 });
