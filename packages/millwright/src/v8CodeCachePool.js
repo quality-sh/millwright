@@ -169,7 +169,6 @@ function attachPageOriginTracker(page, originSet) {
   });
 }
 
-// @provenance rule: rule_mw_chromium_shared_v8_cache
 class V8CodeCachePool {
   constructor() {
     // key -> slot { key, userDataDir, context, realClose, anchorPage, origins, defaultContextOptions, alive, leased, releasePromise }
@@ -468,6 +467,7 @@ class V8CodeCachePool {
     }
   }
 
+  // @provenance rule: rule_mw_chromium_shared_v8_cache
   // @provenance rule: rule_mw_http_cache_isolation
   /** @param {Slot} slot */
   async release(slot) {

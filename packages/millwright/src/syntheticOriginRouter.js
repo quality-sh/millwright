@@ -68,7 +68,6 @@ function isStaticAssetPath(pathname) {
   return /\.(?:js|mjs|cjs|css|woff2?|ttf|otf|png|jpe?g|gif|webp|avif|svg|ico|wasm|mp4|webm|map)$/i.test(pathname || '');
 }
 
-// @provenance rule: rule_mw_pack_renderers_origin_routing
 class SyntheticOriginRouter {
   /** @param {PackConfig | null} initialConfig */
   constructor(initialConfig = null) {
@@ -186,7 +185,10 @@ class SyntheticOriginRouter {
   }
 
   // Prepare outbound upstream headers according to the origin's declared mode ('passthrough' | 'rewrite')
+  // @provenance rule: rule_mw_pack_renderers_origin_routing
+
   /**
+   * @function prepareUpstreamHeaders
    * @param {NonNullable<Route>} syn
    * @param {Headers} cleanReqHeaders
    * @param {string} pathname

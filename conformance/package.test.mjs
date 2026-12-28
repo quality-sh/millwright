@@ -6,8 +6,10 @@ import path from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 
-// @provenance verification: examples
-// @provenance rule: rule_mw_compiled_modules
+import { verifyNoEmitOnError } from './compiler-witness.js';
+
+test('package build emits no JavaScript on a type error', verifyNoEmitOnError);
+
 test('packed CLI loads compiled modules once through both CJS and ESM', async t => {
   // Stay below the checkout so the test uses the same Playwright peer as the CLI.
   const temp = mkdtempSync(path.join(import.meta.dirname, 'pack-'));

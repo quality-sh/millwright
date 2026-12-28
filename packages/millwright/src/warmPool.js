@@ -57,7 +57,6 @@ function stableSignature(options) {
   }
 }
 
-// @provenance rule: rule_mw_warm_context_purity
 class WarmContextPool {
   constructor(maxPerBucket = 2) {
     this._maxPerBucket = maxPerBucket;
@@ -163,7 +162,10 @@ class WarmContextPool {
     return await browser.newContext(options);
   }
 
+  // @provenance rule: rule_mw_warm_context_purity
+
   /**
+   * @function _scheduleRefill
    * @param {Browser} browser
    * @param {string} bucketKey
    * @param {ContextOptions} options

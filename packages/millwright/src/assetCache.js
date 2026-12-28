@@ -355,10 +355,6 @@ function withinRequestAge(generatedAt, now, headers) {
   return limit === null || now - generatedAt <= limit * 1000;
 }
 
-// @provenance rule: rule_mw_packed_digest
-// @provenance rule: rule_mw_upstream_h2
-// @provenance rule: rule_mw_cache_abort
-// @provenance rule: rule_mw_proxy_https_passthrough
 class SharedAssetProxy {
   /** @type {ReturnType<typeof localIdentity> | undefined} */
   packedIdentity;
@@ -716,7 +712,10 @@ class SharedAssetProxy {
     return [this.identity?.pin, this.packedIdentity?.pin].filter(Boolean).join(',');
   }
 
+  // @provenance rule: rule_mw_proxy_https_passthrough
+
   /**
+   * @function _handleConnect
    * @param {http.IncomingMessage} req
    * @param {import('node:stream').Duplex} clientSocket
    * @param {Buffer} head
@@ -933,7 +932,12 @@ class SharedAssetProxy {
     this._streamForward(parsed, cacheKeyUrl, targetHost, targetPort, clientReq, clientRes, true, resolveInflight, syn);
   }
 
+  // @provenance rule: rule_mw_packed_digest
+  // @provenance rule: rule_mw_upstream_h2
+  // @provenance rule: rule_mw_cache_abort
+
   /**
+   * @function _streamForward
    * @param {URL} parsed
    * @param {string} canonicalUrl
    * @param {string} targetHost

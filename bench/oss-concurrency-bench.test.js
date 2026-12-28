@@ -8,6 +8,24 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify, stripVTControlCharacters } from 'node:util';
 import { experimentArgs, resolveChromiumExecutable } from '../packages/millwright/src/browserPool.mjs';
+import { detectResourceBudget } from '../packages/millwright/src/cgroup.mjs';
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_cpu_roots
+// @provenance rule: rule_mw_packed_budget
+function verifyCpuThresholds(t) {
+  t.mock.method(os, 'cpus', () => Array(8));
+  let quota;
+  t.mock.method(fs, 'readFileSync', file => file === '/sys/fs/cgroup/cpu.max' ? `${quota} 100000` : 'max');
+  for (const [limit, roots, renderers] of [[200000, 1, 4], [200001, 2, 4], [399999, 2, 4], [400000, 2, 8]]) {
+    quota = limit;
+    const budget = detectResourceBudget();
+    assert.equal(budget.recommendedRoots, roots);
+    assert.equal(budget.packedRendererLimit, renderers);
+  }
+}
+
+test('fractional CPU quotas select browser roots and packed renderer limits', verifyCpuThresholds);
 
 test('W7B changes only V8 flags while preserving shipping lifecycle and caller overrides', () => {
   const args = ['--disable-features=Caller', '--js-flags=--expose-gc'];

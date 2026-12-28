@@ -223,7 +223,6 @@ function buildSyntheticHostName(slotId, originIdx, portSuffix) {
   return `t${slotId}-o${originIdx}.localhost${portSuffix}`;
 }
 
-// @provenance rule: rule_mw_packed_glob
 class PackedContextSession {
   /**
    * @param {number} slotId
@@ -380,7 +379,12 @@ class PackedContextSession {
     return frame;
   }
 
-  /** @param {Page} page */
+  // @provenance rule: rule_mw_packed_glob
+
+  /**
+   * @function wrapPage
+   * @param {Page} page
+   */
   wrapPage(page) {
     if (!page || this.ownedPages.has(page))
       return page;
@@ -651,7 +655,6 @@ function createPackedContextFacade(session) {
   return facade;
 }
 
-// @provenance rule: rule_mw_pack_renderers_origin_isolation
 class PackedRendererPool {
   constructor() {
     /** @type {WeakMap<Browser, Map<string, Promise<Context>>>} */
@@ -731,6 +734,7 @@ class PackedRendererPool {
    * @param {boolean} traceActive
    * @param {TestInfo} testInfo
    */
+  // @provenance rule: rule_mw_pack_renderers_origin_isolation
   async acquire(browser, browserName, combinedContextOptions, captureVideo, traceActive, testInfo) {
     const check = evaluatePackEligibility(browserName, combinedContextOptions, captureVideo, traceActive, testInfo);
     if (!check.eligible) {
