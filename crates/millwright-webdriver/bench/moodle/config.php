@@ -10,10 +10,10 @@ $CFG->dbuser = 'postgres';
 $CFG->dbpass = 'bench';
 $CFG->prefix = 'mdl_';
 $CFG->wwwroot = 'http://localhost';
-$CFG->dataroot = '/tmp/mdata';
+$CFG->dataroot = dirname(__DIR__) . '/mdata';
 $CFG->directorypermissions = 0777;
 $CFG->behat_wwwroot = 'http://127.0.0.1';
-$CFG->behat_dataroot = '/tmp/bdata';
+$CFG->behat_dataroot = dirname(__DIR__) . '/bdata';
 $CFG->behat_prefix = 'b_';
 $CFG->behat_increasetimeout = 8;
 $CFG->behat_profiles = ['chrome' => [

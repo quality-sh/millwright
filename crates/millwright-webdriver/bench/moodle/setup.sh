@@ -10,7 +10,8 @@ docker run -d --name pg -e POSTGRES_PASSWORD=bench -p 127.0.0.1:55432:5432 postg
 cd upstream
 php "$(which composer)" install --no-interaction --prefer-dist --no-scripts
 composer show > ../results/packages
-mkdir -m 777 /tmp/mdata /tmp/bdata
+# Apache's systemd service has PrivateTmp. Both SAPIs must see the same sites.
+mkdir -m 777 ../mdata ../bdata
 cp "../$BENCH/config.php" .
 sed -i "s/WIDTH/$W/;s|CHROME_WRAPPER|$GITHUB_WORKSPACE/chrome|" config.php
 for i in $(seq 0 "$W"); do
@@ -20,6 +21,7 @@ chmod o+x /home/runner
 sudo tee /etc/apache2/sites-enabled/000-default.conf <<EOF
 <VirtualHost *:80>
   DocumentRoot $PWD/public
+  CustomLog /var/log/apache2/moodle.log combined
   <Directory $PWD/public>
     Options FollowSymLinks
     Require local

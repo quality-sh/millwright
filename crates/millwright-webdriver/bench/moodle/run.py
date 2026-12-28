@@ -123,7 +123,8 @@ async def arm(mode):
                 proc = await asyncio.create_subprocess_exec(
                     *ENTER, runner, 'php', 'public/admin/tool/behat/cli/run.php',
                     '--profile=chrome', '--suite=default', '--tags=@javascript',
-                    '--replace=WORKER', '--format=junit', f'--out={dest}/junit-WORKER',
+                    '--verbose', '--replace=WORKER', '--format=pretty', '--out=std',
+                    '--format=junit', f'--out={dest}/junit-WORKER',
                     str(OUT / 'WORKER.scenarios'), cwd=APP, stdout=log, stderr=sp.STDOUT)
                 try:
                     code = await asyncio.wait_for(proc.wait(), timeout=1500)
