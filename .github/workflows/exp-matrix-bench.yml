@@ -7,7 +7,7 @@ on:
     inputs:
       target_app:
         type: choice
-        options: [xyflow, lexical, django]
+        options: [xyflow, lexical, django, moodle]
         default: xyflow
       workers_json:
         type: string
@@ -48,11 +48,14 @@ env:
   REPLICATIONS: ${{ inputs.replications }}
 
 jobs:
+  moodle:
+    if: inputs.target_app == 'moodle'
+    uses: ./.github/workflows/webdriver-moodle-bench.yml
   django:
     if: inputs.target_app == 'django'
     uses: ./.github/workflows/webdriver-django-bench.yml
   prep:
-    if: inputs.target_app != 'django'
+    if: inputs.target_app != 'django' && inputs.target_app != 'moodle'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:

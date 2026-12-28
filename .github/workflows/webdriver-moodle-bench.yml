@@ -1,0 +1,62 @@
+name: Moodle Behat WebDriver
+on:
+  workflow_call:
+permissions:
+  contents: read
+env:
+  VERSION: 151.0.7922.34
+  MOODLE: a8cfae9d7aa3eab9c4771e5f667eef0f60c92b2c
+  BENCH: crates/millwright-webdriver/bench/moodle
+jobs:
+  pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 105
+    strategy:
+      fail-fast: false
+      matrix:
+        width: [16, 32, 64]
+    env:
+      W: ${{ matrix.width }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: moodle/moodle
+          ref: ${{ env.MOODLE }}
+          path: upstream
+          persist-credentials: false
+      - name: Install matched binaries and Moodle
+        run: |
+          mkdir results
+          test "$(nproc)" = 4
+          test "$(git -C upstream rev-parse HEAD)" = "$MOODLE"
+          for tool in chrome-headless-shell chromedriver; do
+            curl -fsSL --retry 4 "https://storage.googleapis.com/chrome-for-testing-public/$VERSION/linux64/$tool-linux64.zip" -o "$tool.zip"
+            unzip -q "$tool.zip"
+            "$tool-linux64/$tool" --version | tee -a results/versions
+          done
+          test "$(awk 'NR==1{print $NF}' results/versions)" = "$VERSION"
+          test "$(awk 'NR==2{print $2}' results/versions)" = "$VERSION"
+          bash "$BENCH/setup.sh"
+      - name: Build and provision isolated sites
+        run: |
+          cargo build --release --locked -p millwright-webdriver &
+          build=$!
+          cd upstream
+          start=$SECONDS
+          php8.3 public/admin/tool/behat/cli/init.php --disable-composer --parallel="$W" --maxruns=4 2>&1 | tee ../results/init.log
+          echo "$((SECONDS-start))" > ../results/init.seconds
+          wait "$build"
+      - name: Matched arms
+        run: /usr/bin/python3 "$BENCH/run.py"
+      - if: always()
+        run: |
+          sudo tail -200 /var/log/apache2/error.log > results/apache.log || true
+          git -C upstream diff --exit-code HEAD -- '*.feature'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: moodle-${{ matrix.width }}
+          path: results
