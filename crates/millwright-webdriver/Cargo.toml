@@ -12,3 +12,8 @@ tokio-tungstenite = "0.28"
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
 percent-encoding = "2"
+base64 = "0.22"
+zip = { version = "8.6", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

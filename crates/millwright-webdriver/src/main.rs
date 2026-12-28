@@ -1,5 +1,7 @@
 mod browser;
+mod input;
 mod session;
+mod state;
 use axum::{
     body::Bytes,
     extract::State,
@@ -41,11 +43,11 @@ impl IntoResponse for Fault {
             | "element click intercepted" => StatusCode::BAD_REQUEST,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        (
-            status,
-            Json(json!({"value":{"error":self.0,"message":self.1,"stacktrace":""}})),
-        )
-            .into_response()
+        let mut value = json!({"error":self.0,"message":self.1,"stacktrace":""});
+        if self.0 == "unexpected alert open" {
+            value["data"] = json!({"text":self.1});
+        }
+        (status, Json(json!({"value":value}))).into_response()
     }
 }
 fn invalid() -> Fault {
@@ -75,10 +77,21 @@ async fn route(
         return Err(invalid());
     }
     let parts: Vec<_> = uri.path().trim_matches('/').split('/').collect();
-    let value = match (method.as_str(), parts.as_slice()) {
+    let value = match (
+        method.as_str(),
+        parts.strip_prefix(&["wd", "hub"]).unwrap_or(&parts),
+    ) {
         ("GET", ["status"]) => json!({"ready":true,"message":"Millwright"}),
         ("POST", ["session"]) => {
-            let caps = &b["capabilities"]["alwaysMatch"];
+            let mut caps = b["capabilities"]["alwaysMatch"].clone();
+            if let Some(first) = b["capabilities"]["firstMatch"][0].as_object() {
+                for (key, v) in first {
+                    if !caps[key].is_null() {
+                        return Err(invalid());
+                    }
+                    caps[key] = v.clone();
+                }
+            }
             if caps["browserName"].as_str().is_some_and(|s| s != "chrome") {
                 return Err(Fault::new("session not created"));
             }
@@ -93,7 +106,8 @@ async fn route(
             if !caps["timeouts"].is_null() {
                 s.set_timeouts(&caps["timeouts"])?;
             }
-            let result = json!({"sessionId":id,"capabilities":{"browserName":"chrome","browserVersion":server.pool.version,"platformName":std::env::consts::OS,"setWindowRect":true,"timeouts":s.timeouts,"pageLoadStrategy":"normal"}});
+            s.prompt = state::behavior(&caps["unhandledPromptBehavior"])?;
+            let result = json!({"sessionId":id,"capabilities":{"browserName":"chrome","browserVersion":server.pool.version,"platformName":std::env::consts::OS,"setWindowRect":true,"timeouts":s.timeouts,"pageLoadStrategy":"normal","unhandledPromptBehavior":s.prompt}});
             server
                 .sessions
                 .0
@@ -113,21 +127,21 @@ async fn route(
                 .cloned()
                 .ok_or_else(missing)?;
             let mut guard = handle.lock().await;
-            if (verb == "DELETE" && path.is_empty()) || (verb == "DELETE" && path == ["window"]) {
-                server.sessions.0.lock().await.remove(*id);
-                guard.take().ok_or_else(missing)?.page.close().await?;
-                if path.is_empty() {
-                    Value::Null
-                } else {
-                    json!([])
-                }
+            let result = if verb == "DELETE" && path.is_empty() {
+                Value::Null
             } else {
                 guard
                     .as_mut()
                     .ok_or_else(missing)?
                     .command(verb, path, b)
                     .await?
+            };
+            if verb == "DELETE" && (path.is_empty() || (path == ["window"] && result == json!([])))
+            {
+                server.sessions.0.lock().await.remove(*id);
+                guard.take().ok_or_else(missing)?.page.close().await?;
             }
+            result
         }
         _ => return Err(Fault::new("unknown command")),
     };

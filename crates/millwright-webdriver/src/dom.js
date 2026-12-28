@@ -47,6 +47,8 @@
   }
   async function run(op, b, id, name) {
     const el = id ? get(id) : null;
+    if (op === 'active') return ref(document.activeElement || document.documentElement);
+    if (op === 'node') return el;
     if (op === 'element' || op === 'elements') {
       const nodes = locate(el ?? document,b);
       return op === 'elements' ? nodes.map(ref) : nodes.length ? ref(nodes[0]) : null;
@@ -67,49 +69,99 @@
     if (op === 'url') return location.href;
     if (op === 'title') return document.title;
     if (op === 'source') return document.documentElement.outerHTML;
-    const visible = () => el.checkVisibility({visibilityProperty:true,opacityProperty:true})
-      && el.getClientRects().length > 0;
+    const visible = (node = el) => {
+      if (node.matches('option,optgroup')) {
+        const select = node.closest('select');
+        return !!select && visible(select);
+      }
+      if (!node.checkVisibility({visibilityProperty:true,opacityProperty:true})) return false;
+      const r = node.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) return true;
+      return getComputedStyle(node).overflow !== 'hidden' && [...node.children].some(visible);
+    };
     switch (op) {
-      case 'text': return visible() ? (el.innerText ?? el.textContent).trim() : '';
+      case 'text': {
+        if (!visible()) return '';
+        const text = el.innerText ?? el.textContent;
+        if (!el.children.length && getComputedStyle(el).textTransform === 'uppercase')
+          return el.textContent.trim().toUpperCase();
+        return text.trim().replace(/\t/g,' ').replace(/\u00a0/g,' ');
+      }
+      case 'tagname':
       case 'name': return el.localName;
-      case 'selected': return el.matches(':checked');
+      case 'selected': return el.matches('option') ? el.selected : el.matches('input:checked');
       case 'enabled': return !el.matches(':disabled');
       case 'displayed': return visible();
-      case 'attribute': return el.getAttribute(name);
+      case 'attribute':
+        if (/^(allowfullscreen|async|autofocus|autoplay|checked|controls|default|defer|disabled|formnovalidate|hidden|inert|ismap|itemscope|loop|multiple|muted|nomodule|novalidate|open|playsinline|readonly|required|reversed|selected)$/i.test(name))
+          return el.hasAttribute(name) ? 'true' : null;
+        return el.getAttribute(name);
       case 'property': return clone(el[name]);
       case 'css': return getComputedStyle(el).getPropertyValue(name);
+      case 'clip':
       case 'rect': {
-        const {x,y,width,height} = el.getBoundingClientRect();
+        if (op === 'clip') el.scrollIntoView({block:'nearest',behavior:'instant'});
+        let {x,y,width,height} = el.getBoundingClientRect();
+        if (op === 'clip') {
+          for (let w = window; w !== top; w = w.parent) {
+            const f = w.frameElement, r = f.getBoundingClientRect();
+            x += r.x + f.clientLeft; y += r.y + f.clientTop;
+          }
+          return {x:x+top.scrollX,y:y+top.scrollY,width,height,scale:1};
+        }
         return {x:x+scrollX,y:y+scrollY,width,height};
       }
+      case 'move':
       case 'click':
       case 'clear':
       case 'value': {
-        if (!visible() || el.matches(':disabled')) fail('element not interactable');
-        el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
-        if (op === 'click') {
+        if (op === 'value' && el.matches('input[type=file]')) return {file:true,multiple:el.multiple};
+        if (op === 'clear' && (el.readOnly || el.matches(':disabled'))) fail('invalid element state');
+        if (!visible() && el !== document.body) fail('element not interactable');
+        if (el === document.body && op === 'value') return null;
+        if (op === 'click' && el.matches('option')) {
+          const select = el.closest('select');
+          for (const type of ['mouseover','mousemove','mousedown']) select.dispatchEvent(new MouseEvent(type,{bubbles:true}));
+          select.focus();
+          if (!el.matches(':disabled') && !select.disabled) {
+            const old = el.selected;
+            el.selected = !select.multiple || !old;
+            if (old !== el.selected)
+              for (const type of ['input','change']) select.dispatchEvent(new Event(type,{bubbles:true}));
+          }
+          for (const type of ['mouseup','click']) select.dispatchEvent(new MouseEvent(type,{bubbles:true}));
+          return null;
+        }
+        el.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
+        if (op === 'click' || op === 'move') {
           const rect = el.getBoundingClientRect();
-          let x = rect.x + rect.width/2, y = rect.y + rect.height/2;
-          if (!el.contains(document.elementFromPoint(x,y))) fail('element click intercepted');
+          let x = (Math.max(0,rect.left)+Math.min(innerWidth,rect.right))/2;
+          let y = (Math.max(0,rect.top)+Math.min(innerHeight,rect.bottom))/2;
+          if (op === 'click' && !el.contains(document.elementFromPoint(x,y))) fail('element click intercepted');
           for (let w = window; w !== top; w = w.parent) {
             const f = w.frameElement, r = f.getBoundingClientRect();
             x += r.x + f.clientLeft; y += r.y + f.clientTop;
           }
           return {x,y};
         }
-        el.focus();
-        if (document.activeElement !== el || el.readOnly) fail('element not interactable');
+        if (document.activeElement !== el) {
+          el.focus();
+          if (op === 'value' && el.selectionEnd != null) el.setSelectionRange(el.value.length,el.value.length);
+        }
+        if (document.activeElement !== el) fail('element not interactable');
         if (op === 'clear') {
           if (el.isContentEditable) el.textContent = '';
-          else if ('value' in el) el.value = '';
+          else if (el.matches('input:not([type=checkbox],[type=radio],[type=submit],[type=button]),textarea')) el.value = '';
           else fail('invalid element state');
           for (const type of ['input','change']) el.dispatchEvent(new Event(type,{bubbles:true}));
+          el.blur();
         }
         return null;
       }
     }
     fail('unknown command');
   }
+  if (window[slot]) return;
   Object.defineProperty(window,slot,{value:async (path,...args) => {
     try {
       if (path.length) {

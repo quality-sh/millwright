@@ -7,18 +7,21 @@ pub struct Session {
     pub page: Page,
     pub timeouts: Value,
     frames: Vec<usize>,
-    rect: Value,
-    pointer: (f64, f64),
+    input: input::Input,
+    pub prompt: Value,
+    prompt_text: Option<String>,
+    uploads: Vec<tempfile::TempDir>,
 }
 impl Session {
-    pub fn new(mut page: Page) -> Self {
-        page.start_paint();
+    pub fn new(page: Page) -> Self {
         Self {
             page,
             timeouts: json!({"implicit":0,"pageLoad":300000,"script":30000}),
             frames: vec![],
-            rect: json!({"x":0,"y":0,"width":800,"height":600}),
-            pointer: (0., 0.),
+            input: Default::default(),
+            prompt: Value::Null,
+            prompt_text: None,
+            uploads: vec![],
         }
     }
     pub fn set_timeouts(&mut self, b: &Value) -> Result {
@@ -194,21 +197,75 @@ impl Session {
             Ok(json!(list))
         }
     }
-    async fn mouse(&self, kind: &str) -> Result {
-        let (x, y) = self.pointer;
-        self.page.call("Input.dispatchMouseEvent",json!({"type":kind,"x":x,"y":y,"button":if kind=="mouseMoved"{"none"}else{"left"},"clickCount":1})).await?;
+    fn upload(&mut self, b: &Value) -> Result {
+        use base64::Engine;
+        use std::io::{Cursor, Read};
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(text(&b["file"])?.replace(['\r', '\n'], ""))
+            .map_err(|_| invalid())?;
+        let mut zip = zip::ZipArchive::new(Cursor::new(data)).map_err(|_| invalid())?;
+        if zip.len() != 1 {
+            return Err(invalid());
+        }
+        let file = zip.by_index(0).map_err(|_| invalid())?;
+        let name = file.enclosed_name().ok_or_else(invalid)?;
+        let dir = tempfile::tempdir().map_err(Fault::internal)?;
+        let path = dir.path().join(name.file_name().ok_or_else(invalid)?);
+        let mut out = std::fs::File::create(&path).map_err(Fault::internal)?;
+        let max = 32 * 1024 * 1024;
+        if std::io::copy(&mut file.take(max + 1), &mut out).map_err(Fault::internal)? > max {
+            return Err(invalid());
+        }
+        self.uploads.push(dir);
+        Ok(json!(path))
+    }
+    async fn files(&self, id: &str, input: &str, multiple: bool) -> Result {
+        let files: Vec<_> = input.split('\n').collect();
+        if (!multiple && files.len() != 1)
+            || files.iter().any(|f| !std::path::Path::new(f).is_file())
+        {
+            return Err(invalid());
+        }
+        let expression = format!(
+            "window['{}']({},'node',{{}},{}).then(r=>r.value)",
+            self.page.slot,
+            json!(self.frames),
+            json!(id)
+        );
+        let node = self
+            .page
+            .call(
+                "Runtime.evaluate",
+                json!({"expression":expression,"awaitPromise":true}),
+            )
+            .await?;
+        let object = &node["result"]["objectId"];
+        if !object.is_string() {
+            return Err(Fault::new("stale element reference"));
+        }
+        let result = self
+            .page
+            .call(
+                "DOM.setFileInputFiles",
+                json!({"objectId":object,"files":files}),
+            )
+            .await;
+        self.page
+            .call("Runtime.releaseObject", json!({"objectId":object}))
+            .await?;
+        result?;
         Ok(Value::Null)
     }
-    async fn key(&self, key: &str, down: bool) -> Result {
-        let (name, code, t) = match key {
-            "\u{e003}" => ("Backspace", 8, ""),
-            "\u{e004}" => ("Tab", 9, ""),
-            "\u{e006}" | "\u{e007}" => ("Enter", 13, "\r"),
-            "\u{e00c}" => ("Escape", 27, ""),
-            "\u{e00d}" => (" ", 32, " "),
-            _ => (key, 0, key),
-        };
-        self.page.call("Input.dispatchKeyEvent",json!({"type":if down{"keyDown"}else{"keyUp"},"key":name,"windowsVirtualKeyCode":code,"text":if down{t}else{""}})).await?;
+    async fn handle_prompt(&mut self, accept: bool) -> Result {
+        let mut params = json!({"accept":accept});
+        if let Some(t) = self.prompt_text.take() {
+            if accept {
+                params["promptText"] = json!(t);
+            }
+        }
+        self.page
+            .call("Page.handleJavaScriptDialog", params)
+            .await?;
         Ok(Value::Null)
     }
     async fn actions(&mut self, b: &Value) -> Result {
@@ -217,41 +274,74 @@ impl Session {
         loop {
             let mut any = false;
             let mut pause = 0;
+            let start = Instant::now();
             for s in sources {
                 let Some(a) = s["actions"].get(tick) else {
                     continue;
                 };
                 any = true;
+                let duration = a["duration"].as_u64().unwrap_or_default();
+                pause = pause.max(duration);
                 match text(&a["type"])? {
-                    "pause" => pause = pause.max(a["duration"].as_u64().unwrap_or_default()),
+                    "pause" => (),
                     "keyDown" | "keyUp" => {
-                        self.key(text(&a["value"])?, a["type"] == "keyDown").await?;
+                        let mut chars = text(&a["value"])?.chars();
+                        let c = chars.next().ok_or_else(invalid)?;
+                        if chars.next().is_some() {
+                            return Err(invalid());
+                        }
+                        self.input
+                            .key(&self.page, c, a["type"] == "keyDown")
+                            .await?;
                     }
-                    "pointerMove" => {
+                    "pointerMove" | "scroll" => {
                         let (x, y) = if let Some(id) =
                             a["origin"]["element-6066-11e4-a52e-4f735466cecf"].as_str()
                         {
-                            let p = self.dom("click", b, id, "").await?;
+                            let p = self.dom("move", b, id, "").await?;
                             (
                                 p["x"].as_f64().ok_or_else(invalid)?,
                                 p["y"].as_f64().ok_or_else(invalid)?,
                             )
                         } else if a["origin"] == "pointer" {
-                            self.pointer
+                            self.input.position
                         } else {
                             (0., 0.)
                         };
-                        self.pointer = (
-                            x + a["x"].as_f64().unwrap_or_default(),
-                            y + a["y"].as_f64().unwrap_or_default(),
+                        let end = (
+                            x + a["x"].as_f64().ok_or_else(invalid)?,
+                            y + a["y"].as_f64().ok_or_else(invalid)?,
                         );
-                        self.mouse("mouseMoved").await?;
+                        if a["type"] == "scroll" {
+                            let delta = (
+                                a["deltaX"].as_f64().ok_or_else(invalid)?,
+                                a["deltaY"].as_f64().ok_or_else(invalid)?,
+                            );
+                            let old = self.input.position;
+                            self.input.position = end;
+                            self.input
+                                .mouse(&self.page, "mouseWheel", 0, Some(delta))
+                                .await?;
+                            self.input.position = old;
+                        } else {
+                            self.input.move_to(&self.page, end, duration).await?;
+                        }
                     }
-                    "pointerDown" => {
-                        self.mouse("mousePressed").await?;
-                    }
-                    "pointerUp" => {
-                        self.mouse("mouseReleased").await?;
+                    "pointerDown" | "pointerUp" => {
+                        let button = u8::try_from(a["button"].as_u64().ok_or_else(invalid)?)
+                            .map_err(|_| invalid())?;
+                        self.input
+                            .mouse(
+                                &self.page,
+                                if a["type"] == "pointerDown" {
+                                    "mousePressed"
+                                } else {
+                                    "mouseReleased"
+                                },
+                                button,
+                                None,
+                            )
+                            .await?;
                     }
                     _ => return Err(invalid()),
                 }
@@ -260,13 +350,55 @@ impl Session {
                 break;
             }
             if pause > 0 {
-                sleep(Duration::from_millis(pause)).await
+                sleep(Duration::from_millis(pause).saturating_sub(start.elapsed())).await
             }
             tick += 1usize;
         }
         Ok(Value::Null)
     }
     pub async fn command(&mut self, verb: &str, path: &[&str], b: Value) -> Result {
+        match (verb, path) {
+            ("GET", ["window", "handles"]) => return Ok(json!(self.page.handles())),
+            ("POST", ["window"]) => {
+                self.page.switch(text(&b["handle"])?).await?;
+                self.frames.clear();
+                return Ok(Value::Null);
+            }
+            ("POST", ["se", "file"]) => return self.upload(&b),
+            _ => (),
+        }
+        if !self.page.handles().contains(&self.page.handle) {
+            return Err(Fault::new("no such window"));
+        }
+        let dialog = self.page.dialog();
+        if let ["alert", op] = path {
+            let d = dialog.ok_or_else(|| Fault::new("no such alert"))?;
+            return match (verb, *op) {
+                ("GET", "text") => Ok(d["message"].clone()),
+                ("POST", "text") if d["type"] == "prompt" => {
+                    self.prompt_text = Some(text(&b["text"])?.into());
+                    Ok(Value::Null)
+                }
+                ("POST", "text") => Err(Fault::new("element not interactable")),
+                ("POST", "accept" | "dismiss") => self.handle_prompt(*op == "accept").await,
+                _ => Err(Fault::new("unknown command")),
+            };
+        }
+        if let Some(d) = dialog {
+            let action = self
+                .prompt
+                .as_str()
+                .or_else(|| self.prompt[d["type"].as_str()?].as_str())
+                .or_else(|| self.prompt["default"].as_str())
+                .unwrap_or("dismiss and notify")
+                .to_owned();
+            if action != "ignore" {
+                self.handle_prompt(action.starts_with("accept")).await?;
+            }
+            if action == "ignore" || action.ends_with("notify") {
+                return Err(Fault::detail("unexpected alert open", text(&d["message"])?));
+            }
+        }
         let p = &self.page;
         match (verb, path) {
             ("POST", [op @ ("url" | "refresh" | "back" | "forward")]) => {
@@ -298,33 +430,24 @@ impl Session {
                 self.frames.pop();
                 Ok(Value::Null)
             }
-            ("GET", ["window", "handles"]) => Ok(json!([p.handle])),
+            ("GET", ["element", "active"]) => self.dom("active", &b, "", "").await,
             ("GET", ["window"]) => Ok(json!(p.handle)),
-            ("POST", ["window"]) => {
-                if b["handle"] != p.handle {
-                    return Err(Fault::new("no such window"));
-                }
-                self.frames.clear();
-                Ok(Value::Null)
+            ("POST", ["window", "new"]) => {
+                let window = b["type"] == "window";
+                Ok(json!({"handle":p.create(window).await?,"type":if window{"window"}else{"tab"}}))
             }
-            ("GET", ["window", "rect"]) => Ok(self.rect.clone()),
-            ("POST", ["window", "rect"]) => {
-                let mut r = self.rect.clone();
-                for k in ["width", "height", "x", "y"] {
-                    if !b[k].is_null() {
-                        r[k] = json!(b[k].as_i64().ok_or_else(invalid)?)
-                    }
-                }
-                p.call("Emulation.setDeviceMetricsOverride",json!({"width":r["width"],"height":r["height"],"deviceScaleFactor":1,"mobile":false})).await?;
-                self.rect = r;
-                Ok(self.rect.clone())
+            ("DELETE", ["window"]) => p.close_window().await,
+            ("GET", ["window", "rect"]) => p.geometry("get", &b).await,
+            ("POST", ["window", op @ ("rect" | "maximize" | "minimize" | "fullscreen")]) => {
+                p.geometry(op, &b).await
             }
-            ("GET", ["screenshot"]) => p.screenshot().await,
+            ("GET", ["screenshot"]) => p.screenshot(None).await,
+            ("GET", ["element", id, "screenshot"]) => {
+                p.screenshot(Some(self.dom("clip", &b, id, "").await?))
+                    .await
+            }
             ("POST", ["actions"]) => self.actions(&b).await,
-            ("DELETE", ["actions"]) => {
-                self.pointer = (0., 0.);
-                Ok(Value::Null)
-            }
+            ("DELETE", ["actions"]) => self.input.release(p).await,
             ("GET" | "POST" | "DELETE", ["cookie"]) => self.cookie(verb, None, &b).await,
             ("GET" | "DELETE", ["cookie", name]) => {
                 self.cookie(
@@ -342,39 +465,31 @@ impl Session {
             }
             (
                 "GET",
-                ["element", id, op @ ("displayed" | "enabled" | "selected" | "text" | "name" | "rect")],
+                ["element", id, op @ ("displayed" | "enabled" | "selected" | "text" | "name" | "tagname" | "rect")],
             )
             | ("POST", ["element", id, op @ "clear"]) => self.dom(op, &b, id, "").await,
             ("POST", ["element", id, "click"]) => {
                 let pos = self.dom("click", &b, id, "").await?;
-                self.pointer = (
+                if pos.is_null() {
+                    return Ok(Value::Null);
+                }
+                let point = (
                     pos["x"].as_f64().ok_or_else(invalid)?,
                     pos["y"].as_f64().ok_or_else(invalid)?,
                 );
-                self.mouse("mousePressed").await?;
-                self.mouse("mouseReleased").await
+                self.input.move_to(p, point, 0).await?;
+                self.input.mouse(p, "mousePressed", 0, None).await?;
+                self.input.mouse(p, "mouseReleased", 0, None).await?;
+                p.settle(self.limit("pageLoad")).await
             }
             ("POST", ["element", id, "value"]) => {
-                self.dom("value", &b, id, "").await?;
                 let input = text(&b["text"])?;
-                for part in input.split_inclusive(|c| ('\u{e000}'..='\u{f8ff}').contains(&c)) {
-                    let last = part.chars().next_back().unwrap();
-                    let special = ('\u{e000}'..='\u{f8ff}').contains(&last);
-                    let plain = if special {
-                        &part[..part.len() - last.len_utf8()]
-                    } else {
-                        part
-                    };
-                    if !plain.is_empty() {
-                        p.call("Input.insertText", json!({"text":plain})).await?;
-                    }
-                    if special {
-                        for down in [true, false] {
-                            self.key(&last.to_string(), down).await?;
-                        }
-                    }
+                let info = self.dom("value", &b, id, "").await?;
+                if info["file"] == true {
+                    return self.files(id, input, info["multiple"] == true).await;
                 }
-                Ok(Value::Null)
+                self.input.type_text(p, input).await?;
+                p.settle(self.limit("pageLoad")).await
             }
             _ => Err(Fault::new("unknown command")),
         }

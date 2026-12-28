@@ -7,7 +7,7 @@ on:
     inputs:
       target_app:
         type: choice
-        options: [xyflow, lexical]
+        options: [xyflow, lexical, django]
         default: xyflow
       workers_json:
         type: string
@@ -48,7 +48,11 @@ env:
   REPLICATIONS: ${{ inputs.replications }}
 
 jobs:
+  django:
+    if: inputs.target_app == 'django'
+    uses: ./.github/workflows/webdriver-django-bench.yml
   prep:
+    if: inputs.target_app != 'django'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:

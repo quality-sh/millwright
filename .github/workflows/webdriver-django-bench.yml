@@ -1,0 +1,72 @@
+name: Django Admin WebDriver Classic
+on:
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+env:
+  VERSION: 151.0.7922.34
+  DJANGO_REV: 32e7f980bc8cfd2ea8939627e843b446c6e95ac4
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          cargo test --locked -p millwright-webdriver
+          cargo clippy --locked -p millwright-webdriver --all-targets -- -D warnings
+          cargo build --locked --release -p millwright-webdriver
+      - uses: actions/upload-artifact@v4
+        with:
+          name: driver
+          path: target/release/millwright-webdriver
+  django:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        width: [1, 2, 4, 8, 16]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: django/django
+          ref: ${{ env.DJANGO_REV }}
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: driver
+      - name: Install matching Chromium and Selenium
+        run: |
+          test "$(nproc)" = 4
+          test "$(git -C upstream rev-parse HEAD)" = "$DJANGO_REV"
+          chmod +x millwright-webdriver
+          for tool in chrome-headless-shell chromedriver; do
+            curl -fsSL --retry 4 "https://storage.googleapis.com/chrome-for-testing-public/$VERSION/linux64/$tool-linux64.zip" -o "$tool.zip"
+            unzip -q "$tool.zip"
+          done
+          test "$(chrome-headless-shell-linux64/chrome-headless-shell --version | awk '{print $NF}')" = "$VERSION"
+          test "$(chromedriver-linux64/chromedriver --version | awk '{print $2}')" = "$VERSION"
+          python -m pip install selenium==4.36.0 asgiref sqlparse Pillow tblib jinja2
+          mkdir results
+          pip freeze >results/dependencies.txt
+      - name: Paired runs
+        run: python crates/millwright-webdriver/bench/django.py ${{ matrix.width }}
+      - name: Check upstream integrity
+        if: always()
+        run: git -C upstream diff --exit-code HEAD
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: django-${{ matrix.width }}
+          path: results
