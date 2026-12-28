@@ -16,6 +16,12 @@ def main():
             return
 
         import galaxy_test.selenium.framework  # noqa: F401
+        # These large modules are imported by the upstream Celery fixtures
+        # even for external servers. Share them before starting any threads.
+        import galaxy.celery.tasks  # noqa: F401
+        import galaxy.datatypes.registry  # noqa: F401
+        import galaxy.metadata.set_metadata  # noqa: F401
+        import galaxy_test.base.workflow_fixtures  # noqa: F401
         gc.collect()
         gc.freeze()
         sock.bind(path)

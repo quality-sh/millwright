@@ -100,6 +100,7 @@ jobs:
           upstream/.venv/bin/python crates/millwright-webdriver/bench/galaxy/run.py ${{ matrix.arm }} ${{ matrix.width }}
         env:
           OPENBLAS_NUM_THREADS: '1'
+          MALLOC_ARENA_MAX: '2'
           GALAXY_TEST_DRIVER_BACKEND: selenium
           GALAXY_TEST_HOST: 127.0.0.1
           GALAXY_TEST_PORT: '8088'

@@ -28,6 +28,7 @@ def record(event, **data):
 def pytest_configure(config):
     if not hasattr(config, "workerinput"):
         return
+    record("worker", parent=os.getppid(), worker=config.workerinput["workerid"])
     # The upstream Remote factory has no environment knob for the CfT path.
     options = Options.to_capabilities
 

@@ -136,11 +136,16 @@ def run():
     start = time.monotonic()
     suite = launch(client, "pytest.log", python, "-m", "pytest", "-p", "observe", "-n",
                    str(width), "--dist", "load", "--max-worker-restart=0", "--tb=short",
-                   "--no-showlocals", *nodes)
-    try:
-        rc = suite.wait(timeout=1500)
-    except sp.TimeoutExpired:
-        rc = 124
+                   "--no-showlocals", "--log-level=WARNING", *nodes)
+    with (out / "processes.log").open("w") as log:
+        for _ in range(100):
+            try:
+                rc = suite.wait(timeout=15)
+                break
+            except sp.TimeoutExpired:
+                sp.run(["ps", "-eo", "pid,ppid,rss,comm,cgroup", "--sort=-rss"], stdout=log)
+        else:
+            rc = 124
     summarize(start, time.monotonic(), before, rc, nodes)
     for group in (app, client, bench, driver, browser):
         with (out / "memory.txt").open("a") as f:
@@ -149,7 +154,14 @@ def run():
     print("Galaxy server exit status:", server.poll())
     if arm == "chromedriver" and width == 16 and rc != 124:
         write(bench / "cgroup.kill", 1)
-        sp.run([python, here / "cold.py", url], check=True, timeout=300)
+        # A fresh cgroup for the unscored stock-browser diagnostic.
+        diag = base / "cold"
+        sp.run(["sudo", "mkdir", diag], check=True)
+        probe = launch(diag, "cold.log", python, here / "cold.py", url)
+        try:
+            assert probe.wait(timeout=300) == 0
+        finally:
+            write(diag / "cgroup.kill", 1)
 
 
 if __name__ == "__main__":

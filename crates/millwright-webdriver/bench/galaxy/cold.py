@@ -8,7 +8,7 @@ from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.support.ui import WebDriverWait
 
-root = Path.cwd()
+root = Path.cwd().parent
 shell = root / "chrome-headless-shell-linux64/chrome-headless-shell"
 driver = root / "chromedriver-linux64/chromedriver"
 options = webdriver.ChromeOptions()
@@ -22,6 +22,11 @@ def metrics(session):
     return {m["name"]: m["value"] for m in result["metrics"]}
 
 
+def cpu():
+    values = Path("/sys/fs/cgroup/cold/cpu.stat").read_text().splitlines()
+    return int(dict(line.split() for line in values)["usage_usec"]) / 1e6
+
+
 with (root / "results/cold.ndjson").open("w") as out:
     for sample in range(3):
         with webdriver.Chrome(service=Service(str(driver)), options=options) as session:
@@ -31,6 +36,7 @@ with (root / "results/cold.ndjson").open("w") as out:
             })
             for visit in range(3):
                 before = metrics(session)
+                cpu_start = cpu()
                 start = time.monotonic()
                 session.get(sys.argv[1])
                 WebDriverWait(session, 45).until(
@@ -38,11 +44,12 @@ with (root / "results/cold.ndjson").open("w") as out:
                 landing = time.monotonic() - start
                 time.sleep(2)  # fixed observation tail for lazy chunks
                 after = metrics(session)
-                delta = {k: v-before[k] for k, v in after.items() if k in before}
+                cpu_seconds = cpu() - cpu_start
                 resources = session.execute_script("""
                   return performance.getEntriesByType('resource')
                     .filter(r => /\\.m?js$/.test(new URL(r.name).pathname))
                     .map(r => [new URL(r.name).pathname, r.transferSize, r.decodedBodySize])
                 """)
                 print(json.dumps(dict(sample=sample, visit=visit, landing=landing,
-                                      metrics=delta, js=resources)), file=out, flush=True)
+                                      cpu=cpu_seconds, before=before, after=after,
+                                      js=resources)), file=out, flush=True)
