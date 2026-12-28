@@ -1,5 +1,7 @@
 'use strict';
 
+const { singleFlight } = require('./singleFlight');
+
 // Zero-Fork Stock-Chromium V8 Bytecode Cache Pool (--v8-code-cache).
 //
 // Uses slot-scoped persistent Chromium contexts backed by RAM tmpfs (/dev/shm when writable,
@@ -173,6 +175,8 @@ class V8CodeCachePool {
     // key -> slot { key, userDataDir, context, realClose, anchorPage, origins, defaultContextOptions, alive, leased, releasePromise }
     /** @type {Map<string, Slot>} */
     this._slots = new Map();
+    /** @type {Map<string, Promise<Slot>>} */
+    this._creating = new Map();
     /** @type {Map<string, Promise<string>>} */
     this._seeds = new Map();
     this._createdDirs = new Set();
@@ -270,6 +274,7 @@ class V8CodeCachePool {
       }
       // Dead or stale slot — clean it up and recreate
       if (!slot.alive) {
+        if (this._slots.get(key) !== slot) return null;
         this._slots.delete(key);
         this._removeDir(slot.userDataDir);
       } else {
@@ -278,17 +283,19 @@ class V8CodeCachePool {
       }
     }
 
-    this._ensureExitCleanup();
-    const url = process.env.MILLWRIGHT_V8_PRESEED_URL;
-    let seed;
-    if (url) {
-      const seedKey = JSON.stringify([url, launchSig, ctxSig]);
-      if (!this._seeds.has(seedKey))
-        this._seeds.set(seedKey, workerStorage.exit(() =>
+    // Persistent slots are exclusive: a concurrent caller uses an isolated context.
+    if (this._creating.has(key)) return null;
+    return singleFlight(this._creating, key, async () => {
+      this._ensureExitCleanup();
+      const url = process.env.MILLWRIGHT_V8_PRESEED_URL;
+      let seed;
+      if (url) {
+        const seedKey = JSON.stringify([url, launchSig, ctxSig]);
+        seed = await singleFlight(this._seeds, seedKey, () => workerStorage.exit(() =>
           this._warmSeed(playwright, launchOptions, combinedContextOptions, url, seedKey)));
-      seed = await this._seeds.get(seedKey);
-    }
-    return this._createSlot(playwright, launchOptions, combinedContextOptions, key, slotId, seed);
+      }
+      return this._createSlot(playwright, launchOptions, combinedContextOptions, key, slotId, seed);
+    }, false);
   }
 
   /**
@@ -594,6 +601,7 @@ class V8CodeCachePool {
   }
 
   async closeAll() {
+    await Promise.allSettled(this._creating.values());
     this._seeds.clear();
     const slots = Array.from(this._slots.values());
     this._slots.clear();

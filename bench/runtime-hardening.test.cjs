@@ -100,7 +100,7 @@ test('all-skipped group completes its lease and stops heartbeats', { timeout: 20
   });
   const finish = t.mock.method(workStealClient, 'finishLease', async () => {
     assert.ok(workStealClient._heartbeatTimer);
-    return { stop: false };
+    return { accepted: true, stop: false };
   });
   await d.run([group]);
   assert.equal(finish.mock.callCount(), 1);
@@ -238,4 +238,30 @@ test('warm patches preserve stacks, reject changed inputs and recover from corru
   fs.writeFileSync(file, 'corrupt');
   assert.equal(run(), cold);
   assert.equal(fs.statSync(file).size, stat.size);
+});
+
+for (const cancel of [true, false]) test(`wave zero reservation, cancel=${cancel}`, async t => {
+  const d = dispatcher();
+  d._testRun.config.config.workers = 4;
+  const schedule = d._scheduleJob;
+  d._scheduleJob = function() { this._bwPace = true; schedule.call(this); };
+  const events = [];
+  t.mock.method(schedulerBridge, 'onDispatch', slot => events.push(['start', slot, Date.now()]));
+  t.mock.method(schedulerBridge, 'onComplete', (slot, ms) => events.push(['end', slot, ms]));
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 });
+  d._runJobInWorker = async () => true;
+  const done = d.run([{ tests: [] }, { tests: [] }]);
+  await tick();
+  assert.deepEqual(events, [['start', 0, 1000], ['end', 0, 0]]);
+  if (cancel) await d.stop();
+  else t.mock.timers.tick(200);
+  await done;
+  assert.deepEqual(events.slice(2), cancel ? [] : [['start', 1, 1200], ['end', 1, 0]]);
+});
+
+for (const state of ['rejected', 'indeterminate']) test(`dispatcher reports ${state} completion`, async t => {
+  const d = dispatcher();
+  d._runJobInWorker = async () => true;
+  t.mock.method(workStealClient, 'finishLease', async () => ({ state, accepted: false }));
+  await assert.rejects(d.run([{ tests: [], __bwLease: { pendingLocalJobs: 1 } }]), new RegExp(state));
 });

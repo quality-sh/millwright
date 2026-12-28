@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * @typedef {{leaseId: number, groupKey: string, startMs: number, failedCount: number, pendingLocalJobs: number, aborted?: boolean}} Lease
+ * @typedef {{leaseId: number, groupKey: string, startMs: number, failedCount: number, pendingLocalJobs: number, aborted?: boolean, completionState?: string}} Lease
  * @typedef {{id?: string, title?: string, titlePath?: () => string[], location?: {file: string}}} GroupTest
  * @typedef {{projectId: string, workerHash: string, tests: GroupTest[], requireFile?: string, __bwLease?: Lease}} TestGroup
  */
@@ -69,6 +69,7 @@ function requestJson(baseUrl, method, routePath, bodyObj, authToken, timeoutMs =
       (res) => {
         /** @type {Buffer[]} */
         const chunks = [];
+        res.on('error', reject);
         res.on('data', (c) => chunks.push(c));
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8');
@@ -95,7 +96,8 @@ function requestJson(baseUrl, method, routePath, bodyObj, authToken, timeoutMs =
 }
 
 class WorkStealClient {
-  constructor() {
+  constructor(submitCompletion = requestJson) {
+    this._submitCompletion = submitCompletion;
     this._coordUrl = process.env.MILLWRIGHT_COORDINATOR_URL || '';
     this._baseRunId = process.env.MILLWRIGHT_RUN_ID || process.env.GITHUB_RUN_ID || 'default';
     this._runId = this._baseRunId;
@@ -295,14 +297,11 @@ class WorkStealClient {
 
   /** @param {Lease} lease */
   async finishLease(lease) {
-    if (!lease)
-      return { accepted: true, stop: false };
-    this._activeLeases.delete(lease.leaseId);
-    this.completedCount++;
+    lease.completionState = 'submitted';
     const durationMs = Math.max(1, Date.now() - lease.startMs);
     const encRun = encodeURIComponent(this._runId);
     try {
-      const res = await requestJson(
+      const res = await this._submitCompletion(
         this._coordUrl,
         'POST',
         `/v1/runs/${encRun}/complete`,
@@ -315,11 +314,17 @@ class WorkStealClient {
         },
         this._authToken,
       );
-      if (res.stop)
-        this._stoppedByCoord = true;
-      return res;
-    } catch {
-      return { accepted: false, stop: false };
+      if (typeof res?.accepted !== 'boolean' || typeof res.stop !== 'boolean')
+        throw new Error('Invalid coordinator completion response');
+      if (res.stop) this._stoppedByCoord = true;
+      lease.completionState = res.accepted ? 'acknowledged' : 'rejected';
+      if (res.accepted) this.completedCount++;
+      return { ...res, state: lease.completionState };
+    } catch (error) {
+      lease.completionState = 'indeterminate';
+      return { state: lease.completionState, accepted: false, stop: false, reason: String(error) };
+    } finally {
+      this._activeLeases.delete(lease.leaseId);
     }
   }
 }

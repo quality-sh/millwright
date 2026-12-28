@@ -138,7 +138,7 @@ impl JsonVal {
     }
     fn as_u64(&self) -> Option<u64> {
         match self {
-            JsonVal::Num(n) if *n >= 0.0 => Some(*n as u64),
+            JsonVal::Num(n) if *n >= 0.0 && n.fract() == 0.0 => Some(*n as u64),
             _ => None,
         }
     }
@@ -165,14 +165,15 @@ impl JsonVal {
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    flat: bool,
 }
 
 impl<'a> JsonParser<'a> {
     fn new(s: &'a str) -> Self {
-        Self { bytes: s.as_bytes(), pos: 0 }
+        Self { bytes: s.as_bytes(), pos: 0, flat: false }
     }
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+        while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n') {
             self.pos += 1;
         }
     }
@@ -180,8 +181,13 @@ impl<'a> JsonParser<'a> {
         self.skip_ws();
         self.bytes.get(self.pos).copied()
     }
+    fn parse_obj_checked(&mut self) -> Result<JsonVal, String> {
+        if self.peek() != Some(b'{') { return Err("expected object".into()); }
+        self.parse_obj()
+    }
     fn parse_val(&mut self) -> Result<JsonVal, String> {
         match self.peek() {
+            Some(b'{' | b'[') if self.flat => Err("nested command".into()),
             Some(b'{') => self.parse_obj(),
             Some(b'[') => self.parse_arr(),
             Some(b'"') => self.parse_str().map(JsonVal::Str),
@@ -223,6 +229,7 @@ impl<'a> JsonParser<'a> {
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             self.pos += 1;
+            if b < 32 { return Err("control character".into()); }
             if b == b'"' {
                 return Ok(out);
             }
@@ -247,10 +254,13 @@ impl<'a> JsonParser<'a> {
                         }
                         let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
                             .map_err(|_| "bad utf8")?;
+                        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("bad hex".into()); }
                         let code = u32::from_str_radix(hex, 16).map_err(|_| "bad hex")?;
                         self.pos += 4;
                         if let Some(ch) = char::from_u32(code) {
                             out.push(ch);
+                        } else if self.flat {
+                            return Err("unsupported surrogate".into());
                         }
                     }
                     _ => return Err("invalid escape".into()),
@@ -278,7 +288,13 @@ impl<'a> JsonParser<'a> {
             }
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "bad num")?;
-        s.parse::<f64>().map(JsonVal::Num).map_err(|_| "invalid number".into())
+        let unsigned = s.strip_prefix('-').unwrap_or(s);
+        let mantissa = unsigned.split(['e', 'E']).next().unwrap();
+        if mantissa.starts_with('.') || mantissa.ends_with('.')
+            || (mantissa.starts_with('0') && mantissa.as_bytes().get(1).is_some_and(u8::is_ascii_digit)) {
+            return Err("invalid number".into());
+        }
+        s.parse::<f64>().ok().filter(|n| n.is_finite()).map(JsonVal::Num).ok_or_else(|| "invalid number".into())
     }
     fn parse_arr(&mut self) -> Result<JsonVal, String> {
         self.pos += 1; // '['
@@ -313,7 +329,7 @@ impl<'a> JsonParser<'a> {
             }
             self.pos += 1;
             let v = self.parse_val()?;
-            map.insert(k, v);
+            if map.insert(k, v).is_some() { return Err("duplicate key".into()); }
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
@@ -798,22 +814,39 @@ fn run_serve_mode(args: &[String]) {
 
 // ---------------- Default NDJSON AIMD + Shadow Invariant Coprocess ----------------
 
-fn extract_str<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let pat = format!("\"{}\":\"", key);
-    let idx = line.find(&pat)? + pat.len();
-    let rest = &line[idx..];
-    let end = rest.find('"')?;
-    Some(&rest[..end])
-}
-
-fn extract_num(line: &str, key: &str) -> Option<f64> {
-    let pat = format!("\"{}\":", key);
-    let idx = line.find(&pat)? + pat.len();
-    let rest = line[idx..].trim_start();
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-')
-        .unwrap_or(rest.len());
-    rest[..end].parse::<f64>().ok()
+// Commands are flat. Reject nested values, duplicate keys and trailing data
+// before applying any state transition to the monitor.
+fn parse_command(line: &str) -> Result<JsonVal, String> {
+    let mut parser = JsonParser::new(line);
+    parser.flat = true;
+    let value = parser.parse_obj_checked()?;
+    if parser.peek().is_some() { return Err("trailing data".into()); }
+    let integer = |key| value.get(key).and_then(JsonVal::as_u64).filter(|n| *n <= u32::MAX as u64);
+    let Some(cmd) = value.get("cmd").and_then(JsonVal::as_str) else { return Err("missing cmd".into()); };
+    let allowed: &[&str] = match cmd {
+        "init" => &["workers"],
+        "admit" => &["active"],
+        "dispatch" => &["slot", "job", "worker_index"],
+        "complete" => &["slot", "duration_ms"],
+        _ => &[],
+    };
+    if let JsonVal::Obj(fields) = &value {
+        if fields.keys().any(|k| k != "cmd" && !allowed.contains(&k.as_str())) {
+            return Err("unknown field".into());
+        }
+    }
+    let valid = match cmd {
+        "init" => integer("workers").is_some_and(|n| n > 0),
+        "admit" => value.get("active").is_none() || integer("active").is_some(),
+        "dispatch" => integer("slot").is_some()
+            && value.get("job").and_then(JsonVal::as_str).is_some_and(|s| !s.is_empty())
+            && (value.get("worker_index").is_none() || integer("worker_index").is_some()),
+        "complete" => integer("slot").is_some()
+            && matches!(value.get("duration_ms"), Some(JsonVal::Num(n)) if *n >= 0.0),
+        "sample" | "stats" | "stop" | "quit" => true,
+        _ => false,
+    };
+    if valid { Ok(value) } else { Err("invalid command".into()) }
 }
 
 fn run_stdio_coprocess() {
@@ -833,7 +866,7 @@ fn run_stdio_coprocess() {
 
     for line_res in stdin.lock().lines() {
         let Ok(line) = line_res else { break };
-        let trimmed = line.trim();
+        let trimmed = line.trim_matches([' ', '\t', '\r']);
         if trimmed.is_empty() {
             continue;
         }
@@ -841,10 +874,16 @@ fn run_stdio_coprocess() {
             let _ = writeln!(tf, "{}", trimmed);
         }
 
-        let cmd = extract_str(trimmed, "cmd").unwrap_or("");
+        let Ok(command) = parse_command(trimmed) else {
+            let _ = writeln!(out, "{{\"ok\":false,\"error\":\"invalid_command\"}}");
+            let _ = out.flush();
+            continue;
+        };
+        let integer = |key| command.get(key).and_then(JsonVal::as_u64);
+        let cmd = command.get("cmd").and_then(JsonVal::as_str).unwrap();
         match cmd {
             "init" => {
-                let max_workers = extract_num(trimmed, "workers").unwrap_or(4.0).max(1.0) as usize;
+                let max_workers = integer("workers").unwrap() as usize;
                 monitor = LiveMonitor::new(max_workers);
                 let mem = read_linux_memory_ratio();
                 let _ = writeln!(
@@ -855,7 +894,7 @@ fn run_stdio_coprocess() {
                 );
             }
             "admit" => {
-                let active = extract_num(trimmed, "active")
+                let active = integer("active")
                     .map(|v| v as usize)
                     .unwrap_or_else(|| monitor.active_slots.len());
                 let mem = read_linux_memory_ratio();
@@ -868,9 +907,9 @@ fn run_stdio_coprocess() {
                 );
             }
             "dispatch" => {
-                let slot = extract_num(trimmed, "slot").unwrap_or(0.0) as usize;
-                let job_id = extract_str(trimmed, "job").unwrap_or("job").to_string();
-                let worker_index = extract_num(trimmed, "worker_index").map(|v| v as u32);
+                let slot = integer("slot").unwrap() as usize;
+                let job_id = command.get("job").and_then(JsonVal::as_str).unwrap().to_string();
+                let worker_index = integer("worker_index").map(|v| v as u32);
                 match monitor.on_dispatch(slot, job_id, worker_index) {
                     Ok(()) => {
                         let _ = writeln!(
@@ -880,13 +919,13 @@ fn run_stdio_coprocess() {
                         );
                     }
                     Err(err) => {
-                        let _ = writeln!(out, "{{\"ok\":false,\"violation\":\"{}\"}}", err);
+                        let _ = writeln!(out, "{{\"ok\":false,\"violation\":{}}}", json_escape(&err));
                     }
                 }
             }
             "complete" => {
-                let slot = extract_num(trimmed, "slot").unwrap_or(0.0) as usize;
-                let duration_ms = extract_num(trimmed, "duration_ms").unwrap_or(0.0);
+                let slot = integer("slot").unwrap() as usize;
+                let Some(&JsonVal::Num(duration_ms)) = command.get("duration_ms") else { unreachable!() };
                 monitor.on_complete(slot, duration_ms);
                 let _ = writeln!(out, "{{\"ok\":true}}");
             }
@@ -960,4 +999,15 @@ fn main() {
     } else {
         run_stdio_coprocess();
     }
+}
+
+#[test]
+fn strict_command_frames() {
+    for bad in [r#"{"cmd":"quit","extra":1}"#, r#"{"cmd":"init","workers":0}"#, r#"{"cmd":"init","workers":01}"#,
+        r#"{"cmd":"sample"} trailing"#, r#"{"cmd":"quit","cmd":"stats"}"#,
+        r#"{"nested":{"cmd":"quit"}}"#, r#"{"cmd":"dispatch","slot":1.5,"job":"x"}"#,
+        r#"{"cmd":"complete","duration_ms":1e999,"slot":0}"#, r#"{"cmd":"dispatch"}"#] {
+        assert!(parse_command(bad).is_err(), "{bad}");
+    }
+    assert!(parse_command(r#"{ "cmd" : "dispatch", "job":"a\"b", "slot":0 }"#).is_ok());
 }

@@ -99,7 +99,19 @@ function detectAllowedCpuCount() {
 }
 
 class SchedulerBridge {
-  constructor() {
+  /** @param {(() => import('node:child_process').ChildProcessByStdio<import('node:stream').Writable, import('node:stream').Readable, null>) | undefined} [launch] */
+  constructor(launch) {
+    /** @type {((ok: boolean) => void) | undefined} */
+    this._resolveClose = undefined;
+    /** @type {NodeJS.Timeout | undefined} */
+    this._deadline = undefined;
+    this._launch = launch;
+    /** @type {string[]} */
+    this._pending = [];
+    /** @type {Promise<boolean> | undefined} */
+    this._closing = undefined;
+    /** @type {((ok: boolean, reason?: unknown) => void) | undefined} */
+    this._finish = undefined;
     this._enabled =
       process.env.MILLWRIGHT_ADAPTIVE === '1' ||
       process.env.MILLWRIGHT_SCHED_VERIFY === '1' ||
@@ -136,60 +148,95 @@ class SchedulerBridge {
   init(maxWorkers, onTargetIncreased) {
     if (!this._enabled)
       return;
-    this._maxWorkers = Math.max(1, Number(maxWorkers) || 1);
+    this._maxWorkers = Number.isSafeInteger(maxWorkers) && maxWorkers > 0 ? maxWorkers : 1;
     this._targetWorkers = this._adaptive
       ? Math.min(this._maxWorkers, detectAllowedCpuCount() * 2)
       : this._maxWorkers;
     this._onTargetIncreased = onTargetIncreased || null;
 
     if (!this._proc) {
-      const bin = resolveSchedBinary();
-      if (!bin) {
+      const bin = this._launch ? '' : resolveSchedBinary();
+      if (!bin && !this._launch) {
         if (process.env.MILLWRIGHT_SCHED_VERIFY === '1') {
           throw new Error('[millwright] millwright-sched binary not found; run `cargo build --release --bin millwright-sched`');
         }
         return;
       }
-      this._proc = spawn(bin, [], {
-        stdio: ['pipe', 'pipe', 'inherit'],
-        env: { ...process.env },
+      this._closing = undefined;
+      const proc = this._proc = this._launch ? this._launch() : spawn(/** @type {string} */ (bin), [], {
+        stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env },
       });
-      this._proc.unref?.();
-      const proc = this._proc;
-      const rl = readline.createInterface({ input: this._proc.stdout });
-      rl.on('line', (line) => {
+      proc.unref?.();
+      const rl = readline.createInterface({ input: proc.stdout });
+      const exit = () => proc.kill();
+      process.once('exit', exit);
+      /** @param {boolean} ok @param {unknown} [reason] */
+      const finish = (ok, reason) => {
+        if (proc !== this._proc) return;
+        this._proc = null;
+        this._onTargetIncreased = null;
+        this._pending.length = 0;
+        clearInterval(this._sampleTimer);
+        clearTimeout(this._deadline);
+        process.off('exit', exit);
+        rl.close();
+        if (!ok) {
+          console.error('[millwright-sched] transport failure:', reason);
+          if (process.env.MILLWRIGHT_SCHED_VERIFY === '1') process.exitCode = 1;
+          proc.kill();
+        }
+        this._resolveClose?.(ok);
+        this._resolveClose = undefined;
+        this._closing = Promise.resolve(ok);
+        this._finish = undefined;
+      };
+      this._finish = finish;
+      /** @param {unknown} err */
+      const fail = err => finish(false, err);
+      proc.on('error', fail);
+      proc.stdin.on('error', fail);
+      rl.on('error', fail);
+      proc.once('exit', code => {
+        // A normal exit can precede delivery of buffered stdout.
+        if (!this._closing || code !== 0) fail(`unexpected exit ${code}`);
+      });
+      rl.once('close', () => fail('unexpected EOF'));
+      rl.on('line', line => {
+        if (this._proc !== proc) return;
+        const cmd = this._pending.shift();
+        let msg;
         try {
-          const msg = JSON.parse(line);
-          if (msg.ok === false && msg.violation) {
-            this._violations.push(msg.violation);
-            console.error(`[millwright-sched] INVARIANT VIOLATION: ${msg.violation}`);
-            process.exitCode = 1;
-          }
-          if (proc === this._proc && typeof msg.target_workers === 'number') {
-            const prev = this._targetWorkers;
-            this._targetWorkers = msg.target_workers;
-            if (this._adaptive && this._targetWorkers > prev && this._onTargetIncreased) {
-              const delta = this._targetWorkers - prev;
-              for (let i = 0; i < delta; i++) {
-                this._onTargetIncreased();
-              }
+          msg = JSON.parse(line);
+        } catch {
+          return fail('invalid JSON');
+        }
+        if (msg?.ok === false && typeof msg.error === 'string') return fail(msg.error);
+        if (cmd === 'dispatch' && msg?.ok === false && typeof msg.violation === 'string' && msg.violation && Object.keys(msg).length === 2) {
+          this._violations.push(msg.violation);
+          console.error(`[millwright-sched] INVARIANT VIOLATION: ${msg.violation}`);
+          process.exitCode = 1;
+          return;
+        }
+        if (!cmd || !validReply(cmd, msg, this._maxWorkers)) return fail(`invalid ${cmd} reply`);
+        if (cmd === 'quit') return finish(true);
+        if (cmd === 'stats' && process.env.MILLWRIGHT_SCHED_STATS === '1')
+          console.error(`[millwright-sched] stats: ${line}`);
+        if (msg.target_workers !== undefined) {
+          const prev = this._targetWorkers;
+          this._targetWorkers = msg.target_workers;
+          if (this._adaptive && !this._closing) {
+            try {
+              for (let i = prev; i < msg.target_workers; ++i) this._onTargetIncreased?.();
+            } catch (err) {
+              console.error('[millwright-sched] admission callback failed:', err);
             }
           }
-          if (msg.dispatches !== undefined && process.env.MILLWRIGHT_SCHED_STATS === '1') {
-            console.error(`[millwright-sched] stats: ${line}`);
-          }
-        } catch {
-          // Ignore malformed output
         }
-      });
-      process.once('beforeExit', () => this.shutdown());
-      process.once('exit', () => {
-        try { this._proc?.kill(); } catch {}
       });
     }
 
     this._send({ cmd: 'init', workers: this._maxWorkers });
-    if (this._adaptive) {
+    if (this._adaptive && this._proc) {
       clearInterval(this._sampleTimer);
       this._sampleTimer = setInterval(() => this._send({ cmd: 'sample' }), 250);
       this._sampleTimer.unref();
@@ -225,38 +272,51 @@ class SchedulerBridge {
     });
   }
 
-  onStop() {
-    clearInterval(this._sampleTimer);
-    if (!this._proc)
-      return;
-    this._send({ cmd: 'stop' });
-  }
-
   shutdown() {
     clearInterval(this._sampleTimer);
-    if (!this._proc)
-      return;
+    if (this._closing) return this._closing;
+    if (!this._proc) return Promise.resolve(true);
+    /** @type {Promise<boolean>} */
+    const closing = new Promise(resolve => { this._resolveClose = resolve; });
+    this._closing = closing;
+    this._deadline = setTimeout(() => this._finish?.(false, 'shutdown timeout'), 2000);
     this._send({ cmd: 'stats' });
     this._send({ cmd: 'quit' });
-    try { this._proc.stdin.end(); } catch {}
-    this._proc = null;
+    try { this._proc?.stdin.end(); } catch (err) { this._finish?.(false, err); }
+    return closing;
   }
 
   /** @param {Record<string, string | number>} obj */
   _send(obj) {
-    if (!this._proc || this._proc.killed || !this._proc.stdin.writable)
-      return;
+    if (!this._proc) return;
+    if (this._proc.killed || !this._proc.stdin.writable)
+      return this._finish?.(false, 'pipe closed');
+    this._pending.push(String(obj.cmd));
     try {
       this._proc.stdin.write(JSON.stringify(obj) + '\n');
-    } catch {
-      // Pipe closed on exit
+    } catch (err) {
+      this._finish?.(false, err);
     }
   }
+}
+
+const statsFields = ['dispatches', 'completions', 'active', 'violations', 'shed_events', 'increase_events'];
+/** @param {string} cmd @param {Record<string, any>} msg @param {number} max */
+function validReply(cmd, msg, max) {
+  if (msg?.ok !== true) return false;
+  const size = Object.keys(msg).length;
+  if (cmd === 'complete' || cmd === 'quit') return size === 1;
+  if (!Number.isSafeInteger(msg.target_workers) || msg.target_workers < 1 || msg.target_workers > max) return false;
+  if (cmd === 'stats') return size === 8 && statsFields.every(k => Number.isSafeInteger(msg[k]) && msg[k] >= 0);
+  if (cmd === 'sample') return size === 5 && [msg.mem_ratio, msg.cpu_ratio, msg.latency_ratio].every(Number.isFinite);
+  if (cmd === 'init') return size === 3 && Number.isFinite(msg.mem_ratio);
+  return cmd === 'dispatch' && size === 2;
 }
 
 const schedulerBridge = new SchedulerBridge();
 
 module.exports = {
+  SchedulerBridge,
   schedulerBridge,
   resolveSchedBinary,
   platformPackageName,

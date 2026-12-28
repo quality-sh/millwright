@@ -28,6 +28,8 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   // Sweeps can turn off the defaults and re-enable just the arm under test.
   const defaults = process.env.MILLWRIGHT_MEGA_STACK !== '0';
   const enabled = value => value === undefined ? defaults : value === '1';
+  const diagnostics = process.env.MILLWRIGHT_FASTPATH_DIAGNOSTICS === '1';
+  if (diagnostics) globalThis.__mwFastPathFallbacks = { stack: 0, channel: 0 };
   const fastStacks = enabled(process.env.MILLWRIGHT_EXP_STACK_FASTPATH);
   const chromiumArm = process.env.MILLWRIGHT_EXPERIMENT_CHROMIUM ?? (defaults ? 'chromium-combo' : '');
   const lifecycle = ['page-lifecycle', 'chromium-combo', 'st-bs-notf'].includes(chromiumArm);
@@ -48,7 +50,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   function cachedCoreBundle(content, filename) {
     const env = process.env;
     const config = JSON.stringify([loaderHash, __dirname, filename, strictIsolation,
-      fastStacks, chromiumArm,
+      fastStacks, diagnostics, chromiumArm,
       enabled(env.MILLWRIGHT_EXPERIMENT_RACE_STACKS), enabled(env.MILLWRIGHT_EXP_CHANNEL_FASTPATH),
       env.MILLWRIGHT_EXPERIMENT_NO_STREAM === '1']);
     // Hash the actual compiler input: other loaders may have transformed it.
@@ -699,13 +701,29 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
             const isInitialEmptyPage`);
       source = replaceExact(source, 'blank-world-demand',
         'return this._contextData.get(world).contextPromise.then(',
-        `if (world === "utility" && this.__mwCreateWorld) {
-          const createWorld = this.__mwCreateWorld;
-          this.__mwCreateWorld = undefined;
-          if (!this._contextData.get(world).context)
-            createWorld();
+        `const data = this._contextData.get(world);
+        let ready = data.contextPromise;
+        if (world === "utility" && this.__mwCreateWorld && !data.context && !this._detachedScope.isClosed()) {
+          const create = this.__mwCreateWorld;
+          if (!this.__mwPendingWorld) {
+            // _sendMayFail resolves undefined on protocol failure. A successful
+            // reply is not the context: only contextCreated confirms the world.
+            const attempt = async () => {
+              for (let i = 0; i < 2; ++i) {
+                const reply = await create().catch(() => undefined);
+                if (reply?.executionContextId || this.__mwCreateWorld !== create || this._detachedScope.isClosed())
+                  return data.contextPromise;
+              }
+              throw new Error("Could not create isolated world");
+            };
+            const pending = Promise.race([ready, attempt()]).finally(() => {
+              if (this.__mwPendingWorld === pending) this.__mwPendingWorld = undefined;
+            });
+            this.__mwPendingWorld = pending;
+          }
+          ready = this.__mwPendingWorld;
         }
-        return this._contextData.get(world).contextPromise.then(`);
+        return ready.then(`);
       source = replaceExact(source, 'blank-world-clear', 'contextCreated(world, context2) {',
         'contextCreated(world, context2) {\n        if (world === "utility") this.__mwCreateWorld = undefined;');
     }
@@ -847,11 +865,13 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
           '  return { frames, apiName };',
           '}',
           'function __mwCaptureLibraryStackTraceSlow() {',
+          ...(diagnostics ? ['  globalThis.__mwFastPathFallbacks.stack++;'] : []),
         ].join('\n'),
       );
 
       // 2. Skip 200-frame V8 stack walk in CRSession.send() when ProtocolError is never surfaced.
-      //    On error or disconnect, construct the exact ProtocolError lazily.
+      //    Reconstruct in the awaiting send frame (not the transport callback)
+      //    so V8 retains async callers. Diagnostics also preserve sync callers.
       source = replaceExact(
         source,
         'exp-protocol-error-lazy',
@@ -883,10 +903,19 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
           '        if (this._crashed || this._closed || this._connection._closed || this._connection._browserDisconnectedLogs)',
           '          throw new ProtocolError(this._crashed ? "crashed" : "closed", void 0, this._connection._browserDisconnectedLogs);',
           '        const id = this._connection._rawSend(this._sessionId, method, params2);',
-          '        const eagerErr = (showInternalStackFrames() || isUnderTest()) ? new ProtocolError("error", method) : null;',
-          '        return new Promise((resolve, reject) => {',
-          '          this._callbacks.set(id, { resolve, reject, error: eagerErr, method });',
-          '        });',
+          `        const eagerErr = (${diagnostics} || showInternalStackFrames() || isUnderTest()) ? new ProtocolError("error", method) : null;`,
+          '        try {',
+          '          return await new Promise((resolve, reject) => {',
+          '            this._callbacks.set(id, { resolve, reject });',
+          '          });',
+          '        } catch (failure) {',
+          '          if (failure instanceof Error) throw failure;',
+          '          const err = eagerErr || new ProtocolError("error", method);',
+          '          err.setMessage(failure.message);',
+          '          err.type = failure.type;',
+          '          err.logs = failure.logs;',
+          '          throw err;',
+          '        }',
           '      }',
           '      _sendMayFail(method, params2) {',
           '        return this.send(method, params2).catch((error) => debugLogger.log("error", error));',
@@ -896,9 +925,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
           '          const callback = this._callbacks.get(object.id);',
           '          this._callbacks.delete(object.id);',
           '          if (object.error) {',
-          '            const err = callback.error || new ProtocolError("error", callback.method);',
-          '            err.setMessage(object.error.message);',
-          '            callback.reject(err);',
+          '            callback.reject({ type: "error", message: object.error.message });',
           '          } else {',
           '            callback.resolve(object.result);',
           '          }',
@@ -922,11 +949,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         [
           '      _rejectPendingCallbacks(message) {',
           '        for (const callback of this._callbacks.values()) {',
-          '          const err = callback.error || new ProtocolError(this._crashed ? "crashed" : "closed", callback.method, this._connection._browserDisconnectedLogs);',
-          '          err.setMessage(message);',
-          '          err.type = this._crashed ? "crashed" : "closed";',
-          '          err.logs = this._connection._browserDisconnectedLogs;',
-          '          callback.reject(err);',
+          '          callback.reject({ type: this._crashed ? "crashed" : "closed", message, logs: this._connection._browserDisconnectedLogs });',
           '        }',
           '        this._callbacks.clear();',
           '      }',
@@ -1083,6 +1106,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
           '                __cache[prop] = fn;',
           '                return fn;',
           '              }',
+          ...(diagnostics ? ['              globalThis.__mwFastPathFallbacks.channel++;'] : []),
           '              __cache[prop] = false;',
           '            }',
           '            return obj[prop];',
@@ -1361,7 +1385,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         `    this._bwPace = ${enabled(process.env.MILLWRIGHT_WAVE0_PACE)} && !__bwHostPool.isSharded() && Number(process.env.MILLWRIGHT_SHARED_BROWSER_ROOTS) > 0;`,
         '    if (this._bwPace) await __bwAsyncCtx.sharedBrowserPool.prewarm(this._testRun.config, testGroups);',
         '    this._bwSlowLaunch = this._testRun.config.projects.some(p => p.project.use?.launchOptions?.slowMo > 0);',
-        '    __bwSched.init(this._testRun.config.config.workers, () => this._scheduleJob());',
         '    if (__bwWs.isEnabled()) {',
         '      await __bwWs.register(testGroups, this._testRun.config.config.rootDir, this._ignoreMaxFailures ? 0 : this._testRun.config.config.maxFailures);',
         '      __bwWs.startHeartbeat(() => { void this.stop().catch(() => {}); });',
@@ -1373,6 +1396,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '        this._updateCounterForWorkerHash(group.workerHash, 1);',
         '    }',
         '    this._isStopped = false;',
+        '    __bwSched.init(this._testRun.config.config.workers, () => this._scheduleJob());',
         '    this._bwStopPromise = null;',
         '    this._workerSlots = [];',
         '    if (!this._ignoreMaxFailures && this._testRun.hasReachedMaxFailures())',
@@ -1386,7 +1410,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '      await this._finished;',
         '      if (this._bwError) throw this._bwError;',
         '    } finally {',
-        '      __bwSched.shutdown();',
+        '      await __bwSched.shutdown();',
         '      if (__bwWs.isEnabled()) {',
         '        __bwWs.stopHeartbeat();',
         '        await __bwWs.releaseAll();',
@@ -1414,6 +1438,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '    if (this._isStopped)',
         '      return this._bwStopPromise;',
         '    this._isStopped = true;',
+        '    for (const slot of this._workerSlots) slot.cancelReservation?.();',
         '    this._bwStopPromise = (async () => {',
         '      try {',
         '        await Promise.all(this._workerSlots.map(({ worker }) => worker?.stop()));',
@@ -1596,21 +1621,38 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '      __bwDelay = Math.max(0, (this._bwNextAdmission || 0) - now);',
         '      this._bwNextAdmission = now + __bwDelay + __bwInterval;',
         '    }',
-        '    __bwSlot.bwStarted = true;',
-        '    const __bwStart = Date.now() + __bwDelay;',
-        '    __bwSched.onDispatch(workerIndex, this._workerSlots[workerIndex].worker?.workerIndex);',
+        '    __bwSlot.jobState = "reserved";',
         '    const __bwRun = async () => {',
         '      let executed = false;',
+        '      let start;',
         '      try {',
-        '        if (__bwDelay) await new Promise(resolve => setTimeout(resolve, __bwDelay));',
-        '        if (!this._isStopped) executed = await this._runJobInWorker(workerIndex, jobDispatcher);',
+        '        if (__bwDelay) await new Promise(resolve => {',
+        '          const timer = setTimeout(resolve, __bwDelay);',
+        '          __bwSlot.cancelReservation = () => { clearTimeout(timer); resolve(); };',
+        '        });',
+        '        __bwSlot.cancelReservation = undefined;',
+        '        if (this._isStopped) return;',
+        '        __bwSched.onDispatch(workerIndex, __bwSlot.worker?.workerIndex);',
+        '        __bwSlot.jobState = "running";',
+        '        __bwSlot.bwStarted = true;',
+        '        start = Date.now();',
+        '        executed = await this._runJobInWorker(workerIndex, jobDispatcher);',
         '      } finally {',
+        '        if (__bwSlot.jobState === "running") {',
+        '          __bwSlot.jobState = "completed";',
+        '          try { __bwSched.onComplete(workerIndex, Date.now() - start); }',
+        '          catch (err) { this._bwError ??= err; }',
+        '        } else __bwSlot.jobState = "cancelled";',
         '        const lease = job.__bwLease;',
         '        if (lease) {',
         '          if (!executed) lease.aborted = true;',
         '          if (--lease.pendingLocalJobs === 0) {',
         '            if (lease.aborted) await __bwWs.releaseLease(lease);',
-        '            else if ((await __bwWs.finishLease(lease)).stop) void this.stop().catch(() => {});',
+        '            else {',
+        '              const result = await __bwWs.finishLease(lease);',
+        '              if (result.accepted !== true) throw new Error("[millwright-coord] lease " + lease.leaseId + " completion " + result.state + ": " + (result.reason || lease.groupKey));',
+        '              if (result.stop) void this.stop().catch(() => {});',
+        '            }',
         '          }',
         '        }',
         '      }',
@@ -1622,8 +1664,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         '        this._bwError ??= err || new Error("Dispatcher job rejected");',
         '      } finally {',
         '        __bwSlot.jobDispatcher = void 0;',
-        '        try { __bwSched.onComplete(workerIndex, Date.now() - __bwStart); }',
-        '        catch (err) { this._bwError ??= err; }',
         '        if (this._bwError) void this.stop().catch(() => {});',
         '        this._checkFinished();',
         '        this._scheduleJob();',
