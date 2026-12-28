@@ -107,7 +107,9 @@ def summarize(start, end, before, rc, nodes):
 def run():
     nodes = list(cases())
     (out / "cases.txt").write_text("\n".join(nodes))
-    os.environ.update(PYTHONPATH=f"{upstream}/lib:{here}", RESULTS=str(out),
+    os.environ.update(PATH=f"{upstream}/.venv/bin:{os.environ['PATH']}",
+                      VIRTUAL_ENV=str(upstream / ".venv"),
+                      PYTHONPATH=f"{upstream}/lib:{here}", RESULTS=str(out),
                       WORKER_SOCKET=str(out / "exec.sock"), MW_NO_SANDBOX="1", PORT="9515")
     pg = root / "pg"
     sp.run(["initdb", "-D", pg, "-U", "runner", "-A", "trust"], check=True)
@@ -140,6 +142,14 @@ def run():
     except sp.TimeoutExpired:
         rc = 124
     summarize(start, time.monotonic(), before, rc, nodes)
+    for group in (app, client, bench, driver, browser):
+        with (out / "memory.txt").open("a") as f:
+            print(group, (group / "memory.peak").read_text(),
+                  (group / "memory.events").read_text(), file=f)
+    print("Galaxy server exit status:", server.poll())
+    if arm == "chromedriver" and width == 16 and rc != 124:
+        write(bench / "cgroup.kill", 1)
+        sp.run([python, here / "cold.py", url], check=True, timeout=300)
 
 
 if __name__ == "__main__":

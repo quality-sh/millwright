@@ -199,7 +199,27 @@ impl Page {
             params["clip"] = c;
             params["captureBeyondViewport"] = json!(true);
         }
-        Ok(self.call("Page.captureScreenshot", params).await?["data"].take())
+        // A navigation can retire the compositor surface without completing
+        // its capture. Only reissue a viewport capture, and only once after
+        // a lifecycle event on this target. Element coordinates may be stale.
+        let mut events = self.cdp.loads.subscribe();
+        let capture = self.call("Page.captureScreenshot", params.clone());
+        tokio::pin!(capture);
+        let mut result = match timeout(Duration::from_secs(5), &mut capture).await {
+            Ok(result) => result?,
+            Err(_) => {
+                let mut changed = false;
+                while let Ok(sid) = events.try_recv() {
+                    changed |= sid == self.sid;
+                }
+                if changed && params["clip"].is_null() && self.dialog().is_none() {
+                    self.call("Page.captureScreenshot", params).await?
+                } else {
+                    capture.await?
+                }
+            }
+        };
+        Ok(result["data"].take())
     }
     pub async fn settle(&self, limit: Duration) -> Result {
         let wait = async {

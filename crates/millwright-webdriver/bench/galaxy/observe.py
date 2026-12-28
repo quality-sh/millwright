@@ -8,6 +8,7 @@ import time
 import pytest
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.remote.command import Command
+from selenium.webdriver.remote.file_detector import UselessFileDetector
 from selenium.webdriver.remote.webdriver import WebDriver
 
 out = Path(os.environ["RESULTS"])
@@ -38,8 +39,19 @@ def pytest_configure(config):
 
     Options.to_capabilities = pinned
     execute = WebDriver.execute
+    first = True
 
     def measured(self, driver_command, params=None):
+        nonlocal first
+        if first and driver_command == Command.NEW_SESSION:
+            # Avoid overflowing ChromeDriver's TCP accept backlog. No barrier
+            # or hold after session creation; the actual overlap is measured.
+            time.sleep(int(config.workerinput["workerid"][2:]) * 0.04)
+            first = False
+        if driver_command == Command.NEW_SESSION:
+            # Both drivers see the same filesystem. Selenium Grid's ZIP
+            # transfer extension isn't available on standalone ChromeDriver.
+            self.file_detector = UselessFileDetector()
         if driver_command == Command.QUIT:
             record("end", sid=self.session_id)
         try:
