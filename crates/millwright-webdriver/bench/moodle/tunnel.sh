@@ -9,9 +9,10 @@ done
 key="$RUNNER_TEMP/key"
 if [[ $ROLE == sut ]]; then
   sudo mkdir -p /run/sshd
+  install -m 600 peer/key.pub "$HOME/moodle-authorized"
   # No shell, no arbitrary forwarding, no password authentication.
-  sudo /usr/sbin/sshd -f /dev/null -h "$key" -p 2222 \
-    -o ListenAddress=127.0.0.1 -o "AuthorizedKeysFile=$PWD/peer/key.pub" \
+  sudo /usr/sbin/sshd -f /dev/null -h "$key" -p 2222 -E "$PWD/results/sshd.log" \
+    -o UsePAM=yes -o ListenAddress=127.0.0.1 -o "AuthorizedKeysFile=$HOME/moodle-authorized" \
     -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
     -o AllowUsers=runner -o MaxSessions=0 -o PermitOpen=127.0.0.1:8080 \
     -o PermitListen=127.0.0.1:9444 -o PidFile=/run/moodle-sshd.pid
