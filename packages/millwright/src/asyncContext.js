@@ -122,7 +122,7 @@ async function applyMillwrightChromiumLaunchOptions(launchOptions) {
     const filtered = args.filter(a => !String(a).startsWith('--renderer-process-limit='));
     filtered.push(`--renderer-process-limit=${limit}`);
     if (process.env.MILLWRIGHT_PACK_ZERO_CHURN === '1')
-      filtered.push('--v8-cache-options=code-without-heat-check');
+      filtered.push('--enable-features=UsePersistentCacheForCodeCache', '--v8-cache-options=code');
     if (process.env.MILLWRIGHT_PACK_V8CC === '1') {
       // Keep the cache partition override in the final valued switch even
       // when launching a persistent profile without the patch loader.
