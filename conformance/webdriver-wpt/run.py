@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -55,7 +55,7 @@ def driver(cmd, url):
                 time.sleep(.1)
         else:
             raise RuntimeError("Driver unreachable")
-        yield
+        yield proc
     finally:
         if proc and proc.poll() is None:
             os.killpg(proc.pid, signal.SIGTERM)
@@ -76,7 +76,16 @@ def fixtures(hosts):
             for host in sorted(config.domains_set):
                 print("127.0.0.1", host)
             sys.exit(0)
-        routes = serve.get_route_builder(logger, config.aliases, config).get_routes()
+        routing = serve.get_route_builder(logger, config.aliases, config)
+        # wptrunner.environment adds these outside the normal document root.
+        tools = Path(serve.__file__).resolve().parents[1]
+        for path, mime, route in [
+            ("wptrunner/wptrunner/print_pdf_runner.html", "text/html", "/print_pdf_runner.html"),
+            ("third_party/pdf_js/pdf.js", "text/javascript", "/_pdf_js/pdf.js"),
+            ("third_party/pdf_js/pdf.worker.js", "text/javascript", "/_pdf_js/pdf.worker.js"),
+        ]:
+            routing.add_static([str(tools / path)], {}, mime, route, headers={"Cache-Control": "max-age=3600"})
+        routes = routing.get_routes()
         with stash.StashServer(("127.0.0.1", 0), authkey=os.urandom(16).hex(), mp_context=ctx):
             servers = list(serve.iter_servers(serve.start(logger, config, routes, ctx, None)))
             try:
@@ -89,9 +98,19 @@ def fixtures(hosts):
 
 
 class Cases:
-    def __init__(self, index, count):
+    def __init__(self, index, count, launch):
         self.index, self.count = index, count
         self.phases = defaultdict(dict)
+        self.launch = launch
+        self.proc = launch()
+        self.restarts = []
+
+    def pytest_runtest_logstart(self, nodeid):
+        if self.proc and self.proc.poll() is not None:
+            from tests.support.fixtures import set_current_session
+            set_current_session(None)
+            self.restarts.append({"before": nodeid, "exit": self.proc.returncode})
+            self.proc = self.launch()
 
     def pytest_collection_modifyitems(self, config, items):
         if len(items) != 3954:
@@ -122,7 +141,7 @@ def main():
     if not 0 <= index < count <= 3954:
         parser.error("Expected zero-based shard index/count")
     checkout(args.wpt.resolve())
-    with fixtures(args.hosts) as server, driver(args.server_cmd, url):
+    with fixtures(args.hosts) as server, ExitStack() as stack:
         import pytest
         out = args.out.resolve()
         out.mkdir(exist_ok=True, parents=True)
@@ -131,13 +150,14 @@ def main():
                                           timeout_multiplier=1, headless=True, target_platform="linux",
                                           capabilities=args.capabilities)))
         os.environ["WDSPEC_CONFIG_FILE"] = str(config)
-        cases = Cases(index, count)
+        cases = Cases(index, count, lambda: stack.enter_context(driver(args.server_cmd, url)))
         code = pytest.main(["-q", "--tb=short", "-o", "python_files=*.py",
                             f"--junitxml={out / 'pytest.xml'}",
                             str(args.wpt.resolve() / "webdriver/tests/classic")], plugins=[cases])
         if code not in (0, 1) or cases.expected != cases.phases.keys():
             raise RuntimeError(f"Incomplete pytest run ({code})")
         results = {k: outcome(v) for k, v in cases.phases.items()}
+        (out / "restarts.json").write_text(json.dumps(cases.restarts, indent=2))
         (out / "cases.json").write_text(json.dumps(results, indent=2))
         return int(code) if not os.getenv("WPT_REPORT_ONLY") else 0
 
