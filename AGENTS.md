@@ -1,3 +1,31 @@
+## Benchmarking Invariants (Non-Negotiable)
+
+These rules apply to every agent and subagent. If a prerequisite is missing,
+stop and report the blocker before running the benchmark.
+
+- **Never run the System Under Test (SUT) on the same host or VM as the test
+  runner, WebDriver server, or browsers.** Follow the two-VM split in
+  `.github/workflows/oss-two-runner-bench.yml`: put the application server,
+  database, and application background services on a dedicated VM or host,
+  and the runner, WebDriver server, and browsers on the other. Separate cgroups
+  on one VM still share CPUs, kernel locks, and I/O. If a workload requires
+  extraordinary workarounds to split, flag it up front. Never fall back to one VM.
+- **Every concurrency assessment must include `W = 32` and `W = 64` at a
+  minimum.** Include `W = 128` wherever supported. Never stop at `W = 16`.
+  Verify genuine concurrency at every level: accept a run only if measured
+  `peakOverlap == W`.
+- **Evaluate real-world performance with full-stack open-source applications
+  and their unmodified upstream test suites.** Exercise a real backend, database,
+  authentication, CRUD operations, and UI. Never substitute client-only toy fixtures.
+- **Match browser and driver versions exactly.** Report actual versions. Never
+  invent informal version names such as `v2` for unreleased packages.
+- **Run the test runner, WebDriver server, and browsers inside `BENCH_CGROUP`.**
+  Set `memory.max` to `8589934592` (8 GiB) and `memory.swap.max` to `0` (no swap).
+  For each run, report the exact `memory.peak` in bytes and the exact `oom_kill`
+  count from `memory.events`.
+- **Fail closed on throughput.** If any test fails or any OOM kill occurs,
+  report **0 valid tests/min** for the entire run, regardless of how many tests passed.
+
 ## Provenance
 
 Requirements live in a Provenance graph. Plan changes with the graph and update
