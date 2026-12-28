@@ -1,0 +1,50 @@
+name: Galaxy WebDriver
+on: workflow_call
+permissions:
+  contents: read
+env:
+  REV: b59251e26df84d728717c3df6be63ececbd5f8c2
+  VERSION: 151.0.7922.34
+jobs:
+  client:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: galaxyproject/galaxy
+          ref: ${{ env.REV }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: client/.node_version
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: client/package.json
+      - uses: actions/cache@v4
+        id: static
+        with:
+          path: static
+          key: galaxy-static-${{ env.REV }}
+      - if: steps.static.outputs.cache-hit != 'true'
+        run: make client
+        env:
+          GALAXY_PLUGIN_BUILD_FAIL_ON_ERROR: '1'
+      - run: tar cf client.tar static
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client
+          path: client.tar
+  driver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          cargo test --locked -p millwright-webdriver
+          cargo clippy --locked -p millwright-webdriver --all-targets -- -D warnings
+          cargo build --locked --release -p millwright-webdriver
+      - uses: actions/upload-artifact@v4
+        with:
+          name: driver
+          path: target/release/millwright-webdriver
