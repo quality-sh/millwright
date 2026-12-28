@@ -1,5 +1,6 @@
 <?php
 unset($CFG);
+global $CFG;
 $CFG = new stdClass();
 $CFG->dbtype = 'pgsql';
 $CFG->dblibrary = 'native';

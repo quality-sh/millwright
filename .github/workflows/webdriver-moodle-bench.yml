@@ -57,7 +57,9 @@ jobs:
         run: |
           cp bdata/behatrun1/behat/behat.yml results/
           cd upstream
-          php public/admin/tool/behat/cli/run.php --verbose --profile=chrome --tags=@javascript --feature="$PWD/public/mod/assign/tests/behat/relative_dates.feature:37" -vvv 2>&1 | tee ../results/probe.log || true
+          ln -s "$PWD/public" public/behatrun1
+          php -d display_errors=1 vendor/bin/behat --config "$PWD/../bdata/behatrun1/behat/behat.yml" --profile=chrome --tags=@javascript --format=pretty "$PWD/public/mod/assign/tests/behat/relative_dates.feature:37" -vvv 2>&1 | tee ../results/probe.log || true
+          unlink public/behatrun1
       - name: Matched arms
         run: /usr/bin/python3 "$BENCH/run.py"
       - if: always()
