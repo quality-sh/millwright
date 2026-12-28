@@ -8,6 +8,7 @@
     "millwright": "./packages/millwright/bin/millwright.mjs"
   },
   "scripts": {
+    "build": "npm --prefix packages/millwright run build",
     "build:rust": "cargo build --release --bin millwright-sched",
     "stage:npm-binary": "node scripts/stage-npm-binary.mjs",
     "test:rust": "cargo test --release",

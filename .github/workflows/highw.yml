@@ -29,6 +29,7 @@ jobs:
           cache: npm
       - run: |
           npm ci
+          npm run build
           npx playwright install --with-deps chromium-headless-shell
           cargo build --release --bin millwright-sched
           bash bench/highw-group.sh pack4 ramp4 paced4 paced6 paced8

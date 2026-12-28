@@ -109,6 +109,7 @@ jobs:
         with:
           node-version: 22
       - run: npm ci
+      - run: npm run build
       - run: npx playwright install --with-deps chromium
       - run: cargo build --release --bin millwright-sched
       - run: taskset -c 2-3 node --test bench/oss-concurrency-bench.test.js
@@ -448,6 +449,7 @@ jobs:
         run: |
           set -euo pipefail
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci
+          npm run build
           npx playwright install --with-deps chromium-headless-shell
           HEADLESS_BIN="$(find "$HOME/.cache/ms-playwright" -name chrome-headless-shell -type f | head -n 1)"
           if [ -n "$HEADLESS_BIN" ]; then
