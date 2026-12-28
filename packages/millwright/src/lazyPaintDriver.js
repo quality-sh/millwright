@@ -194,8 +194,9 @@ class LazyPaintDriver {
     // ResizeObserver runs after animation callbacks. A layout adjustment it
     // schedules with requestAnimationFrame therefore needs the following frame.
     // Do this before Playwright reads coordinates, never after the mouse moves.
-    await this._scheduler.runExclusiveFrame(this, false);
-    await this._scheduler.runExclusiveFrame(this, false);
+    // A no-display frame may skip the layout/observer delivery on a busy compositor.
+    await this._scheduler.runExclusiveFrame(this, true);
+    await this._scheduler.runExclusiveFrame(this, true);
   }
 
   // Explicit context.newCDPSession(page) channels have their own send path.

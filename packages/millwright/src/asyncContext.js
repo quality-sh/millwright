@@ -123,8 +123,11 @@ async function applyMillwrightChromiumLaunchOptions(launchOptions) {
     filtered.push(`--renderer-process-limit=${limit}`);
     if (process.env.MILLWRIGHT_PACK_ZERO_CHURN === '1')
       filtered.push('--v8-cache-options=code-without-heat-check');
-    if (process.env.MILLWRIGHT_PACK_V8CC === '1')
-      filtered.push('--disable-features=SplitCodeCacheByNetworkIsolationKey', '--disable-features=BackgroundResourceFetch');
+    if (process.env.MILLWRIGHT_PACK_V8CC === '1') {
+      // Keep the cache partition override in the final valued switch even
+      // when launching a persistent profile without the patch loader.
+      filtered.push('--disable-features=SplitCodeCacheByNetworkIsolationKey,BackgroundResourceFetch');
+    }
     effectiveOpts.args = filtered;
   }
   applyFastHeadlessLaunchArgs(effectiveOpts);

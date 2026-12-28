@@ -78,6 +78,8 @@ test('packed concurrent waves retain renderer processes and consume classic and 
   const pids = new Set(loads.map(e => e.pid));
   const consumed = loads.filter(e => e.args.data.consumedCacheSize);
   console.log({ pids: pids.size, loads: loads.length, consumed: consumed.length,
+    sharedLoads: loads.filter(e => new URL(e.args.data.url).hostname.startsWith('assets-')).length,
+    cacheWrites: events.filter(e => e.name.startsWith('v8.produceCache')).length,
     preParseMs: events.filter(e => e.name === 'V8.PreParse').reduce((n,e) => n + (e.tdur || 0), 0) / 1000 });
   assert.equal(origins.size, width * 2);
   assert.ok(pids.size <= 8);
