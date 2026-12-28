@@ -194,11 +194,13 @@ class LazyPaintDriver {
     // ResizeObserver runs after animation callbacks. A layout adjustment it
     // schedules with requestAnimationFrame therefore needs the following frame.
     // Do this before Playwright reads coordinates, never after the mouse moves.
-    // Back-to-back BeginFrames can fall in the same display interval. Allow
-    // a full 60 Hz tick before dispatching the observer's animation callback.
-    await this._scheduler.runExclusiveFrame(this, false);
-    await new Promise(resolve => setTimeout(resolve, 17));
-    await this._scheduler.runExclusiveFrame(this, false);
+    // A BeginFrame acknowledgement doesn't guarantee a renderer animation
+    // tick. Observe both ticks in Playwright's isolated world, so page scripts
+    // and mocked clocks cannot replace the frame callback.
+    const utility = await this._page.mainFrame().utilityContext();
+    await this.withPaint(() => utility.evaluate(() => new Promise(resolve => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)));
+    })));
   }
 
   // Explicit context.newCDPSession(page) channels have their own send path.
