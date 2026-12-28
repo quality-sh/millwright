@@ -6,6 +6,7 @@ import { NavigationError, PageCrashError, PlaywrightActionError, PlaywrightTimeo
 
 const actionError = (cause: unknown) => new PlaywrightActionError({ message: String(cause) })
 
+// @provenance rule: rule_mw_effect_release
 const acquire = (browser: Browser) => Effect.gen(function* () {
   const context = yield* Effect.acquireRelease(
     Effect.tryPromise({ try: () => browser.newContext(), catch: actionError }),

@@ -10,6 +10,8 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 
 // @provenance verifies: rule_mw_pack_renderers_origin_isolation
+// @provenance verification: examples
+// @provenance rule: rule_mw_packed_profile
 test('packed concurrent waves retain renderer processes and consume classic and module bytecode', async t => {
   Object.assign(process.env, {
     MILLWRIGHT_PACK_RENDERERS: '1', MILLWRIGHT_PACK_ORIGIN_MODE: 'rewrite',
@@ -89,6 +91,8 @@ test('packed concurrent waves retain renderer processes and consume classic and 
 });
 
 // @provenance rule: rule_mw_pack_renderers_origin_isolation
+// @provenance verification: examples
+// @provenance rule: rule_mw_packed_modules
 test('packed immutable ESM cache preserves worker origin, mutable scripts and canvas output', async t => {
   Object.assign(process.env, {
     MILLWRIGHT_PACK_RENDERERS: '1', MILLWRIGHT_PACK_ORIGIN_MODE: 'rewrite',

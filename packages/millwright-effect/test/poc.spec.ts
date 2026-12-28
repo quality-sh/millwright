@@ -4,6 +4,9 @@ import { EffectBridge, MillwrightPage } from "../src/index.js"
 import { expectApiError, testEffect } from "../src/test.js"
 import { TestServer } from "./server.js"
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_effect_failure
+// @provenance rule: rule_mw_effect_snapshot
 testEffect("real AtomHttpApi diagnostics, isolation and fail-fast", Effect.gen(function* () {
   const server = yield* TestServer
   const page = yield* MillwrightPage

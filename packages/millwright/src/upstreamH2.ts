@@ -17,6 +17,7 @@ interface Job {
 
 // One connection per real origin. Only unsent requests enter the queue;
 // neither GOAWAY nor a stream error can put a dispatched request back.
+// @provenance rule: rule_mw_h2_replay
 class OriginPool {
   private readonly pending: Job[] = [];
   private used = false;

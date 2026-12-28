@@ -7,6 +7,7 @@
  * @param {() => Promise<T>} create
  * @param {boolean} [retain]
  */
+// @provenance rule: rule_mw_pool_flight
 function singleFlight(flights, key, create, retain = true) {
   const existing = flights.get(key);
   if (existing) return existing;

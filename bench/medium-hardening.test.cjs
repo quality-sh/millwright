@@ -11,6 +11,8 @@ const { PackedRendererPool } = require('../packages/millwright/src/packedRendere
 const { V8CodeCachePool } = require('../packages/millwright/src/v8CodeCachePool');
 
 // @provenance verifies: rule_mw_pool_crash_respawn
+// @provenance verification: examples
+// @provenance rule: rule_mw_pool_flight
 test('packed cold misses share failure and retry with a fresh context', async () => {
   const pool = new PackedRendererPool();
   let calls = 0;
@@ -100,6 +102,8 @@ test('callback errors are distinct; shutdown waits for final reply', async t => 
   assert.equal(await closing, true);
 });
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_scheduler_protocol
 test('scheduler timeout kills unresponsive child', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { sched, proc } = bridge(t);
@@ -179,6 +183,8 @@ test('scheduler rejects a fatal reply while draining instead of treating it as q
   assert.match(logs.mock.calls.flatMap(c => c.arguments).join(' '), /invalid_command/);
 });
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_cache_age
 test('age bound from client applies to a fresh cached representation', t => {
   t.mock.timers.enable({ apis: ['Date'], now: 100000 });
   const proxy = new SharedAssetProxy();
@@ -187,6 +193,8 @@ test('age bound from client applies to a fresh cached representation', t => {
   assert.ok(proxy._lookup('asset', { 'cache-control': 'max-age=10' }));
 });
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_cache_abort
 test('mid-body reset destroys all coalesced callers and never stores a partial asset', async t => {
   const { request, fetch, proxy } = transport(t);
   const clients = [fetch(), fetch()];

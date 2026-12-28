@@ -67,6 +67,7 @@ export function createHttpApiObserver() {
   }
 }
 
+// @provenance rule: rule_mw_effect_snapshot
 export function attachAtomRegistry(registry: AtomRegistry.AtomRegistry) {
   const host = window.__millwright ??= {}
   if (host.effect) throw Error("AtomRegistry already attached")

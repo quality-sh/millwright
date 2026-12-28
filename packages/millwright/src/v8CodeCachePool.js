@@ -334,6 +334,7 @@ class V8CodeCachePool {
    * @param {string|number} slotId
    * @param {string} [seed]
    */
+  // @provenance rule: rule_mw_slot_fetch
   async _createSlot(playwright, launchOptions, combinedContextOptions, key, slotId, seed) {
     const baseDir = resolveTmpfsBaseDir();
     const coordTag = process.env.MILLWRIGHT_COORD_PID ? `${process.env.MILLWRIGHT_COORD_PID}-` : '';

@@ -284,6 +284,7 @@ class WorkStealClient {
   }
 
   /** @param {{leaseId: number, groupKey: string}} lease */
+  // @provenance rule: rule_mw_lease_release
   async releaseLease(lease) {
     this._activeLeases.delete(lease.leaseId);
     await requestJson(this._coordUrl, 'POST', `/v1/runs/${encodeURIComponent(this._runId)}/release`, {
@@ -296,6 +297,7 @@ class WorkStealClient {
   }
 
   /** @param {Lease} lease */
+  // @provenance rule: rule_mw_lease_ack
   async finishLease(lease) {
     lease.completionState = 'submitted';
     const durationMs = Math.max(1, Date.now() - lease.startMs);

@@ -33,6 +33,7 @@ const make = (page: Page) => {
       })
     )
   })
+  // @provenance rule: rule_mw_effect_failure
   const failOnUnexpectedApiError = Effect.fn("EffectBridge.failOnUnexpectedApiError")(function* (since = 0) {
     const tags = yield* allowed
     const check = Effect.gen(function* () {

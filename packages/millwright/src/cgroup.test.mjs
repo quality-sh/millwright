@@ -4,6 +4,9 @@ import os from 'node:os';
 import test from 'node:test';
 import { detectResourceBudget } from './cgroup.mjs';
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_cpu_roots
+// @provenance rule: rule_mw_packed_budget
 test('auto roots respect the smaller of CPU quota and affinity', t => {
   t.mock.method(os, 'cpus', () => Array(8));
   const files = { '/proc/self/status': 'Cpus_allowed_list: 2,3' };

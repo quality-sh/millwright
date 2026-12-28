@@ -9,6 +9,8 @@ function readText(path) {
   }
 }
 
+// @provenance rule: rule_mw_cpu_roots
+// @provenance rule: rule_mw_packed_budget
 export function detectResourceBudget() {
   const hostCpus = os.cpus().length || 1;
   const hostMemBytes = os.totalmem();

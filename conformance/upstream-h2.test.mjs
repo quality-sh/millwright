@@ -95,6 +95,9 @@ test('a request after GOAWAY uses a fresh session', async t => {
   assert.deepEqual(stats.versions, ['2.0', '2.0']);
 });
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_upstream_h2
+// @provenance rule: rule_mw_h2_replay
 test('stream resets never replay mutations', async t => {
   const { stats, send } = await fixture(t);
   for (const method of ['POST', 'PUT', 'PATCH', 'DELETE'])

@@ -47,6 +47,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
     }
   }
 
+  // @provenance rule: rule_mw_patch_disk
   function cachedCoreBundle(content, filename) {
     const env = process.env;
     const config = JSON.stringify([loaderHash, __dirname, filename, strictIsolation,
@@ -77,6 +78,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
     return patched;
   }
 
+  // @provenance rule: rule_mw_patch_count
   function replaceExact(source, label, target, replacement, expectedCount = 1) {
     let count = 0;
     const patched = source.replaceAll(target, () => {
@@ -676,6 +678,8 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
     return prelude + source;
   }
 
+  // @provenance rule: rule_mw_mega_stack
+  // @provenance rule: rule_mw_lazy_world
   function patchCoreBundleJs(source) {
     if (lifecycle || chromiumArm === 'v8-safe' || chromiumArm === 'v8-optin') {
       const pool = require('node:url').pathToFileURL(path.join(__dirname, 'browserPool.mjs')).href;
@@ -1350,6 +1354,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   }
 
   // @provenance rule: rule_mw_ws_blob_prune
+  // @provenance rule: rule_mw_wave_reservation
   function patchRunnerIndexJs(source) {
     const prelude = [
       `const { schedulerBridge: __bwSched } = require(${JSON.stringify(schedulerBridgePath)});`,

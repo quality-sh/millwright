@@ -59,6 +59,7 @@ function pinnedDigest(url) {
 }
 
 /** @param {string} url @param {Headers} request @param {Headers} response @param {Buffer} body */
+// @provenance rule: rule_mw_packed_modules
 function shareableModule(url, request, response, body) {
   if (process.env.MILLWRIGHT_PACK_V8CC !== '1' || request.cookie || request.authorization ||
       request['sec-fetch-dest'] !== 'script' || request['sec-fetch-mode'] !== 'cors' ||
@@ -347,12 +348,17 @@ function parseConnectTarget(authority) {
 }
 
 /** @param {number} generatedAt @param {number} now @param {Headers} headers */
+// @provenance rule: rule_mw_cache_age
 function withinRequestAge(generatedAt, now, headers) {
   if (!headers['cache-control']) return true;
   const limit = parseNonNegativeInt(parseCacheControl(headers['cache-control']).get('max-age'));
   return limit === null || now - generatedAt <= limit * 1000;
 }
 
+// @provenance rule: rule_mw_packed_digest
+// @provenance rule: rule_mw_upstream_h2
+// @provenance rule: rule_mw_cache_abort
+// @provenance rule: rule_mw_proxy_https_passthrough
 class SharedAssetProxy {
   /** @type {ReturnType<typeof localIdentity> | undefined} */
   packedIdentity;
@@ -710,7 +716,6 @@ class SharedAssetProxy {
     return [this.identity?.pin, this.packedIdentity?.pin].filter(Boolean).join(',');
   }
 
-  // @provenance rule: rule_mw_proxy_https_passthrough
   /**
    * @param {http.IncomingMessage} req
    * @param {import('node:stream').Duplex} clientSocket

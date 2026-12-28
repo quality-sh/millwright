@@ -9,6 +9,7 @@ import path from 'node:path';
  * @param {string[]} args
  * @param {string} arm
  */
+// @provenance rule: rule_mw_mega_stack
 export function experimentArgs(args, arm) {
   const lifecycle = ['page-lifecycle', 'chromium-combo', 'st-bs-notf'].includes(arm);
   const v8 = arm === 'st-bs-notf' ? '--single-threaded --battery-saver-mode --no-turbofan'

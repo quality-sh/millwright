@@ -59,6 +59,7 @@ for (const fail of [true, false]) test(`drain waits for pending page, failure=${
 
 // @provenance verification: examples
 // @provenance rule: rule_mw_ws_lease_fencing
+// @provenance rule: rule_mw_lease_release
 test('catalog mismatch sends only a fenced release', async t => {
   const requests = [];
   const server = http.createServer((req, res) => {
@@ -118,6 +119,7 @@ test('rejected worker frees slot and rejects dispatcher', { timeout: 2000 }, asy
 
 // @provenance verification: examples
 // @provenance rule: rule_mw_pack_renderers_origin_isolation
+// @provenance rule: rule_mw_packed_facade
 test('packed facade denies shared mutators including future methods and replays bindings', async t => {
   process.env.MILLWRIGHT_PACK_RENDERERS = '1';
   process.env.MILLWRIGHT_SHARED_PROXY_URL = 'http://localhost';
@@ -139,6 +141,8 @@ test('packed facade denies shared mutators including future methods and replays 
   assert.deepEqual(calls, ['fn', 'binding']);
 });
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_patch_count
 for (const stack of ['1', '0']) test(`static patches have unique targets, mega-stack=${stack}`, () => {
   const result = spawnSync(process.execPath, ['-e', `
     const fs = require('node:fs');
@@ -201,6 +205,8 @@ test('unexecuted job is released and never completed', async t => {
   assert.equal(finish.mock.callCount(), 0);
 });
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_patch_disk
 test('warm patches preserve stacks, reject changed inputs and recover from corruption', t => {
   if (!Module.enableCompileCache) return t.skip('Node compile cache unavailable');
   const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'mw-patches-'));
@@ -240,6 +246,8 @@ test('warm patches preserve stacks, reject changed inputs and recover from corru
   assert.equal(fs.statSync(file).size, stat.size);
 });
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_wave_reservation
 for (const cancel of [true, false]) test(`wave zero reservation, cancel=${cancel}`, async t => {
   const d = dispatcher();
   d._testRun.config.config.workers = 4;
@@ -259,6 +267,8 @@ for (const cancel of [true, false]) test(`wave zero reservation, cancel=${cancel
   assert.deepEqual(events.slice(2), cancel ? [] : [['start', 1, 1200], ['end', 1, 0]]);
 });
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_lease_ack
 for (const state of ['rejected', 'indeterminate']) test(`dispatcher reports ${state} completion`, async t => {
   const d = dispatcher();
   d._runJobInWorker = async () => true;

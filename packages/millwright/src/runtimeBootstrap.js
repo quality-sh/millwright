@@ -79,6 +79,7 @@ if (!globalThis.__MILLWRIGHT_COORDINATOR_INSTALLED__) {
   }
 
   // Mode 1 (default): Single-isolate AsyncLocalStorage virtual worker
+  // @provenance rule: rule_mw_virtual_produced_env
   class AsyncVirtualWorkerProcess extends EventEmitter {
     constructor(entryScript, options = {}) {
       super();
@@ -115,7 +116,6 @@ if (!globalThis.__MILLWRIGHT_COORDINATOR_INSTALLED__) {
       });
     }
 
-    // @provenance rule: rule_mw_virtual_produced_env
     _emitProducedEnv(store) {
       const producedEnv = [];
       for (const key of Object.keys(store.envOverlay)) {

@@ -15,6 +15,7 @@ function error(err: unknown, kind = 'request') {
   const key = `${kind}:${err instanceof Error && 'code' in err ? err.code : 'closed'}`;
   stats.errors[key] = (stats.errors[key] || 0) + 1;
 }
+// @provenance rule: rule_mw_upstream_stats
 function response(method: string | undefined, status: number, start: number) {
   times.push(performance.now() - start);
   const key = `${method}:${status}`;

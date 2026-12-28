@@ -2,7 +2,7 @@
   "scopes": [
     {
       "id": "playwright",
-      "path_prefix": "."
+      "path_prefix": "conformance/cases"
     },
     {
       "id": "millwright",

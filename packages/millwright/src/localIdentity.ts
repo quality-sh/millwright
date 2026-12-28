@@ -7,6 +7,7 @@ import path = require('node:path');
 import tls = require('node:tls');
 let identity: { hostname: string; pin: string; context: tls.SecureContext } | undefined;
 
+// @provenance rule: rule_mw_tls_pin
 function localIdentity(hostname: string) {
   if (identity?.hostname === hostname) return identity;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mw-tls-'));

@@ -6,6 +6,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_compiled_modules
 test('packed CLI loads compiled modules once through both CJS and ESM', async t => {
   // Stay below the checkout so the test uses the same Playwright peer as the CLI.
   const temp = mkdtempSync(path.join(import.meta.dirname, 'pack-'));

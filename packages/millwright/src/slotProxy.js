@@ -7,6 +7,7 @@ const { SharedAssetProxy, parseCacheControl, isEligibleRequest, isCacheableRespo
 const immutableCache = new SharedAssetProxy();
 
 /** @param {{targets: string[], token: string, probe?: string}} options */
+// @provenance rule: rule_mw_slot_eviction
 async function postEvictions({ targets, token, probe }) {
   const signal = AbortSignal.timeout(5000);
   if (probe) {

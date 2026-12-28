@@ -302,6 +302,7 @@ class SchedulerBridge {
 
 const statsFields = ['dispatches', 'completions', 'active', 'violations', 'shed_events', 'increase_events'];
 /** @param {string} cmd @param {Record<string, any>} msg @param {number} max */
+// @provenance rule: rule_mw_scheduler_protocol
 function validReply(cmd, msg, max) {
   if (msg?.ok !== true) return false;
   const size = Object.keys(msg).length;

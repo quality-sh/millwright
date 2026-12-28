@@ -48,6 +48,7 @@ test.describe.configure({ mode: 'parallel' });
 test.use({ baseURL: 'https://127.0.0.1' });
 // @provenance verification: examples
 // @provenance rule: rule_mw_pack_renderers_origin_isolation
+// @provenance rule: rule_mw_packed_glob
 test('packed HTTPS matches a completed login redirect against a leading glob', async ({ page }) => {
   const base = await (globalThis.__packedTLS ??= upstream());
   await page.goto(`${base}/login`);

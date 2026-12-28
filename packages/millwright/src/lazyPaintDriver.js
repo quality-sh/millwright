@@ -274,6 +274,7 @@ class LazyPaintDriver {
     this._paintDemand = Math.max(0, this._paintDemand - 1);
   }
 
+  // @provenance rule: rule_mw_render_capture
   async withPaint(fn) {
     if (this._closed || !this._enabled)
       return await fn();

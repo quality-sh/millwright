@@ -168,6 +168,7 @@ class ShardedVirtualWorkerHandle extends EventEmitter {
 }
 
 // @provenance rule: rule_mw_sharded_coordinator_ownership
+// @provenance rule: rule_mw_sharded_crash_containment
 class WorkerHostPool {
   constructor() {
     this._hostCount = 1;
@@ -440,7 +441,6 @@ class WorkerHostPool {
     return !fs.existsSync(dir);
   }
 
-  // @provenance rule: rule_mw_sharded_crash_containment
   _handleHostExit(slot, code, signal) {
     if (slot.exited)
       return;

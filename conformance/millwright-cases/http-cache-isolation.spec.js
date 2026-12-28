@@ -4,6 +4,7 @@ import { test, expect } from '@playwright/test';
 // @provenance verification: examples
 // @provenance rule: rule_mw_http_cache_isolation
 // @provenance rule: rule_mw_proxy_static_assets
+// @provenance rule: rule_mw_slot_eviction
 test.describe.serial('HTTP cache isolation between tests', () => {
   let server, url, slot;
   let value = 'A';

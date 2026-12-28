@@ -110,6 +110,7 @@ function applyFastHeadlessLaunchArgs(effectiveOpts) {
 }
 
 /** @param {LaunchOptions} launchOptions */
+// @provenance rule: rule_mw_packed_budget
 async function applyMillwrightChromiumLaunchOptions(launchOptions) {
   const effectiveOpts = { ...(launchOptions || {}) };
   await applyAssetProxyLaunchOption(effectiveOpts);

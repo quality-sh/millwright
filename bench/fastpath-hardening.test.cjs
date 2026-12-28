@@ -33,6 +33,8 @@ function confirm(frame) {
   return context;
 }
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_lazy_world
 test('immediate eval retries transient failure once and shares pending world per popup', async () => {
   for (const page of ['main', 'popup']) {
     let calls = 0;
@@ -125,6 +127,8 @@ async function probe() {
   console.log(JSON.stringify({ stepLocation, stepError, mapped: frames[0], boxed: frames.some(f => f.file.startsWith('/boxed/')), evaluated, custom, protocol, errors, fallback: channel.fallback, counters: globalThis.__mwFastPathFallbacks }));
 }
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_mega_stack
 test('differential stack and channel behavior across both independent switches', () => {
   let baseline;
   for (const [stack, channel, diagnostics] of ['000', '011', '101', '111', '110']) {

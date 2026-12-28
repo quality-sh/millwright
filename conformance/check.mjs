@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
+import { verifyWorkerCrashContainment } from './worker-crash-witness.js';
 
 const traceDir = process.argv[2] || 'conformance/runs/millwright-virtual';
 const paths = [
@@ -121,11 +122,8 @@ const rules = [
     assert.equal(e.at(-1).status, 'failed');
   }, e => { ends(e)[0].status = 'passed'; }],
 
-  ['PW-013', 'worker-crash', e => {
-    assert.deepEqual(statuses(e), [['worker-crash', 0, 'failed'], ['worker-crash', 1, 'passed'], ['healthy-after', 0, 'passed']]);
-    check(ends(e)[0].worker !== ends(e)[1].worker, 'reused crashed worker');
-    check(ends(e)[0].errors.some(s => s.includes('exited unexpectedly')), 'wrong crash result');
-  }, e => { ends(e)[0].status = 'passed'; }],
+  ['PW-013', 'worker-crash', e => verifyWorkerCrashContainment(statuses(e), ends(e)),
+    e => { ends(e)[0].status = 'passed'; }],
 
   ['PW-014', 'max-failures', e => {
     assert.deepEqual(names(bodies(e)), ['fail-fast']);

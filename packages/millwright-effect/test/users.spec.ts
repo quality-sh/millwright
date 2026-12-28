@@ -51,6 +51,8 @@ testEffect("validation banner", Effect.gen(function* () {
   yield* users.save("ok@example.com")
 }), options)
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_effect_release
 for (const outcome of ["pass", "failure", "interrupt"]) {
   test(`teardown: ${outcome}`, async ({ browser }) => {
     const events: string[] = []

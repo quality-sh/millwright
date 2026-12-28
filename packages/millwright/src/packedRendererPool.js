@@ -223,6 +223,7 @@ function buildSyntheticHostName(slotId, originIdx, portSuffix) {
   return `t${slotId}-o${originIdx}.localhost${portSuffix}`;
 }
 
+// @provenance rule: rule_mw_packed_glob
 class PackedContextSession {
   /**
    * @param {number} slotId
@@ -495,6 +496,7 @@ class PackedContextSession {
 }
 
 /** @param {PackedContextSession} session */
+// @provenance rule: rule_mw_packed_facade
 function createPackedContextFacade(session) {
   const shared = session.sharedContext;
   const facadeOptions = { ...(shared._options || {}), ...(session.baseURL ? { baseURL: session.baseURL } : {}) };
@@ -687,6 +689,7 @@ class PackedRendererPool {
    * @param {string} bucketSig
    * @param {ContextOptions} sharedOpts
    */
+  // @provenance rule: rule_mw_packed_profile
   async _getSharedContext(browser, bucketSig, sharedOpts) {
     let bySig = this._sharedContexts.get(browser);
     if (!bySig) {
