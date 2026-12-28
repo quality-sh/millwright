@@ -13,13 +13,14 @@ composer show > ../results/packages
 # Apache's systemd service has PrivateTmp. Both SAPIs must see the same sites.
 mkdir -m 777 ../mdata ../bdata
 cp "../$BENCH/config.php" .
-sed -i "s/WIDTH/$W/;s|CHROME_WRAPPER|$GITHUB_WORKSPACE/chrome|" config.php
+sed -i "s/WIDTH/$W/;s|CHROME_WRAPPER|/tmp/moodle-chrome|" config.php
 for i in $(seq 0 "$W"); do
   docker exec pg createdb -U postgres "site$i"
 done
 chmod o+x /home/runner
 sudo tee /etc/apache2/sites-enabled/000-default.conf <<EOF
-<VirtualHost *:80>
+Listen 127.0.0.1:8080
+<VirtualHost 127.0.0.1:8080>
   DocumentRoot $PWD/public
   CustomLog /var/log/apache2/moodle.log combined
   <Directory $PWD/public>
@@ -31,3 +32,4 @@ sudo tee /etc/apache2/sites-enabled/000-default.conf <<EOF
 </VirtualHost>
 EOF
 sudo systemctl restart apache2
+cat /proc/sys/kernel/random/boot_id > public/bench-host.txt

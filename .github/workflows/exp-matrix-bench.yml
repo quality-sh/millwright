@@ -50,6 +50,9 @@ env:
 jobs:
   moodle:
     if: inputs.target_app == 'moodle'
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/webdriver-moodle-bench.yml
     with:
       smoke: ${{ inputs.workers_json == '[2]' }}

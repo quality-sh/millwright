@@ -173,6 +173,39 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    #[ignore = "requires CHROME_BIN pointing to Chromium Headless Shell"]
+    async fn transparent_checkbox_is_pointer_interactable() -> Result<()> {
+        let pool = browser::Pool::start().await?;
+        let mut session = Session::new(pool.take().await?);
+        session
+            .command(
+                "POST",
+                &["url"],
+                json!({"url":"data:text/html,<input type=checkbox style='opacity:0'>"}),
+            )
+            .await?;
+        let element = session
+            .command(
+                "POST",
+                &["element"],
+                json!({"using":"css selector","value":"input"}),
+            )
+            .await?;
+        let id = text(&element["element-6066-11e4-a52e-4f735466cecf"])?;
+        session
+            .command("POST", &["element", id, "click"], json!({}))
+            .await?;
+        assert_eq!(
+            session
+                .command("GET", &["element", id, "selected"], json!({}))
+                .await?,
+            json!(true)
+        );
+        session.page.close().await?;
+        Ok(())
+    }
+
     #[test]
     fn wire_errors() {
         for (name, status) in [

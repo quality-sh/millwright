@@ -7,35 +7,56 @@ on:
         default: false
 permissions:
   contents: read
+  actions: read
 env:
   VERSION: 151.0.7922.34
   MOODLE: a8cfae9d7aa3eab9c4771e5f667eef0f60c92b2c
   BENCH: crates/millwright-webdriver/bench/moodle
 jobs:
   pair:
+    name: ${{ matrix.role }} W=${{ matrix.width }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 105
+    timeout-minutes: 205
     strategy:
       fail-fast: false
       matrix:
+        role: [sut, browser]
         width: ${{ fromJSON(inputs.smoke && '[2]' || '[16,32,64]') }}
     env:
       W: ${{ matrix.width }}
+      ROLE: ${{ matrix.role }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - name: Prepare isolated hosts
+        run: |
+          test "$(nproc)" = 4
+          mkdir results handoff
+          cat /proc/sys/kernel/random/boot_id > results/boot-id
+          cat /proc/meminfo > results/memory
+          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/key"
+          cp "$RUNNER_TEMP/key.pub" handoff/
+          curl -fsSL --retry 4 https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64 -o /tmp/cloudflared
+          echo '758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2  /tmp/cloudflared' | sha256sum -c -
+          chmod +x /tmp/cloudflared
+      - if: matrix.role == 'browser'
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-key-${{ matrix.width }}-${{ github.run_attempt }}
+          path: handoff
+      - if: matrix.role == 'sut'
+        uses: actions/checkout@v4
         with:
           repository: moodle/moodle
           ref: ${{ env.MOODLE }}
           path: upstream
           persist-credentials: false
-      - name: Install matched binaries and Moodle
+      - name: Install matched binaries
+        if: matrix.role == 'browser'
         run: |
-          mkdir results
-          test "$(nproc)" = 4
-          test "$(git -C upstream rev-parse HEAD)" = "$MOODLE"
+          sudo apt-get update -qq
+          sudo apt-get install -y python3-aiohttp
           for tool in chrome-headless-shell chromedriver; do
             curl -fsSL --retry 4 "https://storage.googleapis.com/chrome-for-testing-public/$VERSION/linux64/$tool-linux64.zip" -o "$tool.zip"
             unzip -q "$tool.zip"
@@ -43,26 +64,30 @@ jobs:
           done
           test "$(awk 'NR==1{print $NF}' results/versions)" = "$VERSION"
           test "$(awk 'NR==2{print $2}' results/versions)" = "$VERSION"
-          bash "$BENCH/setup.sh"
-      - name: Build and provision isolated sites
+          CHROME_BIN="$PWD/chrome-headless-shell-linux64/chrome-headless-shell" MW_NO_SANDBOX=1 cargo test --locked -p millwright-webdriver -- --include-ignored
+          cargo clippy --locked -p millwright-webdriver --all-targets -- -D warnings
+          cargo build --release --locked -p millwright-webdriver
+      - name: Provision isolated sites
+        if: matrix.role == 'sut'
         run: |
-          cargo build --release --locked -p millwright-webdriver &
-          build=$!
+          test "$(git -C upstream rev-parse HEAD)" = "$MOODLE"
+          bash "$BENCH/setup.sh"
           cd upstream
           start=$SECONDS
           php8.3 public/admin/tool/behat/cli/init.php --disable-composer --parallel="$W" --maxruns=4 2>&1 | tee ../results/init.log
           echo "$((SECONDS-start))" > ../results/init.seconds
-          wait "$build"
-      - if: inputs.smoke
-        run: |
-          cp bdata/behatrun1/behat/behat.yml results/
-          cd upstream
-          ln -s "$PWD/public" public/behatrun1
-          php -d display_errors=1 vendor/bin/behat --config "$PWD/../bdata/behatrun1/behat/behat.yml" --profile=chrome --tags=@javascript --format=pretty "$PWD/public/mod/assign/tests/behat/relative_dates.feature:37" -vvv 2>&1 | tee ../results/probe.log || true
-          unlink public/behatrun1
+      - name: Connect dedicated peer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash "$BENCH/tunnel.sh"
+      - if: matrix.role == 'sut'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sut-endpoint-${{ matrix.width }}-${{ github.run_attempt }}
+          path: handoff
       - name: Matched arms
-        run: /usr/bin/python3 "$BENCH/run.py"
-      - if: always()
+        run: timeout 145m /usr/bin/python3 "$BENCH/run.py"
+      - if: always() && matrix.role == 'sut'
         run: |
           sudo tail -200 /var/log/apache2/error.log > results/apache.log || true
           sudo cat /var/log/apache2/moodle.log > results/access.log || true
@@ -70,5 +95,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: moodle-${{ matrix.width }}
+          name: moodle-${{ matrix.width }}-${{ matrix.role }}
           path: results
