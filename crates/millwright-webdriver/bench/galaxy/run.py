@@ -1,4 +1,4 @@
-"""One cold Galaxy + PostgreSQL instance and one WebDriver arm per runner."""
+"""Bench VM only. Galaxy and PostgreSQL must live behind the paired tunnel."""
 import ast
 import json
 import os
@@ -7,6 +7,7 @@ import subprocess as sp
 import sys
 import time
 import urllib.request
+import tunnel
 
 here = Path(__file__).resolve().parent
 root = Path.cwd()
@@ -16,8 +17,8 @@ arm, width = sys.argv[1], int(sys.argv[2])
 base = Path("/sys/fs/cgroup")
 bench = base / "BENCH_CGROUP"
 driver, browser = bench / "driver", bench / "browser"
-app, client = base / "app", base / "pytest"
-url = "http://127.0.0.1:8088"
+client = base / "pytest"
+url = tunnel.URL
 python = sys.executable
 
 
@@ -69,7 +70,7 @@ def ready(proc, endpoint):
     raise TimeoutError(endpoint)
 
 
-def summarize(start, end, before, rc, nodes):
+def summarize(start, end, cpu, rc, nodes, app_oom):
     events = sorted((json.loads(line) for file in out.glob("*.jsonl")
                      for line in file.read_text().splitlines()), key=lambda e: e["t"])
     live, passed, failed, skipped = set(), set(), set(), set()
@@ -93,32 +94,25 @@ def summarize(start, end, before, rc, nodes):
     wall = end - start
     passed -= failed | skipped
     oom = stat(bench, "memory.events", "oom_kill")
-    valid = not (oom or rc or failed or skipped or live) and passed == set(nodes) and peak == width
+    client_oom = stat(client, "memory.events", "oom_kill")
+    valid = not (oom or app_oom or client_oom or rc or failed or skipped or live) and passed == set(nodes) and peak == width
     row = dict(arm=arm, width=width, rc=rc, passed=len(passed), failed=len(failed),
                skipped=len(skipped - failed), total=len(nodes), wall=wall, oom=oom,
                peakOverlap=peak, meanOverlap=(area + len(live)*(end-last))/wall,
                unclosed=len(live), peakBytes=int((bench / "memory.peak").read_text()),
                tpm=60*len(passed)/wall if valid else 0,
-               cpuUs={g.name:stat(g)-v for g,v in before.items()})
+               cpuUs=cpu, appOOM=app_oom, pytestOOM=client_oom)
     print(json.dumps(row), flush=True)
     (out / "summary.json").write_text(json.dumps(row, indent=2))
 
 
-def run():
+def run(remote):
     nodes = list(cases())
     (out / "cases.txt").write_text("\n".join(nodes))
     os.environ.update(PATH=f"{upstream}/.venv/bin:{os.environ['PATH']}",
                       VIRTUAL_ENV=str(upstream / ".venv"),
                       PYTHONPATH=f"{upstream}/lib:{here}", RESULTS=str(out),
                       WORKER_SOCKET=str(out / "exec.sock"), MW_NO_SANDBOX="1", PORT="9515")
-    pg = root / "pg"
-    sp.run(["initdb", "-D", pg, "-U", "runner", "-A", "trust"], check=True)
-    db = launch(app, "postgres.log", "postgres", "-D", pg, "-p", "5433", "-k", root,
-                "-h", "127.0.0.1", "-c", "max_connections=200")
-    ready(db, root / ".s.PGSQL.5433")
-    sp.run(["createdb", "-h", "127.0.0.1", "-p", "5433", "-U", "runner", "galaxy"], check=True)
-    server = launch(app, "app.log", python, here / "app.py")
-    ready(server, url + "/api/version")
     wrapper = root / "shell"
     wrapper.write_text(f'#!/bin/bash\nset -e\necho $$ > {browser}/cgroup.procs\n'
                        f'exec "{root}/chrome-headless-shell-linux64/chrome-headless-shell" "$@"\n')
@@ -132,7 +126,8 @@ def run():
            [root / "chromedriver-linux64/chromedriver", "--port=9515", "--url-base=/wd/hub"])
     wd = launch(driver, "driver.log", *cmd)
     ready(wd, "http://127.0.0.1:9515/wd/hub/status")
-    before = {g: stat(g) for g in (bench, driver, browser, app, client)}
+    app_before = remote()
+    before = {g: stat(g) for g in (bench, driver, browser, client)}
     start = time.monotonic()
     suite = launch(client, "pytest.log", python, "-m", "pytest", "-p", "observe", "-n",
                    str(width), "--dist", "load", "--max-worker-restart=0", "--tb=short",
@@ -146,12 +141,16 @@ def run():
                 sp.run(["ps", "-eo", "pid,ppid,rss,comm,cgroup", "--sort=-rss"], stdout=log)
         else:
             rc = 124
-    summarize(start, time.monotonic(), before, rc, nodes)
-    for group in (app, client, bench, driver, browser):
+    end = time.monotonic()
+    cpu = {g.name:stat(g)-v for g,v in before.items()}
+    app_after = remote()
+    cpu["app"] = app_after["usage_usec"] - app_before["usage_usec"]
+    tunnel.check_status()
+    summarize(start, end, cpu, rc, nodes, app_after["oom_kill"])
+    for group in (client, bench, driver, browser):
         with (out / "memory.txt").open("a") as f:
             print(group, (group / "memory.peak").read_text(),
                   (group / "memory.events").read_text(), file=f)
-    print("Galaxy server exit status:", server.poll())
     if arm == "chromedriver" and width == 16 and rc != 124:
         write(bench / "cgroup.kill", 1)
         # A fresh cgroup for the unscored stock-browser diagnostic.
@@ -171,14 +170,15 @@ if __name__ == "__main__":
         write(parent / "cgroup.subtree_control", "+cpu +memory")
     write(bench / "memory.max", 8 * 2**30)
     write(bench / "memory.swap.max", 0)
-    sp.run(["sudo", "mkdir", driver, browser, app, client], check=True)
+    sp.run(["sudo", "mkdir", driver, browser, client], check=True)
     # Moving between siblings requires write permission on the common parent.
-    for group in (bench, driver, browser, app, client):
+    for group in (bench, driver, browser, client):
         sp.run(["sudo", "chown", str(os.getuid()), group / "cgroup.procs"], check=True)
     try:
-        run()
+        with tunnel.connect() as remote:
+            run(remote)
     finally:
-        for group in (client, bench, app):
+        for group in (client, bench):
             write(group / "cgroup.kill", 1)
         (out / "exec.sock").unlink(missing_ok=True)
         for log in out.glob("*.log"):
