@@ -57,7 +57,15 @@ jobs:
           done
           test "$(chrome-headless-shell-linux64/chrome-headless-shell --version | awk '{print $NF}')" = "$VERSION"
           test "$(chromedriver-linux64/chromedriver --version | awk '{print $2}')" = "$VERSION"
-          python -m pip install selenium==4.36.0 asgiref sqlparse Pillow tblib jinja2
+          # Django's alternate-timezone case uses a backward IANA alias.
+          # Both Python ZoneInfo and libc tzset must be able to resolve it.
+          python -m pip install selenium==4.36.0 asgiref sqlparse Pillow tblib jinja2 tzdata
+          if ! test -e /usr/share/zoneinfo/US/Eastern; then
+            echo "Installing missing US/Eastern alias"
+            zone=$(python -c 'import importlib.resources; print(importlib.resources.files("tzdata") / "zoneinfo/US/Eastern")')
+            sudo install -Dm644 "$zone" /usr/share/zoneinfo/US/Eastern
+          fi
+          TZ=US/Eastern python -c 'import time, zoneinfo; print(zoneinfo.ZoneInfo("US/Eastern"), time.tzname); assert time.timezone == 18000'
           mkdir results
           pip freeze >results/dependencies.txt
       - name: Paired runs
