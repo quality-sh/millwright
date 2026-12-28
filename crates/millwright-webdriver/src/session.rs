@@ -37,6 +37,39 @@ impl Session {
     fn limit(&self, key: &str) -> Duration {
         Duration::from_millis(self.timeouts[key].as_u64().unwrap())
     }
+    // A click can start a renderer swap between Selenium's URL polls.
+    // History can expose a provisional entry, or have no active page during
+    // the swap. Read the committed document and retry only this read.
+    async fn current_url(&self) -> Result {
+        let read = async {
+            loop {
+                let reply = self.page.call("Runtime.evaluate", json!({
+                    "expression":"document.readyState === 'complete' ? location.href : null",
+                    "returnByValue":true
+                })).await;
+                match reply {
+                    Ok(r) if r["result"]["value"].is_string() => {
+                        return Ok(r["result"]["value"].clone())
+                    }
+                    Ok(_) => (),
+                    Err(e)
+                        if [
+                            "Not attached to an active page",
+                            "context was destroyed",
+                            "Cannot find context",
+                            "Inspected target navigated",
+                        ]
+                        .iter()
+                        .any(|msg| e.1.contains(msg)) => {}
+                    Err(e) => return Err(e),
+                }
+                sleep(Duration::from_millis(15)).await;
+            }
+        };
+        timeout(self.limit("pageLoad"), read)
+            .await
+            .map_err(|_| Fault::new("timeout"))?
+    }
     async fn dom(&self, op: &str, b: &Value, id: &str, name: &str) -> Result {
         let frames = if matches!(op, "title" | "url") {
             &[][..]
@@ -239,11 +272,7 @@ impl Session {
             ("POST", [op @ ("url" | "refresh" | "back" | "forward")]) => {
                 self.navigation(op, &b).await
             }
-            ("GET", ["url"]) => {
-                let h = p.call("Page.getNavigationHistory", json!({})).await?;
-                let i = h["currentIndex"].as_u64().ok_or_else(invalid)? as usize;
-                Ok(h["entries"][i]["url"].clone())
-            }
+            ("GET", ["url"]) => self.current_url().await,
             ("GET", [op @ ("source" | "title")]) => self.dom(op, &b, "", "").await,
             ("GET", ["timeouts"]) => Ok(self.timeouts.clone()),
             ("POST", ["timeouts"]) => self.set_timeouts(&b),

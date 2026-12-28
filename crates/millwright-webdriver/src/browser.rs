@@ -190,7 +190,10 @@ impl Page {
     }
     pub async fn call(&self, method: &str, params: Value) -> Result {
         self.activity.store(true, Ordering::Relaxed);
-        self.cdp.send(method, params, Some(&self.sid)).await
+        self.cdp
+            .send(method, params, Some(&self.sid))
+            .await
+            .map_err(|Fault(code, detail)| Fault(code, format!("{method}: {detail}")))
     }
     pub async fn navigate(&self, method: &str, params: Value, limit: Duration) -> Result {
         let mut loads = self.cdp.loads.subscribe();

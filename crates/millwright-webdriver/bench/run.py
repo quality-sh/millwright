@@ -69,6 +69,7 @@ def cell(mode):
         print(json.dumps(row), flush=True)
         with open(Path(os.environ['GITHUB_WORKSPACE']) / 'webdrivers.jsonl', 'a') as output:
             print(json.dumps(row), file=output)
+        return row['pass'] == row['n']
     finally:
         write(cg / 'cgroup.kill', 1)
         fixture.terminate()
@@ -80,5 +81,6 @@ def cell(mode):
 write(root / 'cgroup.subtree_control', '+cpu +memory')
 arms = list(commands)
 offset = width.bit_length() % len(arms)
-for arm in arms[offset:] + arms[:offset]:
-    cell(arm)
+passed = [cell(arm) for arm in arms[offset:] + arms[:offset]]
+if not all(passed):
+    sys.exit('journey failures; see webdrivers.jsonl')
