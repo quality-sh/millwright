@@ -3,7 +3,7 @@
 /**
  * @typedef {import('node:net').Socket & {proxyOrigin: URL, packedRoute: import('./syntheticOriginRouter').Route | null}} ProxySocket
  * @typedef {http.IncomingHttpHeaders} Headers
- * @typedef {ReturnType<SharedAssetProxy['_store']>} CacheResult
+ * @typedef {ReturnType<SharedAssetProxy['_store']> | false} CacheResult
  * @typedef {(entry: CacheResult) => void} SettleCache
  */
 
@@ -328,6 +328,13 @@ function parseConnectTarget(authority) {
   return { host, port };
 }
 
+/** @param {number} generatedAt @param {number} now @param {Headers} headers */
+function withinRequestAge(generatedAt, now, headers) {
+  if (!headers['cache-control']) return true;
+  const limit = parseNonNegativeInt(parseCacheControl(headers['cache-control']).get('max-age'));
+  return limit === null || now - generatedAt <= limit * 1000;
+}
+
 class SharedAssetProxy {
   /** @type {ReturnType<typeof localIdentity> | undefined} */
   packedIdentity;
@@ -358,6 +365,8 @@ class SharedAssetProxy {
     // Deduplicate concurrent unauthenticated cold fetches: url -> Promise<entry | null>
     /** @type {Map<string, Promise<CacheResult>>} */
     this._inflight = new Map();
+    /** @type {Set<(err: unknown) => void>} */
+    this._requests = new Set();
     // Phase 3A Synthetic-Origin Router (#1 passthrough-host -> #2 rewrite-origin fallback)
     this._router = new SyntheticOriginRouter();
     this._server = null;
@@ -397,8 +406,10 @@ class SharedAssetProxy {
         this._totalBytes -= entry.size;
         continue;
       }
+      if (!withinRequestAge(entry.generatedAt, now, reqHeaders)) continue;
       if (hasCookie && !entry.publicOrImmutable)
         continue;
+      entry.headers.age = String(Math.floor((now - entry.generatedAt) / 1000));
       // Refresh LRU recency
       this._entries.delete(key);
       this._entries.set(key, entry);
@@ -418,7 +429,14 @@ class SharedAssetProxy {
    * @param {Buffer} body
    * @param {NonNullable<ReturnType<typeof evaluateCacheableResponse>>} policy
    */
-  _store(url, reqHeaders, status, statusMessage, resHeaders, body, policy) {
+  _store(url, reqHeaders, status, statusMessage, resHeaders, body, policy, requestAt = Date.now(), responseAt = requestAt) {
+    // RFC 9111 §4.2.3: apparent age and corrected Age are alternatives, not additive.
+    const age = parseNonNegativeInt(resHeaders.age ?? '0');
+    const date = resHeaders.date ? Date.parse(resHeaders.date) : responseAt;
+    if (age === null || !Number.isFinite(date)) return null;
+    const generatedAt = Math.min(date, requestAt - age * 1000, responseAt);
+    const expiresAt = generatedAt + policy.ttlSeconds * 1000;
+    if (Date.now() >= expiresAt) return null;
     const size = body.length;
     if (size > MAX_ENTRY_BYTES)
       return null;
@@ -436,6 +454,7 @@ class SharedAssetProxy {
     // Keep content-encoding intact because body is stored raw (zero decode/re-encode CPU)
     const cleanHeaders = stripHopByHopHeaders(resHeaders, ['content-length', 'set-cookie']);
     cleanHeaders['content-length'] = String(size);
+    cleanHeaders.age = String(Math.floor((Date.now() - generatedAt) / 1000));
     const entry = {
       moduleUrl: shareableModule(url, reqHeaders, resHeaders, body) ? new URL(url) : null,
       status,
@@ -443,7 +462,7 @@ class SharedAssetProxy {
       headers: cleanHeaders,
       body,
       size,
-      expiresAt: Date.now() + policy.ttlSeconds * 1000,
+      generatedAt, expiresAt,
       publicOrImmutable: policy.publicOrImmutable,
     };
     this._entries.set(key, entry);
@@ -587,6 +606,13 @@ class SharedAssetProxy {
   }
 
   async close() {
+    if (this._startPromise && !this._server) await this._startPromise.catch(() => {});
+    for (const fail of this._requests) fail(new Error('Proxy closed'));
+    this._inflight.clear();
+    this._entries.clear();
+    this._totalBytes = 0;
+    for (const host of this._moduleHosts.values()) this._router.unregister(host);
+    this._moduleHosts.clear();
     for (const pool of this._h2.values()) pool.close();
     this._h2.clear();
     this._startPromise = null;
@@ -800,7 +826,10 @@ class SharedAssetProxy {
       inflight.then((entry) => {
         if (clientRes.writableEnded || clientRes.destroyed)
           return;
-        if (entry && Date.now() < entry.expiresAt) {
+        if (entry === false) { clientRes.destroy(); return; }
+        const now = Date.now();
+        if (entry && now < entry.expiresAt && withinRequestAge(entry.generatedAt, now, clientReq.headers)) {
+          entry.headers.age = String(Math.floor((now - entry.generatedAt) / 1000));
           cache.hits++;
           cache.bytesSaved += entry.size;
           clientRes.writeHead(entry.status, entry.statusMessage, this._router.rewriteResponseHeadersObj(entry.headers, syn));
@@ -823,7 +852,7 @@ class SharedAssetProxy {
         resolveInflight = val => {
           if (settled) return;
           settled = true;
-          cache._inflight.delete(inflightKey);
+          if (cache._inflight.get(inflightKey) === p) cache._inflight.delete(inflightKey);
           resolve(val);
         };
       });
@@ -860,8 +889,54 @@ class SharedAssetProxy {
     const transport = parsed.protocol === 'https:' ? https : http;
     const metrics = transport === https ? upstreamStats : null;
     const start = metrics ? performance.now() : 0;
+    const requestAt = Date.now();
+    const cache = this.slotCache || this;
+    /** @type {http.ClientRequest | undefined} */
+    let request;
+    /** @type {import('./upstreamH2').Response | undefined} */
+    let response;
+    let finished = false;
+    const cleanup = () => {
+      finished = true;
+      clearTimeout(deadline);
+      this._requests.delete(fail);
+      cache._requests.delete(fail);
+      clientRes.off('close', disconnected);
+      clientReq.off('aborted', disconnected);
+    };
+    /** @param {unknown} err */
+    const fail = err => {
+      if (finished) return;
+      cleanup();
+      metrics?.error(err);
+      resolveInflight?.(false);
+      request?.destroy();
+      response?.destroy();
+      if (!clientRes.destroyed) clientRes.destroy();
+    };
+    const disconnected = () => fail(new Error('Client disconnected'));
+    const deadline = setTimeout(() => fail(new Error('Upstream deadline exceeded')), 30000);
+    deadline.unref();
+    this._requests.add(fail);
+    cache._requests.add(fail);
+    clientRes.once('close', disconnected);
+    clientReq.once('aborted', disconnected);
     /** @param {import('./upstreamH2').Response} upstreamRes */
     const respond = (upstreamRes) => {
+        if (finished) return void upstreamRes.destroy();
+        response = upstreamRes;
+        const responseAt = Date.now();
+        upstreamRes.once('error', fail);
+        upstreamRes.once('aborted', () => fail(new Error('Upstream aborted')));
+        upstreamRes.once('close', () => { if (!finished) fail(new Error('Upstream closed')); });
+        upstreamRes.once('end', () => { if (!finished) cleanup(); });
+        /** @param {Buffer} chunk */
+        const write = chunk => {
+          if (!clientRes.write(chunk)) {
+            upstreamRes.pause();
+            clientRes.once('drain', () => upstreamRes.resume());
+          }
+        };
         const status = upstreamRes.statusCode || 502;
         metrics?.response(clientReq.method, status, start);
         const statusMessage = upstreamRes.statusMessage;
@@ -893,7 +968,7 @@ class SharedAssetProxy {
 
             upstreamRes.on('data', (chunk) => {
               if (overflowed) {
-                clientRes.write(chunk);
+                write(chunk);
                 return;
               }
               total += chunk.length;
@@ -901,14 +976,14 @@ class SharedAssetProxy {
                 overflowed = true;
                 if (!clientRes.headersSent)
                   clientRes.writeHead(status, statusMessage, rawBase || objBase);
-                for (const c of chunks) clientRes.write(c);
+                write(Buffer.concat([...chunks, chunk], total));
                 chunks.length = 0;
-                clientRes.write(chunk);
                 return;
               }
               chunks.push(chunk);
             });
             upstreamRes.on('end', () => {
+              if (upstreamRes.destroyed) return;
               if (overflowed) {
                 clientRes.end();
                 return;
@@ -932,9 +1007,6 @@ class SharedAssetProxy {
                 clientRes.end(body);
               }
             });
-            upstreamRes.on('error', () => {
-              if (!clientRes.destroyed) clientRes.destroy();
-            });
             return;
           }
 
@@ -955,7 +1027,7 @@ class SharedAssetProxy {
 
         upstreamRes.on('data', (chunk) => {
           if (overflowed) {
-            clientRes.write(chunk);
+            write(chunk);
             return;
           }
           total += chunk.length;
@@ -967,22 +1039,21 @@ class SharedAssetProxy {
               : this._router.rewriteResponseHeadersObj(stripHopByHopHeaders(upstreamRes.headers), syn);
             if (!clientRes.headersSent)
               clientRes.writeHead(status, statusMessage, outHeaders);
-            for (const c of chunks)
-              clientRes.write(c);
+            write(Buffer.concat([...chunks, chunk], total));
             chunks.length = 0;
-            clientRes.write(chunk);
             return;
           }
           chunks.push(chunk);
         });
 
         upstreamRes.on('end', () => {
+          if (upstreamRes.destroyed) return;
           if (overflowed) {
             clientRes.end();
             return;
           }
           const body = Buffer.concat(chunks, total);
-          const entry = (this.slotCache || this)._store(canonicalUrl, clientReq.headers, status, statusMessage, upstreamRes.headers, body, policy);
+          const entry = (this.slotCache || this)._store(canonicalUrl, clientReq.headers, status, statusMessage, upstreamRes.headers, body, policy, requestAt, responseAt);
           if (resolveInflight) resolveInflight(entry);
           if (!clientRes.writableEnded && !clientRes.destroyed) {
             const rawOut = entry ? entry.headers : stripHopByHopHeaders(upstreamRes.headers);
@@ -992,30 +1063,11 @@ class SharedAssetProxy {
             clientRes.end(body);
           }
         });
-
-        upstreamRes.on('error', () => {
-          if (resolveInflight) resolveInflight(null);
-          if (!clientRes.destroyed) clientRes.destroy();
-        });
-    };
-    let failed = false;
-    /** @param {unknown} err */
-    const fail = err => {
-      if (failed) return;
-      failed = true;
-      metrics?.error(err);
-      if (resolveInflight) resolveInflight(null);
-      // Destroy the proxy socket instead of fabricating HTTP 502 so Chromium surfaces a genuine
-      // network error (matching direct-connection semantics on ECONNREFUSED / aborted upstream).
-      if (clientReq.socket && !clientReq.socket.destroyed) {
-        clientReq.socket.destroy();
-      } else if (!clientRes.destroyed) {
-        clientRes.destroy();
-      }
     };
     const path = parsed.pathname + parsed.search;
     const fallback = () => {
-      const upstreamReq = transport.request({
+      if (finished) return;
+      const upstreamReq = request = transport.request({
         hostname: targetHost, port: targetPort, method: clientReq.method, path,
         headers: reqHeaders, agent: transport === https ? https.globalAgent : this._agent ?? false,
       }, respond);
@@ -1024,22 +1076,22 @@ class SharedAssetProxy {
         metrics.request('h1', upstreamReq.reusedSocket);
       });
       upstreamReq.on('error', fail);
-      clientReq.on('aborted', () => {
-        if (resolveInflight) resolveInflight(null);
-        upstreamReq.destroy();
-      });
       clientReq.pipe(upstreamReq);
     };
-    if (transport !== https || process.env.MILLWRIGHT_UPSTREAM_H2 !== '1' || clientReq.headers.upgrade)
-      return fallback();
-    const key = `${targetHost}:${targetPort}`;
-    let pool = this._h2.get(key);
-    if (!pool) {
-      const { OriginPool } = require('./upstreamH2');
-      pool = new OriginPool(targetHost, targetPort, metrics);
-      this._h2.set(key, pool);
+    try {
+      if (transport !== https || process.env.MILLWRIGHT_UPSTREAM_H2 !== '1' || clientReq.headers.upgrade)
+        return fallback();
+      const key = `${targetHost}:${targetPort}`;
+      let pool = this._h2.get(key);
+      if (!pool) {
+        const { OriginPool } = require('./upstreamH2');
+        pool = new OriginPool(targetHost, targetPort, metrics);
+        this._h2.set(key, pool);
+      }
+      pool.enqueue({ req: clientReq, res: clientRes, headers: reqHeaders, path, respond, fail, fallback });
+    } catch (err) {
+      fail(err);
     }
-    pool.enqueue({ req: clientReq, res: clientRes, headers: reqHeaders, path, respond, fail, fallback });
   }
 }
 

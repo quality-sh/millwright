@@ -1,5 +1,7 @@
 'use strict';
 
+const { singleFlight } = require('./singleFlight');
+
 /**
  * @typedef {import('playwright').Browser} Browser
  * @typedef {import('playwright').BrowserContext} Context
@@ -647,14 +649,13 @@ class PackedRendererPool {
       bySig = new Map();
       this._sharedContexts.set(browser, bySig);
     }
-    let ctxPromise = bySig.get(bucketSig);
-    if (!ctxPromise) {
+    const ctxPromise = singleFlight(bySig, bucketSig, () => {
       const profile = packedProfiles.get(browser);
       // A persistent context is created at launch. Never silently drop context overrides.
       const defaults = profile && Object.entries(sharedOpts).every(([key, value]) =>
         value === undefined || isDeepStrictEqual(value, Reflect.get(profile.options, key)));
       if (defaults) packedProfiles.delete(browser);
-      ctxPromise = workerStorage.exit(() => defaults ? Promise.resolve(profile.context) : browser.newContext(sharedOpts)).then((ctx) => {
+      return workerStorage.exit(() => defaults ? Promise.resolve(profile.context) : browser.newContext(sharedOpts)).then((ctx) => {
         this._allContexts.add(ctx);
         ctx.once('close', () => {
           this._allContexts.delete(ctx);
@@ -663,8 +664,7 @@ class PackedRendererPool {
         });
         return ctx;
       });
-      bySig.set(bucketSig, ctxPromise);
-    }
+    });
     return await ctxPromise;
   }
 
