@@ -85,6 +85,7 @@ jobs:
         run: |
           for n in {1..100}; do
             if gh run download "$GITHUB_RUN_ID" -n "grafana-$GITHUB_RUN_ATTEMPT" -D /tmp/tunnel-handoff 2>/dev/null; then break; fi
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" --jq '.jobs[] | select(.name=="app-host") | .status' | grep -qx completed; then exit 1; fi
             sleep 5
           done
           unset GH_TOKEN
