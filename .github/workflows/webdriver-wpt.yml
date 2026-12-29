@@ -59,6 +59,7 @@ jobs:
         working-directory: conformance/webdriver-wpt
         env:
           WPT_REPORT_ONLY: '1'
+          WPT_CASE_TIMEOUT: '60'
           PYTHONHASHSEED: '0'
         run: |
           caps='{}'

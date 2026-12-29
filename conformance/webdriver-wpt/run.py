@@ -11,6 +11,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections import defaultdict
 from contextlib import ExitStack, contextmanager
@@ -104,6 +105,8 @@ class Cases:
         self.launch = launch
         self.proc = launch()
         self.restarts = []
+        self.timeouts = []
+        self.timer = None
 
     def pytest_runtest_logstart(self, nodeid):
         if self.proc and self.proc.poll() is not None:
@@ -111,6 +114,21 @@ class Cases:
             set_current_session(None)
             self.restarts.append({"before": nodeid, "exit": self.proc.returncode})
             self.proc = self.launch()
+        if self.proc and (seconds := int(os.getenv("WPT_CASE_TIMEOUT", "0"))):
+            self.timer = threading.Timer(seconds, self.expire, (nodeid, self.proc))
+            self.timer.daemon = True
+            self.timer.start()
+
+    def expire(self, nodeid, proc):
+        if proc.poll() is None:
+            self.timeouts.append(nodeid)
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+
+    def pytest_runtest_logfinish(self, nodeid):
+        if self.timer:
+            self.timer.cancel()
+            self.timer.join()
 
     def pytest_collection_modifyitems(self, config, items):
         if len(items) != 3954:
@@ -157,6 +175,7 @@ def main():
         if code not in (0, 1) or cases.expected != cases.phases.keys():
             raise RuntimeError(f"Incomplete pytest run ({code})")
         results = {k: outcome(v) for k, v in cases.phases.items()}
+        (out / "timeouts.json").write_text(json.dumps(cases.timeouts, indent=2))
         (out / "restarts.json").write_text(json.dumps(cases.restarts, indent=2))
         (out / "cases.json").write_text(json.dumps(results, indent=2))
         return int(code) if not os.getenv("WPT_REPORT_ONLY") else 0
