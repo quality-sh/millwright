@@ -1,4 +1,71 @@
-# Rust WebDriver Classic: 3,393 of 3,654 oracle passes retained (92.86%)
+# Rust WebDriver Classic: 3,652 of 3,654 oracle passes retained (99.95%)
+
+[Enterprise run 52625839900](https://github.com/quality-sh/millwright/actions/runs/52625839900)
+tested `471e00bcb811baa62a7a287ea1e6d6799ce1fbc0` on `exp/rust-wd-enterprise`.
+All 20 shards succeeded. Both arms ran the same 3,954 Classic cases at WPT
+`2c2e79b60e1c9448fe1bd76a8e851215fe6d038f` with Headless Shell 151.0.7922.34.
+Neither arm had a restart, watchdog stop, error or skip. The exact-parity
+gate failed on the two IDs below. No results were combined across runs.
+
+| Measure | [Before](https://github.com/quality-sh/millwright/actions/runs/52469176124) | [Enterprise](https://github.com/quality-sh/millwright/actions/runs/52625839900) |
+|---|---:|---:|
+| ChromeDriver 151.0.7922.34 | 3,654 / 3,954 | 3,654 / 3,954 |
+| Rust release | 3,546 / 3,954 (89.68%) | 3,815 / 3,954 (96.48%) |
+| Both pass / ChromeDriver passes | 3,393 / 3,654 (92.86%) | 3,652 / 3,654 (99.95%) |
+| ChromeDriver only | 261 | 2 |
+| Rust only | 153 | 163 |
+| Neither | 147 | 137 |
+
+The ChromeDriver pass IDs were identical. Rust retained all 3,393 shared
+passes and recovered 259 of 261 losses, including the Forward `beforeunload`
+regression. The original ten groups below account for 190 recoveries:
+63 cross-origin frames, 31 navigation prompts, 24 recursive references,
+19 cookies, 10 pen/touch, 9 click scrolling, 9 collections, 9 permissions,
+8 Send Keys and 8 frame validation. Rust recovered 69 of the other 71.
+
+## Two remaining ChromeDriver-only passes
+
+- `classic/new_session/websocket_url.py::test_bidi_upgrade`: no BiDi `webSocketUrl`.
+  The session's `se:cdp` URL connects to the initial page's CDP endpoint.
+- `classic/release_actions/sequence_tentative.py::test_release_mouse_sequence_resets_dblclick_state[without release actions]`:
+  Rust emits an extra `dblclick` across consecutive action sequences.
+
+## Verification and reproduction
+
+The pinned WPT client omits the JSON media type. `run.py` supplies
+`Content-Type: application/json` on WebDriver POSTs missing that header on
+both arms. The upstream tests, request bodies and response scoring are
+unchanged. The initial [transport failure](https://github.com/quality-sh/millwright/actions/runs/52622267120)
+returned HTTP 415 from the hardened server and is excluded from the table.
+
+```sh
+gh run download 52625839900 -D results
+python3 conformance/webdriver-wpt/score.py results 10
+```
+
+The scorer writes `results/gaps.txt` and exits 1 for the two unmatched IDs.
+Local release verification passed the 80 Rust workspace tests including
+ignored browser cases, formatting, Clippy with warnings denied, Selenium
+4.36.0 JS (7/7), Python (5/5), `enterprise.py` (8/8) and `options.mjs`.
+The additional clients verified mobile screen size, pixel ratio, touch,
+user agent, language, CDP evaluation, download contents, cross-site input,
+child history, popup references, cookies, serialization and Forward.
+
+With matching driver and shell binaries, launch both servers under
+`taskset -c 4,5` and run from `conformance/webdriver-wpt`:
+
+```sh
+ORACLE_BIN="$CHROME_BIN" taskset -c 4,5 uv run --no-project --with selenium==4.36.0 \
+  python -B diff_pbt.py --oracle http://127.0.0.1:19515 \
+  --rust http://127.0.0.1:19452 --seed 151 --count 60
+```
+
+All 60 sequences (1,175 steps) matched HTTP status, W3C error code and
+observed DOM/cookie state. The shrinker isolated a random `cd_frame_id_`
+attribute that ChromeDriver adds on frame switch. Snapshots remove that
+attribute from a clone of the DOM, leaving the live document intact.
+
+## Historical burndown: 3,393 of 3,654 oracle passes retained (92.86%)
 
 [Actions 52469176124](https://github.com/quality-sh/millwright/actions/runs/52469176124)
 tested `7bb3d997b45b1b0588c8bf1d6f91b553ada290f1` on `exp/rust-wd-wpt-burndown`.
