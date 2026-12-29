@@ -6,7 +6,7 @@ use codec::{decode, encode};
 use paint::BrowserBeginFrameScheduler;
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{decode, encode, BrowserBeginFrameScheduler};
     use serde_json::json;
 
     #[test]
@@ -82,5 +82,94 @@ mod tests {
         }
         assert!(!scheduler.active());
         assert!(scheduler.next().is_none());
+    }
+}
+#[cfg(test)]
+mod regression {
+    use super::{decode, encode, BrowserBeginFrameScheduler as Scheduler};
+    use serde_json::{json, Value};
+    use tokio::time::{advance, Duration};
+    fn cmd(s: &str, method: &str, id: i64) -> Value {
+        json!({"sessionId":s,"method":method,"id":id})
+    }
+    #[test]
+    fn string16_keys() {
+        assert_eq!(
+            decode(&[
+                0xbf, 0x42, 0xbb, 3, 0x44, 0x3d, 0xd8, 0, 0xde, 0x46, 0xe5, 0x65, 0x2c, 0x67, 0x9e,
+                0x8a, 1, 0xff
+            ])
+            .unwrap(),
+            json!({"λ":"😀","日本語":1})
+        );
+    }
+    #[test]
+    fn malformed() {
+        for frame in [&[0x41, 1][..], &[0xc2, 1], &[0xd8, 24, 0x42, 1, 2]] {
+            assert!(decode(frame).is_err());
+        }
+    }
+    #[test]
+    fn depth() {
+        let mut v = json!(1);
+        for _ in 0..100 {
+            v = json!([v]);
+        }
+        assert_eq!(decode(&encode(&v).unwrap()).unwrap(), v);
+    }
+    #[test]
+    fn dialog_during_capture() {
+        let mut q = Scheduler::default();
+        q.queue(cmd("a", "Page.captureScreenshot", 1));
+        let frame = q.next().unwrap();
+        for name in [
+            "Page.handleJavaScriptDialog",
+            "Debugger.resume",
+            "Page.stopLoading",
+            "Runtime.runIfWaitingForDebugger",
+        ] {
+            assert!(q.queue(cmd("a", name, 2)).is_some());
+        }
+        q.event(&json!({"id":frame["id"]}));
+        assert_eq!(q.next().unwrap()["id"], 1);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn stalled_target_yields() {
+        let mut q = Scheduler::default();
+        for sid in ["a", "a", "b"] {
+            q.queue(cmd(sid, "Page.captureScreenshot", 1));
+        }
+        let first = q.next().unwrap();
+        advance(Duration::from_secs(2)).await;
+        q.tick();
+        let next = q.next().unwrap();
+        assert_eq!(next["sessionId"], "b");
+        q.complete(first["id"].as_i64().unwrap());
+        assert!(q.next().is_none());
+        q.detach("b");
+        assert!(q.next().is_some());
+    }
+    #[tokio::test(start_paused = true)]
+    async fn finite_animation() {
+        let mut q = Scheduler::default();
+        q.event(&json!({"method":"Target.attachedToTarget","params":{"sessionId":"a","targetInfo":{"type":"page"}}}));
+        q.event(&json!({"method":"Animation.animationStarted","sessionId":"a","params":{"animation":{"id":"one","source":{"duration":100}}}}));
+        for _ in 0..12 {
+            advance(Duration::from_millis(20)).await;
+            q.tick();
+            if let Some(frame) = q.next() {
+                q.complete(frame["id"].as_i64().unwrap());
+            }
+        }
+        assert!(!q.active());
+        q.event(&json!({"method":"Network.requestWillBeSent","sessionId":"a","params":{"requestId":"old"}}));
+        q.event(&json!({"method":"Page.frameNavigated","sessionId":"a","params":{"frame":{"id":"new"}}}));
+        for _ in 0..5 {
+            q.tick();
+            if let Some(frame) = q.next() {
+                q.complete(frame["id"].as_i64().unwrap());
+            }
+        }
+        assert!(!q.active());
     }
 }

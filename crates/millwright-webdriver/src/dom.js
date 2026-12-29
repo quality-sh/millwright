@@ -24,14 +24,18 @@
       fail(shadow ? 'detached shadow root' : 'stale element reference');
     return el;
   }
-  function clone(v, input = false) {
+  function clone(v, input = false, ancestors = new WeakSet()) {
     if (!v || typeof v !== 'object') return v ?? null;
     if (input && key in v) return get(v[key]);
     if (input && shadowKey in v) return get(v[shadowKey],true);
     if (v instanceof Element || v instanceof ShadowRoot) return ref(v);
-    if (Array.isArray(v) || v instanceof NodeList || v instanceof HTMLCollection)
-      return Array.from(v, x => clone(x, input));
-    return Object.fromEntries(Object.entries(v).map(([k,x]) => [k,clone(x,input)]));
+    if (ancestors.has(v)) throw new Error('cyclic script result');
+    ancestors.add(v);
+    try {
+      if (Array.isArray(v) || v instanceof NodeList || v instanceof HTMLCollection)
+        return Array.from(v, x => clone(x, input, ancestors));
+      return Object.fromEntries(Object.entries(v).map(([k,x]) => [k,clone(x,input,ancestors)]));
+    } finally { ancestors.delete(v); }
   }
   function locate(root, {using, value}) {
     try {
@@ -56,7 +60,7 @@
     } catch { fail('invalid selector'); }
     fail('invalid argument');
   }
-  async function run(op, b, id, name) {
+  async function run(op, b, id, name, fn) {
     if (op === 'registerShadow') return ref(b);
     const el = id ? get(id, name === 'shadow' && (op === 'element' || op === 'elements')) : null;
     if (op === 'shadow') return el.shadowRoot ? ref(el.shadowRoot) : null;
@@ -73,7 +77,7 @@
       return i;
     }
     if (op === 'sync' || op === 'async') {
-      const args = clone(b.args,true), fn = new Function(b.script);
+      const args = clone(b.args,true);
       if (op === 'sync') return clone(await fn.apply(window,args));
       return clone(await new Promise((resolve,reject) => {
         Promise.resolve(fn.apply(window,[...args,resolve])).catch(reject);
@@ -153,7 +157,11 @@
           const rect = el.getBoundingClientRect();
           let x = (Math.max(0,rect.left)+Math.min(innerWidth,rect.right))/2;
           let y = (Math.max(0,rect.top)+Math.min(innerHeight,rect.bottom))/2;
-          if (op === 'click' && !el.contains(document.elementFromPoint(x,y))) fail('element click intercepted');
+          if (op === 'click') {
+            for (let node = el; node; node = node.getRootNode().host) {
+              if (!node.contains(node.getRootNode().elementFromPoint(x,y))) fail('element click intercepted');
+            }
+          }
           for (let w = window; w !== top; w = w.parent) {
             const f = w.frameElement, r = f.getBoundingClientRect();
             x += r.x + f.clientLeft; y += r.y + f.clientTop;
@@ -186,11 +194,9 @@
         return frame[slot](path.slice(1),...args);
       }
       const value = await run(...args);
-      const result = {value,issued};
-      issued = [];
-      return result;
+      return {value,issued};
     } catch (e) {
       return {error:e?.error ?? 'javascript error',missing:e?.missing,message:String(e?.message ?? e?.error ?? e)};
-    }
+    } finally { issued = []; }
   }});
 })

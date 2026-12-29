@@ -1,5 +1,7 @@
-use super::*;
-use browser::simulation::*;
+use crate::{browser, json, state, Duration, Session, Value, DOM};
+use browser::simulation::{
+    add_root, closing_page, dialog_page, end_trace, kill_first, traced_pool,
+};
 use tokio::time::timeout;
 // @provenance verification: property
 // @provenance rule: rule_mw_webdriver_windows
@@ -16,7 +18,7 @@ async fn close_waits_for_target_destruction() {
             .lock()
             .unwrap()
             .event("Target.targetDestroyed", "", &json!({"targetId":"a"}));
-        let _ = loads.send("destroyed:a".into());
+        loads.destroyed("a");
     });
     let handles = session
         .command("DELETE", &["window"], json!({}))
@@ -38,7 +40,7 @@ async fn close_waits_for_target_destruction() {
 #[tokio::test]
 #[ignore = "requires CHROME_BIN pointing to Chrome for Testing 151.0.7922.34"]
 async fn packed_browser_smoke() {
-    let mut pool = traced_pool().await;
+    let mut pool = traced_pool(DOM).await;
     let (a, b) = tokio::join!(pool.take(), pool.take());
     let mut a = Session::new(a.unwrap());
     let mut b = Session::new(b.unwrap());
@@ -69,6 +71,16 @@ async fn packed_browser_smoke() {
         eval(&mut a, &script).await,
         json!(true),
         "cross-session fetch escaped"
+    );
+    let popup = format!(
+        "return new Promise(resolve=>{{window.report=resolve;window.open('/popup#'+{other})}})"
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(4), eval(&mut a, &popup))
+            .await
+            .unwrap(),
+        json!(true),
+        "popup escaped before WebDriver switched to it"
     );
     eval(&mut a,"return new Promise(resolve=>{indexedDB.open('one').onsuccess=e=>{e.target.result.close();resolve(true)}})").await;
     assert_eq!(
@@ -127,5 +139,6 @@ async fn classic_navigation_accepts_beforeunload_without_notifying() {
     let msg = peer.await.unwrap();
     assert_eq!(msg["method"], "Page.handleJavaScriptDialog");
     assert_eq!(msg["params"]["accept"], true);
+    assert!(session.page.dialog().is_none());
     result.unwrap();
 }

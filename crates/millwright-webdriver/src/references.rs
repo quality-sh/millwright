@@ -1,4 +1,4 @@
-use super::*;
+use crate::{text, Fault, HashMap, Result, Value};
 pub const ELEMENT: &str = "element-6066-11e4-a52e-4f735466cecf";
 const SHADOW: &str = "shadow-6066-11e4-a52e-4f735466cecf";
 const WINDOW: &str = "window-fcc6-11e5-b4f8-330a88ab9d7f";
@@ -24,13 +24,36 @@ struct Owner {
 }
 
 #[derive(Default)]
-pub struct References(std::sync::Mutex<HashMap<String, Owner>>);
+pub struct References(
+    std::sync::Mutex<HashMap<String, Owner>>,
+    std::sync::Mutex<std::collections::VecDeque<(String, Owner)>>,
+);
 
 impl References {
+    pub fn navigated(&self, handle: &str) {
+        let mut live = self.0.lock().unwrap();
+        let mut stale = self.1.lock().unwrap();
+        stale.extend(live.extract_if(|_, v| v.handle == handle));
+        while stale.len() > 4096 {
+            stale.pop_front();
+        }
+    }
+    pub fn closed(&self, handle: &str) {
+        self.0.lock().unwrap().retain(|_, v| v.handle != handle);
+        self.1.lock().unwrap().retain(|(_, v)| v.handle != handle);
+    }
+
     pub fn result(&self, handle: &str, frames: &[usize], reply: &Value) -> Result {
         if let Some(code) = reply["error"].as_str() {
             if let Some(id) = reply["missing"].as_str() {
-                if let Some(owner) = self.0.lock().unwrap().get(id) {
+                let live = self.0.lock().unwrap();
+                let stale = self.1.lock().unwrap();
+                if let Some(owner) = live.get(id).or_else(|| {
+                    stale
+                        .iter()
+                        .find(|(key, _)| key == id)
+                        .map(|(_, owner)| owner)
+                }) {
                     if owner.handle == handle
                         && owner.frames == frames
                         && owner.shadow == (code == "no such shadow root")

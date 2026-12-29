@@ -1,4 +1,4 @@
-use super::*;
+use crate::{browser, invalid, json, Duration, Result, Value};
 use browser::Page;
 use tokio::time::{sleep, Instant};
 
@@ -248,7 +248,7 @@ impl Input {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{key, physical};
     #[test]
     fn keypad_and_right_modifiers() {
         for (c, code, location) in [

@@ -1,7 +1,13 @@
-use super::*;
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
+use std::collections::HashMap;
 
 #[derive(Default)]
 pub struct State {
+    pub(crate) rules: HashMap<String, Value>,
+    pub(crate) top: HashMap<String, String>,
+    documents: HashMap<String, String>,
     targets: Vec<(String, String)>,
     pub dialogs: HashMap<String, Value>,
     pub loading: HashMap<String, String>,
@@ -11,7 +17,13 @@ impl State {
     pub fn claim(&mut self, id: &str, slot: &str) {
         if let Some((owner, _)) = self.targets.iter_mut().find(|(_, h)| h == id) {
             *owner = slot.to_owned();
+        } else {
+            self.targets.push((slot.into(), id.into()));
         }
+    }
+    pub(crate) fn popup_rules(&self, opener: &str) -> Option<Value> {
+        let (owner, _) = self.targets.iter().find(|(_, id)| id == opener)?;
+        self.rules.get(owner).cloned()
     }
     pub fn event(&mut self, method: &str, sid: &str, p: &Value) {
         match method {
@@ -21,6 +33,9 @@ impl State {
                     if let (Some(c), Some(h)) =
                         (t["browserContextId"].as_str(), t["targetId"].as_str())
                     {
+                        if self.targets.iter().any(|(_, id)| id == h) {
+                            return;
+                        }
                         let owner = self
                             .targets
                             .iter()
@@ -43,23 +58,51 @@ impl State {
                 if let Some(s) = p["sessionId"].as_str() {
                     self.dialogs.remove(s);
                     self.loading.remove(s);
+                    self.top.remove(s);
+                    self.documents.remove(s);
+                }
+            }
+            "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
+                if let Some(id) = p["frame"]["id"].as_str() {
+                    self.top.insert(sid.into(), id.into());
+                }
+            }
+            "Network.requestWillBeSent" if p["type"] == "Document" && self.is_top(sid, p) => {
+                if let Some(id) = p["requestId"].as_str() {
+                    self.documents.insert(sid.into(), id.into());
                 }
             }
             "Page.frameRequestedNavigation" if p["disposition"] != "currentTab" => (),
-            "Page.frameRequestedNavigation" | "Page.frameStartedLoading" => {
-                if let Some(frame) = p["frameId"].as_str() {
-                    self.loading
-                        .entry(sid.into())
-                        .or_insert_with(|| frame.into());
-                }
+            "Page.frameRequestedNavigation" | "Page.frameStartedLoading" if self.is_top(sid, p) => {
+                self.loading.insert(sid.into(), self.top[sid].clone());
             }
-            "Page.frameStoppedLoading" | "Page.navigatedWithinDocument"
-                if self.loading.get(sid).is_some_and(|f| p["frameId"] == *f) =>
+            "Page.loadEventFired" | "Page.stopLoading" => self.finish(sid),
+            "Page.frameStoppedLoading"
+            | "Page.navigatedWithinDocument"
+            | "Page.frameClearedScheduledNavigation"
+                if self.is_top(sid, p) =>
             {
-                self.loading.remove(sid);
+                self.finish(sid)
+            }
+            "Network.loadingFailed"
+                if p["type"] == "Document"
+                    && (self.is_top(sid, p)
+                        || self
+                            .documents
+                            .get(sid)
+                            .is_some_and(|id| p["requestId"] == *id)) =>
+            {
+                self.finish(sid)
             }
             _ => (),
         }
+    }
+    pub(crate) fn is_top(&self, sid: &str, p: &Value) -> bool {
+        self.top.get(sid).is_some_and(|id| p["frameId"] == *id)
+    }
+    fn finish(&mut self, sid: &str) {
+        self.loading.remove(sid);
+        self.documents.remove(sid);
     }
     // @provenance rule: rule_mw_webdriver_windows
     pub fn handles(&self, context: &str) -> Vec<String> {
@@ -71,35 +114,30 @@ impl State {
     }
 }
 
-pub fn behavior(v: &Value) -> Result<Value> {
-    if v.is_null() {
-        return Ok(json!("dismiss and notify"));
-    }
-    let valid = |v: &Value| {
-        matches!(
-            v.as_str(),
-            Some("accept" | "dismiss" | "ignore" | "accept and notify" | "dismiss and notify")
-        )
-    };
-    if valid(v)
-        || v.as_object().is_some_and(|o| {
-            o.iter().all(|(k, v)| {
-                matches!(
-                    k.as_str(),
-                    "default" | "alert" | "confirm" | "beforeUnload" | "prompt" | "file"
-                ) && valid(v)
-            })
-        })
-    {
-        Ok(v.clone())
-    } else {
-        Err(invalid())
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{json, State, Value};
+    #[test]
+    fn abort_matches_document_request() {
+        let mut s = State::default();
+        s.event("Page.frameNavigated", "s", &json!({"frame":{"id":"top"}}));
+        s.event("Page.frameStartedLoading", "s", &json!({"frameId":"top"}));
+        for frame in ["top", "child"] {
+            s.event(
+                "Network.requestWillBeSent",
+                "s",
+                &json!({"type":"Document","frameId":frame,"requestId":frame}),
+            );
+        }
+        for id in ["child", "top"] {
+            s.event(
+                "Network.loadingFailed",
+                "s",
+                &json!({"type":"Document","requestId":id}),
+            );
+            assert_eq!(s.loading.contains_key("s"), id == "child");
+        }
+    }
     #[test]
     // @provenance verification: property
     // @provenance rule: rule_mw_webdriver_windows
@@ -141,6 +179,38 @@ mod tests {
         assert_eq!(s.dialogs["b"]["message"], "b");
         s.event("Target.detachedFromTarget", "", &json!({"sessionId":"b"}));
         assert!(s.dialogs.is_empty());
-        assert!(behavior(&json!("perhaps")).is_err());
+    }
+}
+#[test]
+fn early_claim() {
+    let mut s = State::default();
+    s.claim("p", "slot");
+    for _ in 0..2 {
+        s.event(
+            "Target.targetCreated",
+            "",
+            &json!({"targetInfo":{"type":"page","targetId":"p","browserContextId":"default"}}),
+        );
+    }
+    assert_eq!(s.handles("slot"), ["p"]);
+    assert!(s.handles("default").is_empty());
+}
+#[test]
+fn top_frame_only() {
+    let mut s = State::default();
+    s.event("Page.frameNavigated", "a", &json!({"frame":{"id":"top"}}));
+    s.event("Page.frameStartedLoading", "a", &json!({"frameId":"child"}));
+    assert!(s.loading.is_empty());
+    for end in [
+        "Page.loadEventFired",
+        "Page.frameStoppedLoading",
+        "Page.navigatedWithinDocument",
+        "Page.frameClearedScheduledNavigation",
+        "Network.loadingFailed",
+    ] {
+        s.event("Page.frameStartedLoading", "a", &json!({"frameId":"top"}));
+        assert!(s.loading.contains_key("a"));
+        s.event(end, "a", &json!({"frameId":"top","type":"Document"}));
+        assert!(s.loading.is_empty(), "{end}");
     }
 }

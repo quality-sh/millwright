@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    forward, strip, Arc, Body, Duration, HeaderMap, HeaderValue, Method, Proxy, Relaxed, Request,
+    Response, Router, Shared, State, StatusCode, TokioIo, TowerToHyperService, Url,
+};
 use axum::response::IntoResponse;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -9,6 +12,7 @@ impl Proxy {
         let state = self.state.clone();
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
+                let _ = socket.set_nodelay(true);
                 let state = state.clone();
                 tokio::spawn(async move {
                     let service = hyper::service::service_fn(move |req| {
@@ -36,10 +40,8 @@ async fn dispatch(
         let authority = req.uri().authority().ok_or(StatusCode::BAD_REQUEST)?;
         let port = authority.port_u16().ok_or(StatusCode::BAD_REQUEST)?;
         let host = authority.host();
-        let origin = format!("https://{authority}");
-        let pinned = s.origin.scheme() == "https"
-            && Some(host) == s.origin.host_str()
-            && Some(port) == s.origin.port_or_known_default();
+        let origin = origin("https", authority.as_str())?;
+        let pinned = origin == s.origin.origin().ascii_serialization();
         let synthetic = s.hosts.lock().unwrap().contains(&origin)
             || origin == format!("https://assets.localhost:{}", s.port);
         if pinned || synthetic {
@@ -47,24 +49,31 @@ async fn dispatch(
             let upgrade = hyper::upgrade::on(&mut req);
             tokio::spawn(async move {
                 let Ok(stream) = upgrade.await else { return };
-                let Ok(tls) = tls.accept(TokioIo::new(stream)).await else {
+                let Ok(Ok(tls)) = timeout(CONNECT, tls.accept(TokioIo::new(stream))).await else {
                     return;
                 };
-                let app = Router::new().fallback(forward).with_state(s);
+                let app = Router::new().fallback(move |req: Request<Body>| async move {
+                    if !matches_host(req.headers(), &origin) {
+                        return Err(StatusCode::FORBIDDEN);
+                    }
+                    forward(State(s), req).await
+                });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(TokioIo::new(tls), TowerToHyperService::new(app))
                     .await;
             });
         } else {
-            let mut remote = TcpStream::connect((host.trim_matches(['[', ']']), port))
+            let endpoint = external(host, port).await?;
+            let mut remote = timeout(CONNECT, TcpStream::connect(endpoint))
                 .await
+                .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
                 .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            let _ = remote.set_nodelay(true);
             s.stats.bypass.fetch_add(1, Relaxed);
             let upgrade = hyper::upgrade::on(&mut req);
             tokio::spawn(async move {
                 if let Ok(stream) = upgrade.await {
-                    let _ =
-                        tokio::io::copy_bidirectional(&mut TokioIo::new(stream), &mut remote).await;
+                    let _ = tunnel(TokioIo::new(stream), &mut remote).await;
                 }
             });
         }
@@ -89,8 +98,21 @@ async fn dispatch(
     s.stats.bypass.fetch_add(1, Relaxed);
     let (mut parts, body) = req.into_parts();
     strip(&mut parts.headers);
-    let upstream = s
-        .client
+    let host = url.host_str().ok_or(StatusCode::BAD_REQUEST)?;
+    let addr = external(
+        host,
+        url.port_or_known_default().ok_or(StatusCode::BAD_REQUEST)?,
+    )
+    .await?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .resolve(host, addr)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT)
+        .read_timeout(IDLE)
+        .build()
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let upstream = client
         .request(parts.method, url)
         .headers(parts.headers)
         .body(reqwest::Body::wrap_stream(
@@ -108,12 +130,110 @@ async fn dispatch(
     Ok(response)
 }
 
+use std::net::{IpAddr, SocketAddr};
+use tokio::time::timeout;
+const CONNECT: Duration = Duration::from_secs(10);
+const IDLE: Duration = Duration::from_secs(60);
+pub(super) fn origin(scheme: &str, authority: &str) -> std::result::Result<String, StatusCode> {
+    if authority.contains('@') || authority.parse::<hyper::http::uri::Authority>().is_err() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(Url::parse(&format!("{scheme}://{authority}"))
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+        .origin()
+        .ascii_serialization())
+}
+fn matches_host(h: &HeaderMap, expected: &str) -> bool {
+    h.get_all("host").iter().count() == 1
+        && h.get("host")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| origin("https", v).ok())
+            .as_deref()
+            == Some(expected)
+}
+fn routable(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            !(ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_private()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+                || ip.octets()[0] == 0
+                || ip.octets()[0] >= 240
+                || ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]))
+        }
+        IpAddr::V6(ip) => ip.segments()[0] & 0xe000 == 0x2000,
+    }
+}
+async fn external(host: &str, port: u16) -> std::result::Result<SocketAddr, StatusCode> {
+    if !matches!(port, 80 | 443) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let mut addrs = timeout(
+        CONNECT,
+        tokio::net::lookup_host((host.trim_matches(['[', ']']), port)),
+    )
+    .await
+    .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+    .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    addrs
+        .find(|addr| routable(addr.ip()))
+        .ok_or(StatusCode::FORBIDDEN)
+}
+async fn tunnel<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    client: T,
+    remote: &mut TcpStream,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut down_read, mut down_write) = tokio::io::split(client);
+    let (mut up_read, mut up_write) = remote.split();
+    async fn copy(
+        mut r: impl tokio::io::AsyncRead + Unpin,
+        mut w: impl tokio::io::AsyncWrite + Unpin,
+        activity: &tokio::sync::Notify,
+    ) -> std::io::Result<()> {
+        let mut buf = [0; 16384];
+        loop {
+            let n = r.read(&mut buf).await?;
+            if n == 0 {
+                return w.shutdown().await;
+            }
+            w.write_all(&buf[..n]).await?;
+            activity.notify_one();
+        }
+    }
+    let activity = tokio::sync::Notify::new();
+    let relay = async {
+        tokio::try_join!(
+            copy(&mut down_read, &mut up_write, &activity),
+            copy(&mut up_read, &mut down_write, &activity)
+        )?;
+        Ok(())
+    };
+    tokio::pin!(relay);
+    loop {
+        tokio::select! {r=&mut relay=>return r,_=activity.notified()=>(),_=tokio::time::sleep(IDLE)=>return Err(std::io::ErrorKind::TimedOut.into())}
+    }
+}
+#[test]
+fn authorities() {
+    let mut h = HeaderMap::new();
+    h.insert("host", "EXAMPLE.org:443".parse().unwrap());
+    assert!(matches_host(&h, "https://example.org"));
+    assert!(!matches_host(&h, "https://other.example.org"));
+    for ip in ["169.254.169.254", "fe80::1", "::ffff:127.0.0.1"] {
+        assert!(!routable(ip.parse().unwrap()));
+    }
+}
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Proxy, StatusCode};
+    use crate::proxy::CacheMode;
+    use serde_json::Value;
     #[tokio::test]
     async fn forward_proxy_partitions_encoding_and_never_shares_authorized_bytes() {
-        let proxy = Proxy::start(
+        let proxy = Proxy::simulated(
             "http://fixture.invalid/".parse().unwrap(),
             None,
             CacheMode::Shared,
@@ -145,5 +265,27 @@ mod tests {
         assert_eq!(stats["hit"], 1);
         assert_eq!(stats["bypass"], 1);
         assert_eq!(stats["bytes_saved"], "window.loaded=true;".len() * 2048);
+    }
+}
+#[tokio::test]
+async fn unpinned_loopback_refused() {
+    use crate::proxy::CacheMode;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let p = Proxy::simulated(
+        "https://fixture.invalid".parse().unwrap(),
+        None,
+        CacheMode::Shared,
+    )
+    .await
+    .unwrap();
+    let addr = p.listen().await.unwrap();
+    for target in ["127.0.0.1:443", "[::1]:80", "localhost:9999"] {
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut b = [0; 12];
+        c.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"HTTP/1.1 403");
     }
 }

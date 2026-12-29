@@ -1,78 +1,173 @@
-use super::*;
+mod child;
+mod events;
+use crate::{invalid, process, proxy, state, text, Fault, Result};
+use child::Chrome;
+use events::{CdpEvent, Events};
+use serde_json::{json, Value};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use tokio::sync::Mutex as AsyncMutex;
+use uuid::Uuid;
+type Request = (Value, oneshot::Sender<Result>);
 use futures_util::{SinkExt, StreamExt};
 use std::process::Stdio;
 use std::sync::Mutex as SyncMutex;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    process::{Child, Command},
-    sync::{broadcast, mpsc, oneshot},
+    process::Command,
+    sync::{mpsc, oneshot},
     time::timeout,
 };
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
 
 #[derive(Clone)]
 struct Cdp {
     anchor: Option<String>,
     state: Arc<SyncMutex<state::State>>,
-    tx: mpsc::UnboundedSender<(Value, oneshot::Sender<Result>)>,
-    loads: broadcast::Sender<String>,
+    tx: mpsc::Sender<Request>,
+    loads: Events,
+    script: &'static str,
 }
 impl Cdp {
-    async fn connect(url: &str) -> Result<Self> {
-        let (mut ws, _) = connect_async(url).await.map_err(Fault::internal)?;
-        let (tx, mut rx) = mpsc::unbounded_channel::<(Value, oneshot::Sender<Result>)>();
-        let (loads, _) = broadcast::channel(1024);
-        let events = loads.clone();
+    async fn connect(url: &str, script: &'static str, packed: bool) -> Result<Self> {
+        let (ws, _) = connect_async_with_config(url, Some(crate::router::config()), true)
+            .await
+            .map_err(Fault::internal)?;
+        let (mut writer, mut reader) = ws.split();
+        let (tx, mut rx) = mpsc::channel::<Request>(128);
         let state = Arc::new(SyncMutex::new(state::State::default()));
+        let loads = Events::default();
+        let events = loads.clone();
         let registry = state.clone();
+        let sender = tx.downgrade();
         let trace = std::env::var_os("MW_WD_TRACE").is_some();
         tokio::spawn(async move {
-            let mut pending = HashMap::new();
-            let mut id = 0u64;
-            loop {
-                tokio::select! {
-                    request=rx.recv()=>{
-                        let Some((mut msg,reply))=request else{break};
-                        id+=1;
-                        msg["id"]=json!(id);
-                        if trace{eprintln!(">> {id} {} {}",msg["sessionId"],msg["method"]);}
-                        if ws.send(Message::Text(msg.to_string().into())).await.is_err(){break}
-                        pending.insert(id,reply);
-                        if id.is_multiple_of(256) {pending.retain(|_,v|!v.is_closed());}
+            let pending = SyncMutex::new(HashMap::new());
+            let write = async {
+                let mut id = 0u64;
+                while let Some((mut msg, reply)) = rx.recv().await {
+                    id += 1;
+                    msg["id"] = json!(id);
+                    if trace {
+                        eprintln!(">> {id} {} {}", msg["sessionId"], msg["method"]);
                     }
-                    response=ws.next()=>{
-                        let Some(Ok(msg))=response else{break};
-                        if !msg.is_text(){continue}
-                        let Ok(mut v)=serde_json::from_slice::<Value>(&msg.into_data()) else{break};
-                        if let Some(channel)=v["id"].as_u64().and_then(|i|pending.remove(&i)){
-                            if trace{eprintln!("<< {} {}",v["id"],v["error"]);}
-                            let _=channel.send(if v["error"].is_null(){Ok(v["result"].take())}else{Err(Fault::internal(&v["error"]))});
-                        }else if let Some(method)=v["method"].as_str(){
-                            #[cfg(any(test,feature="simulation"))]
-                            simulation::trace(method,&v["params"],&events);
-                            let sid=v["sessionId"].as_str().unwrap_or_default();
-                            if trace{eprintln!("event {sid} {method} {} {} {}",v["params"]["frameId"],v["params"]["reason"],v["params"]["disposition"]);}
-                            registry.lock().unwrap().event(method,sid,&v["params"]);
-                            if matches!(method,"Target.targetDestroyed"|"Target.targetCrashed"){
-                                if let Some(id)=v["params"]["targetId"].as_str(){let _=events.send(format!("destroyed:{id}"));}
-                            }
-                            if method=="Target.detachedFromTarget"{
-                                if let Some(id)=v["params"]["sessionId"].as_str(){let _=events.send(format!("closed:{id}"));}
-                            }
-                            if matches!(method,"Page.loadEventFired"|"Page.javascriptDialogOpening"|"Page.navigatedWithinDocument"|"Inspector.targetCrashed"|"Inspector.detached"){
-                                let _=events.send(sid.into());
-                            }
+                    {
+                        let mut map = pending.lock().unwrap();
+                        map.insert(id, reply);
+                        if id.is_multiple_of(256) {
+                            map.retain(|_, v| !v.is_closed());
                         }
                     }
+                    if writer
+                        .send(Message::Text(msg.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
-            }
+            };
+            let read = async {
+                while let Some(Ok(msg)) = reader.next().await {
+                    if !msg.is_text() {
+                        continue;
+                    }
+                    let Ok(mut v) = serde_json::from_slice::<Value>(&msg.into_data()) else {
+                        break;
+                    };
+                    if let Some(id) = v["id"].as_u64() {
+                        if let Some(channel) = pending.lock().unwrap().remove(&id) {
+                            let reply = if v["error"].is_null() {
+                                Ok(v["result"].take())
+                            } else {
+                                Err(Fault::internal(&v["error"]))
+                            };
+                            let _ = channel.send(reply);
+                        }
+                        continue;
+                    }
+                    let Some(method) = v["method"].as_str() else {
+                        continue;
+                    };
+                    let sid = v["sessionId"].as_str().unwrap_or_default();
+                    let p = &v["params"];
+                    #[cfg(any(test, feature = "simulation"))]
+                    simulation::trace(method, p, &events);
+                    let mut state = registry.lock().unwrap();
+                    let loading = state.loading.contains_key(sid);
+                    state.event(method, sid, p);
+                    match method {
+                        "Target.targetDestroyed" | "Target.targetCrashed" => {
+                            if let Some(id) = p["targetId"].as_str() {
+                                events.destroyed(id)
+                            }
+                        }
+                        "Target.detachedFromTarget" => {
+                            if let Some(id) = p["sessionId"].as_str() {
+                                events.send(id, CdpEvent::Closed)
+                            }
+                        }
+                        "Inspector.targetCrashed" | "Inspector.detached" => {
+                            events.send(sid, CdpEvent::Closed)
+                        }
+                        "Page.javascriptDialogOpening" => events.send(sid, CdpEvent::Dialog),
+                        "Page.javascriptDialogClosed" => events.send(sid, CdpEvent::DialogClosed),
+                        "Page.loadEventFired" => events.send(sid, CdpEvent::Loaded),
+                        "Page.frameStoppedLoading"
+                        | "Page.frameClearedScheduledNavigation"
+                        | "Network.loadingFailed"
+                            if loading && !state.loading.contains_key(sid) =>
+                        {
+                            events.send(sid, CdpEvent::Loaded)
+                        }
+                        "Page.navigatedWithinDocument" if state.is_top(sid, p) => {
+                            events.send(sid, CdpEvent::Loaded)
+                        }
+                        "Target.attachedToTarget" if packed && p["waitingForDebugger"] == true => {
+                            let (Some(session), Some(tx)) =
+                                (p["sessionId"].as_str(), sender.upgrade())
+                            else {
+                                continue;
+                            };
+                            let session = session.to_owned();
+                            let info = &p["targetInfo"];
+                            let rules = info["openerId"].as_str().map(|id| {
+                                state.popup_rules(id).unwrap_or_else(
+                                    || json!({"urlPatterns":[{"urlPattern":"*://*","block":true},{"urlPattern":"*://*:*/*","block":true}]}),
+                                )
+                            });
+                            let cdp = Self {
+                                tx,
+                                state: registry.clone(),
+                                loads: events.clone(),
+                                anchor: None,
+                                script,
+                            };
+                            tokio::spawn(async move {
+                                let _ = cdp.resume(&session, rules).await;
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            };
+            tokio::select! {_=write=>(),_=read=>()}
         });
         Ok(Self {
             tx,
-            loads,
             state,
+            loads,
             anchor: None,
+            script,
         })
+    }
+    async fn resume(&self, sid: &str, rules: Option<Value>) -> Result {
+        if let Some(rules) = rules {
+            self.send("Network.enable", json!({}), Some(sid)).await?;
+            self.send("Network.setBlockedURLs", rules, Some(sid))
+                .await?;
+        }
+        self.send("Runtime.runIfWaitingForDebugger", json!({}), Some(sid))
+            .await
     }
     async fn clear_origin(&self, origin: &str) -> Result {
         self.send(
@@ -90,6 +185,7 @@ impl Cdp {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send((msg, tx))
+            .await
             .map_err(|_| Fault::internal("browser exited"))?;
         timeout(Duration::from_secs(300), rx)
             .await
@@ -98,7 +194,6 @@ impl Cdp {
     }
 }
 pub struct Page {
-    pub session_end: Option<oneshot::Sender<()>>,
     pub site: Option<proxy::Site>,
     attached: HashMap<String, String>,
     cdp: Cdp,
@@ -110,6 +205,7 @@ pub struct Page {
 impl Drop for Page {
     fn drop(&mut self) {
         if self.packed() {
+            self.cdp.state.lock().unwrap().rules.remove(&self.slot);
             let cdp = self.cdp.clone();
             let handles = self.handles();
             let origin = self.site.as_ref().unwrap().local_origin().to_owned();
@@ -153,6 +249,11 @@ impl Page {
     async fn open(cdp: Cdp, site: Option<proxy::Site>) -> Result<Self> {
         let slot = Uuid::new_v4().to_string();
         let context = if site.as_ref().is_some_and(|s| s.packed) {
+            cdp.state
+                .lock()
+                .unwrap()
+                .rules
+                .insert(slot.clone(), site.as_ref().unwrap().network_rules());
             slot.clone()
         } else {
             let reply = cdp
@@ -165,7 +266,6 @@ impl Page {
             text(&reply["browserContextId"])?.to_owned()
         };
         let mut page = Self {
-            session_end: None,
             site,
             attached: HashMap::new(),
             context,
@@ -185,9 +285,7 @@ impl Page {
         }
         let target = self.cdp.send("Target.createTarget", params, None).await?;
         let id = text(&target["targetId"])?;
-        if self.packed() {
-            self.cdp.state.lock().unwrap().claim(id, &self.slot);
-        }
+        self.cdp.state.lock().unwrap().claim(id, &self.context);
         Ok(id.into())
     }
     pub fn handles(&self) -> Vec<String> {
@@ -220,20 +318,27 @@ impl Page {
                 )
                 .await?;
             let sid = text(&attach["sessionId"])?;
+            self.cdp
+                .state
+                .lock()
+                .unwrap()
+                .top
+                .insert(sid.into(), handle.into());
             self.cdp.send("Page.enable", json!({}), Some(sid)).await?;
+            // Network.loadingFailed carries a request ID, not a frame ID.
+            self.cdp
+                .send(
+                    "Network.enable",
+                    json!({"maxTotalBufferSize":0,"maxResourceBufferSize":0}),
+                    Some(sid),
+                )
+                .await?;
             if let Some(site) = self.site.as_ref().filter(|s| s.packed) {
-                self.cdp
-                    .send(
-                        "Network.enable",
-                        json!({"maxTotalBufferSize":0,"maxResourceBufferSize":0}),
-                        Some(sid),
-                    )
-                    .await?;
                 self.cdp
                     .send("Network.setBlockedURLs", site.network_rules(), Some(sid))
                     .await?;
             }
-            let source = format!("{}('{}')", include_str!("dom.js"), self.slot);
+            let source = format!("{}('{}')", self.cdp.script, self.slot);
             self.cdp
                 .send(
                     "Page.addScriptToEvaluateOnNewDocument",
@@ -252,7 +357,7 @@ impl Page {
         Ok(Value::Null)
     }
     pub async fn close_window(&self) -> Result {
-        let mut events = self.cdp.loads.subscribe();
+        let events = self.cdp.loads.subscribe(&self.handle);
         self.cdp
             .send("Target.closeTarget", json!({"targetId":self.handle}), None)
             .await?;
@@ -262,12 +367,7 @@ impl Page {
                 if !handles.contains(&self.handle) {
                     return Ok(json!(handles));
                 }
-                if matches!(
-                    events.recv().await,
-                    Err(broadcast::error::RecvError::Closed)
-                ) {
-                    return Err(Fault::new("no such window"));
-                }
+                tokio::select!{_=events.recv()=>(),_=self.cdp.tx.closed()=>if self.handles().contains(&self.handle){return Err(Fault::new("no such window"))}}
             }
         })
         .await
@@ -282,15 +382,15 @@ impl Page {
         // A navigation can retire the compositor surface without completing
         // its capture. Only reissue a viewport capture, and only once after
         // a lifecycle event on this target. Element coordinates may be stale.
-        let mut events = self.cdp.loads.subscribe();
+        let events = self.cdp.loads.subscribe(&self.sid);
         let capture = self.call("Page.captureScreenshot", params.clone());
         tokio::pin!(capture);
         let mut result = match timeout(Duration::from_secs(5), &mut capture).await {
             Ok(result) => result?,
             Err(_) => {
                 let mut changed = false;
-                while let Ok(sid) = events.try_recv() {
-                    changed |= sid == self.sid;
+                while let Some(event) = events.try_recv() {
+                    changed |= event == CdpEvent::Loaded;
                 }
                 if changed && params["clip"].is_null() && self.dialog().is_none() {
                     self.call("Page.captureScreenshot", params).await?
@@ -400,6 +500,7 @@ impl Page {
             self.cdp
                 .clear_origin(self.site.as_ref().unwrap().local_origin())
                 .await?;
+            self.cdp.state.lock().unwrap().rules.remove(&self.slot);
             self.context.clear();
             self.site.take();
             return Ok(Value::Null);
@@ -415,25 +516,41 @@ impl Page {
         Ok(Value::Null)
     }
     pub async fn call(&self, method: &str, params: Value) -> Result {
-        let mut events = self.cdp.loads.subscribe();
+        let events = self.cdp.loads.subscribe(&self.sid);
+        let destroyed = self.cdp.loads.subscribe(&self.handle);
         let send = self.cdp.send(method, params, Some(&self.sid));
         tokio::pin!(send);
         loop {
-            tokio::select! {
-                r=&mut send => return r.map_err(|Fault(code, detail)| Fault(code, format!("{method}: {detail}"))),
-                Ok(s)=events.recv()=>if s.strip_prefix("closed:")==Some(&self.sid){
-                    return if method.starts_with("Input."){Ok(Value::Null)}else{Err(Fault::new("no such window"))}
-                }else if s==self.sid {
-                    if method!="Page.handleJavaScriptDialog" && self.dialog().is_some(){return Ok(Value::Null)}
-                    if !self.handles().contains(&self.handle){
-                        return if method.starts_with("Input."){Ok(Value::Null)}else{Err(Fault::new("no such window"))}
-                    }
-                }
+            let event = tokio::select! {
+                r=&mut send=>return r.map_err(|Fault(code,detail)|Fault(code,format!("{method}: {detail}"))),
+                event=events.recv()=>event,
+                event=destroyed.recv()=>event,
+            };
+            if matches!(event, CdpEvent::Closed | CdpEvent::Destroyed) {
+                return if method.starts_with("Input.") {
+                    Ok(Value::Null)
+                } else {
+                    Err(Fault::new("no such window"))
+                };
+            }
+            if event == CdpEvent::Dialog && method != "Page.handleJavaScriptDialog" {
+                return Ok(Value::Null);
             }
         }
     }
+    pub async fn handle_dialog(&self, params: Value) -> Result {
+        let events = self.cdp.loads.subscribe(&self.sid);
+        self.call("Page.handleJavaScriptDialog", params).await?;
+        if self.dialog().is_some() {
+            let closed = async { while events.recv().await != CdpEvent::DialogClosed {} };
+            if timeout(Duration::from_millis(250), closed).await.is_err() {
+                self.cdp.state.lock().unwrap().dialogs.remove(&self.sid);
+            }
+        }
+        Ok(Value::Null)
+    }
     pub async fn navigate(&self, method: &str, params: Value, limit: Duration) -> Result {
-        let mut loads = self.cdp.loads.subscribe();
+        let loads = self.cdp.loads.subscribe(&self.sid);
         let nav = async {
             let r = self.call(method, params).await?;
             if let Some(e) = r["errorText"].as_str() {
@@ -442,7 +559,13 @@ impl Page {
             if method == "Page.navigate" && r["loaderId"].is_null() {
                 return Ok(Value::Null);
             }
-            while loads.recv().await.map_err(Fault::internal)? != self.sid {}
+            loop {
+                match loads.recv().await {
+                    CdpEvent::Loaded | CdpEvent::Dialog => break,
+                    CdpEvent::Closed => return Err(Fault::new("no such window")),
+                    _ => (),
+                }
+            }
             Ok(Value::Null)
         };
         let result = tokio::select! {
@@ -453,23 +576,26 @@ impl Page {
             Ok(result) => result,
             Err(_) => {
                 let _ = self.call("Page.stopLoading", json!({})).await;
+                self.cdp
+                    .state
+                    .lock()
+                    .unwrap()
+                    .event("Page.stopLoading", &self.sid, &Value::Null);
                 Err(Fault::new("timeout"))
             }
         }
     }
 }
 struct Root {
-    _root: Child,
-    _profile: tempfile::TempDir,
+    _root: Chrome,
     cdp: Cdp,
     warm: mpsc::Receiver<Page>,
     pub version: String,
 }
 impl Root {
-    async fn start(proxy: Option<proxy::Proxy>) -> Result<Self> {
+    async fn start(proxy: Option<proxy::Proxy>, script: &'static str) -> Result<Self> {
         let profile = tempfile::tempdir().map_err(Fault::internal)?;
-        let mut cmd =
-            Command::new(std::env::var("CHROME_BIN").unwrap_or("chrome-headless-shell".into()));
+        let mut cmd = Command::new(process::chrome());
         cmd.args([
             "--remote-debugging-port=0",
             "--disable-dev-shm-usage",
@@ -485,6 +611,7 @@ impl Root {
         ])
         .arg(format!("--user-data-dir={}", profile.path().display()));
         let mut disabled="BackForwardCache,AcceptCHFrame,AutofillServerCommunication,InterestFeedContentSuggestions,CalculateNativeWinOcclusion,DeclarativePerformanceObserver,DIPS,AudioServiceOutOfProcess,SpeculationRules".to_owned();
+        let mut pins = Vec::new();
         if let Some(p) = &proxy {
             disabled.push_str(",SplitCodeCacheByNetworkIsolationKey,BackgroundResourceFetch");
             if let Some(k) = p.limit {
@@ -492,7 +619,7 @@ impl Root {
                 cmd.arg("--disable-site-isolation-trials");
             }
             if let Some(pin) = &p.pin {
-                cmd.arg(format!("--ignore-certificate-errors-spki-list={pin}"));
+                pins.push(pin.to_owned());
             }
         }
         cmd.arg(format!("--disable-features={disabled}"));
@@ -503,16 +630,18 @@ impl Root {
             cmd.arg(format!("--proxy-server={proxy}"))
                 .arg("--proxy-bypass-list=<-loopback>");
             if let Ok(pin) = std::env::var("MILLWRIGHT_SHARED_PROXY_PIN") {
-                cmd.arg(format!("--ignore-certificate-errors-spki-list={pin}"));
+                pins.push(pin.to_owned());
             }
         }
-        let mut root = cmd
-            .kill_on_drop(true)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(Fault::internal)?;
-        let mut lines = BufReader::new(root.stderr.take().unwrap()).lines();
+        if !pins.is_empty() {
+            cmd.arg(format!(
+                "--ignore-certificate-errors-spki-list={}",
+                pins.join(",")
+            ));
+        }
+        cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+        let (root, stderr) = Chrome::spawn(cmd, profile).await?;
+        let mut lines = BufReader::new(stderr).lines();
         let url = timeout(Duration::from_secs(20), async {
             while let Some(line) = lines.next_line().await.map_err(Fault::internal)? {
                 if let Some(url) = line.strip_prefix("DevTools listening on ") {
@@ -525,7 +654,12 @@ impl Root {
         .await
         .map_err(|_| Fault::new("timeout"))??;
         tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-        let mut cdp = Cdp::connect(&url).await?;
+        let mut cdp = Cdp::connect(
+            &url,
+            script,
+            proxy.as_ref().is_some_and(|p| p.limit.is_some()),
+        )
+        .await?;
         cdp.send("Target.setDiscoverTargets", json!({"discover":true}), None)
             .await?;
         let info = cdp.send("Browser.getVersion", json!({}), None).await?;
@@ -551,6 +685,7 @@ impl Root {
                     cdp.anchor = Some(text(&attached["sessionId"])?.into());
                 }
             }
+            cdp.send("Target.setAutoAttach",json!({"autoAttach":true,"flatten":true,"waitForDebuggerOnStart":true,"filter":[{"type":"page"}]}),None).await?;
         }
         let (tx, rx) = mpsc::channel(2);
         let warmer = cdp.clone();
@@ -567,7 +702,7 @@ impl Root {
         });
         Ok(Self {
             _root: root,
-            _profile: profile,
+
             cdp,
             warm: rx,
             version,
@@ -576,7 +711,8 @@ impl Root {
 }
 
 pub struct Pool {
-    roots: Vec<Mutex<Root>>,
+    script: &'static str,
+    roots: Vec<AsyncMutex<Root>>,
     next: std::sync::atomic::AtomicUsize,
     proxy: Option<proxy::Proxy>,
     pub version: String,
@@ -584,7 +720,7 @@ pub struct Pool {
 
 // Serialize replacement per root, never across roots.
 async fn healthy<T>(
-    slot: &Mutex<T>,
+    slot: &AsyncMutex<T>,
     live: impl Fn(&T) -> bool,
     launch: impl AsyncFnOnce() -> Result<T>,
 ) -> Result<tokio::sync::MutexGuard<'_, T>> {
@@ -596,20 +732,27 @@ async fn healthy<T>(
 }
 
 impl Pool {
-    pub async fn start() -> Result<Self> {
-        let (count, proxy) = proxy::configure().await?;
-        Self::with_options(count, proxy).await
-    }
     pub async fn with_options(count: usize, proxy: Option<proxy::Proxy>) -> Result<Self> {
+        Self::with_script(count, proxy, "(()=>{})").await
+    }
+    pub async fn with_script(
+        count: usize,
+        proxy: Option<proxy::Proxy>,
+        script: &'static str,
+    ) -> Result<Self> {
+        if count == 0 {
+            return Err(invalid());
+        }
         let mut roots = Vec::new();
         let mut version = String::new();
         for _ in 0..count {
-            let root = Root::start(proxy.clone()).await?;
+            let root = Root::start(proxy.clone(), script).await?;
             version = root.version.clone();
-            roots.push(Mutex::new(root));
+            roots.push(AsyncMutex::new(root));
         }
         Ok(Self {
             roots,
+            script,
             next: 0.into(),
             proxy,
             version,
@@ -620,7 +763,7 @@ impl Pool {
         let mut root = healthy(
             &self.roots[index],
             |root| !root.cdp.tx.is_closed(),
-            || Root::start(self.proxy.clone()),
+            || Root::start(self.proxy.clone(), self.script),
         )
         .await?;
         if let Ok(page) = root.warm.try_recv() {

@@ -8,7 +8,8 @@ const assert = require('node:assert/strict');
 const { TARGET_URL, MW_BIN, MW_RESULT, ARM, W, ADMIN_PASSWORD } = process.env;
 const children = [];
 async function start(name, args) {
-  const child = spawn(join(MW_BIN,name),args,{stdio:['ignore','pipe','inherit']});
+  const child = spawn(join(MW_BIN,name),name==='mw-daemon'?[]:args,{stdio:['pipe','pipe','inherit']});
+  child.stdin.end(name==='mw-daemon'?args.join('\n')+'\n':'');
   children.push(child);
   const [line] = await Promise.race([once(createInterface({input:child.stdout}),'line'),once(child,'exit')]);
   assert.equal(typeof line,'string');

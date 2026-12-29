@@ -1,17 +1,17 @@
 //! Exercise the real page lifecycle with a deterministic CDP peer.
-use super::*;
+#[cfg(test)]
+use super::healthy;
+use super::{
+    json, mpsc, oneshot, proxy, state, timeout, Arc, AsyncMutex, Cdp, CdpEvent, Duration, Events,
+    HashMap, Page, Pool, Request, Result, Root, SyncMutex, Value,
+};
 #[cfg(test)]
 use std::collections::HashSet;
 
-pub type Requests = mpsc::UnboundedReceiver<(Value, oneshot::Sender<Result>)>;
-pub fn closing_page() -> (
-    Page,
-    Requests,
-    Arc<SyncMutex<state::State>>,
-    broadcast::Sender<String>,
-) {
-    let (tx, requests) = mpsc::unbounded_channel::<(Value, oneshot::Sender<Result>)>();
-    let (loads, _) = broadcast::channel(8);
+pub type Requests = mpsc::Receiver<(Value, oneshot::Sender<Result>)>;
+pub fn closing_page() -> (Page, Requests, Arc<SyncMutex<state::State>>, Events) {
+    let (tx, requests) = mpsc::channel::<Request>(128);
+    let loads = Events::default();
     let state = Arc::new(SyncMutex::new(state::State::default()));
     for id in ["a", "b"] {
         state.lock().unwrap().event(
@@ -26,6 +26,7 @@ pub fn closing_page() -> (
             loads: loads.clone(),
             state: state.clone(),
             anchor: None,
+            script: "(()=>{})",
         },
         handle: "a".into(),
         context: "c".into(),
@@ -33,13 +34,12 @@ pub fn closing_page() -> (
         slot: "test".into(),
         attached: HashMap::new(),
         site: None,
-        session_end: None,
     };
     (page, requests, state, loads)
 }
 pub fn dialog_page() -> (Page, Requests) {
-    let (tx, requests) = mpsc::unbounded_channel::<(Value, oneshot::Sender<Result>)>();
-    let (loads, _) = broadcast::channel(8);
+    let (tx, requests) = mpsc::channel::<Request>(128);
+    let loads = Events::default();
     let state = Arc::new(SyncMutex::new(state::State::default()));
     {
         let mut s = state.lock().unwrap();
@@ -55,13 +55,13 @@ pub fn dialog_page() -> (Page, Requests) {
         );
     }
     let page = Page {
-        session_end: None,
         site: None,
         cdp: Cdp {
             tx,
             loads,
             state,
             anchor: None,
+            script: "(()=>{})",
         },
         handle: "t".into(),
         context: "c".into(),
@@ -71,15 +71,15 @@ pub fn dialog_page() -> (Page, Requests) {
     };
     (page, requests)
 }
-pub async fn traced_pool() -> Pool {
-    let proxy = proxy::Proxy::start(
+pub async fn traced_pool(script: &'static str) -> Pool {
+    let proxy = proxy::Proxy::simulated(
         "https://fixture.invalid/".parse().unwrap(),
         Some(2),
         proxy::CacheMode::Shared,
     )
     .await
     .unwrap();
-    let root = Root::start(Some(proxy.clone())).await.unwrap();
+    let root = Root::start(Some(proxy.clone()), script).await.unwrap();
     root.cdp
         .send(
             "Tracing.start",
@@ -90,21 +90,22 @@ pub async fn traced_pool() -> Pool {
         .unwrap();
     assert_eq!(root.version, "151.0.7922.34");
     Pool {
-        roots: vec![Mutex::new(root)],
+        script,
+        roots: vec![AsyncMutex::new(root)],
         next: 0.into(),
         version: String::new(),
         proxy: Some(proxy),
     }
 }
 pub async fn end_trace(page: &Page) {
-    let mut events = page.cdp.loads.subscribe();
+    let events = page.cdp.loads.subscribe("trace");
     page.cdp.send("Tracing.end", json!({}), None).await.unwrap();
     let mut hit = false;
     timeout(Duration::from_secs(10), async {
         loop {
-            match events.recv().await.unwrap().as_str() {
-                "trace-end" => break,
-                "cache-hit" => hit = true,
+            match events.recv().await {
+                CdpEvent::TraceEnd => break,
+                CdpEvent::CacheHit => hit = true,
                 _ => (),
             }
         }
@@ -114,16 +115,17 @@ pub async fn end_trace(page: &Page) {
     assert!(hit, "Chrome did not deserialize the shared script");
 }
 pub async fn add_root(pool: &mut Pool) {
-    pool.roots
-        .push(Mutex::new(Root::start(pool.proxy.clone()).await.unwrap()));
+    pool.roots.push(AsyncMutex::new(
+        Root::start(pool.proxy.clone(), pool.script).await.unwrap(),
+    ));
     pool.next.store(1, std::sync::atomic::Ordering::Relaxed);
 }
 pub async fn kill_first(pool: &Pool) {
     pool.roots[0].lock().await._root.kill().await.unwrap();
 }
-pub(super) fn trace(method: &str, params: &Value, events: &broadcast::Sender<String>) {
+pub(super) fn trace(method: &str, params: &Value, events: &Events) {
     if method == "Tracing.tracingComplete" {
-        let _ = events.send("trace-end".into());
+        events.send("trace", CdpEvent::TraceEnd);
     }
     if method == "Tracing.dataCollected" {
         for item in params["value"].as_array().unwrap() {
@@ -136,7 +138,7 @@ pub(super) fn trace(method: &str, params: &Value, events: &broadcast::Sender<Str
                 && data["consumedCacheSize"].as_u64().unwrap_or(0) > 0
             {
                 eprintln!("V8 cache consumed: {data}");
-                let _ = events.send("cache-hit".into());
+                events.send("trace", CdpEvent::CacheHit);
             }
         }
     }
@@ -146,7 +148,7 @@ pub(super) fn trace(method: &str, params: &Value, events: &broadcast::Sender<Str
 // @provenance rule: rule_mw_pool_crash_respawn
 #[tokio::test(start_paused = true)]
 async fn simultaneous_replacement_after_disconnect() {
-    let slot = Arc::new(Mutex::new(0usize));
+    let slot = Arc::new(AsyncMutex::new(0usize));
     let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut tasks = vec![];
     for _ in 0..64 {
@@ -175,8 +177,8 @@ async fn simultaneous_replacement_after_disconnect() {
 
 #[tokio::test(start_paused = true)]
 async fn screenshot_recovers_when_navigation_replaces_surface() {
-    let (tx, mut requests) = mpsc::unbounded_channel::<(Value, oneshot::Sender<Result>)>();
-    let (loads, _) = broadcast::channel(8);
+    let (tx, mut requests) = mpsc::channel::<Request>(128);
+    let loads = Events::default();
     let state = Arc::new(SyncMutex::new(state::State::default()));
     state.lock().unwrap().event(
         "Target.targetCreated",
@@ -184,10 +186,10 @@ async fn screenshot_recovers_when_navigation_replaces_surface() {
         &json!({"targetInfo":{"type":"page","targetId":"t","browserContextId":"c"}}),
     );
     let page = Page {
-        session_end: None,
         site: None,
         cdp: Cdp {
             anchor: None,
+            script: "(()=>{})",
             tx,
             loads: loads.clone(),
             state,
@@ -200,7 +202,7 @@ async fn screenshot_recovers_when_navigation_replaces_surface() {
     };
     let peer = tokio::spawn(async move {
         let (first, pending) = requests.recv().await.unwrap();
-        loads.send("s".into()).unwrap();
+        loads.send("s", CdpEvent::Loaded);
         let (next, reply) = requests.recv().await.unwrap();
         assert_eq!(first["method"], "Page.captureScreenshot");
         assert_eq!(first, next);
@@ -216,11 +218,12 @@ async fn screenshot_recovers_when_navigation_replaces_surface() {
 // @provenance rule: rule_mw_webdriver_context
 #[tokio::test(start_paused = true)]
 async fn burst_close_crash_and_timeout() {
-    let (tx, mut requests) = mpsc::unbounded_channel::<(Value, oneshot::Sender<Result>)>();
-    let (loads, _) = broadcast::channel(32);
+    let (tx, mut requests) = mpsc::channel::<Request>(128);
+    let loads = Events::default();
     let state = Arc::new(SyncMutex::new(state::State::default()));
     let cdp = Cdp {
         anchor: None,
+        script: "(()=>{})",
         tx,
         loads,
         state: state.clone(),
@@ -267,6 +270,7 @@ async fn burst_close_crash_and_timeout() {
                 "Page.stopLoading"
                 | "Target.activateTarget"
                 | "Page.enable"
+                | "Network.enable"
                 | "Page.addScriptToEvaluateOnNewDocument" => json!({}),
                 other => panic!("unexpected {other}"),
             };

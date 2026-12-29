@@ -1,7 +1,6 @@
-use millwright_engine::proxy;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let (_, proxy) = proxy::configure()
+    let (_, proxy) = millwright_engine::cli::configure(std::env::args().skip(1))
         .await
         .map_err(|e| anyhow::anyhow!("{}", e.1))?;
     let proxy = proxy.ok_or_else(|| anyhow::anyhow!("specify --asset-cache --sut-origin=URL"))?;

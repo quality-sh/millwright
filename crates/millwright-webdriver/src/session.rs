@@ -1,10 +1,14 @@
-use super::*;
+use crate::{
+    actions, browser, capabilities, input, invalid, json, print, references, text, webauthn,
+    Duration, Fault, HashMap, Result, Value,
+};
 use browser::Page;
 use percent_encoding::percent_decode_str;
 use tokio::time::{sleep, timeout, Instant};
 mod nodes;
 
 pub struct Session {
+    pub session_end: Option<tokio::sync::oneshot::Sender<()>>,
     pub page: Page,
     pub timeouts: Value,
     frames: Vec<usize>,
@@ -19,6 +23,7 @@ impl Session {
     pub fn new(page: Page) -> Self {
         Self {
             page,
+            session_end: None,
             timeouts: json!({"implicit":0,"pageLoad":300000,"script":30000}),
             frames: vec![],
             refs: Default::default(),
@@ -44,10 +49,16 @@ impl Session {
     async fn current_url(&self) -> Result {
         let read = async {
             loop {
-                let reply = self.page.call("Runtime.evaluate", json!({
-                    "expression":"document.readyState === 'complete' ? location.href : null",
-                    "returnByValue":true
-                })).await;
+                let reply = self
+                    .page
+                    .call(
+                        "Runtime.evaluate",
+                        json!({
+                            "expression":"location.href",
+                            "returnByValue":true
+                        }),
+                    )
+                    .await;
                 match reply {
                     Ok(r) if r["result"]["value"].is_string() => {
                         let url = text(&r["result"]["value"])?;
@@ -56,7 +67,10 @@ impl Session {
                             None => url.to_owned(),
                         }));
                     }
-                    Ok(_) => (),
+                    Ok(_) if self.page.dialog().is_some() => {
+                        return Err(Fault::new("unexpected alert open"))
+                    }
+                    Ok(_) => return Err(Fault::internal("missing current document URL")),
                     Err(e)
                         if [
                             "Not attached to an active page",
@@ -81,9 +95,31 @@ impl Session {
         } else {
             &self.frames[..]
         };
-        let args = json!([frames, op, b, id, name]);
-        let expression = format!("window['{}'](...{})", self.page.slot, args);
-        let reply=self.page.call("Runtime.evaluate",json!({"expression":expression,"returnByValue":true,"awaitPromise":true,"userGesture":true})).await?;
+        let reply = if matches!(op, "sync" | "async") {
+            let expression = frames
+                .iter()
+                .fold("window".to_owned(), |path, i| format!("{path}.frames[{i}]"));
+            let window = self
+                .page
+                .call("Runtime.evaluate", json!({"expression":expression}))
+                .await?;
+            let object =
+                text(&window["result"]["objectId"]).map_err(|_| Fault::new("no such frame"))?;
+            let script = text(&b["script"])?;
+            let declaration=format!("function(args){{return this['{}']([],'{op}',{{args}},'','',function(){{\n{script}\n}})}}",self.page.slot);
+            let result=self.page.call("Runtime.callFunctionOn",json!({"objectId":object,"functionDeclaration":declaration,"arguments":[{"value":b["args"]}],"awaitPromise":true,"returnByValue":true,"userGesture":true})).await;
+            if self.page.dialog().is_none() {
+                let _ = self
+                    .page
+                    .call("Runtime.releaseObject", json!({"objectId":object}))
+                    .await;
+            }
+            result?
+        } else {
+            let args = json!([frames, op, b, id, name]);
+            let expression = format!("window['{}'](...{})", self.page.slot, args);
+            self.page.call("Runtime.evaluate",json!({"expression":expression,"returnByValue":true,"awaitPromise":true,"userGesture":true})).await?
+        };
         if !reply["exceptionDetails"].is_null() {
             return Err(Fault::detail(
                 "javascript error",
@@ -138,9 +174,12 @@ impl Session {
                 ("Page.navigateToHistoryEntry", json!({"entryId":entry}))
             }
         };
-        self.page
+        let result = self
+            .page
             .navigate(method, params, self.limit("pageLoad"))
-            .await
+            .await;
+        self.refs.navigated(&self.page.handle);
+        result
     }
     async fn cookie(&self, verb: &str, name: Option<&str>, b: &Value) -> Result {
         let url = self.dom("url", &Value::Null, "", "").await?;
@@ -218,7 +257,14 @@ impl Session {
             Ok(json!(list))
         }
     }
-    fn upload(&mut self, b: &Value) -> Result {
+    async fn upload(&mut self, b: Value) -> Result {
+        let (dir, path) = tokio::task::spawn_blocking(move || Self::extract(&b))
+            .await
+            .map_err(Fault::internal)??;
+        self.uploads.push(dir);
+        Ok(path)
+    }
+    fn extract(b: &Value) -> Result<(tempfile::TempDir, Value)> {
         use base64::Engine;
         use std::io::{Cursor, Read};
         let data = base64::engine::general_purpose::STANDARD
@@ -237,8 +283,7 @@ impl Session {
         if std::io::copy(&mut file.take(max + 1), &mut out).map_err(Fault::internal)? > max {
             return Err(invalid());
         }
-        self.uploads.push(dir);
-        Ok(json!(path))
+        Ok((dir, json!(path)))
     }
     async fn files(&self, id: &str, input: &str, multiple: bool) -> Result {
         let files: Vec<_> = input.split('\n').collect();
@@ -268,9 +313,7 @@ impl Session {
                 params["promptText"] = json!(t);
             }
         }
-        self.page
-            .call("Page.handleJavaScriptDialog", params)
-            .await?;
+        self.page.handle_dialog(params).await?;
         Ok(Value::Null)
     }
     async fn target_position(&self, a: &Value) -> Result<(f64, f64)> {
@@ -389,7 +432,7 @@ impl Session {
                 self.frames.clear();
                 return Ok(Value::Null);
             }
-            ("POST", ["se", "file"]) => return self.upload(&b),
+            ("POST", ["se", "file"]) => return self.upload(b).await,
             _ => (),
         }
         if !self.page.handles().contains(&self.page.handle) {
@@ -472,7 +515,11 @@ impl Session {
                 let window = b["type"] == "window";
                 Ok(json!({"handle":p.create(window).await?,"type":if window{"window"}else{"tab"}}))
             }
-            ("DELETE", ["window"]) => p.close_window().await,
+            ("DELETE", ["window"]) => {
+                let result = p.close_window().await?;
+                self.refs.closed(&p.handle);
+                Ok(result)
+            }
             ("GET", ["window", "rect"]) => p.geometry("get", &b).await,
             ("POST", ["window", op @ ("rect" | "maximize" | "minimize" | "fullscreen")]) => {
                 p.geometry(op, &b).await

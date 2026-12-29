@@ -1,5 +1,7 @@
 mod actions;
-use millwright_engine::{browser, state, Fault, Result};
+use millwright_engine::{browser, invalid, text, Fault, Result};
+mod state;
+const DOM: &str = include_str!("dom.js");
 mod capabilities;
 #[cfg(test)]
 mod classic_tests;
@@ -20,7 +22,7 @@ use axum::{
 use serde_json::{json, Value};
 use session::Session;
 use std::{collections::HashMap, sync::Arc, time::Duration};
-use tokio::sync::Mutex;
+use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 trait FaultResponse {
@@ -55,14 +57,8 @@ fn wire(value: Value) -> Response {
     ];
     (headers, Json(json!({"value":value}))).into_response()
 }
-fn invalid() -> Fault {
-    Fault::new("invalid argument")
-}
-fn text(v: &Value) -> Result<&str> {
-    v.as_str().ok_or_else(invalid)
-}
 #[derive(Default)]
-struct Sessions(Mutex<HashMap<String, Arc<Mutex<Option<Session>>>>>);
+struct Sessions(AsyncMutex<HashMap<String, Arc<AsyncMutex<Option<Session>>>>>);
 struct Server {
     pool: browser::Pool,
     sessions: Sessions,
@@ -104,7 +100,7 @@ async fn route(
             let result = json!({"sessionId":id,"capabilities":{"browserName":"chrome","browserVersion":server.pool.version,"platformName":std::env::consts::OS,"setWindowRect":true,"timeouts":s.timeouts,"pageLoadStrategy":caps["pageLoadStrategy"].as_str().unwrap_or("normal"),"unhandledPromptBehavior":s.prompt,"strictFileInteractability":caps["strictFileInteractability"].as_bool().unwrap_or(false),"acceptInsecureCerts":caps["acceptInsecureCerts"].as_bool().unwrap_or(false),"proxy":caps.get("proxy").cloned().unwrap_or(json!({}))}});
             let disconnected = s.page.on_disconnect();
             let (done, closed) = tokio::sync::oneshot::channel();
-            s.page.session_end = Some(done);
+            s.session_end = Some(done);
             let weak = Arc::downgrade(&server);
             let session_id = id.clone();
             server
@@ -112,7 +108,7 @@ async fn route(
                 .0
                 .lock()
                 .await
-                .insert(id, Arc::new(Mutex::new(Some(s))));
+                .insert(id, Arc::new(AsyncMutex::new(Some(s))));
             tokio::spawn(async move {
                 tokio::select! {
                     _=closed=>(),
@@ -162,14 +158,8 @@ async fn route(
     Ok(wire(value))
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
-    let port = std::env::var("PORT").unwrap_or("4444".into());
-    let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}"))
-        .await
-        .map_err(Fault::internal)?;
-    let pool = browser::Pool::start().await?;
-    let app = Router::new()
+fn application(pool: browser::Pool) -> Router {
+    Router::new()
         .fallback(|state, method, uri, body| async move {
             route(state, method, uri, body)
                 .await
@@ -178,7 +168,57 @@ async fn main() -> Result<()> {
         .with_state(Arc::new(Server {
             pool,
             sessions: Sessions::default(),
-        }));
+        }))
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(axum::middleware::from_fn(guard))
+}
+fn authorize(method: &Method, h: &axum::http::HeaderMap) -> std::result::Result<(), StatusCode> {
+    let host = h
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<axum::http::uri::Authority>().ok());
+    if h.contains_key("origin")
+        || h.get_all("host").iter().count() != 1
+        || !host.is_some_and(|a| {
+            !a.as_str().contains('@')
+                && (a.host().eq_ignore_ascii_case("localhost") || a.host() == "127.0.0.1")
+        })
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if method == Method::POST
+        && (h.get_all("content-type").iter().count() != 1
+            || !h
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| {
+                    s.split(';')
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .eq_ignore_ascii_case("application/json")
+                }))
+    {
+        return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+    Ok(())
+}
+async fn guard(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> std::result::Result<Response, StatusCode> {
+    authorize(req.method(), req.headers())?;
+    Ok(next.run(req).await)
+}
+#[tokio::main]
+async fn main() -> Result<()> {
+    let port = std::env::var("PORT").unwrap_or("4444".into());
+    let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}"))
+        .await
+        .map_err(Fault::internal)?;
+    let (count, proxy) = millwright_engine::cli::configure(std::env::args().skip(1)).await?;
+    let pool = browser::Pool::with_script(count, proxy, DOM).await?;
+    let app = application(pool);
     println!("http://{}", listener.local_addr().map_err(Fault::internal)?);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(Fault::internal)?;
@@ -192,11 +232,11 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::{browser, json, text, Fault, FaultResponse, Result, Session, DOM};
     #[tokio::test]
     #[ignore = "requires CHROME_BIN pointing to Chromium Headless Shell"]
     async fn transparent_checkbox_is_pointer_interactable() -> Result<()> {
-        let pool = browser::Pool::with_options(1, None).await?;
+        let pool = browser::Pool::with_script(1, None, DOM).await?;
         let mut session = Session::new(pool.take().await?);
         session
             .command(

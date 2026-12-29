@@ -1,4 +1,4 @@
-use super::*;
+use crate::{invalid, references, text, HashMap, Result, Value};
 pub const MAX: i64 = 9_007_199_254_740_991;
 
 pub fn integer(v: &Value, min: i64, max: i64) -> Result<i64> {

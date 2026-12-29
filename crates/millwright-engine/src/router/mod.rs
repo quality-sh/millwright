@@ -7,12 +7,39 @@ use std::{
         Arc,
     },
 };
+use subtle::ConstantTimeEq;
 use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Error, Message};
 use tokio_tungstenite::{
-    accept_hdr_async, connect_async,
+    accept_hdr_async_with_config, connect_async_with_config,
     tungstenite::handshake::server::{Request, Response},
 };
 use url::Url;
+pub(crate) fn config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_frame_size(None)
+        .max_message_size(Some(256 << 20))
+}
+async fn pump(
+    mut source: impl futures_util::Stream<Item = Result<Message, Error>> + Unpin,
+    mut sink: impl futures_util::Sink<Message, Error = Error> + Unpin,
+) -> Result<()> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let read = async move {
+        while let Some(msg) = source.next().await {
+            tx.send(msg).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let write = async move {
+        while let Some(msg) = rx.recv().await {
+            sink.send(msg?).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::try_join!(read, write)?;
+    Ok(())
+}
 
 pub struct Router {
     roots: Vec<Url>,
@@ -59,24 +86,29 @@ impl Router {
     }
     async fn relay(&self, stream: TcpStream) -> Result<()> {
         stream.set_nodelay(true)?;
-        let mut client = accept_hdr_async(stream, |req: &Request, response: Response| {
-            if req.headers().contains_key("origin")
-                || req.uri().path() != self.endpoint.path()
-                || req.uri().query().is_some()
-            {
-                return Err(Response::builder().status(403).body(None).unwrap());
-            }
-            Ok(response)
-        })
+        let client = accept_hdr_async_with_config(
+            stream,
+            |req: &Request, response: Response| {
+                if req.headers().contains_key("origin")
+                    || !bool::from(
+                        req.uri()
+                            .path()
+                            .as_bytes()
+                            .ct_eq(self.endpoint.path().as_bytes()),
+                    )
+                    || req.uri().query().is_some()
+                {
+                    return Err(Response::builder().status(403).body(None).unwrap());
+                }
+                Ok(response)
+            },
+            Some(config()),
+        )
         .await?;
         let root = &self.roots[self.next.fetch_add(1, Ordering::Relaxed) % self.roots.len()];
-        let (mut server, _) = connect_async(root.as_str()).await?;
-        loop {
-            tokio::select! {
-                item=client.next()=>match item{Some(Ok(msg))=>server.send(msg).await?,_=>break},
-                item=server.next()=>match item{Some(Ok(msg))=>client.send(msg).await?,_=>break},
-            }
-        }
-        Ok(())
+        let (server, _) = connect_async_with_config(root.as_str(), Some(config()), true).await?;
+        let (to_client, from_client) = client.split();
+        let (to_server, from_server) = server.split();
+        tokio::select! { result=pump(from_client,to_server)=>result,result=pump(from_server,to_client)=>result }
     }
 }

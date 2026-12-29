@@ -1,4 +1,4 @@
-use super::*;
+use crate::{actions, browser, invalid, json, text, Fault, Result, Value};
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD},
     Engine,
@@ -100,8 +100,7 @@ pub async fn execute(page: &browser::Page, verb: &str, path: &[&str], b: &Value)
         page.call("WebAuthn.enable", json!({})).await?;
         let r = page
             .call("WebAuthn.addVirtualAuthenticator", json!({"options":o}))
-            .await
-            .map_err(|_| invalid())?;
+            .await?;
         return Ok(r["authenticatorId"].clone());
     }
     let Some((id, rest)) = path.split_first() else {
@@ -138,10 +137,7 @@ pub async fn execute(page: &browser::Page, verb: &str, path: &[&str], b: &Value)
         }
         _ => return Err(Fault::new("unknown command")),
     };
-    let mut r = page
-        .call(&format!("WebAuthn.{method}"), p)
-        .await
-        .map_err(|_| invalid())?;
+    let mut r = page.call(&format!("WebAuthn.{method}"), p).await?;
     if method == "getCredentials" {
         decode(r["credentials"].take())
     } else {

@@ -1,10 +1,11 @@
+use super::codec::transcode;
 use super::{decode, encode, BrowserBeginFrameScheduler};
+use crate::process;
 use anyhow::{bail, ensure, Result};
 use serde_json::{json, Value};
 use std::{
     env,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    path::PathBuf,
     time::Duration,
 };
 use tokio::{
@@ -64,59 +65,27 @@ fn flags(args: impl IntoIterator<Item = String>, format: Format) -> Vec<String> 
     }
     args
 }
-fn chrome() -> Result<PathBuf> {
-    for var in ["MW_REAL_CHROME", "CHROME_BIN"] {
-        if let Some(path) = env::var_os(var) {
-            return Ok(path.into());
-        }
-    }
-    let cache = env::var_os("PLAYWRIGHT_BROWSERS_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".cache/ms-playwright")
-        });
-    let mut paths: Vec<_> = std::fs::read_dir(cache)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|p| {
-            p.path()
-                .join("chrome-headless-shell-linux64/chrome-headless-shell")
-        })
-        .filter(|p| p.is_file())
-        .collect();
-    paths.sort();
-    Ok(paths
-        .pop()
-        .unwrap_or_else(|| "chrome-headless-shell".into()))
-}
 fn spawn(format: Format) -> Result<(Child, UnixStream)> {
     let (parent, child) = std::os::unix::net::UnixStream::pair()?;
     parent.set_nonblocking(true)?;
     let fd = child.as_raw_fd();
-    let mut cmd = Command::new(chrome()?);
+    let mut cmd = Command::new(process::chrome());
     cmd.args(flags(env::args().skip(1), format))
         .kill_on_drop(true);
-    let pid = std::process::id();
-    // Only async-signal-safe syscalls between fork and exec. Check the parent
-    // after installing the signal to cover death between fork and prctl.
+    process::isolate(&mut cmd);
+    // The pair stays alive through spawn, including the fd == dest case.
     unsafe {
         cmd.pre_exec(move || {
-            #[cfg(target_os = "linux")]
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0
-                || libc::getppid() != pid as i32
-            {
-                return Err(std::io::Error::last_os_error());
-            }
             for dest in [3, 4] {
-                if libc::dup2(fd, dest) < 0 {
+                if libc::dup2(fd, dest) < 0 || libc::fcntl(dest, libc::F_SETFD, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
             }
             Ok(())
         });
     }
-    Ok((cmd.spawn()?, UnixStream::from_std(parent)?))
+    let parent = UnixStream::from_std(parent)?;
+    Ok((cmd.spawn()?, parent))
 }
 
 const MAX: usize = 256 * 1024 * 1024;
@@ -169,8 +138,24 @@ async fn send(w: &mut (impl AsyncWrite + Unpin), format: Format, msg: &Value) ->
     w.write_all(&buf).await?;
     Ok(())
 }
-async fn connect(format: Format) -> Result<(Child, BufReader<UnixStream>)> {
-    let (child, stream) = spawn(format)?;
+async fn connect(format: Format) -> Result<(Child, UnixStream)> {
+    let (mut child, stream) = spawn(format)?;
+    match probe(stream, format).await {
+        Ok(stream) => Ok((child, stream)),
+        Err(e) => {
+            stop(&mut child).await;
+            Err(e)
+        }
+    }
+}
+async fn stop(child: &mut Child) {
+    if let Some(pid) = child.id() {
+        process::kill_group(pid);
+        let _ = child.kill().await;
+    }
+    let _ = child.wait().await;
+}
+async fn probe(stream: UnixStream, format: Format) -> Result<UnixStream> {
     let mut io = BufReader::new(stream);
     send(
         io.get_mut(),
@@ -184,7 +169,11 @@ async fn connect(format: Format) -> Result<(Child, BufReader<UnixStream>)> {
         Format::Json => serde_json::from_slice(&frame)?,
     };
     ensure!(reply["result"]["product"].is_string(), "CDP probe failed");
-    Ok((child, io))
+    ensure!(
+        io.buffer().is_empty(),
+        "unexpected CDP traffic during version probe"
+    );
+    Ok(io.into_inner())
 }
 
 pub async fn run() -> Result<()> {
@@ -212,7 +201,7 @@ pub async fn run() -> Result<()> {
     }
     // Node may pass a socket pair rather than FIFO descriptors.
     let input = pipe::Receiver::from_owned_fd_unchecked(unsafe { OwnedFd::from_raw_fd(3) })?;
-    let mut out = pipe::Sender::from_owned_fd_unchecked(unsafe { OwnedFd::from_raw_fd(4) })?;
+    let out = pipe::Sender::from_owned_fd_unchecked(unsafe { OwnedFd::from_raw_fd(4) })?;
     let (mut child, io) = match connect(format).await {
         Err(e) if format == Format::Cbor && env::var_os("MW_REQUIRE_CBOR").is_none() => {
             eprintln!("CBOR unavailable: {e}; retrying JSON");
@@ -230,57 +219,120 @@ pub async fn run() -> Result<()> {
         },
         child.id().unwrap()
     );
-    let (r, mut w) = tokio::io::split(io);
+    let pid = child.id().unwrap();
+    let result = relay(&mut child, io, input, out, format, factor).await;
+    process::kill_group(pid);
+    stop(&mut child).await;
+    result
+}
+fn writer(
+    mut w: impl AsyncWrite + Unpin + Send + 'static,
+) -> (
+    mpsc::Sender<Vec<u8>>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
+    let task = tokio::spawn(async move {
+        while let Some(buf) = rx.recv().await {
+            w.write_all(&buf).await?;
+        }
+        Ok(())
+    });
+    (tx, task)
+}
+async fn enqueue(tx: &mpsc::Sender<Vec<u8>>, bytes: Vec<u8>) -> Result<()> {
+    time::timeout(Duration::from_secs(5), tx.send(bytes)).await??;
+    Ok(())
+}
+async fn command(tx: &mpsc::Sender<Vec<u8>>, format: Format, value: &Value) -> Result<()> {
+    let buf = match format {
+        Format::Cbor => encode(value)?,
+        Format::Json => {
+            let mut bytes = serde_json::to_vec(value)?;
+            bytes.push(0);
+            bytes
+        }
+    };
+    enqueue(tx, buf).await
+}
+async fn relay(
+    child: &mut Child,
+    io: UnixStream,
+    input: pipe::Receiver,
+    out: pipe::Sender,
+    format: Format,
+    factor: Option<f64>,
+) -> Result<()> {
+    let (r, w) = io.into_split();
+    let (w, mut chrome_writer) = writer(w);
+    let (out, mut pw_writer) = writer(out);
     let mut from_chrome = frames(BufReader::new(r), format);
     let mut from_pw = frames(BufReader::new(input), Format::Json);
+    let exit = child.wait();
+    tokio::pin!(exit);
     let mut scheduler = BrowserBeginFrameScheduler::default();
     let mut clock = time::interval(Duration::from_millis(16));
     clock.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
-            _ = child.wait() => break,
+            _ = &mut exit => break,
+            result=&mut chrome_writer=>{result??;break},
+            result=&mut pw_writer=>{result??;break},
             _ = clock.tick(), if scheduler.active() => scheduler.tick(),
             cmd = from_pw.recv() => {
                 let Some(Ok(mut bytes)) = cmd else { break };
                 if format == Format::Json && memchr::memmem::find(&bytes,b"sessionId").is_none() {
                     bytes.push(0);
-                    w.write_all(&bytes).await?;
+                    enqueue(&w,bytes).await?;
                     continue;
                 }
                 if let Some(cmd) = scheduler.queue(serde_json::from_slice(&bytes)?) {
-                    send(&mut w,format,&cmd).await?;
+                    if format==Format::Json { bytes.push(0); enqueue(&w,bytes).await?; } else {command(&w,format,&cmd).await?;}
                 }
             }
             msg = from_chrome.recv() => {
                 let Some(Ok(mut bytes)) = msg else { break };
-                if format == Format::Json && !needs_inspection(&bytes) {
-                    bytes.push(0);
-                    out.write_all(&bytes).await?;
-                    continue;
+                if format == Format::Cbor {
+                    bytes = transcode(&bytes)?;
                 }
-                let v = match format {
-                    Format::Cbor => decode(&bytes)?,
-                    Format::Json => serde_json::from_slice(&bytes)?,
-                };
-                if let Some(n) = v["id"].as_i64().filter(|n| *n <= -1000000) {
-                    scheduler.complete(n);
-                } else {
-                    if let Some(sid) = scheduler.event(&v) {
-                        for (method,params) in setup_commands(factor) {
-                            let message = json!({"sessionId":sid,"id":scheduler.id(),"method":method,"params":params});
-                            send(&mut w,format,&message).await?;
-                        }
-                    }
-                    send(&mut out,Format::Json,&v).await?;
+                if forward_reply(&mut scheduler, &bytes, &w, format, factor).await? {
+                    bytes.push(0);
+                    enqueue(&out,bytes).await?;
                 }
             }
         }
         while let Some(cmd) = scheduler.next() {
-            send(&mut w, format, &cmd).await?;
+            command(&w, format, &cmd).await?;
         }
     }
-    let _ = child.kill().await;
     Ok(())
+}
+async fn forward_reply(
+    scheduler: &mut BrowserBeginFrameScheduler,
+    bytes: &[u8],
+    writer: &mpsc::Sender<Vec<u8>>,
+    format: Format,
+    factor: Option<f64>,
+) -> Result<bool> {
+    if let Some(id) = reply_id(bytes) {
+        scheduler.complete(id);
+        return Ok(id > -1000000);
+    }
+    if needs_inspection(bytes) {
+        let event: Value = serde_json::from_slice(bytes)?;
+        if let Some(id) = event["id"].as_i64() {
+            scheduler.complete(id);
+            return Ok(id > -1000000);
+        }
+        if let Some(sid) = scheduler.event(&event) {
+            for (method, params) in setup_commands(factor) {
+                let message =
+                    json!({"sessionId":sid,"id":scheduler.id(),"method":method,"params":params});
+                command(writer, format, &message).await?;
+            }
+        }
+    }
+    Ok(true)
 }
 #[test]
 fn merge_keeps_distinct_switches_and_last_setting() {
@@ -305,16 +357,22 @@ fn merge_keeps_distinct_switches_and_last_setting() {
     }
 }
 
+// Chrome serializes the reply ID first. Never scan a screenshot for CDP keys.
+fn reply_id(bytes: &[u8]) -> Option<i64> {
+    let rest = bytes.strip_prefix(br#"{"id":"#)?;
+    let end = memchr::memchr2(b',', b'}', rest)?;
+    std::str::from_utf8(&rest[..end]).ok()?.trim().parse().ok()
+}
 fn needs_inspection(bytes: &[u8]) -> bool {
-    [
-        b"\"id\"".as_slice(),
-        b"Target.",
-        b"Network.",
-        b"Page.",
-        b"Animation.",
-    ]
-    .iter()
-    .any(|key| memchr::memmem::find(bytes, key).is_some())
+    if reply_id(bytes).is_some() {
+        return false;
+    }
+    let Some(method) = bytes.strip_prefix(br#"{"method":""#) else {
+        return true;
+    };
+    [b"Target.".as_slice(), b"Network.", b"Page.", b"Animation."]
+        .iter()
+        .any(|key| method.starts_with(key))
 }
 fn setup_commands(factor: Option<f64>) -> Vec<(&'static str, Value)> {
     let mut setup = vec![("Animation.enable", json!({}))];
@@ -327,4 +385,14 @@ fn setup_commands(factor: Option<f64>) -> Vec<(&'static str, Value)> {
         ));
     }
     setup
+}
+
+#[test]
+fn large_replies_and_unrelated_events_skip_json_materialization() {
+    assert!(!needs_inspection(
+        br#"{"method":"Runtime.consoleAPICalled","params":{"args":[{"id":2}]}}"#
+    ));
+    assert!(!needs_inspection(
+        br#"{"id":23,"result":{"data":"Page.captureScreenshot"}}"#
+    ));
 }

@@ -1,58 +1,30 @@
 //! Loopback forward and reverse proxy with one cacheable origin.
 mod cache;
 mod tunnel;
-use super::*;
+use crate::{invalid, Fault, Result};
 use axum::{
     body::Body,
     http::{HeaderMap, HeaderValue, Request},
+};
+use axum::{
+    body::Bytes,
+    extract::State,
+    http::{Method, StatusCode},
+    response::Response,
+    Router,
 };
 use base64::Engine;
 use cache::{Cache, CacheKey, Stats, ENTRY_LIMIT};
 use http_cache_semantics::{BeforeRequest, CachePolicy};
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use reqwest::Url;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::Ordering::Relaxed;
-use std::{collections::HashSet, sync::Mutex as Lock, time::SystemTime};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Mutex as SyncMutex, time::SystemTime};
 use tokio_rustls::{rustls, TlsAcceptor};
-
-pub async fn configure() -> Result<(usize, Option<Proxy>)> {
-    let mut roots = 1;
-    let mut packed = false;
-    let mut cache = CacheMode::Bypass;
-    let mut limit = None;
-    let mut origin = None;
-    for arg in std::env::args().skip(1) {
-        let (key, value) = arg.split_once('=').unwrap_or((&arg, ""));
-        let number = || {
-            value
-                .parse::<usize>()
-                .ok()
-                .filter(|n| (1..=64).contains(n))
-                .ok_or_else(invalid)
-        };
-        match key {
-            "--roots" => roots = number()?,
-            "--pack-renderers" => packed = true,
-            "--renderer-limit" => limit = Some(number()?),
-            "--asset-cache" => cache = CacheMode::Shared,
-            "--sut-origin" => origin = Some(Url::parse(value).map_err(Fault::internal)?),
-            _ => return Err(Fault::internal(format!("unknown option {arg}"))),
-        }
-    }
-    if !packed && limit.is_some() {
-        return Err(Fault::internal(
-            "--renderer-limit requires --pack-renderers",
-        ));
-    }
-    if !packed && cache == CacheMode::Bypass {
-        return Ok((roots, None));
-    }
-    let origin =
-        origin.ok_or_else(|| Fault::internal("specify --sut-origin=http[s]://host[:port]"))?;
-    let k = packed.then(|| limit.unwrap_or(8));
-    Ok((roots, Some(Proxy::start(origin, k, cache).await?)))
-}
+use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct Proxy {
@@ -70,10 +42,11 @@ struct Shared {
     requests: std::sync::atomic::AtomicUsize,
     origin: Url,
     port: u16,
-    hosts: Lock<HashSet<String>>,
+    hosts: SyncMutex<HashSet<String>>,
     client: reqwest::Client,
+    upstream: Box<dyn Upstream>,
     cache: CacheMode,
-    entries: Lock<Cache>,
+    entries: SyncMutex<Cache>,
     stats: Stats,
     tls: Option<TlsAcceptor>,
     manifest: HashMap<String, String>,
@@ -106,7 +79,7 @@ impl Site {
         json!({"urlPatterns":[
             {"urlPattern":format!("{}/*",self.local),"block":false},
             {"urlPattern":assets,"block":false},
-            {"urlPattern":"*://*:*/*","block":true}
+            {"urlPattern":"*://*","block":true},{"urlPattern":"*://*:*/*","block":true}
         ]})
     }
     pub fn host(&self) -> &str {
@@ -156,13 +129,29 @@ impl Proxy {
         }
     }
     pub async fn start(origin: Url, limit: Option<usize>, cache: CacheMode) -> Result<Self> {
-        Self::with_manifest(origin, limit, cache, load_manifest()?).await
+        Self::with_manifest(origin, limit, cache, load_manifest()?, Box::new(Network)).await
+    }
+    #[cfg(any(test, feature = "simulation"))]
+    pub(crate) async fn simulated(
+        origin: Url,
+        limit: Option<usize>,
+        cache: CacheMode,
+    ) -> Result<Self> {
+        Self::with_manifest(
+            origin,
+            limit,
+            cache,
+            HashMap::new(),
+            Box::new(fixture::Fixture),
+        )
+        .await
     }
     async fn with_manifest(
         origin: Url,
         limit: Option<usize>,
         cache: CacheMode,
         manifest: HashMap<String, String>,
+        upstream: Box<dyn Upstream>,
     ) -> Result<Self> {
         if !matches!(origin.scheme(), "http" | "https")
             || origin.as_str() != format!("{}/", origin.origin().ascii_serialization())
@@ -176,7 +165,11 @@ impl Proxy {
         let (tls, pin) = if origin.scheme() == "https" {
             let rcgen::CertifiedKey { cert, key_pair } = rcgen::generate_simple_self_signed(vec![
                 "*.localhost".into(),
-                origin.host_str().ok_or_else(invalid)?.into(),
+                origin
+                    .host_str()
+                    .ok_or_else(invalid)?
+                    .trim_matches(['[', ']'])
+                    .into(),
             ])
             .map_err(Fault::internal)?;
             let pin = base64::engine::general_purpose::STANDARD
@@ -206,19 +199,21 @@ impl Proxy {
         let state = Arc::new(Shared {
             origin,
             port,
-            hosts: Lock::default(),
+            hosts: SyncMutex::default(),
             client,
             cache,
-            entries: Lock::default(),
+            entries: SyncMutex::default(),
             stats: Stats::default(),
             tls: tls.clone(),
             manifest,
+            upstream,
             #[cfg(any(test, feature = "simulation"))]
             requests: 0.into(),
         });
         let app = Router::new().fallback(forward).with_state(state.clone());
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                let _ = stream.set_nodelay(true);
                 let service = TowerToHyperService::new(app.clone());
                 let tls = tls.clone();
                 tokio::spawn(async move {
@@ -263,6 +258,7 @@ fn candidate(method: &Method, h: &HeaderMap, path: &str) -> bool {
         )
         && ![
             "authorization",
+            "origin",
             "cookie",
             "cache-control",
             "pragma",
@@ -283,6 +279,7 @@ fn safe_response(status: StatusCode, h: &HeaderMap) -> bool {
             "authorization",
             "content-range",
             "www-authenticate",
+            "access-control-allow-origin",
         ]
         .iter()
         .any(|k| h.contains_key(*k))
@@ -300,7 +297,21 @@ fn safe_response(status: StatusCode, h: &HeaderMap) -> bool {
         let Ok(value) = value.to_str() else {
             return false;
         };
-        for directive in value.split(',') {
+        let mut quoted = false;
+        let mut escaped = false;
+        for directive in value.split(|c| {
+            if escaped {
+                escaped = false;
+                return false;
+            }
+            match c {
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                ',' if !quoted => return true,
+                _ => {}
+            }
+            false
+        }) {
             match directive
                 .split('=')
                 .next()
@@ -310,9 +321,12 @@ fn safe_response(status: StatusCode, h: &HeaderMap) -> bool {
                 .as_str()
             {
                 "private" | "no-store" | "no-cache" => return false,
-                "public" | "immutable" => public = true,
+                "public" if directive.trim().eq_ignore_ascii_case("public") => public = true,
                 _ => (),
             }
+        }
+        if quoted || escaped {
+            return false;
         }
     }
     public
@@ -396,54 +410,58 @@ fn downstream(mut response: Response, real: &str, local: &str) -> Response {
     response
 }
 
-async fn fetch(
-    s: &Shared,
-    builder: reqwest::RequestBuilder,
-    path: &str,
-) -> std::result::Result<reqwest::Response, StatusCode> {
-    #[cfg(not(any(test, feature = "simulation")))]
-    let _ = (s, path);
+type FetchResult = std::result::Result<reqwest::Response, StatusCode>;
+trait Upstream: Send + Sync {
+    fn fetch(
+        &self,
+        builder: reqwest::RequestBuilder,
+    ) -> futures_util::future::BoxFuture<'_, FetchResult>;
+}
+struct Network;
+impl Upstream for Network {
+    fn fetch(
+        &self,
+        builder: reqwest::RequestBuilder,
+    ) -> futures_util::future::BoxFuture<'_, FetchResult> {
+        Box::pin(async move { builder.send().await.map_err(|_| StatusCode::BAD_GATEWAY) })
+    }
+}
+#[cfg(any(test, feature = "simulation"))]
+mod fixture;
+async fn fetch(s: &Shared, builder: reqwest::RequestBuilder) -> FetchResult {
     #[cfg(any(test, feature = "simulation"))]
-    let upstream = if s.origin.host_str() == Some("fixture.invalid") {
-        s.requests
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        tokio::task::yield_now().await;
-        let mut fixture =
-            axum::http::Response::builder().header("cache-control", "public,max-age=600,immutable");
-        fixture = match path {
-            "/cookie.js" => {
-                fixture.header("set-cookie", "id=one; Domain=fixture.invalid; HttpOnly")
-            }
-            "/nocache.js" => fixture.header("cache-control", "no-cache"),
-            "/private.js" => fixture.header("cache-control", "private"),
-            "/nostore.js" => fixture.header("cache-control", "no-store"),
-            "/failed.js" => fixture.status(404),
-            _ => fixture,
-        };
-        let content = if path.ends_with(".js") {
-            fixture = fixture.header("content-type", "application/javascript");
-            "window.loaded=true;".repeat(2048)
-        } else {
-            fixture = fixture.header("content-type", "text/html");
-            "<script src='/bundle.js'></script>".to_owned()
-        };
-        reqwest::Response::from(
-            fixture
-                .header("content-length", content.len())
-                .body(content)
-                .unwrap(),
-        )
-    } else {
-        builder.send().await.map_err(|_| StatusCode::BAD_GATEWAY)?
-    };
-    #[cfg(not(any(test, feature = "simulation")))]
-    let upstream = builder.send().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
-    Ok(upstream)
+    s.requests.fetch_add(1, Relaxed);
+    s.upstream.fetch(builder).await
+}
+
+enum Payload {
+    Buffered(Bytes),
+    Streaming(Body),
+}
+async fn capped(
+    mut upstream: reqwest::Response,
+    limit: usize,
+) -> std::result::Result<Payload, StatusCode> {
+    use futures_util::{stream, StreamExt};
+    let mut data = bytes::BytesMut::new();
+    while let Some(chunk) = upstream
+        .chunk()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?
+    {
+        if data.len() + chunk.len() > limit {
+            let prefix = stream::iter([Ok(data.freeze()), Ok(chunk)]);
+            return Ok(Payload::Streaming(Body::from_stream(
+                prefix.chain(upstream.bytes_stream()),
+            )));
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(Payload::Buffered(data.freeze()))
 }
 async fn private_response(
     s: &Shared,
     url: &str,
-    path: &str,
     mut headers: HeaderMap,
     real: &str,
     local: &str,
@@ -451,7 +469,7 @@ async fn private_response(
     s.stats.bypass.fetch_add(1, Relaxed);
     strip(&mut headers);
     rewrite(&mut headers, &["origin", "referer"], local, real);
-    let upstream = fetch(s, s.client.get(url).headers(headers), path).await?;
+    let upstream = fetch(s, s.client.get(url).headers(headers)).await?;
     let status = upstream.status();
     let mut headers = upstream.headers().clone();
     strip(&mut headers);
@@ -470,7 +488,7 @@ async fn forward(
         .get("host")
         .and_then(|v| v.to_str().ok())
         .ok_or(StatusCode::BAD_REQUEST)?;
-    let local = format!("{}://{host}", s.origin.scheme());
+    let local = tunnel::origin(s.origin.scheme(), host)?;
     let shared = format!("{}://assets.localhost:{}", s.origin.scheme(), s.port);
     let asset = local == shared;
     if local != s.origin.origin().ascii_serialization()
@@ -512,15 +530,16 @@ async fn forward(
     }
     strip(&mut h);
     rewrite(&mut h, &["origin", "referer"], &local, &real);
+    let browser_encoding = h.get_all("accept-encoding").iter().cloned().collect();
+    // Hashes describe the original script, before transfer compression.
+    if !s.manifest.is_empty() || !eligible {
+        h.insert("accept-encoding", HeaderValue::from_static("identity"));
+    }
     let key = CacheKey {
         method: method.clone(),
         url: Url::parse(&url).map_err(|_| StatusCode::BAD_REQUEST)?,
         encoding: h.get_all("accept-encoding").iter().cloned().collect(),
     };
-    // Hashes describe the original script, before transfer compression.
-    if !s.manifest.is_empty() || !eligible {
-        h.insert("accept-encoding", HeaderValue::from_static("identity"));
-    }
     let slot = if eligible {
         let mut entries = s.entries.lock().unwrap();
         let slot = entries.acquire(&key, asset);
@@ -534,17 +553,15 @@ async fn forward(
         }
         None
     };
-    let mut guard = match &slot {
-        Some(v) => Some(v.lock().await),
-        None => None,
-    };
+    let lease = slot.map(|slot| cache::Lease::new(&s.entries, &key, slot));
+    let slot = lease.as_ref().map(|l| l.slot());
     let mut query = Request::builder()
         .method(method.clone())
         .uri(&url)
         .body(())
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     *query.headers_mut() = h.clone();
-    if let Some(entry) = guard.as_deref().and_then(Option::as_ref) {
+    let hit = |entry: &Entry| -> std::result::Result<Option<Response>, StatusCode> {
         if let BeforeRequest::Fresh(mut parts) =
             entry.policy.before_request(&query, SystemTime::now())
         {
@@ -561,25 +578,42 @@ async fn forward(
             s.stats
                 .bytes_saved
                 .fetch_add(entry.body.len() as u64, Relaxed);
-            return Ok(downstream(
+            return Ok(Some(downstream(
                 Response::from_parts(parts, Body::from(entry.body.clone())),
                 &real,
                 &local,
-            ));
+            )));
         }
-    }
-    if asset {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    if let Some(entry) = guard.as_deref_mut() {
-        *entry = None;
-    }
+        Ok(None)
+    };
+    let mut guard = if let Some(slot) = slot {
+        if let Some(entry) = slot.read().await.as_ref() {
+            if let Some(response) = hit(entry)? {
+                return Ok(response);
+            }
+        }
+        if asset {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let mut write = slot.write().await;
+        if let Some(entry) = write.as_ref() {
+            if let Some(response) = hit(entry)? {
+                return Ok(response);
+            }
+        }
+        if write.take().is_some() {
+            s.entries.lock().unwrap().clear_size(&key, slot);
+        }
+        Some(write)
+    } else {
+        None
+    };
     let rewrite_html = method == Method::GET && !h.contains_key("authorization");
     let mut builder = s.client.request(method.clone(), &url).headers(h);
     if !matches!(method, Method::GET | Method::HEAD) {
         builder = builder.body(reqwest::Body::wrap_stream(body.into_data_stream()));
     }
-    let upstream = fetch(&s, builder, path).await?;
+    let upstream = fetch(&s, builder).await?;
     let mut response = Response::new(Body::empty());
     *response.status_mut() = upstream.status();
     *response.headers_mut() = upstream.headers().clone();
@@ -591,13 +625,22 @@ async fn forward(
         s.entries.lock().unwrap().invalidate(&key.url);
     }
     if let Some(entry) = guard.as_deref_mut() {
-        if safe && upstream.content_length().is_some_and(|n| n <= ENTRY_LIMIT) {
+        if safe && upstream.content_length().is_none_or(|n| n <= ENTRY_LIMIT) {
             let policy = CachePolicy::new(&query, &response);
             if policy.is_storable() && !policy.time_to_live(SystemTime::now()).is_zero() {
-                let bytes = upstream
-                    .bytes()
-                    .await
-                    .map_err(|_| StatusCode::BAD_GATEWAY)?;
+                let bytes = match capped(upstream, ENTRY_LIMIT as usize).await? {
+                    Payload::Buffered(bytes) => bytes,
+                    Payload::Streaming(body) => {
+                        drop(guard);
+                        drop(lease);
+                        if let Some(headers) = original {
+                            return private_response(&s, &url, headers, &real, &local).await;
+                        }
+                        s.stats.bypass.fetch_add(1, Relaxed);
+                        *response.body_mut() = body;
+                        return Ok(downstream(response, &real, &local));
+                    }
+                };
                 let script = script
                     && !response
                         .headers()
@@ -612,14 +655,16 @@ async fn forward(
                         .is_some_and(|hash| *hash == format!("{:x}", Sha256::digest(&bytes)));
                 if !verified {
                     if let Some(headers) = original {
-                        return private_response(&s, &url, path, headers, &real, &local).await;
+                        drop(guard);
+                        drop(lease);
+                        return private_response(&s, &url, headers, &real, &local).await;
                     }
                 }
                 if verified
                     && s.entries
                         .lock()
                         .unwrap()
-                        .reserve(&key, slot.as_ref().unwrap(), bytes.len())
+                        .reserve(&key, slot.unwrap(), bytes.len())
                 {
                     s.stats.miss.fetch_add(1, Relaxed);
                     *entry = Some(Entry {
@@ -635,8 +680,10 @@ async fn forward(
             }
         }
     }
+    drop(guard);
+    drop(lease);
     if let Some(headers) = original {
-        return private_response(&s, &url, path, headers, &real, &local).await;
+        return private_response(&s, &url, headers, &real, &local).await;
     }
     s.stats.bypass.fetch_add(1, Relaxed);
     if rewrite_html
@@ -648,13 +695,28 @@ async fn forward(
             .is_some_and(|v| v.as_bytes().starts_with(b"text/html"))
         && upstream
             .content_length()
-            .is_some_and(|n| n < 4 * 1024 * 1024)
+            .is_none_or(|n| n <= 4 * 1024 * 1024)
     {
-        let bytes = upstream
-            .bytes()
-            .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        if let Some(html) = document(&s, &key, &local, &shared, &bytes) {
+        let bytes = match capped(upstream, 4 * 1024 * 1024).await? {
+            Payload::Buffered(bytes) => bytes,
+            Payload::Streaming(body) => {
+                *response.body_mut() = body;
+                return Ok(downstream(response, &real, &local));
+            }
+        };
+        let html = {
+            let mut key = key;
+            if s.manifest.is_empty() {
+                key.encoding = browser_encoding;
+            }
+            let state = s.clone();
+            let local = local.clone();
+            let bytes = bytes.clone();
+            tokio::task::spawn_blocking(move || document(&state, &key, &local, &shared, &bytes))
+                .await
+                .map_err(|_| StatusCode::BAD_GATEWAY)?
+        };
+        if let Some(html) = html {
             for k in ["content-length", "etag", "content-md5", "digest"] {
                 response.headers_mut().remove(k);
             }
@@ -681,6 +743,7 @@ fn document(
     let html = std::str::from_utf8(bytes).ok()?;
     let base = &request.url;
     let real = base.origin().ascii_serialization();
+    let has_base = html.to_ascii_lowercase().contains("<base");
     let rewritten = rewrite_str(
         html,
         RewriteStrSettings {
@@ -698,7 +761,7 @@ fn document(
                         && !el.has_attribute("crossorigin")
                         && !el.has_attribute("integrity")
                         && !el.has_attribute("type")
-                        && !html.contains("<base")
+                        && !has_base
                     {
                         let key = CacheKey {
                             method: Method::GET,
@@ -706,7 +769,7 @@ fn document(
                             encoding: request.encoding.clone(),
                         };
                         let entries = s.entries.lock().unwrap();
-                        if let Some(entry) = entries.get(&key).and_then(|x| x.try_lock().ok()) {
+                        if let Some(entry) = entries.get(&key).and_then(|x| x.try_read().ok()) {
                             if entry.as_ref().is_some_and(|e| {
                                 e.script
                                     && e.policy.time_to_live(SystemTime::now())
@@ -737,7 +800,10 @@ fn document(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        candidate, fixture, forward, safe_response, Body, CacheMode, Digest, HashMap, HeaderMap,
+        Method, Proxy, Request, Sha256, State, StatusCode,
+    };
     #[tokio::test]
     async fn manifest_probe_is_anonymous_and_digest_bound() {
         let url = "http://fixture.invalid/".parse().unwrap();
@@ -746,9 +812,15 @@ mod tests {
             ("/chunk.js".into(), digest),
             ("/changed.js".into(), "0".repeat(64)),
         ]);
-        let proxy = Proxy::with_manifest(url, None, CacheMode::Shared, manifest)
-            .await
-            .unwrap();
+        let proxy = Proxy::with_manifest(
+            url,
+            None,
+            CacheMode::Shared,
+            manifest,
+            Box::new(fixture::Fixture),
+        )
+        .await
+        .unwrap();
         for path in ["/chunk.js", "/changed.js", "/chunk.js", "/chunk.js"] {
             let mut req = Request::builder()
                 .uri(path)
@@ -771,7 +843,7 @@ mod tests {
     }
     #[tokio::test(start_paused = true)]
     async fn unsafe_responses_are_never_replayed() {
-        let p = Proxy::start(
+        let p = Proxy::simulated(
             "http://fixture.invalid/".parse().unwrap(),
             Some(2),
             CacheMode::Shared,
@@ -810,19 +882,13 @@ mod tests {
             p.state.requests.load(std::sync::atomic::Ordering::Relaxed),
             14
         );
-        assert!(p
-            .state
-            .entries
-            .lock()
-            .unwrap()
-            .values()
-            .all(|slot| slot.try_lock().unwrap().is_none()));
+        assert!(p.state.entries.lock().unwrap().values().next().is_none());
     }
     // @provenance verification: property
     // @provenance rule: rule_mw_webdriver_hosts
     #[tokio::test(start_paused = true)]
     async fn concurrent_sites() {
-        let p = Proxy::start(
+        let p = Proxy::simulated(
             "http://fixture.invalid/".parse().unwrap(),
             Some(8),
             CacheMode::Shared,
@@ -887,4 +953,80 @@ mod tests {
             assert!(!candidate(&Method::GET, &bad, "/a.js"));
         }
     }
+}
+#[test]
+fn explicit_public_only() {
+    for header in [
+        "immutable, max-age=500",
+        "ext=\"x, public, y\", max-age=500",
+        "public, private=\"a,b\"",
+    ] {
+        let mut h = HeaderMap::new();
+        h.insert("cache-control", header.parse().unwrap());
+        assert!(!safe_response(StatusCode::OK, &h), "{header}");
+    }
+    let mut h = HeaderMap::new();
+    h.insert("origin", "https://example.org".parse().unwrap());
+    assert!(!candidate(&Method::GET, &h, "/x.js"));
+}
+#[tokio::test]
+async fn default_ports_blocked() {
+    let p = Proxy::simulated(
+        "https://fixture.invalid".parse().unwrap(),
+        Some(2),
+        CacheMode::Shared,
+    )
+    .await
+    .unwrap();
+    let rules = p.site().network_rules();
+    assert_eq!(rules["urlPatterns"][2]["urlPattern"], "*://*");
+}
+#[tokio::test]
+async fn chunked_script_and_html_share_normalized_key() {
+    let bytes = "window.loaded=true;".repeat(2048);
+    let hash = format!("{:x}", Sha256::digest(bytes));
+    let p = Proxy::with_manifest(
+        "https://fixture.invalid".parse().unwrap(),
+        Some(1),
+        CacheMode::Shared,
+        HashMap::from([("/bundle.js".into(), hash)]),
+        Box::new(fixture::Fixture),
+    )
+    .await
+    .unwrap();
+    for encoding in ["gzip", "br"] {
+        let req = Request::get("/bundle.js")
+            .header("host", "FIXTURE.invalid:443")
+            .header("sec-fetch-dest", "script")
+            .header("sec-fetch-mode", "no-cors")
+            .header("accept-encoding", encoding)
+            .body(Body::empty())
+            .unwrap();
+        forward(State(p.state.clone()), req).await.unwrap();
+    }
+    assert_eq!(p.state.stats.snapshot()["hit"], 1);
+    let html = forward(
+        State(p.state.clone()),
+        Request::get("/")
+            .header("host", "fixture.invalid")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let bytes = axum::body::to_bytes(html.into_body(), 1024).await.unwrap();
+    assert!(std::str::from_utf8(&bytes)
+        .unwrap()
+        .contains("https://assets.localhost:"));
+}
+#[tokio::test]
+async fn oversized_stream_retains_prefix() {
+    let stream = futures_util::stream::iter([Ok::<_, std::io::Error>("abc"), Ok("def"), Ok("ghi")]);
+    let response = reqwest::Response::from(axum::http::Response::new(reqwest::Body::wrap_stream(
+        stream,
+    )));
+    let Payload::Streaming(body) = capped(response, 4).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(axum::body::to_bytes(body, 9).await.unwrap(), "abcdefghi");
 }

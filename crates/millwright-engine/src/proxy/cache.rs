@@ -1,4 +1,4 @@
-use super::*;
+use super::{json, Arc, Entry, HashMap, HeaderValue, Method, SyncMutex, Url, Value};
 use indexmap::IndexMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -11,7 +11,39 @@ pub(super) struct CacheKey {
     pub encoding: Vec<HeaderValue>,
 }
 
-type Slot = Arc<Mutex<Option<Entry>>>;
+pub(super) type Slot = Arc<tokio::sync::RwLock<Option<Entry>>>;
+pub(super) struct Lease<'a> {
+    cache: &'a SyncMutex<Cache>,
+    key: &'a CacheKey,
+    slot: Option<Slot>,
+}
+impl<'a> Lease<'a> {
+    pub fn new(cache: &'a SyncMutex<Cache>, key: &'a CacheKey, slot: Slot) -> Self {
+        Self {
+            cache,
+            key,
+            slot: Some(slot),
+        }
+    }
+    pub fn slot(&self) -> &Slot {
+        self.slot.as_ref().unwrap()
+    }
+}
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        let mut cache = self.cache.lock().unwrap();
+        // Release this reference while holding the index lock. Concurrent
+        // failed fetches must agree on which lease was last.
+        let slot = self.slot.take().unwrap();
+        if Arc::strong_count(&slot) == 2
+            && cache.get(self.key).is_some_and(|s| Arc::ptr_eq(s, &slot))
+            && slot.try_read().is_ok_and(|v| v.is_none())
+        {
+            cache.remove(self.key);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
     slots: IndexMap<CacheKey, Slot>,
@@ -65,6 +97,11 @@ impl Cache {
         self.slots.insert(key.clone(), slot.clone());
         Some(slot)
     }
+    pub fn clear_size(&mut self, key: &CacheKey, slot: &Slot) {
+        if self.get(key).is_some_and(|s| Arc::ptr_eq(s, slot)) {
+            self.bytes -= self.sizes.remove(key).unwrap_or_default();
+        }
+    }
     pub fn reserve(&mut self, key: &CacheKey, slot: &Slot, size: usize) -> bool {
         if !self.slots.get(key).is_some_and(|v| Arc::ptr_eq(v, slot)) || size > ENTRY_LIMIT as usize
         {
@@ -113,4 +150,24 @@ fn eviction_preserves_the_most_recent_variant() {
     assert!(cache.get(&key(0)).is_some());
     assert!(cache.get(&key(1)).is_none());
     assert!(cache.bytes <= CAPACITY);
+}
+#[tokio::test]
+async fn stale_refetch_failure_releases_capacity_and_slot() {
+    let cache = SyncMutex::new(Cache::default());
+    let key = CacheKey {
+        method: Method::GET,
+        url: "https://fixture.invalid/a.js".parse().unwrap(),
+        encoding: vec![],
+    };
+    let slot = cache.lock().unwrap().acquire(&key, false).unwrap();
+    let lease = Lease::new(&cache, &key, slot);
+    let slot = lease.slot();
+    assert!(cache.lock().unwrap().reserve(&key, slot, 512));
+    let read = slot.read().await;
+    assert!(slot.try_read().is_ok());
+    drop(read);
+    cache.lock().unwrap().clear_size(&key, slot);
+    assert_eq!(cache.lock().unwrap().bytes, 0);
+    drop(lease);
+    assert!(cache.lock().unwrap().get(&key).is_none());
 }

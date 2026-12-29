@@ -16,5 +16,6 @@ base64 = "0.22"
 zip = { version = "8.6", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
+tower = { version="0.5", features=["util"] }
 tokio = { version = "1", features = ["test-util"] }
 millwright-engine = { path = "../millwright-engine", features = ["simulation"] }

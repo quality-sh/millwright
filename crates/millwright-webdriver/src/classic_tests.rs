@@ -1,4 +1,7 @@
-use super::*;
+use crate::{
+    actions, browser, capabilities, json, references, route, text, Arc, Bytes, Duration, HashMap,
+    Method, Result, Server, Session, Sessions, State, StatusCode, Value, DOM,
+};
 
 #[test]
 fn capability_candidates_are_validated_before_matching() {
@@ -98,7 +101,7 @@ async fn authenticator_lifecycle_and_pdf() -> Result<()> {
 }
 
 async fn session() -> (Arc<Server>, Session) {
-    let pool = browser::Pool::with_options(1, None).await.unwrap();
+    let pool = browser::Pool::with_script(1, None, DOM).await.unwrap();
     let session = Session::new(pool.take().await.unwrap());
     (
         Arc::new(Server {
@@ -162,6 +165,8 @@ async fn shadow_accessibility_and_navigation() -> Result<()> {
     let query = json!({"using":"css selector","value":"button"});
     let button = s.command("POST", &path, query.clone()).await?;
     let id = text(&button[element])?;
+    s.command("POST", &["element", id, "click"], json!({}))
+        .await?;
     for (op, want) in [("computedlabel", "Save"), ("computedrole", "button")] {
         assert_eq!(
             s.command("GET", &["element", id, op], json!({})).await?,
@@ -217,5 +222,123 @@ async fn special_key_metadata() -> Result<()> {
         .await?,
         json!([["ArrowLeft", "Numpad4", 3], ["Shift", "ShiftRight", 2]])
     );
+    Ok(())
+}
+#[tokio::test]
+#[ignore = "requires Chromium"]
+async fn strict_csp_script_and_cycles() -> Result<()> {
+    let (_server, mut s) = session().await;
+    s.command("POST",&["url"],json!({"url":"data:text/html,<meta http-equiv=Content-Security-Policy content=\"script-src 'none'\"><body>"})).await?;
+    let result = s
+        .command(
+            "POST",
+            &["execute", "sync"],
+            json!({"script":"return arguments[0]+1","args":[41]}),
+        )
+        .await?;
+    assert_eq!(result, 42);
+    let e = s
+        .command(
+            "POST",
+            &["execute", "sync"],
+            json!({"script":"let a={};a.a=a;return a","args":[]}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.0, "javascript error");
+    assert!(e.1.contains("cyclic"));
+    Ok(())
+}
+#[test]
+fn loopback_only_json_post() {
+    let mut headers = axum::http::HeaderMap::new();
+    for bad in [
+        "example.org",
+        "localhost.attacker.test:4444",
+        "127.0.0.1@example.org",
+    ] {
+        headers.insert("host", bad.parse().unwrap());
+        assert_eq!(
+            crate::authorize(&Method::GET, &headers),
+            Err(StatusCode::FORBIDDEN)
+        );
+    }
+    headers.insert("host", "LOCALHOST:4444".parse().unwrap());
+    assert_eq!(
+        crate::authorize(&Method::POST, &headers),
+        Err(StatusCode::UNSUPPORTED_MEDIA_TYPE)
+    );
+    headers.insert(
+        "content-type",
+        "application/json; charset=utf-8".parse().unwrap(),
+    );
+    assert!(crate::authorize(&Method::POST, &headers).is_ok());
+    headers.insert("origin", "null".parse().unwrap());
+    assert!(crate::authorize(&Method::POST, &headers).is_err());
+}
+#[tokio::test]
+#[ignore = "requires Chromium"]
+async fn large_file_through_axum() -> Result<()> {
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use std::io::{Cursor, Write};
+    use tower::ServiceExt;
+    let pool = browser::Pool::with_script(1, None, DOM).await?;
+    let app = crate::application(pool);
+    let post = |path: String, body: Value| {
+        let service = app.clone();
+        async move {
+            let req = Request::post(path)
+                .header("host", "127.0.0.1:4444")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let res = service.oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let data = to_bytes(res.into_body(), 4096).await.unwrap();
+            serde_json::from_slice::<Value>(&data).unwrap()["value"].clone()
+        }
+    };
+    let session = post(
+        "/session".into(),
+        json!({"capabilities":{"alwaysMatch":{}}}),
+    )
+    .await;
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file(
+        "large.bin",
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+    )
+    .unwrap();
+    zip.write_all(&vec![1; 3 << 20]).unwrap();
+    let file = STANDARD.encode(zip.finish().unwrap().into_inner());
+    let path = post(
+        format!("/session/{}/se/file", text(&session["sessionId"])?),
+        json!({"file":file}),
+    )
+    .await;
+    assert_eq!(std::fs::metadata(text(&path)?).unwrap().len(), 3 << 20);
+    Ok(())
+}
+#[tokio::test]
+#[ignore = "requires Chromium"]
+async fn url_does_not_wait_for_ready_state_and_webauthn_preserves_errors() -> Result<()> {
+    let (_server, mut s) = session().await;
+    s.command("POST",&["execute","sync"],json!({"script":"Object.defineProperty(document,'readyState',{value:'loading'})","args":[]})).await?;
+    s.set_timeouts(&json!({"pageLoad":500}))?;
+    assert_eq!(s.command("GET", &["url"], json!({})).await?, "about:blank");
+    let e = s
+        .command(
+            "GET",
+            &["webauthn", "authenticator", "missing", "credentials"],
+            json!({}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.0, "unknown error");
+    assert!(e.1.contains("WebAuthn.getCredentials"));
     Ok(())
 }

@@ -11,7 +11,8 @@ const cwd = mkdtempSync(join(tmpdir(), 'mw-parity-'));
 copyFileSync(join(__dirname,'parity.spec.cjs'),join(cwd,'parity.spec.cjs'));
 const cli = join(dirname(require.resolve('@playwright/test/package.json')), 'cli.js');
 async function start(name,args) {
-  const child=spawn(join(bin,name),args,{stdio:['ignore','pipe','inherit']});
+  const child=spawn(join(bin,name),name==='mw-daemon'?[]:args,{stdio:['pipe','pipe','inherit']});
+  child.stdin.end(name==='mw-daemon'?args.join('\n')+'\n':'');
   const lines=createInterface({input:child.stdout});
   const [line]=await Promise.race([once(lines,'line'),once(child,'exit')]);
   assert.equal(typeof line,'string');
