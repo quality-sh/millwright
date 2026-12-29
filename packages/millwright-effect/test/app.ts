@@ -10,13 +10,13 @@ const observer = instrumentAtomHttpApi(bridge, () => ({ group: "users", endpoint
 class Client extends AtomHttpApi.Service<Client>()("Client", {
   api, httpClient: FetchHttpClient.layer,
   transformClient: observer.transformClient,
-  // Model an app that considers an undeclared 500 a defect.
   transformResponse: decoded => observer.transformResponse(decoded.pipe(
     Effect.catchIf(error => HttpClientError.isHttpClientError(error) && error.response?.status === 500, Effect.die)
   ))
 }) {}
 
 const count = Atom.make(0).pipe(Atom.keepAlive)
+const save = Client.mutation("users", "save").pipe(Atom.withLabel("save user"))
 const output = document.querySelector("output")
 if (!output) throw Error("missing output")
 document.querySelector("#increment")?.addEventListener("click", () => {
@@ -26,12 +26,13 @@ document.querySelector("#increment")?.addEventListener("click", () => {
 document.querySelector("#save")?.addEventListener("click", () => {
   output.removeAttribute("id")
   output.textContent = "Saving"
-  const save = Client.mutation("users", "save").pipe(Atom.withLabel("save user"))
-  registry.subscribe(save, result => {
+  const unsubscribe = registry.subscribe(save, result => {
+    if (AsyncResult.isWaiting(result)) return
+    unsubscribe()
     if (AsyncResult.isFailure(result)) {
       const error = Cause.squash(result.cause)
       output.textContent = error instanceof Error ? error.message : String(error)
-    } else if (AsyncResult.isSuccess(result) && !result.waiting) {
+    } else if (AsyncResult.isSuccess(result)) {
       output.id = "saved"
       output.textContent = "Saved"
     }

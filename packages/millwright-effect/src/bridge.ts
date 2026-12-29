@@ -12,34 +12,38 @@ const make = (page: Page) => {
   const getSnapshot = Effect.fn("EffectBridge.getSnapshot")(function* () {
     const raw = yield* Effect.tryPromise({
       try: () => page.evaluate(() => window.__millwright?.effect?.getSnapshot()),
-      catch: cause => new PlaywrightActionError({ message: String(cause) })
+      catch: PlaywrightActionError.fromCause
     })
     return yield* Schema.decodeUnknownEffect(Snapshot)(raw).pipe(
       Effect.mapError(cause => new PlaywrightActionError({ message: `Invalid or absent bridge: ${cause}` }))
     )
   })
   const waitForSettled = Effect.fn("EffectBridge.waitForSettled")(function* (timeout: number = 5000) {
+    let snapshot: Snapshot | undefined
     yield* getSnapshot().pipe(
       Effect.repeat({
         schedule: Schedule.spaced(10),
-        until: s => !s.waiting.length && !s.inFlight.length
+        until: s => {
+          snapshot = s
+          return !s.waiting.length && !s.inFlight.length
+        }
       }),
       Effect.timeoutOrElse({
         duration: timeout,
-        orElse: () => Effect.gen(function* () {
-          const snapshot = yield* getSnapshot()
-          return yield* new PlaywrightTimeoutError({ message: `Not settled: ${JSON.stringify(snapshot)}`, snapshot })
-        })
+        orElse: () => Effect.fail(new PlaywrightTimeoutError({
+          message: snapshot ? `Not settled: ${JSON.stringify(snapshot)}` : "No snapshot before settlement deadline",
+          snapshot
+        }))
       })
     )
   })
   // @provenance rule: rule_mw_effect_failure
-  const failOnUnexpectedApiError = Effect.fn("EffectBridge.failOnUnexpectedApiError")(function* (since = 0) {
+  const failOnUnexpectedApiError = Effect.fn("EffectBridge.failOnUnexpectedApiError")(function* (since: number = 0) {
     const tags = yield* allowed
     const check = Effect.gen(function* () {
-      const snapshot = yield* getSnapshot()
-      const failure = snapshot.failures.find((f, i) =>
-        snapshot.failureCount - snapshot.failures.length + i >= since && !tags.includes(f._tag))
+      const { failureCount, failures } = yield* getSnapshot()
+      const oldest = failureCount - failures.length
+      const failure = failures.find((f, i) => oldest + i >= since && !tags.includes(f._tag))
       if (failure) return yield* new EffectApiFailureError({ failure, message: JSON.stringify(failure) })
     })
     yield* check.pipe(Effect.repeat(Schedule.spaced(10)))
@@ -52,11 +56,14 @@ const make = (page: Page) => {
         if (!bridge) throw Error("Missing bridge")
         bridge.resetRegistry()
       }),
-      catch: cause => new PlaywrightActionError({ message: String(cause) })
+      catch: PlaywrightActionError.fromCause
     })
   })
   return { getSnapshot, waitForSettled, failOnUnexpectedApiError, resetRegistry, allowErrors: allowEffectErrors }
 }
+
+export const diagnosticSnapshot = (bridge: EffectBridge["Service"]) =>
+  bridge.getSnapshot().pipe(Effect.timeout(250), Effect.orElseSucceed(() => undefined))
 
 export class EffectBridge extends Context.Service<EffectBridge, ReturnType<typeof make>>()(
   "@millwright/effect/EffectBridge"

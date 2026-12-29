@@ -50,20 +50,25 @@ export function createHttpApiObserver() {
     call.unsubscribe()
     pending.delete(id)
     if (Exit.isSuccess(exit) || Cause.hasInterruptsOnly(exit.cause)) return
-    const error = Cause.squash(exit.cause)
-    const tag = Option.isNone(Cause.findErrorOption(exit.cause)) ? "Defect"
-      : Predicate.hasProperty(error, "_tag") && typeof error._tag === "string"
+    const failure = Cause.findErrorOption(exit.cause)
+    const error = Option.getOrElse(failure, () => Cause.squash(exit.cause))
+    const tag = Predicate.hasProperty(error, "_tag") && typeof error._tag === "string"
       ? error._tag : "UnknownError"
     failureCount++
     failures.push({
-      ...call.endpoint, status: call.status, _tag: tag,
-      payload: tag === "Defect" ? String(error) : serialize(error)
+      ...call.endpoint, status: call.status,
+      _tag: Option.isNone(failure) ? "Defect" : tag,
+      payload: Option.isNone(failure) ? String(error) : serialize(error)
     })
     if (failures.length > 32) failures.shift()
   }
 
   return {
-    pending, failures, begin, finish, get failureCount() { return failureCount }
+    begin, finish,
+    get pending(): ReadonlyMap<number, Readonly<Call>> { return pending },
+    get failures(): readonly Failure[] { return failures },
+    get failureCount() { return failureCount },
+    clearFailures() { failures.length = 0 }
   }
 }
 
@@ -72,15 +77,10 @@ export function attachAtomRegistry(registry: AtomRegistry.AtomRegistry) {
   const host = window.__millwright ??= {}
   if (host.effect) throw Error("AtomRegistry already attached")
   const observer = createHttpApiObserver()
-  const nodes = new Set(registry.getNodes().values())
-  const added = registry.onNodeAdded
-  const removed = registry.onNodeRemoved
-  registry.onNodeAdded = node => { nodes.add(node); added?.call(registry, node) }
-  registry.onNodeRemoved = node => { nodes.delete(node); removed?.call(registry, node) }
   const bridge: BrowserBridge = {
     getSnapshot() {
       const waiting: string[] = []
-      for (const node of nodes) {
+      for (const node of registry.getNodes().values()) {
         const value = node.valueOption()
         if (Option.isSome(value) && AsyncResult.isAsyncResult(value.value) && AsyncResult.isWaiting(value.value)) {
           waiting.push(node.atom.label?.[0] ?? "(unlabelled)")
@@ -88,24 +88,20 @@ export function attachAtomRegistry(registry: AtomRegistry.AtomRegistry) {
       }
       return {
         waiting, inFlight: Array.from(observer.pending.values(), call => call.endpoint),
-        failureCount: observer.failureCount,
-        failures: observer.failures.slice()
+        failureCount: observer.failureCount, failures: observer.failures.slice()
       }
     },
     resetRegistry() {
       if (observer.pending.size) throw Error("Cannot reset during an API call")
       registry.reset()
-      observer.failures.length = 0
+      observer.clearFailures()
     }
   }
   host.effect = bridge
   return {
     observer,
     detach() {
-      if (host.effect !== bridge) return
-      registry.onNodeAdded = added
-      registry.onNodeRemoved = removed
-      delete host.effect
+      if (host.effect === bridge) delete host.effect
     }
   }
 }
@@ -124,7 +120,7 @@ export function instrumentAtomHttpApi(
           else observer.finish(fiber.id, exit)
         })))
       })),
-    transformResponse: (decoded: Effect.Effect<unknown, unknown, unknown>) =>
+    transformResponse: <A, E, R>(decoded: Effect.Effect<A, E, R>) =>
       Effect.withFiber(fiber => decoded.pipe(
         Effect.onExit(exit => Effect.sync(() => observer.finish(fiber.id, exit)))
       ))

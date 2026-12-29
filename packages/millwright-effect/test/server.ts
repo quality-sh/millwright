@@ -1,15 +1,16 @@
+import { once } from "node:events"
 import { createServer } from "node:http"
 import { build } from "esbuild"
 import { Context, Effect, Layer } from "effect"
 
-const bundleApp = async () => {
+const bundleApp = Effect.promise(async () => {
   const bundle = await build({ entryPoints: ["test/app.ts"], bundle: true, write: false })
   return bundle.outputFiles[0].contents
-}
-let script: ReturnType<typeof bundleApp> | undefined
+})
+const script = Effect.runSync(Effect.cached(bundleApp))
 
-const make = (onClose: () => void) => Effect.gen(function* () {
-  const contents = yield* Effect.promise(() => script ??= bundleApp())
+const make = Effect.fn("TestServer.listen")(function* (onClose: () => void) {
+  const contents = yield* script
   let requestedAt = 0
   let release: (() => void) | undefined
   const server = createServer((req, res) => {
@@ -39,18 +40,13 @@ const make = (onClose: () => void) => Effect.gen(function* () {
       <output></output><script src="/app.js"></script>`)
   })
   yield* Effect.acquireRelease(
-    Effect.promise(() => new Promise<void>((resolve, reject) => {
-      server.once("error", reject)
-      server.listen(0, "127.0.0.1", resolve)
-    })),
-    () => Effect.promise(() => new Promise<void>((resolve, reject) => {
-      server.close(error => {
-        if (error) return reject(error)
-        onClose()
-        resolve()
-      })
+    Effect.promise(() => once(server.listen(0, "127.0.0.1"), "listening")),
+    () => Effect.promise(async () => {
+      const closing = server[Symbol.asyncDispose]()
       server.closeAllConnections()
-    }))
+      await closing
+      onClose()
+    })
   )
   const address = server.address()
   if (!address || typeof address === "string") return yield* Effect.die("Missing TCP address")
