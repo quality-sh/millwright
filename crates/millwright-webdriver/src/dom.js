@@ -74,7 +74,9 @@
         const select = node.closest('select');
         return !!select && visible(select);
       }
-      if (!node.checkVisibility({visibilityProperty:true,opacityProperty:true})) return false;
+      // Transparent controls still participate in pointer hit testing.
+      const pointer = op === 'click' || op === 'move';
+      if (!node.checkVisibility({visibilityProperty:true,opacityProperty:!pointer})) return false;
       const r = node.getBoundingClientRect();
       if (r.width > 0 && r.height > 0) return true;
       return getComputedStyle(node).overflow !== 'hidden' && [...node.children].some(visible);
