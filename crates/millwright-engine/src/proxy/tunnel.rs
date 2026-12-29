@@ -107,3 +107,43 @@ async fn dispatch(
     *response.headers_mut() = headers;
     Ok(response)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn forward_proxy_partitions_encoding_and_never_shares_authorized_bytes() {
+        let proxy = Proxy::start(
+            "http://fixture.invalid/".parse().unwrap(),
+            None,
+            CacheMode::Shared,
+        )
+        .await
+        .unwrap();
+        let endpoint = format!("http://{}", proxy.listen().await.unwrap());
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(&endpoint).unwrap())
+            .build()
+            .unwrap();
+        for (encoding, auth) in [("br", false), ("gzip", false), ("br", true), ("br", false)] {
+            let mut req = client
+                .get("http://fixture.invalid/bundle.js")
+                .header("accept-encoding", encoding);
+            if auth {
+                req = req.bearer_auth("private");
+            }
+            assert_eq!(req.send().await.unwrap().status(), StatusCode::OK);
+        }
+        let stats = reqwest::get(format!("{endpoint}/__mw/stats"))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let stats: Value = serde_json::from_slice(&stats).unwrap();
+        assert_eq!(stats["miss"], 2);
+        assert_eq!(stats["hit"], 1);
+        assert_eq!(stats["bypass"], 1);
+        assert_eq!(stats["bytes_saved"], "window.loaded=true;".len() * 2048);
+    }
+}

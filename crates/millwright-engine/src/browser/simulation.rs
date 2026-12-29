@@ -72,9 +72,13 @@ pub fn dialog_page() -> (Page, Requests) {
     (page, requests)
 }
 pub async fn traced_pool() -> Pool {
-    let proxy = proxy::Proxy::start("https://fixture.invalid/".parse().unwrap(), Some(2), true)
-        .await
-        .unwrap();
+    let proxy = proxy::Proxy::start(
+        "https://fixture.invalid/".parse().unwrap(),
+        Some(2),
+        proxy::CacheMode::Shared,
+    )
+    .await
+    .unwrap();
     let root = Root::start(Some(proxy.clone())).await.unwrap();
     root.cdp
         .send(

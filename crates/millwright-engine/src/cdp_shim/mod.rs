@@ -39,4 +39,33 @@ mod tests {
         );
         assert!(scheduler.next().is_none());
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn external_frame_uses_same_viz_slot_and_pacing_stops() {
+        let mut scheduler = BrowserBeginFrameScheduler::default();
+        scheduler.event(&json!({"method":"Target.attachedToTarget","params":{"sessionId":"a","targetInfo":{"type":"page"}}}));
+        scheduler
+            .queue(json!({"sessionId":"a","method":"HeadlessExperimental.beginFrame","id":17}));
+        scheduler.queue(json!({"sessionId":"b","method":"DOM.getBoxModel","id":18}));
+        assert_eq!(scheduler.next().unwrap()["id"], 17);
+        assert!(scheduler.next().is_none());
+        scheduler.event(&json!({"sessionId":"a","id":17,"result":{}}));
+        for _ in 0..2 {
+            let frame = scheduler.next().unwrap();
+            assert_eq!(frame["method"], "HeadlessExperimental.beginFrame");
+            assert_eq!(frame["params"]["noDisplayUpdates"], false);
+            assert!(scheduler.next().is_none());
+            scheduler.complete(frame["id"].as_i64().unwrap());
+        }
+        assert_eq!(scheduler.next().unwrap()["id"], 18);
+        for _ in 0..5 {
+            tokio::time::advance(std::time::Duration::from_millis(16)).await;
+            scheduler.tick();
+            if let Some(frame) = scheduler.next() {
+                scheduler.complete(frame["id"].as_i64().unwrap());
+            }
+        }
+        assert!(!scheduler.active());
+        assert!(scheduler.next().is_none());
+    }
 }

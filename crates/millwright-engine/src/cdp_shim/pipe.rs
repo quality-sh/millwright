@@ -3,14 +3,13 @@ use anyhow::{bail, ensure, Result};
 use serde_json::{json, Value};
 use std::{
     env,
-    fs::File,
-    os::fd::{AsRawFd, FromRawFd},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::PathBuf,
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
-    net::UnixStream,
+    net::{unix::pipe, UnixStream},
     process::{Child, Command},
     sync::mpsc,
     time,
@@ -204,13 +203,16 @@ pub async fn run() -> Result<()> {
     };
     // Playwright transfers ownership of both pipe endpoints to the executable.
     for fd in [3, 4] {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        ensure!(flags >= 0, "missing Playwright pipe");
         ensure!(
-            unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0,
-            "missing Playwright pipe"
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0,
+            "cannot enable nonblocking I/O"
         );
     }
-    let input = unsafe { File::from_raw_fd(3) };
-    let output = unsafe { File::from_raw_fd(4) };
+    // Node may pass a socket pair rather than FIFO descriptors.
+    let input = pipe::Receiver::from_owned_fd_unchecked(unsafe { OwnedFd::from_raw_fd(3) })?;
+    let mut out = pipe::Sender::from_owned_fd_unchecked(unsafe { OwnedFd::from_raw_fd(4) })?;
     let (mut child, io) = match connect(format).await {
         Err(e) if format == Format::Cbor && env::var_os("MW_REQUIRE_CBOR").is_none() => {
             eprintln!("CBOR unavailable: {e}; retrying JSON");
@@ -230,11 +232,7 @@ pub async fn run() -> Result<()> {
     );
     let (r, mut w) = tokio::io::split(io);
     let mut from_chrome = frames(BufReader::new(r), format);
-    let mut from_pw = frames(
-        BufReader::new(tokio::fs::File::from_std(input)),
-        Format::Json,
-    );
-    let mut out = tokio::fs::File::from_std(output);
+    let mut from_pw = frames(BufReader::new(input), Format::Json);
     let mut scheduler = BrowserBeginFrameScheduler::default();
     let mut clock = time::interval(Duration::from_millis(16));
     clock.set_missed_tick_behavior(time::MissedTickBehavior::Skip);

@@ -69,6 +69,15 @@ impl BrowserBeginFrameScheduler {
         let p = &msg["params"];
         let sid = msg["sessionId"].as_str().unwrap_or_default();
         let method = msg["method"].as_str().unwrap_or_default();
+        if let Some(id) = msg["id"].as_i64() {
+            if self
+                .flight
+                .as_ref()
+                .is_some_and(|(_, session)| session == sid)
+            {
+                self.complete(id);
+            }
+        }
         if method == "Target.detachedFromTarget" {
             self.detach(p["sessionId"].as_str()?);
             return None;
@@ -150,7 +159,13 @@ impl BrowserBeginFrameScheduler {
                 if self.flight.is_some() && job.command.is_some() {
                     return None;
                 }
-                if let Some(cmd) = self.queue.pop_front()?.command {
+                let ready = self.queue.pop_front()?;
+                if let Some(cmd) = ready.command {
+                    if cmd["method"] == "HeadlessExperimental.beginFrame" {
+                        if let Some(id) = cmd["id"].as_i64() {
+                            self.flight = Some((id, ready.session));
+                        }
+                    }
                     return Some(cmd);
                 }
                 continue;
@@ -165,6 +180,9 @@ impl BrowserBeginFrameScheduler {
                     .pages
                     .get(&sid)
                     .is_some_and(|a| a.cast || !a.pending.is_empty());
+            if job.command.is_none() && job.ticks == 0 {
+                self.queue.pop_front();
+            }
             let id = self.id();
             self.flight = Some((id, sid.clone()));
             return Some(
