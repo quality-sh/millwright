@@ -10,234 +10,15 @@ import net = require('node:net');
 import tls = require('node:tls');
 import { localIdentity } from './localIdentity.js';
 import { SyntheticOriginRouter, MAX_REWRITE_BODY_BYTES } from './syntheticOriginRouter.js';
+import { buildCacheKey, evaluateCacheableResponse, freshness, isCacheableResponse, isEligibleRequest,
+  parseCacheControl, parseNonNegativeInt, withinRequestAge } from './cachePolicy.js';
+import { bufferResponse, CACHE_HEADER_EXCLUSIONS, responseHeaders, stripHopByHopHeaders } from './proxyResponse.js';
+import { classifyScript, HASHED_CLASSIC, HASHED_MODULE, PackedScripts, pinnedDigest } from './packedScripts.js';
+import type { Response } from './upstreamH2.js';
+import type { Route } from './syntheticOriginRouter.js';
 
 const MAX_ENTRY_BYTES = 10 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 128 * 1024 * 1024;
-const DEFAULT_IMMUTABLE_TTL_SEC = 3600;
-const HASHED_MODULE = /^\/assets\/[\w.-]+-[\w-]{8,}\.js$/;
-const HASHED_CLASSIC = /^\/public\/build\/[\w-]+\.[a-f0-9]{20}\.js$/;
-
-let manifest: Map<string, string> | undefined;
-
-function pinnedDigest(url: URL) {
-  const file = process.env.MILLWRIGHT_PACK_MANIFEST;
-  if (!file || url.origin !== process.env.MILLWRIGHT_PACK_MANIFEST_ORIGIN || url.search ||
-      !HASHED_CLASSIC.test(url.pathname)) return;
-  if (!manifest) {
-    manifest = new Map();
-    const fs: typeof import('node:fs') = require('node:fs');
-    for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
-      const match = /^([a-f0-9]{64})  (public\/build\/\S+)$/.exec(line);
-      if (match) manifest.set('/' + match[2], match[1]);
-    }
-  }
-  return manifest.get(url.pathname);
-}
-
-// @provenance rule: rule_mw_packed_modules
-function shareableModule(url: string, request: Headers, response: Headers, body: Buffer): URL | null {
-  if (process.env.MILLWRIGHT_PACK_V8CC !== '1' || request.cookie || request.authorization ||
-      request['sec-fetch-dest'] !== 'script' || request['sec-fetch-mode'] !== 'cors' ||
-      response['content-encoding'] || response['cross-origin-resource-policy'] ||
-      !/^(?:application|text)\/javascript(?:;|$)/i.test(String(response['content-type']))) return null;
-  const cc = parseCacheControl(response['cache-control']);
-  if (!cc.has('public') || !cc.has('immutable')) return null;
-  const parsed = new URL(url);
-  if (parsed.search || !HASHED_MODULE.test(parsed.pathname)) return null;
-  if (!/\b(?:Worker\b|SharedWorker\b|import\s*(?:\.\s*meta\b|\/[/*]|\.\s*\/))/.test(body.toString('utf8')))
-    return parsed;
-  const reviewed = process.env.MILLWRIGHT_PACK_REVIEWED_SHA256;
-  return reviewed && require('node:crypto').createHash('sha256').update(body).digest('hex') === reviewed ? parsed : null;
-}
-
-const HOP_BY_HOP_HEADERS = new Set([
-  'connection',
-  'keep-alive',
-  'proxy-authenticate',
-  'proxy-authorization',
-  'proxy-connection',
-  'te',
-  'trailer',
-  'transfer-encoding',
-  'upgrade',
-]);
-
-function parseCacheControl(headerValue: unknown) {
-  const directives = new Map<string, string | true>();
-  if (!headerValue || typeof headerValue !== 'string')
-    return directives;
-  for (const rawPart of headerValue.split(',')) {
-    const part = rawPart.trim();
-    if (!part)
-      continue;
-    const eq = part.indexOf('=');
-    if (eq === -1) {
-      directives.set(part.toLowerCase(), true);
-    } else {
-      const name = part.slice(0, eq).trim().toLowerCase();
-      let val = part.slice(eq + 1).trim();
-      if (val.startsWith('"') && val.endsWith('"') && val.length >= 2)
-        val = val.slice(1, -1);
-      directives.set(name, val);
-    }
-  }
-  return directives;
-}
-
-function parseNonNegativeInt(val: unknown) {
-  if (typeof val !== 'string' || !/^\d+$/.test(val))
-    return null;
-  const n = Number(val);
-  return Number.isSafeInteger(n) && n >= 0 ? n : null;
-}
-
-const ASSET_DESTINATIONS = new Set(['script', 'style', 'font', 'image', 'audio', 'video', 'track']);
-const ASSET_PATH = /\.(?:m?js|css|woff2?|ttf|otf|png|jpe?g|webp|gif|ico|svg|avif)$/i;
-
-// @provenance rule: rule_mw_proxy_static_assets
-function isEligibleRequest(method: string | undefined, url: string, headers: Headers, secure = false) {
-  if (method !== 'GET')
-    return false;
-  if (!url || !url.startsWith(secure ? 'https://' : 'http://'))
-    return false;
-  if (!headers)
-    return false;
-  const destination = headers['sec-fetch-dest'];
-  if (destination !== undefined ? typeof destination !== 'string' || !ASSET_DESTINATIONS.has(destination) : !ASSET_PATH.test(url.split(/[?#]/, 1)[0]))
-    return false;
-  if (headers.authorization || headers.range || headers['if-none-match'] || headers['if-modified-since'])
-    return false;
-  if (headers['cache-control']) {
-    const directives = parseCacheControl(headers['cache-control']);
-    if (directives.has('no-store') || directives.has('no-cache') || parseNonNegativeInt(directives.get('max-age')) === 0)
-      return false;
-  }
-  return !headers.pragma || !String(headers.pragma).toLowerCase().includes('no-cache');
-}
-
-// @provenance rule: rule_mw_proxy_rfc9111_cacheability
-function evaluateCacheableResponse(status: number, resHeaders: Headers, reqHeaders: Headers = {}) {
-  if (status !== 200)
-    return null;
-  if (!resHeaders)
-    return null;
-  if (resHeaders['set-cookie'])
-    return null;
-
-  const rawCc = resHeaders['cache-control'];
-  if (!rawCc || typeof rawCc !== 'string')
-    return null;
-
-  const cc = parseCacheControl(rawCc);
-  if (
-    cc.has('no-store') ||
-    cc.has('private') ||
-    cc.has('no-cache') ||
-    cc.has('must-revalidate') ||
-    cc.has('proxy-revalidate')
-  ) {
-    return null;
-  }
-
-  const sMaxAge = cc.has('s-maxage') ? parseNonNegativeInt(cc.get('s-maxage')) : null;
-  const maxAge = cc.has('max-age') ? parseNonNegativeInt(cc.get('max-age')) : null;
-  const isImmutable = cc.has('immutable');
-  const isPublic = cc.has('public');
-
-  if (cc.has('s-maxage') && (sMaxAge === null || sMaxAge === 0))
-    return null;
-  if (sMaxAge === null && cc.has('max-age') && (maxAge === null || maxAge === 0))
-    return null;
-
-  let ttlSeconds = null;
-  if (sMaxAge !== null && sMaxAge > 0) {
-    ttlSeconds = sMaxAge;
-  } else if (maxAge !== null && maxAge > 0) {
-    ttlSeconds = maxAge;
-  } else if (isImmutable) {
-    ttlSeconds = DEFAULT_IMMUTABLE_TTL_SEC;
-  } else {
-    return null;
-  }
-
-  const publicOrImmutable = isPublic || isImmutable;
-  if (reqHeaders.cookie && !publicOrImmutable)
-    return null;
-
-  let varyAcceptEncoding = false;
-  const rawVary = resHeaders.vary;
-  if (rawVary) {
-    const varyTokens = String(rawVary)
-      .split(',')
-      .map(s => s.trim().toLowerCase())
-      .filter(Boolean);
-    for (const token of varyTokens) {
-      if (token === 'accept-encoding') {
-        varyAcceptEncoding = true;
-      } else {
-        return null;
-      }
-    }
-  }
-
-  const acao = resHeaders['access-control-allow-origin'];
-  if (acao && String(acao).trim() !== '*')
-    return null;
-
-  return { ttlSeconds, publicOrImmutable, varyAcceptEncoding };
-}
-
-function isCacheableResponse(status: number, resHeaders: Headers, reqHeaders: Headers = {}) {
-  return evaluateCacheableResponse(status, resHeaders, reqHeaders) !== null;
-}
-
-const CACHE_HEADER_EXCLUSIONS = new Set([...HOP_BY_HOP_HEADERS, 'content-length', 'set-cookie']);
-
-function connectionExclusions(base: ReadonlySet<string>, connection: string) {
-  const drop = new Set(base);
-  for (const token of connection.split(',')) {
-    const name = token.trim().toLowerCase();
-    if (name) drop.add(name);
-  }
-  return drop;
-}
-
-function stripHopByHopRawHeaders(rawHeaders: string[]) {
-  let drop = HOP_BY_HOP_HEADERS;
-  for (let i = 0; i < rawHeaders.length; i += 2) {
-    if (rawHeaders[i].toLowerCase() === 'connection')
-      drop = connectionExclusions(drop, rawHeaders[i + 1] || '');
-  }
-  const out = [];
-  for (let i = 0; i < rawHeaders.length; i += 2) {
-    const name = rawHeaders[i];
-    const value = rawHeaders[i + 1];
-    if (drop.has(String(name).toLowerCase()))
-      continue;
-    out.push(name, value);
-  }
-  return out;
-}
-
-function stripHopByHopHeaders(headers: Headers, base = HOP_BY_HOP_HEADERS) {
-  const drop = typeof headers.connection === 'string' ? connectionExclusions(base, headers.connection) : base;
-  const clean: http.OutgoingHttpHeaders = {};
-  for (const k of Object.keys(headers)) {
-    const v = headers[k];
-    if (v === undefined)
-      continue;
-    if (drop.has(k.toLowerCase()))
-      continue;
-    clean[k] = v;
-  }
-  return clean;
-}
-
-function buildCacheKey(url: string, acceptEncoding: unknown, varyAcceptEncoding: boolean) {
-  if (!varyAcceptEncoding)
-    return url;
-  return `${url}\0ae=${String(acceptEncoding || '').toLowerCase()}`;
-}
 
 function parseConnectTarget(authority: string | undefined) {
   if (!authority || typeof authority !== 'string')
@@ -263,19 +44,12 @@ function parseConnectTarget(authority: string | undefined) {
   return { host, port };
 }
 
-// @provenance rule: rule_mw_cache_age
-function withinRequestAge(generatedAt: number, now: number, headers: Headers) {
-  if (!headers['cache-control']) return true;
-  const limit = parseNonNegativeInt(parseCacheControl(headers['cache-control']).get('max-age'));
-  return limit === null || now - generatedAt <= limit * 1000;
-}
-
 class SharedAssetProxy {
   declare _h2: Map<string, import('./upstreamH2').OriginPool>;
   _maxBytes;
   _totalBytes;
   _entries;
-  declare _moduleHosts: Map<string, string>;
+  private readonly scripts: PackedScripts;
   declare _inflight: Map<string, Promise<CacheResult>>;
   declare _requests: Set<(err: unknown) => void>;
   _router;
@@ -306,10 +80,10 @@ class SharedAssetProxy {
     this._maxBytes = maxBytes;
     this._totalBytes = 0;
     this._entries = new Map<string, NonNullable<ReturnType<SharedAssetProxy['_store']>>>();
-    this._moduleHosts = new Map();
     this._inflight = new Map();
     this._requests = new Set();
     this._router = new SyntheticOriginRouter();
+    this.scripts = new PackedScripts(this._router, this._entries);
     this._server = null;
     this._port = 0;
     this._startPromise = null;
@@ -350,13 +124,9 @@ class SharedAssetProxy {
   }
 
   _store(url: string, reqHeaders: Headers, status: number, statusMessage: string | undefined, resHeaders: Headers, body: Buffer, policy: NonNullable<ReturnType<typeof evaluateCacheableResponse>>, requestAt = Date.now(), responseAt = requestAt) {
-    const age = parseNonNegativeInt(resHeaders.age ?? '0');
-    const date = resHeaders.date ? Date.parse(resHeaders.date) : responseAt;
-    if (age === null || !Number.isFinite(date)) return null;
-    // RFC 9111 §4.2.3: apparent age and corrected Age are alternatives, not additive.
-    const generatedAt = Math.min(date, requestAt - age * 1000, responseAt);
-    const expiresAt = generatedAt + policy.ttlSeconds * 1000;
-    if (Date.now() >= expiresAt) return null;
+    const lifetime = freshness(resHeaders, policy.ttlSeconds, requestAt, responseAt);
+    if (!lifetime) return null;
+    const { generatedAt, expiresAt } = lifetime;
     const size = body.length;
     if (size > MAX_ENTRY_BYTES)
       return null;
@@ -375,19 +145,8 @@ class SharedAssetProxy {
     const cleanHeaders = stripHopByHopHeaders(resHeaders, CACHE_HEADER_EXCLUSIONS);
     cleanHeaders['content-length'] = String(size);
     cleanHeaders.age = String(Math.floor((Date.now() - generatedAt) / 1000));
-    const script = process.env.MILLWRIGHT_PACK_ZERO_CHURN === '1' && process.env.MILLWRIGHT_PACK_V8CC === '1' &&
-      reqHeaders['sec-fetch-dest'] === 'script' && reqHeaders['sec-fetch-mode'] === 'no-cors' &&
-      !resHeaders['content-encoding'] && !resHeaders['cross-origin-resource-policy'] &&
-      parseCacheControl(resHeaders['cache-control']).has('public') &&
-      /^(?:application|text)\/javascript(?:;|$)/i.test(String(resHeaders['content-type'])) ? new URL(url) : null;
-    const classic = script && !script.search && HASHED_CLASSIC.test(script.pathname) &&
-      (!reqHeaders.cookie || pinnedDigest(script)) ? script : null;
-    const loader = !!classic && !!process.env.MILLWRIGHT_PACK_LOADER_SHA256 &&
-      require('node:crypto').createHash('sha256').update(body).digest('hex') === process.env.MILLWRIGHT_PACK_LOADER_SHA256;
     const entry = {
-      loader,
-      classic: classic && !loader && !/\b(?:Worker|SharedWorker|currentScript)\b|\bimport\s*[.(\/]/.test(body.toString('utf8')) ? classic : null,
-      moduleUrl: shareableModule(url, reqHeaders, resHeaders, body),
+      ...classifyScript(url, reqHeaders, resHeaders, body),
       status,
       statusMessage: statusMessage || undefined,
       headers: cleanHeaders,
@@ -403,55 +162,6 @@ class SharedAssetProxy {
 
   registerSyntheticOrigin(syntheticHost: string, realHost: string) {
     this._router.register(syntheticHost, realHost);
-  }
-
-  _mapModules(body: Buffer, syn: NonNullable<import('./syntheticOriginRouter').Route>) {
-    const html = body.toString('utf8');
-    if (process.env.MILLWRIGHT_PACK_ZERO_CHURN === '1' && html.includes('public/build/') &&
-        !/content-security-policy|<base\b(?! href="\/")/i.test(html)) {
-      const paths = this._classicPaths(syn);
-      if (paths.size) {
-        const mapped = html.replace(/(<script\s+(?:nonce="[^"]*"\s+)?src=")\/?(public\/build\/[\w.-]+\.js)"(?=\s*(?:type="text\/javascript"\s*)?(?:defer\s*)?>)/g,
-          (tag, prefix: string, path: string) => paths.has('/' + path) ? `${prefix}${this._assetOrigin(syn)}/${path}"` : tag);
-        if (mapped !== html) return Buffer.from(mapped);
-      }
-    }
-    if (!html.includes('<head>') || !html.includes('<script type="module" crossorigin src="/assets/') ||
-        /<base\b|importmap|content-security-policy/i.test(html)) return body;
-    const paths = new Set<string>();
-    for (const entry of this._entries.values()) {
-      if (entry.moduleUrl?.origin === syn.realOrigin && entry.expiresAt > Date.now())
-        paths.add(entry.moduleUrl.pathname);
-    }
-    if (!paths.size) return body;
-    const origin = this._assetOrigin(syn);
-    const imports: Record<string, string> = { [`${origin}/`]: '/' };
-    for (const path of paths) {
-      imports[path] = origin + path;
-      imports[origin + path] = origin + path;
-    }
-    const mapped = html.replace(/(<(?:script type="module" crossorigin src|link rel="modulepreload" crossorigin href)=")(\/assets\/[\w.-]+\.js)(">)/g,
-      (_, start: string, path: string, end: string) => start + (imports[path] || path) + end);
-    return Buffer.from(mapped.replace('<head>', `<head><script type="importmap">${JSON.stringify({ imports })}</script>`));
-  }
-
-  _classicPaths(syn: NonNullable<import('./syntheticOriginRouter').Route>) {
-    const paths = new Set<string>();
-    for (const entry of this._entries.values()) {
-      if (entry.classic?.origin === syn.realOrigin && entry.expiresAt > Date.now())
-        paths.add(entry.classic.pathname);
-    }
-    return paths;
-  }
-
-  _assetOrigin(syn: NonNullable<import('./syntheticOriginRouter').Route>) {
-    let host = this._moduleHosts.get(syn.realOrigin);
-    if (!host) {
-      host = `assets-${require('node:crypto').randomUUID()}.localhost`;
-      this._moduleHosts.set(syn.realOrigin, host);
-      this._router.register(host, syn.realOrigin);
-    }
-    return `${new URL(syn.realOrigin).protocol}//${host}`;
   }
 
   unregisterSyntheticOrigin(syntheticHost: string) {
@@ -549,8 +259,7 @@ class SharedAssetProxy {
     this._inflight.clear();
     this._entries.clear();
     this._totalBytes = 0;
-    for (const host of this._moduleHosts.values()) this._router.unregister(host);
-    this._moduleHosts.clear();
+    this.scripts.clear();
     for (const pool of this._h2.values()) pool.close();
     this._h2.clear();
     this._startPromise = null;
@@ -695,7 +404,7 @@ class SharedAssetProxy {
       clientRes.end();
       return;
     }
-    if (syn && this._moduleHosts.get(syn.realOrigin) === syn.syntheticHost) {
+    if (syn && this.scripts.owns(syn)) {
       const classic = HASHED_CLASSIC.test(parsed.pathname) && clientReq.headers['sec-fetch-mode'] === 'no-cors';
       const caller = classic ? clientReq.headers.referer?.split('/').slice(0, 3).join('/') : clientReq.headers.origin;
       const source = this._router.resolve(String(caller || '').split('/')[2]);
@@ -736,10 +445,7 @@ class SharedAssetProxy {
     if (cached) {
       if (syn?.mode === 'rewrite' && cached.loader && clientReq.headers['sec-fetch-dest'] === 'script' &&
           clientReq.headers['sec-fetch-mode'] === 'no-cors') {
-        const paths = [...this._classicPaths(syn)];
-        const origin = this._assetOrigin(syn);
-        const body = Buffer.from(cached.body.toString('utf8').replace('d.src=a', () =>
-          `d.src=(${JSON.stringify(paths)}.includes("/"+a.replace(/^\\//,""))?${JSON.stringify(origin + '/')}+a.replace(/^\\//,""):a)`));
+        const body = this.scripts.rewriteLoader(cached.body, syn);
         clientRes.writeHead(200, { ...cached.headers, 'cache-control': 'no-store', 'content-length': body.length });
         return void clientRes.end(body);
       }
@@ -748,11 +454,9 @@ class SharedAssetProxy {
       return;
     }
 
-    const canCoalesce = !clientReq.headers.cookie;
-    const inflightKey = canCoalesce ? buildCacheKey(cacheKeyUrl, clientReq.headers['accept-encoding'], true) : '';
-    const inflight = canCoalesce && cache._inflight.get(inflightKey);
-    if (inflight) {
-      inflight.then((entry) => {
+    const flight = cache.reserveFetch(cacheKeyUrl, clientReq.headers);
+    if (flight instanceof Promise) {
+      flight.then((entry) => {
         if (clientRes.writableEnded || clientRes.destroyed)
           return;
         if (entry === false) { clientRes.destroy(); return; }
@@ -770,22 +474,95 @@ class SharedAssetProxy {
       return;
     }
 
-    cache.misses++;
-    let resolveInflight: SettleCache | null = null;
-    if (canCoalesce) {
-      const p: Promise<CacheResult> = new Promise(resolve => {
-        let settled = false;
-        resolveInflight = val => {
-          if (settled) return;
-          settled = true;
-          if (cache._inflight.get(inflightKey) === p) cache._inflight.delete(inflightKey);
-          resolve(val);
-        };
+    this._streamForward(parsed, cacheKeyUrl, targetHost, targetPort, clientReq, clientRes, true, flight, syn);
+  }
+
+  private reserveFetch(url: string, headers: Headers): Promise<CacheResult> | SettleCache | null {
+    if (headers.cookie) {
+      this.misses++;
+      return null;
+    }
+    const key = buildCacheKey(url, headers['accept-encoding'], true);
+    const existing = this._inflight.get(key);
+    if (existing) return existing;
+    this.misses++;
+    let settle!: SettleCache;
+    const pending = new Promise<CacheResult>(resolve => { settle = resolve; });
+    this._inflight.set(key, pending);
+    return result => {
+      if (this._inflight.get(key) === pending) this._inflight.delete(key);
+      settle(result);
+    };
+  }
+
+  private serveResponse(
+    clientReq: http.IncomingMessage, clientRes: http.ServerResponse, upstreamRes: Response,
+    parsed: URL, canonicalUrl: string, syn: Route, tryCache: boolean, resolveInflight: SettleCache | null,
+    requestAt: number, responseAt: number,
+  ) {
+    const status = upstreamRes.statusCode || 502;
+    const statusMessage = upstreamRes.statusMessage;
+
+    let policy = tryCache ? evaluateCacheableResponse(status, upstreamRes.headers, clientReq.headers) : null;
+    const digest = syn?.mode === 'rewrite' && process.env.MILLWRIGHT_PACK_ZERO_CHURN === '1' &&
+      clientReq.headers['sec-fetch-dest'] === 'script' && process.env.MILLWRIGHT_PACK_MANIFEST && pinnedDigest(new URL(canonicalUrl));
+    if (policy && !digest && (parsed.protocol === 'https:' || (syn && process.env.MILLWRIGHT_PACK_V8CC === '1')) &&
+        !parseCacheControl(upstreamRes.headers['cache-control']).has('immutable'))
+      policy = null;
+    if (this.slotCache && !this.retainResponse(clientReq, upstreamRes, canonicalUrl))
+      policy = null;
+    const contentLength = parseNonNegativeInt(String(upstreamRes.headers['content-length'] || ''));
+    const tooLarge = contentLength !== null && contentLength > MAX_ENTRY_BYTES;
+
+    if (!policy || tooLarge) {
+      if (resolveInflight) resolveInflight(null);
+      if (tryCache) this.bypassed++;
+
+      const headers = responseHeaders(upstreamRes, this._router, syn);
+      if (!this._router.shouldInspectBody(syn, status, upstreamRes.headers, false, parsed.pathname)) {
+        if (!clientRes.headersSent) clientRes.writeHead(status, statusMessage, headers);
+        upstreamRes.pipe(clientRes);
+        return;
+      }
+      bufferResponse(upstreamRes, clientRes, MAX_REWRITE_BODY_BYTES, () => {
+        if (!clientRes.headersSent) clientRes.writeHead(status, statusMessage, headers);
+      }, rawBody => {
+        if (clientRes.writableEnded || clientRes.destroyed) return;
+        const rewritten = this._router.rewriteDynamicBody(rawBody, syn);
+        const body = syn && process.env.MILLWRIGHT_PACK_V8CC === '1' && status === 200 &&
+          clientReq.headers['sec-fetch-dest'] === 'document' && !upstreamRes.headers['content-security-policy'] &&
+          /^text\/html(?:;|$)/i.test(String(upstreamRes.headers['content-type']))
+          ? this.scripts.rewriteDocument(rewritten.body, syn) : rewritten.body;
+        const changed = rewritten.changed || body !== rewritten.body;
+        if (!clientRes.headersSent) {
+          if (changed) {
+            const updated = this._router.rewriteResponseHeadersObj(stripHopByHopHeaders(upstreamRes.headers), syn);
+            clientRes.writeHead(status, statusMessage, { ...updated, 'content-length': String(body.length) });
+          } else {
+            clientRes.writeHead(status, statusMessage, headers);
+          }
+        }
+        clientRes.end(body);
       });
-      cache._inflight.set(inflightKey, p);
+      return;
     }
 
-    this._streamForward(parsed, cacheKeyUrl, targetHost, targetPort, clientReq, clientRes, true, resolveInflight, syn);
+    bufferResponse(upstreamRes, clientRes, MAX_ENTRY_BYTES, () => {
+      resolveInflight?.(null);
+      if (!clientRes.headersSent)
+        clientRes.writeHead(status, statusMessage, responseHeaders(upstreamRes, this._router, syn));
+    }, body => {
+      const entry = digest && require('node:crypto').createHash('sha256').update(body).digest('hex') !== digest
+        ? null : (this.slotCache || this)._store(canonicalUrl, clientReq.headers, status, statusMessage, upstreamRes.headers, body, policy, requestAt, responseAt);
+      if (resolveInflight) resolveInflight(entry);
+      if (!clientRes.writableEnded && !clientRes.destroyed) {
+        const rawOut = entry ? entry.headers : stripHopByHopHeaders(upstreamRes.headers);
+        const outHeaders = this._router.rewriteResponseHeadersObj(rawOut, syn);
+        if (!clientRes.headersSent)
+          clientRes.writeHead(status, statusMessage, outHeaders);
+        clientRes.end(body);
+      }
+    });
   }
 
   // @provenance rule: rule_mw_packed_digest
@@ -839,143 +616,16 @@ class SharedAssetProxy {
     clientRes.once('close', disconnected);
     clientReq.once('aborted', disconnected);
     const respond = (upstreamRes: import('./upstreamH2').Response) => {
-        if (finished) return void upstreamRes.destroy();
-        response = upstreamRes;
-        const responseAt = Date.now();
-        upstreamRes.once('error', fail);
-        upstreamRes.once('aborted', () => fail(new Error('Upstream aborted')));
-        upstreamRes.once('close', () => { if (!finished) fail(new Error('Upstream closed')); });
-        upstreamRes.once('end', () => { if (!finished) cleanup(); });
-        const write = (chunk: Buffer) => {
-          if (!clientRes.write(chunk)) {
-            upstreamRes.pause();
-            clientRes.once('drain', () => upstreamRes.resume());
-          }
-        };
-        const status = upstreamRes.statusCode || 502;
-        metrics?.response(clientReq.method, status, start);
-        const statusMessage = upstreamRes.statusMessage;
-
-        let policy = tryCache ? evaluateCacheableResponse(status, upstreamRes.headers, clientReq.headers) : null;
-        const digest = syn?.mode === 'rewrite' && process.env.MILLWRIGHT_PACK_ZERO_CHURN === '1' &&
-          clientReq.headers['sec-fetch-dest'] === 'script' && process.env.MILLWRIGHT_PACK_MANIFEST && pinnedDigest(new URL(canonicalUrl));
-        if (policy && !digest && (parsed.protocol === 'https:' || (syn && process.env.MILLWRIGHT_PACK_V8CC === '1')) &&
-            !parseCacheControl(upstreamRes.headers['cache-control']).has('immutable'))
-          policy = null;
-        if (this.slotCache && !this.retainResponse(clientReq, upstreamRes, canonicalUrl))
-          policy = null;
-        const contentLength = parseNonNegativeInt(String(upstreamRes.headers['content-length'] || ''));
-        const tooLarge = contentLength !== null && contentLength > MAX_ENTRY_BYTES;
-
-        if (!policy || tooLarge) {
-          if (resolveInflight) resolveInflight(null);
-          if (tryCache) this.bypassed++;
-
-          if (this._router.shouldInspectBody(syn, status, upstreamRes.headers, false, parsed.pathname)) {
-            const chunks: Buffer[] = [];
-            let total = 0;
-            let overflowed = false;
-            const rawBase = Array.isArray(upstreamRes.rawHeaders) && upstreamRes.rawHeaders.length > 0
-              ? this._router.rewriteResponseRawHeaders(stripHopByHopRawHeaders(upstreamRes.rawHeaders), syn)
-              : null;
-            const objBase = this._router.rewriteResponseHeadersObj(stripHopByHopHeaders(upstreamRes.headers), syn);
-
-            upstreamRes.on('data', (chunk: Buffer) => {
-              if (overflowed) {
-                write(chunk);
-                return;
-              }
-              total += chunk.length;
-              if (total > MAX_REWRITE_BODY_BYTES) {
-                overflowed = true;
-                if (!clientRes.headersSent)
-                  clientRes.writeHead(status, statusMessage, rawBase || objBase);
-                write(Buffer.concat([...chunks, chunk], total));
-                chunks.length = 0;
-                return;
-              }
-              chunks.push(chunk);
-            });
-            upstreamRes.on('end', () => {
-              if (upstreamRes.destroyed) return;
-              if (overflowed) {
-                clientRes.end();
-                return;
-              }
-              const rawBody = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
-              const rewritten = this._router.rewriteDynamicBody(rawBody, syn);
-              const body = syn && process.env.MILLWRIGHT_PACK_V8CC === '1' && status === 200 &&
-                clientReq.headers['sec-fetch-dest'] === 'document' && !upstreamRes.headers['content-security-policy'] &&
-                /^text\/html(?:;|$)/i.test(String(upstreamRes.headers['content-type']))
-                ? this._mapModules(rewritten.body, syn) : rewritten.body;
-              const changed = rewritten.changed || body !== rewritten.body;
-              if (!clientRes.writableEnded && !clientRes.destroyed) {
-                if (!clientRes.headersSent) {
-                  if (changed) {
-                    const updatedHeaders = { ...objBase, 'content-length': String(body.length) };
-                    clientRes.writeHead(status, statusMessage, updatedHeaders);
-                  } else {
-                    clientRes.writeHead(status, statusMessage, rawBase || objBase);
-                  }
-                }
-                clientRes.end(body);
-              }
-            });
-            return;
-          }
-
-          const outHeaders = Array.isArray(upstreamRes.rawHeaders) && upstreamRes.rawHeaders.length > 0
-            ? this._router.rewriteResponseRawHeaders(stripHopByHopRawHeaders(upstreamRes.rawHeaders), syn)
-            : this._router.rewriteResponseHeadersObj(stripHopByHopHeaders(upstreamRes.headers), syn);
-          if (!clientRes.headersSent)
-            clientRes.writeHead(status, statusMessage, outHeaders);
-          upstreamRes.pipe(clientRes);
-          return;
-        }
-
-        const chunks: Buffer[] = [];
-        let total = 0;
-        let overflowed = false;
-
-        upstreamRes.on('data', (chunk: Buffer) => {
-          if (overflowed) {
-            write(chunk);
-            return;
-          }
-          total += chunk.length;
-          if (total > MAX_ENTRY_BYTES) {
-            overflowed = true;
-            if (resolveInflight) resolveInflight(null);
-            const outHeaders = Array.isArray(upstreamRes.rawHeaders) && upstreamRes.rawHeaders.length > 0
-              ? this._router.rewriteResponseRawHeaders(stripHopByHopRawHeaders(upstreamRes.rawHeaders), syn)
-              : this._router.rewriteResponseHeadersObj(stripHopByHopHeaders(upstreamRes.headers), syn);
-            if (!clientRes.headersSent)
-              clientRes.writeHead(status, statusMessage, outHeaders);
-            write(Buffer.concat([...chunks, chunk], total));
-            chunks.length = 0;
-            return;
-          }
-          chunks.push(chunk);
-        });
-
-        upstreamRes.on('end', () => {
-          if (upstreamRes.destroyed) return;
-          if (overflowed) {
-            clientRes.end();
-            return;
-          }
-          const body = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
-          const entry = digest && require('node:crypto').createHash('sha256').update(body).digest('hex') !== digest
-            ? null : (this.slotCache || this)._store(canonicalUrl, clientReq.headers, status, statusMessage, upstreamRes.headers, body, policy, requestAt, responseAt);
-          if (resolveInflight) resolveInflight(entry);
-          if (!clientRes.writableEnded && !clientRes.destroyed) {
-            const rawOut = entry ? entry.headers : stripHopByHopHeaders(upstreamRes.headers);
-            const outHeaders = this._router.rewriteResponseHeadersObj(rawOut, syn);
-            if (!clientRes.headersSent)
-              clientRes.writeHead(status, statusMessage, outHeaders);
-            clientRes.end(body);
-          }
-        });
+      if (finished) return void upstreamRes.destroy();
+      response = upstreamRes;
+      const responseAt = Date.now();
+      upstreamRes.once('error', fail);
+      upstreamRes.once('aborted', () => fail(new Error('Upstream aborted')));
+      upstreamRes.once('close', () => { if (!finished) fail(new Error('Upstream closed')); });
+      upstreamRes.once('end', () => { if (!finished) cleanup(); });
+      const status = upstreamRes.statusCode || 502;
+      metrics?.response(clientReq.method, status, start);
+      this.serveResponse(clientReq, clientRes, upstreamRes, parsed, canonicalUrl, syn, tryCache, resolveInflight, requestAt, responseAt);
     };
     const path = parsed.pathname + parsed.search;
     const fallback = () => {
