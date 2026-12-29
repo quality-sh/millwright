@@ -1,4 +1,154 @@
-# Rust WebDriver Classic baseline: 2,244 of 3,654 oracle passes retained
+# Rust WebDriver Classic: 3,393 of 3,654 oracle passes retained (92.86%)
+
+[Actions 52469176124](https://github.com/quality-sh/millwright/actions/runs/52469176124)
+tested `7bb3d997b45b1b0588c8bf1d6f91b553ada290f1` on `exp/rust-wd-wpt-burndown`.
+All 20 shard jobs succeeded, including the Selenium client steps on both arms.
+The exact-parity gate failed: **261 ChromeDriver passes remain unmatched**.
+The server used its default isolated contexts. Packed mode and V8 cache
+consumption were tested separately in the local Rust suite.
+
+| Measure | [Baseline](https://github.com/quality-sh/millwright/actions/runs/52461011050) | [After](https://github.com/quality-sh/millwright/actions/runs/52469176124) |
+|---|---:|---:|
+| ChromeDriver 151.0.7922.34 | 3,654 / 3,954 | 3,654 / 3,954 |
+| Rust release | 2,299 / 3,954 (58.14%) | 3,546 / 3,954 (89.68%) |
+| Both pass / ChromeDriver passes | 2,244 / 3,654 (61.41%) | 3,393 / 3,654 (92.86%) |
+| ChromeDriver only | 1,410 | 261 |
+| Rust only | 55 | 153 |
+| Neither | 245 | 147 |
+| Rust watchdog stops | 6 | 0 |
+
+The ChromeDriver pass IDs were identical across runs. Rust gained 1,150
+of the original 1,410 losses and lost one previous shared pass, for a net
+gain of **1,149**. In `classic/forward/user_prompts.py::test_default[beforeunload-None]`,
+the URL still ended in `beforeunload.html` instead of `default.html`.
+Neither arm restarted or hit the watchdog in the final run.
+
+## Recovery by original blocker
+
+Each row follows the original disjoint case IDs, regardless of which change
+made the test pass. These are not total pass counts for the affected modules.
+
+| Original failure | Recovered / lost |
+|---|---:|
+| Actions validation, including the six oversized durations | 268 / 268 |
+| Capability validation and merging | 158 / 158 |
+| Shadow-root retrieval and lookup | 146 / 146 |
+| WebAuthn commands | 111 / 111 |
+| Window closure fixture | 79 / 79 |
+| Unknown versus stale element | 77 / 77 |
+| Print Page | 40 / 40 |
+| Special-key metadata | 37 / 37 |
+| Computed label and role | 35 / 35 |
+| Script reference types | 30 / 30 |
+| **Ten groups** | **981 / 981** |
+| Other original losses | 169 / 429 |
+
+The [first rerun](https://github.com/quality-sh/millwright/actions/runs/52468410631)
+retained 3,374 / 3,653. The final run followed corrections to Numpad Enter,
+Semicolon and pointer coordinates. No results were combined across runs.
+
+## Ten largest remaining groups
+
+These disjoint groups account for 190 of the 261 losses. Classify by the
+first matching row, using Rust `pytest.xml` messages and the IDs in `gaps.txt`.
+The counts describe observations, not guaranteed gains.
+
+| Cases | Failure group | Evidence |
+|---:|---|---|
+| 63 | Cross-origin frame access | Chromium reports `Blocked a frame` when reading a different origin's window |
+| 31 | Navigation and `beforeunload` | IDs containing `beforeunload`; wrong URL or dialog state |
+| 24 | Recursive serialization | `Maximum call stack size exceeded`, chiefly window/frame references |
+| 19 | Cookie validation and retrieval | 16 `add_cookie` failures and 3 `get_named_cookie` results missing `sameSite` |
+| 10 | Pen and touch event dispatch | `pointer_pen.py` and `pointer_touch.py`, including mouse events instead of pen/touch |
+| 9 | Click scrolling | `test_partially_visible_does_not_scroll` changes the scroll position |
+| 9 | Collection serialization | `collections.py` and `test_collection_*`, including DOM token and file lists |
+| 9 | Permissions extension | `external/permissions` returns HTTP 404 instead of 400 |
+| 8 | Element Send Keys | File upload focus, append and strict visibility; insertion point and transparent input |
+| 8 | Switch to Frame | Invalid ID types, null input, shadow IDs and out-of-range numbers |
+
+## Reproduction
+
+Use WPT `2c2e79b60e1c9448fe1bd76a8e851215fe6d038f`, Classic only.
+All 20 jobs logged Headless Shell 151.0.7922.34 SHA-256
+`e11fc9ce65c96313476f7ee9844b6fb6a9220fb048693cfe9eee00acf4170a9f`.
+Download into an empty directory. The scorer checks the inventory on both
+arms and exits 1 for any lost oracle pass.
+
+```sh
+gh run download 52469176124 -D results
+python3 conformance/webdriver-wpt/score.py results 10
+```
+
+## Final run by module
+
+|Classic (pass/fail/error/skip)|ChromeDriver|Rust|Oracle passes lost|
+|---|---:|---:|---:|
+|accept_alert|9/0/0/0|8/1/0/0|1|
+|add_cookie|46/1/0/0|30/17/0/0|16|
+|back|47/3/0/0|32/18/0/0|15|
+|close_window|31/0/0/0|31/0/0/0|0|
+|delete_all_cookies|20/1/0/0|20/1/0/0|0|
+|delete_cookie|21/1/0/0|21/1/0/0|0|
+|delete_session|3/0/0/0|3/0/0/0|0|
+|dismiss_alert|9/0/0/0|9/0/0/0|0|
+|element_clear|128/4/0/0|124/8/0/0|7|
+|element_click|117/5/0/0|90/32/0/0|30|
+|element_send_keys|84/7/0/0|80/11/0/0|9|
+|execute_async_script|164/10/0/0|155/19/0/0|19|
+|execute_script|171/20/0/0|165/26/0/0|24|
+|external|121/30/0/0|124/27/0/0|9|
+|find_element|65/5/0/0|66/4/0/0|1|
+|find_element_from_element|65/3/0/0|65/3/0/0|2|
+|find_element_from_shadow_root|68/7/0/0|71/4/0/0|1|
+|find_elements|62/2/0/0|62/2/0/0|1|
+|find_elements_from_element|65/3/0/0|65/3/0/0|2|
+|find_elements_from_shadow_root|68/7/0/0|71/4/0/0|1|
+|forward|44/3/0/0|33/14/0/0|11|
+|fullscreen_window|14/16/0/0|14/16/0/0|0|
+|get_active_element|27/1/0/0|26/2/0/0|2|
+|get_alert_text|7/0/0/0|7/0/0/0|0|
+|get_all_cookies|14/8/0/0|14/8/0/0|0|
+|get_computed_label|34/6/0/0|34/6/0/0|3|
+|get_computed_role|33/3/0/0|33/3/0/0|3|
+|get_current_url|29/1/0/0|27/3/0/0|2|
+|get_element_attribute|52/2/0/0|52/2/0/0|2|
+|get_element_css_value|30/2/0/0|31/1/0/0|1|
+|get_element_property|53/2/0/0|50/5/0/0|5|
+|get_element_rect|31/2/0/0|31/2/0/0|2|
+|get_element_shadow_root|30/3/0/0|32/1/0/0|1|
+|get_element_tag_name|35/9/0/0|39/5/0/0|3|
+|get_element_text|39/3/0/0|36/6/0/0|5|
+|get_named_cookie|25/1/0/0|22/4/0/0|3|
+|get_page_source|20/1/0/0|21/0/0/0|0|
+|get_timeouts|2/1/0/0|2/1/0/0|0|
+|get_title|32/0/0/0|31/1/0/0|1|
+|get_window_handle|22/0/0/0|22/0/0/0|0|
+|get_window_handles|28/0/0/0|27/1/0/0|1|
+|get_window_rect|21/0/0/0|21/0/0/0|0|
+|interface|1/0/0/0|1/0/0/0|0|
+|is_element_enabled|107/2/0/0|106/3/0/0|3|
+|is_element_selected|34/2/0/0|34/2/0/0|2|
+|maximize_window|19/12/0/0|19/12/0/0|0|
+|minimize_window|28/2/0/0|28/2/0/0|0|
+|navigate_to|36/1/0/0|34/3/0/0|2|
+|new_session|360/9/0/0|358/11/0/0|7|
+|new_window|40/2/0/0|34/8/0/0|6|
+|perform_actions|679/68/0/0|687/60/0/0|31|
+|print|54/0/0/0|54/0/0/0|0|
+|refresh|33/1/0/0|27/7/0/0|6|
+|release_actions|8/2/0/0|6/3/1/0|2|
+|send_alert_text|19/0/0/0|16/3/0/0|3|
+|set_timeouts|59/2/0/0|58/3/0/0|1|
+|set_window_rect|80/11/0/0|85/6/0/0|3|
+|status|1/1/0/0|1/1/0/0|0|
+|switch_to_frame|36/2/0/0|28/10/0/0|10|
+|switch_to_parent_frame|9/0/0/0|8/1/0/0|1|
+|switch_to_window|10/0/0/0|10/0/0/0|0|
+|take_element_screenshot|32/8/0/0|32/8/0/0|1|
+|take_screenshot|23/2/0/0|23/2/0/0|0|
+|Total|3654/300/0/0|3546/407/1/0|261|
+
+## Historical baseline: 2,244 of 3,654 oracle passes retained
 
 [Actions 52461011050](https://github.com/quality-sh/millwright/actions/runs/52461011050)
 tested `0bec1fd548ec80c2b0806963583d886adcc5cc15` on `exp/rust-wd-wpt-scorecard`.
@@ -14,7 +164,7 @@ The parity gate failed because Rust lost 1,410 ChromeDriver passes.
 | Only Rust passed | 55 |
 | Neither passed | 245 |
 
-## What ran
+### What ran
 
 The harness from `8a59e9c` ran all Classic tests at WPT
 `2c2e79b60e1c9448fe1bd76a8e851215fe6d038f` (63 modules, no BiDi).
@@ -36,7 +186,7 @@ Rust attempted to wait instead of rejecting the input. Each termination
 counted against Rust; the harness restarted the server for the next case.
 ChromeDriver had no restarts. No first-attempt results were mixed in.
 
-## Ten largest identified blockers
+### Ten largest original blockers
 
 These are disjoint counts of **observed blockers**, not measured gains after
 fixes. Each lost node ID was joined to its Rust JUnit failure or error and
@@ -61,7 +211,7 @@ regressions would give 3,006 / 3,654 (82.266%) parity. All ten cover 981
 losses, or 3,225 / 3,654 (88.259%) under the same assumption. The remaining
 429 losses are outside these signatures. Rerun after each change to measure gains.
 
-## All 63 modules
+### Original run by module
 
 Download `gh run download 52461011050 -D results` into an empty directory,
 then run `python3 conformance/webdriver-wpt/score.py results 10`. The scorer
