@@ -33,7 +33,7 @@ async function main() {
   }
   // Subcommand: `millwright coord [args...]` launches the Rust work-stealing HTTP coordinator
   if (process.argv[2] === 'coord') {
-    const { resolveSchedBinary } = require(path.join(__dirname, '../src/schedulerBridge.js'));
+    const { resolveSchedBinary } = require('../dist/schedulerBridge.js');
     const bin = resolveSchedBinary();
     if (!bin) {
       throw new Error('[millwright] millwright-sched binary not found; build with `cargo build --release --bin millwright-sched` or install platform package');
@@ -60,7 +60,7 @@ async function main() {
       parseProfileCliArgs,
       runWorkloadProfile,
       formatProfileReport,
-    } = require(path.join(__dirname, '../src/workloadProfiler.js'));
+    } = require('../dist/workloadProfiler.js');
     const budget = detectResourceBudget();
     const defaultSampleWorkers = Math.min(4, Math.max(2, Math.floor(budget.effectiveCpus || 2)));
     const parsed = parseProfileCliArgs(process.argv.slice(3), defaultSampleWorkers);
@@ -128,7 +128,7 @@ async function main() {
     MILLWRIGHT_PACK_HOST_INVARIANT_ASSETS: packHostInvariantAssets ? '1' : '0',
   });
   if (!timewarp) delete process.env.MILLWRIGHT_TIMEWARP;
-  require('../src/patchLoader.js');
+  require('../dist/patchLoader.js');
   const budget = detectResourceBudget();
   const rendererLimit = configuredRendererLimit || (packRenderers ? String(budget.packedRendererLimit) : '');
 
@@ -152,7 +152,7 @@ async function main() {
 
   const playwrightPkgDir = path.dirname(require.resolve('@playwright/test/package.json'));
   const playwrightCli = path.join(playwrightPkgDir, 'cli.js');
-  const runtimeBootstrapPath = path.join(__dirname, '../src/runtimeBootstrap.js');
+  const runtimeBootstrapPath = path.join(__dirname, '../dist/runtimeBootstrap.js');
   const chromeBin = resolveChromiumExecutable();
   const pwArgs = passthrough.length === 0 ? ['test'] : passthrough;
   const serializedPackConfig = JSON.stringify(packConfig);
@@ -193,7 +193,7 @@ async function main() {
   }
 
   // 'thread' and 'process' modes: launch pooled loopback BrowserServer roots + spawn coordinator
-  const { sharedAssetProxy } = require(path.join(__dirname, '../src/assetCache.js'));
+  const { sharedAssetProxy } = require('../dist/assetCache.js');
   let proxyUrl = null;
   if (assetCache && rootCount > 0) {
     proxyUrl = await sharedAssetProxy.ensureStarted();

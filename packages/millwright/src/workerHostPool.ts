@@ -1,4 +1,4 @@
-import type { AssetProxy, ExitCode, HostCommand, HostControl, HostEvent, WorkerCommand, WorkerEvent } from './types/contracts.js';
+import type { ExitCode, HostCommand, HostControl, HostEvent, WorkerCommand, WorkerEvent } from './types/contracts.js';
 
 interface HostSlot {
   hostId: number;
@@ -29,7 +29,7 @@ import child_process = require('node:child_process');
 import { EventEmitter } from 'node:events';
 import fs = require('node:fs');
 import path = require('node:path');
-const { sharedAssetProxy }: { sharedAssetProxy: AssetProxy } = require('../src/assetCache.js');
+import { sharedAssetProxy } from './assetCache.js';
 
 const origFork = child_process.fork.bind(child_process);
 const workerHostEntryPath = path.join(__dirname, 'workerHostEntry.js');
@@ -190,13 +190,13 @@ class WorkerHostPool {
   _vwSeq = 1;
   _sharedProxyUrl: string | null = null;
   _ownsSharedProxy = false;
-  _virtualWorkersByPid: Map<number, ShardedVirtualWorkerHandle> | null = null;
+  _virtualWorkersByPid: Map<number, Pick<ShardedVirtualWorkerHandle, 'kill'>> | null = null;
   _nextPidFn: (() => number) | null = null;
   _aggPackStats = { packed: 0, isolated: 0, reasons: new Map<string, number>() };
   _allTrackedV8Dirs = new Set<string>();
   _exitHookInstalled = false;
 
-  attachVirtualRegistry(virtualWorkersByPid: Map<number, ShardedVirtualWorkerHandle>, nextPidFn: () => number) {
+  attachVirtualRegistry(virtualWorkersByPid: Map<number, Pick<ShardedVirtualWorkerHandle, 'kill'>>, nextPidFn: () => number) {
     this._virtualWorkersByPid = virtualWorkersByPid;
     this._nextPidFn = nextPidFn;
   }

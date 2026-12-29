@@ -7,7 +7,7 @@ import type { WarmContext, WarmEntry } from './types/contracts.js';
 
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { workerStorage, sharedBrowserPool } from './asyncContext.js';
-const { getTimewarpInitScript }: { getTimewarpInitScript(): string | null } = require('../src/timewarp.js');
+import { getTimewarpInitScript } from './timewarp.js';
 
 const DISQUALIFYING_KEYS = new Set([
   'recordVideo',

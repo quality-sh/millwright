@@ -24,7 +24,9 @@ test('packed CLI loads compiled modules once through both CJS and ESM', async t 
   execFileSync('tar', ['-xf', path.join(temp, pack.filename), '--strip-components=1', '-C', root]);
   const require = createRequire(path.join(root, 'package.json'));
   for (const name of ['profiles', 'configLoader', 'localIdentity', 'autotuner', 'upstreamH2', 'upstreamStats',
-    'singleFlight', 'workStealClient', 'schedulerBridge', 'asyncContext', 'warmPool', 'workerHostPool']) {
+    'singleFlight', 'workStealClient', 'schedulerBridge', 'asyncContext', 'warmPool', 'workerHostPool',
+    'assetCache', 'lazyPaintDriver', 'packedRendererPool', 'slotProxy', 'syntheticOriginRouter',
+    'timewarp', 'v8CodeCachePool', 'workloadProfiler', 'patchLoader', 'runtimeBootstrap']) {
     const api = require(`./src/${name}.js`);
     assert.equal(api, require(`./dist/${name}.js`));
     const esm = await import(pathToFileURL(path.join(root, `src/${name}.js`)));

@@ -3,14 +3,11 @@
     "target": "ES2022",
     "module": "NodeNext",
     "noEmit": true,
-    "allowJs": true,
-    "checkJs": true,
     "strict": true,
     "skipLibCheck": true
   },
   "include": [
     "packages/millwright/src/**/*.ts",
-    "packages/millwright/src/**/*.mts",
-    "packages/millwright/src/packedRendererPool.js"
+    "packages/millwright/src/**/*.mts"
   ]
 }

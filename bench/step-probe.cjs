@@ -46,12 +46,13 @@ module.exports = class StepProbe {
     const cpu = process.cpuUsage();
     // A paired run loads its pools from the selected ref, not the reporter checkout.
     const src = process.env.BENCH_CLI_SRC || path.resolve(__dirname, '../packages/millwright/src');
-    const slots = require.cache[path.join(src, 'v8CodeCachePool.js')]?.exports.v8CodeCachePool;
+    const cached = file => (require.cache[path.resolve(src, '../dist', file)] ?? require.cache[path.join(src, file)])?.exports;
+    const slots = cached('v8CodeCachePool.js')?.v8CodeCachePool;
     fs.writeFileSync(process.env.BENCH_STEPS, JSON.stringify({
       assetCache: process.env.MILLWRIGHT_ASSET_CACHE === undefined ? null : process.env.MILLWRIGHT_ASSET_CACHE === '1',
       slotReuse: slots ? { hits: slots.hits, misses: slots.misses } : null,
       resets: this.resets,
-      pack: require.cache[path.join(src, 'packedRendererPool.js')]?.exports.packedRendererPool.getStats(),
+      pack: cached('packedRendererPool.js')?.packedRendererPool.getStats(),
       cpus: os.availableParallelism(),
       processCpuSec: (cpu.user + cpu.system) / 1e6,
       loopBusy: performance.eventLoopUtilization(this.start).utilization,

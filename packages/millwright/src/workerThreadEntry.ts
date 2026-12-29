@@ -15,7 +15,7 @@ if (!parentPort) {
 }
 
 // 1. Install Millwright's in-memory Provenance patches inside this V8 isolate BEFORE loading Playwright.
-require('../src/patchLoader.js');
+require('./patchLoader.js');
 
 // 2. Make POSIX signal listener calls safe inside worker_threads (Node throws ERR_WORKER_UNSUPPORTED_OPERATION on process.on('SIGINT')).
 const SIGNAL_EVENTS = new Set([

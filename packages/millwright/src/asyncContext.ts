@@ -1,13 +1,13 @@
 import type { Browser, BrowserContextOptions, LaunchOptions } from 'playwright';
 import type { PlaywrightWorkerOptions, PlaywrightTestOptions } from '@playwright/test';
-import type { AssetProxy, Flights, PackedProfile, WorkerStore } from './types/contracts.js';
+import type { Flights, PackedProfile, WorkerStore } from './types/contracts.js';
 // Shared AsyncLocalStorage context & in-process pooled Browser manager for
 // Millwright's single-isolate virtual worker engine (--worker-isolation=virtual).
 
 import { AsyncLocalStorage } from 'node:async_hooks';
-const { sharedAssetProxy }: { sharedAssetProxy: AssetProxy } = require('../src/assetCache.js');
+import { sharedAssetProxy } from './assetCache.js';
 
-type ProjectUse = Partial<PlaywrightWorkerOptions & PlaywrightTestOptions>;
+export type ProjectUse = Partial<PlaywrightWorkerOptions & PlaywrightTestOptions>;
 interface RunnerConfig {
   config: { workers: number };
   projects: { id: string; project: { use: ProjectUse } }[];
@@ -169,7 +169,7 @@ class SharedBrowserPool {
         userAgent: use.userAgent, deviceScaleFactor: use.deviceScaleFactor,
       }));
     if (process.env.MILLWRIGHT_V8_FAST_RESET === '1' && process.env.MILLWRIGHT_V8_CODE_CACHE === '1') {
-      const { v8CodeCachePool }: { v8CodeCachePool: { prewarm(use: ProjectUse, options: LaunchOptions, count: number): Promise<void> } } = require('../src/v8CodeCachePool.js');
+      const { v8CodeCachePool }: typeof import('./v8CodeCachePool.js') = require('./v8CodeCachePool.js');
       launches.push(v8CodeCachePool.prewarm(use, options, Math.min(config.config.workers, groups.length)));
     }
     await Promise.allSettled(launches);

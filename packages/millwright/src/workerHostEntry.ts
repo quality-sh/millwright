@@ -1,4 +1,4 @@
-import type { ExitCode, HostCommand, HostEvent, PackStats, RunnerParams, WorkerMain, WorkerStore } from './types/contracts.js';
+import type { ExitCode, HostCommand, HostEvent, RunnerParams, WorkerMain, WorkerStore } from './types/contracts.js';
 
 type WorkerFactory = (params: RunnerParams) => WorkerMain;
 declare global {
@@ -21,7 +21,7 @@ interface WorkerEntry {
 import fs = require('node:fs');
 
 // Apply Millwright's in-memory Playwright patches BEFORE loading @playwright/test
-require('../src/patchLoader.js');
+require('./patchLoader.js');
 require('@playwright/test');
 
 import {
@@ -31,8 +31,8 @@ import {
   sharedBrowserPool,
 } from './asyncContext.js';
 import { warmContextPool } from './warmPool.js';
-const { v8CodeCachePool }: { v8CodeCachePool: { closeAll(): Promise<void> } } = require('../src/v8CodeCachePool.js');
-const { packedRendererPool }: { packedRendererPool: { getStats(): PackStats; closeAll(): Promise<void> } } = require('../src/packedRendererPool.js');
+import { v8CodeCachePool } from './v8CodeCachePool.js';
+import { packedRendererPool } from './packedRendererPool.js';
 
 installProcessHooks();
 
