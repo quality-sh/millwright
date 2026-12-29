@@ -1,5 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { mkdirSync, copyFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, lstatSync } from 'node:fs';
+import { copyFile, writeFile } from 'node:fs/promises';
+import { expect } from './expect.ts';
 import { dirname, resolve, sep } from 'node:path';
 import type { BrowserContextOptions, LaunchOptions } from 'playwright-core';
 
@@ -13,12 +15,24 @@ export type Settings = {
 export interface Use extends BrowserContextOptions, Values {
   launchOptions?: LaunchOptions;
   contextOptions?: BrowserContextOptions;
-  trace?: string;
+  trace?: string | { mode: string };
+  actionTimeout?: number;
+  navigationTimeout?: number;
+  channel?: string;
+  headless?: boolean;
+  configDir?: string;
+  exposeClock?: boolean;
   screenshot?: string;
 }
 export type Status = 'passed' | 'failed' | 'timedOut' | 'skipped';
 export type Attachment = { name: string; path: string; contentType: string };
 export type Identity = {
+  titlePath: string[];
+  tags: string[];
+  annotations: Values[];
+  project: { name: string; outputDir: string };
+  repeatEachIndex: number;
+  expectTimeout: number;
   file: string;
   title: string;
   workerIndex: number;
@@ -26,6 +40,7 @@ export type Identity = {
   retry: number;
   outputDir: string;
 };
+class StepSkip extends Error {}
 export class Skip extends Error {}
 export class Deadline extends Error {}
 export function errorOf(e: unknown) {
@@ -36,10 +51,49 @@ export function inside(root: string, ...parts: string[]) {
   if (!path.startsWith(resolve(root) + sep)) {
     throw Error('Path outside artifact directory');
   }
-  mkdirSync(dirname(path), { recursive: true });
+  checkPath(path);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   return path;
 }
+export function checkPath(path: string) {
+  for (let p = resolve(path); p !== dirname(p); p = dirname(p)) {
+    if (lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw Error('Symlink in artifact path');
+    }
+  }
+}
 export class ActiveTest {
+  declare titlePath: string[];
+  declare tags: string[];
+  declare annotations: Values[];
+  declare project: Identity['project'] & { use?: Use };
+  declare expectTimeout: number;
+  env = { ...process.env };
+  get duration() {
+    return Date.now() - this.started;
+  }
+  get error() {
+    return this.errors[0];
+  }
+  snapshotPath(...parts: string[]) {
+    return inside(`${this.file}-snapshots`, ...parts);
+  }
+  skip(condition = true, reason = 'Skipped') {
+    if (condition) {
+      throw new Skip(reason);
+    }
+  }
+  fixme = this.skip;
+  slow(condition = true) {
+    if (condition) {
+      this.setTimeout(this.timeout * 3);
+    }
+  }
+  fail(condition = true) {
+    if (condition) {
+      this.expectedStatus = 'failed';
+    }
+  }
   declare file: string;
   declare title: string;
   declare outputDir: string;
@@ -59,7 +113,6 @@ export class ActiveTest {
     Object.assign(this, id);
     const outputDir = dirname(dirname(id.outputDir));
     this.config = { projects: [{ outputDir }] };
-    mkdirSync(id.outputDir, { recursive: true, mode: 0o700 });
   }
   setTimeout(ms: number) {
     clearTimeout(this.timer);
@@ -82,14 +135,14 @@ export class ActiveTest {
     }
   }
   outputPath(...parts: string[]) {
-    return inside(this.outputDir, ...parts);
+    return parts.length ? inside(this.outputDir, ...parts) : this.outputDir;
   }
   async attach(name: string, data: { path?: string; body?: string | Buffer; contentType?: string }) {
     const path = this.outputPath('attachments', `${this.attachments.length}-${name.replace(/\W/g, '-')}`);
     if (data.path) {
-      copyFileSync(data.path, path);
+      await copyFile(data.path, path);
     } else if (data.body !== undefined) {
-      writeFileSync(path, data.body);
+      await writeFile(path, data.body);
     } else {
       throw Error('Attachment requires path or body');
     }
@@ -107,6 +160,8 @@ export function info() {
 export class Suite {
   conditions: { predicate: Body; apply: () => void }[] = [];
   title = '';
+  tags: string[] = [];
+  annotations: Values[] = [];
   settings: Partial<Settings> = {};
   use: Use = {};
   only = false;
@@ -118,7 +173,33 @@ export class Suite {
   beforeEach: Body[] = [];
   afterEach: Body[] = [];
 }
-export type Spec = { title: string; body: Body; suites: Suite[]; definitions: Values };
+export type Definitions = Map<string, unknown[]>;
+export type Spec = { title: string; line: number; body: Body; suites: Suite[]; definitions: Definitions };
+function metadata(details: unknown) {
+  if (!details || typeof details !== 'object') {
+    return { tags: [], annotations: [] };
+  }
+  const { tag, annotation }: Values = Object.fromEntries(Object.entries(details));
+  return {
+    tags: [tag].flat().filter((x): x is string => typeof x === 'string'),
+    annotations: [annotation].flat().filter((x): x is Values => !!x && typeof x === 'object'),
+  };
+}
+function layers(base: Definitions, extra: Definitions) {
+  const map = new Map(base);
+  for (const [key, defs] of extra) {
+    map.set(key, [...new Set([...(map.get(key) ?? []), ...defs])]);
+  }
+  return map;
+}
+function line() {
+  return Number(
+    new Error().stack
+      ?.split('\n')
+      .find((l) => l.includes('.spec.') || l.includes('.test.'))
+      ?.match(/:(\d+):\d+\)?$/)?.[1],
+  );
+}
 export const collection = new AsyncLocalStorage<{ suites: Suite[]; specs: Spec[] }>();
 function catalog() {
   const state = collection.getStore();
@@ -137,6 +218,7 @@ function describeAs(flags: Partial<Suite>) {
     suites.push(
       Object.assign(new Suite(), flags, {
         settings: { ...flags.settings },
+        ...metadata(details),
         title: typeof name === 'string' ? name : '',
       }),
     );
@@ -153,7 +235,10 @@ function describeAs(flags: Partial<Suite>) {
 }
 function mode(mode: Settings['mode']) {
   const settings = { mode };
-  return Object.assign(describeAs({ settings }), { only: describeAs({ settings, only: true }) });
+  return Object.assign(describeAs({ settings }), {
+    only: describeAs({ settings, only: true }),
+    skip: describeAs({ settings, skip: true }),
+  });
 }
 const describe = Object.assign(describeAs({}), {
   only: describeAs({ only: true }),
@@ -172,7 +257,10 @@ function hook(kind: 'beforeEach' | 'afterEach' | 'beforeAll' | 'afterAll') {
     suite()[kind].push(body);
   };
 }
-function define(definitions: Values) {
+function declaration(x: unknown, y: unknown): x is string {
+  return typeof x === 'string' && !y && !active.getStore();
+}
+function define(definitions: Definitions) {
   function declare(flags: Partial<Suite>) {
     return (title: string, details: Values | Body, callback?: Body) => {
       const body = typeof details === 'function' ? details : callback;
@@ -182,9 +270,10 @@ function define(definitions: Values) {
       const state = catalog();
       state.specs.push({
         title,
+        line: line(),
         body,
         definitions,
-        suites: [...state.suites, Object.assign(new Suite(), flags)],
+        suites: [...state.suites, Object.assign(new Suite(), flags, metadata(details))],
       });
     };
   }
@@ -196,6 +285,10 @@ function define(definitions: Values) {
     ): void {
       if (typeof condition === 'function') {
         suite().conditions.push({ predicate: condition, apply: () => apply(true, reason) });
+        return;
+      }
+      if (declaration(condition, reason)) {
+        declare({ [kind]: true })(condition, () => {});
         return;
       }
       if (typeof condition === 'string' && callback) {
@@ -214,14 +307,7 @@ function define(definitions: Values) {
         suite()[kind] = true;
         return;
       }
-      if (kind === 'skip') {
-        throw new Skip(String(reason ?? 'Skipped'));
-      }
-      if (kind === 'fail') {
-        current.expectedStatus = 'failed';
-      } else {
-        current.setTimeout(current.timeout * 3);
-      }
+      current[kind](true, String(reason ?? 'Skipped'));
     }
     return apply;
   }
@@ -234,6 +320,9 @@ function define(definitions: Values) {
     fail: modifier('fail'),
     slow: modifier('slow'),
     info,
+    get expect() {
+      return expect;
+    },
     setTimeout(ms: number) {
       if (active.getStore()) {
         info().setTimeout(ms);
@@ -248,12 +337,26 @@ function define(definitions: Values) {
     afterEach: hook('afterEach'),
     beforeAll: hook('beforeAll'),
     afterAll: hook('afterAll'),
-    extend: (extra: Values) => define({ ...definitions, ...extra }),
+    extend: (extra: Values) =>
+      define(layers(definitions, new Map(Object.entries(extra).map(([k, v]) => [k, [v]])))),
     step: Object.assign(
-      async <T>(title: string, fn: () => Promise<T>) => {
+      async <T>(title: string, fn: (step: Pick<ActiveTest, 'skip' | 'attach'>) => Promise<T>) => {
         try {
-          return await fn();
+          return await fn({
+            skip: (condition = true) => {
+              if (condition) {
+                throw new StepSkip();
+              }
+            },
+            attach: info().attach.bind(info()),
+          });
         } catch (e) {
+          if (e instanceof StepSkip) {
+            return;
+          }
+          if (e instanceof Skip || e instanceof Deadline) {
+            throw e;
+          }
           throw Error(`${title}: ${errorOf(e).message}`, { cause: e });
         }
       },
@@ -261,7 +364,7 @@ function define(definitions: Values) {
     ),
   });
 }
-export const test = define({});
-export function mergeTests(...tests: { definitions: Values }[]) {
-  return define(tests.reduce<Values>((defs, t) => ({ ...defs, ...t.definitions }), {}));
+export const test = define(new Map());
+export function mergeTests(...tests: { definitions: Definitions }[]) {
+  return define(tests.reduce<Definitions>((defs, t) => layers(defs, t.definitions), new Map()));
 }

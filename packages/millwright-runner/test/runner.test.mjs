@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { resolve } from 'node:path';
 
@@ -179,4 +179,148 @@ test('scheduler protocol rejects a zero target before dispatch', (t) => {
   });
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Invalid scheduler reply/);
+});
+test('four CJS workers retry independently', (t) => {
+  const { results, code } = run(
+    t,
+    `const {test}=require('@playwright/test');test.describe.configure({mode:'parallel'});for(let i=0;i<4;i++)test(String(i),async({},info)=>{if(!info.retry)throw Error('retry')})`,
+    ['--workers=4', '--retries=1'],
+    {},
+    'cjs',
+  );
+  assert.equal(results.filter((r) => r.status === 'passed').length, 4);
+  assert.equal(code, 0);
+});
+test('route and console callbacks keep their slot', (t) => {
+  const { results, code, peakOverlap } = run(
+    t,
+    `import {test,expect} from '@playwright/test';test.describe.configure({mode:'parallel'});for(let i=0;i<4;i++)test(String(i),async({page},info)=>{const seen=[];page.on('console',()=>seen.push(test.info().title));await page.route('**/*',r=>{seen.push(test.info().title);return r.fulfill({contentType:'text/html',body:'<script>console.log(1)</script>'})});await page.goto('http://slot.test');expect(seen).toEqual([info.title,info.title])})`,
+    ['--workers=4'],
+  );
+  assert.equal(code, 0, JSON.stringify(results));
+  assert.ok(peakOverlap > 1);
+});
+test('overrides resolve parent page and custom layers', (t) => {
+  const { code, results } = run(
+    t,
+    `import {test as base,expect} from '@playwright/test';const test=base.extend({x:1}).extend({x:async({x},use)=>use(x+1),page:async({page},use)=>{await page.setContent('ready');await use(page)}});test('layers',async({x,page})=>{expect(x).toBe(2);expect(await page.textContent('body')).toBe('ready')})`,
+  );
+  assert.equal(code, 0, JSON.stringify(results));
+});
+test('skip declarations, steps and conditional setup', (t) => {
+  const { results } = run(
+    t,
+    `import {test} from 'playwright/test';test.fixme('todo');test.skip('later');test('step',async()=>test.step('skip',async step=>test.skip()));test('live',({},info)=>test.expect(info.titlePath.at(-1)).toBe('live'));test.describe('conditional',()=>{test.skip(()=>true);test.afterEach(()=>{throw Error('not entered')});test('hidden',()=>{})})`,
+  );
+  assert.deepEqual(
+    results.map((r) => r.status),
+    ['skipped', 'skipped', 'skipped', 'passed', 'skipped'],
+  );
+});
+test('rejection belongs to one of two concurrent slots', (t) => {
+  const { results } = run(
+    t,
+    `import {test} from '@playwright/test';test.describe.configure({mode:'parallel'});test('reject',async()=>{Promise.reject(Error('owner'));await new Promise(r=>setTimeout(r,30))});test('sibling',async()=>{await new Promise(r=>setTimeout(r,120))})`,
+    ['--workers=2'],
+  );
+  assert.deepEqual(results.map((r) => [r.title, r.status]).sort(), [
+    ['reject', 'failed'],
+    ['sibling', 'passed'],
+  ]);
+  assert.equal(results[0].errors[0].message, 'owner');
+});
+test('worker fixtures reuse slots and teardown timeout cannot stall exit', (t) => {
+  const { results } = run(
+    t,
+    `import {test as base,expect} from '@playwright/test';let setups=0;const test=base.extend({shared:[async({},use)=>use(++setups),{scope:'worker'}],hung:async({},use)=>{await use(1);await new Promise(()=>{})}});test.describe.configure({mode:'parallel'});for(let i=0;i<4;i++)test('case '+i,({shared})=>expect(shared).toBe(1));test('hang',({hung})=>test.setTimeout(100))`,
+  );
+  assert.deepEqual(
+    results.map((r) => r.status),
+    ['passed', 'passed', 'passed', 'passed', 'timedOut'],
+  );
+  assert.equal(new Set(results.map((r) => r.workerIndex)).size, 1);
+});
+test('configured, extended, merged and polled soft assertions retain the owner', (t) => {
+  const { results } = run(
+    t,
+    `import {test,expect,mergeExpects} from '@playwright/test';const x=expect.extend({toPass(){return {pass:false,message:()=> 'custom'}}});test('soft',async()=>{expect.configure({soft:true})(1).toBe(2);mergeExpects(x).soft(1).toPass();await expect.soft.poll(()=>1,{timeout:50}).toBe(2);expect.soft.configure({timeout:50})(1).toBe(2)})`,
+  );
+  assert.equal(results[0].errors.length, 4, JSON.stringify(results));
+});
+test(
+  'packed pages use different synthetic hosts and one renderer pool',
+  { skip: !process.env.MW_PACKED_PROXY },
+  (t) => {
+    const { results, code } = run(
+      t,
+      `import {test,expect} from '@playwright/test';test.use({baseURL:'https://example.com'});test.describe.configure({mode:'parallel'});for(let i=0;i<2;i++)test('packed '+i,async({page},info)=>{await page.route('**/*',r=>r.fulfill({body:'ok'}));await page.goto('/probe');const host=new URL(page.url()).hostname;expect(host.endsWith('.localhost')).toBeTruthy();await info.attach(host,{body:'host'})})`,
+      ['--pack-renderers', '--workers=2'],
+      { MW_ASSET_PROXY: process.env.MW_PACKED_PROXY, MW_SUT_ORIGIN: 'https://example.com' },
+    );
+    assert.equal(code, 0, JSON.stringify(results));
+    assert.equal(new Set(results.map((r) => r.attachments[0].name)).size, 2);
+  },
+);
+test('virtual exit does not interrupt an overlapping sibling', (t) => {
+  const { results } = run(
+    t,
+    `import {test} from '@playwright/test';test.describe.configure({mode:'parallel'});test('exit',async()=>{await new Promise(r=>setTimeout(r,40));process.exit(17)});test('sibling',async()=>{await new Promise(r=>setTimeout(r,150))})`,
+    ['--workers=2'],
+  );
+  assert.deepEqual(results.map((r) => [r.title, r.status]).sort(), [
+    ['exit', 'failed'],
+    ['sibling', 'passed'],
+  ]);
+  assert.match(results[0].errors[0].message, /exited unexpectedly/);
+});
+test('a skipped step continues the test', (t) => {
+  const { results } = run(
+    t,
+    `import {test} from '@playwright/test';test('step',async()=>{await test.step('part',async step=>step.skip());throw Error('continued')})`,
+  );
+  assert.equal(results[0].errors[0]?.message, 'continued');
+});
+test('strict browser and launch options, changing profiles in one slot', (t) => {
+  const { results } = run(
+    t,
+    `import {test} from '@playwright/test';test('safe',async({browser})=>{await browser.newContext()});test.describe('unsafe',()=>{test.use({launchOptions:{args:['--ignore-certificate-errors']}});test('args',async({browser})=>{})});test('context',async({browser})=>{await browser.newContext({ignoreHTTPSErrors:true})})`,
+    ['--strict-isolation'],
+  );
+  assert.equal(results[0].status, 'passed');
+  for (const r of results.slice(1)) {
+    assert.match(r.errors[0]?.message ?? '', /Strict isolation/);
+  }
+});
+test('project dependencies, config hooks, path aliases and reporter arrays', (t) => {
+  const dir = mkdtempSync(resolve('evidence/projects-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const write = (name, text) => writeFileSync(resolve(dir, name), text);
+  write(
+    'playwright.config.mts',
+    `import {defineConfig} from 'playwright/test';export default defineConfig({workers:'10%',reporter:[['html',{outputFolder:'site'}],['json']],globalSetup:'./start.ts',globalTeardown:'./end.ts',projects:[{name:'seed',testMatch:'**/seed.spec.ts',teardown:'clean'},{name:'clean',testMatch:'**/clean.spec.ts'},{name:'main',dependencies:['seed'],use:{baseURL:'https://example.com'},testMatch:'**/main.spec.ts'}]})`,
+  );
+  write('start.ts', `export default ()=>{process.env.INIT='yes'}`);
+  write('end.ts', `import {writeFileSync} from 'node:fs';export default ()=>writeFileSync('done','ok')`);
+  write('tsconfig.json', JSON.stringify({ compilerOptions: { paths: { '@utils/*': ['./lib/*'] } } }));
+  mkdirSync(resolve(dir, 'lib'));
+  write('lib/counter.ts', 'let n=0;export function next(){return ++n}');
+  for (const name of ['seed', 'clean']) {
+    write(name + '.spec.ts', `import {test} from 'playwright/test';test('${name}',()=>{})`);
+  }
+  write(
+    'main.spec.ts',
+    `import {test,expect} from 'playwright/test';import {next} from '@utils/counter';test.describe.parallel('suite',{tag:'@tag'},()=>{for(let i=0;i<2;i++)test('case'+i,async({baseURL},info)=>{console.log('log');expect(info.project.use.baseURL).toBe(baseURL);expect(process.env.INIT).toBe('yes');expect(next()).toBe(1);await new Promise(r=>setTimeout(r,80))})})`,
+  );
+  const result = spawnSync(process.execPath, [resolve('src/runner.ts'), '--project=main', '--workers=2'], {
+    cwd: dir,
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const { results } = JSON.parse(result.stdout);
+  assert.deepEqual(
+    results.map((r) => r.project.name),
+    ['seed', 'main', 'main', 'clean'],
+  );
+  assert.ok(existsSync(resolve(dir, 'done')));
+  assert.ok(existsSync(resolve(dir, 'site/index.html')));
 });

@@ -77,11 +77,13 @@ class Admission {
     }
   }
 }
-type Claim = { action: 'done' | 'wait' } | { action: 'run'; group_key: string; lease_id: number };
+type Claim = { action: 'done' | 'wait' | 'stop' } | { action: 'run'; group_key: string; lease_id: number };
 type Acknowledgment = { accepted: boolean; stop: boolean };
 class Queue {
   groups: Map<string, Group>;
-  url = env.MILLWRIGHT_COORDINATOR_URL;
+  url = env.MILLWRIGHT_COORDINATOR_URL?.replace(/\/+$/, '');
+  leases = new Set<number>();
+  timer?: NodeJS.Timeout;
   runner = env.MILLWRIGHT_RUNNER_ID || `${hostname()}-${process.pid}`;
   stopped = false;
   constructor(groups: Group[]) {
@@ -127,8 +129,12 @@ class Queue {
       const claim = await this.post<Claim>('claim', {
         runner_id: this.runner,
         preferred_worker_hashes: [],
-        wait_for_reclaim: false,
+        wait_for_reclaim: true,
       });
+      if (claim.action === 'stop') {
+        this.stopped = true;
+        return null;
+      }
       if (claim.action === 'done') {
         return null;
       }
@@ -154,8 +160,9 @@ class Queue {
     const start = Date.now();
     const runner_id = this.runner;
     const lease = { runner_id, lease_id: id, group_key: group.key };
-    const timer = setInterval(() => {
-      this.post<Acknowledgment>('heartbeat', { runner_id, lease_ids: [id] })
+    this.leases.add(id);
+    this.timer ??= setInterval(() => {
+      this.post<Acknowledgment>('heartbeat', { runner_id, lease_ids: [...this.leases] })
         .then((r) => {
           this.stopped ||= r.stop;
         })
@@ -177,55 +184,84 @@ class Queue {
       await this.post('release', lease);
       throw e;
     } finally {
-      clearInterval(timer);
+      this.leases.delete(id);
+      if (!this.leases.size) {
+        clearInterval(this.timer);
+        this.timer = undefined;
+      }
     }
   }
 }
-export async function schedule(plan: Plan, run: (group: Group, slot: number) => Promise<number>) {
+let scheduler: Admission | undefined;
+export function stopScheduler() {
+  scheduler?.child.kill('SIGKILL');
+}
+export async function schedule(
+  plan: Plan,
+  run: (group: Group, slot: number, stop: () => boolean) => Promise<number>,
+) {
   const queue = new Queue(plan.groups);
   await queue.register(plan.maxFailures);
-  const gate = new Admission(plan.workers);
-  let failures = 0;
   const adaptive = process.argv.includes('--adaptive');
+  const gate = (scheduler = adaptive || env.MILLWRIGHT_SCHED ? new Admission(plan.workers) : undefined);
+  let failures = 0;
+  let change = Promise.withResolvers<void>();
+  function wake() {
+    change.resolve();
+    change = Promise.withResolvers<void>();
+  }
   async function loop(slot: number) {
     while (!queue.stopped) {
-      if (adaptive && slot >= gate.target) {
-        await delay(50);
+      if (adaptive && gate && slot >= gate.target) {
+        await change.promise;
         continue;
       }
       const lease = await queue.claim();
       if (!lease) {
-        queue.stopped = true;
+        if (!queue.url) {
+          queue.stopped = true;
+        }
+        wake();
         return;
       }
       const { group, id } = lease;
-      const start = performance.now();
-      await gate.send('dispatch', { slot, job: group.key });
-      const count = await queue.execute(group, id, () => run(group, slot));
+      const count = await queue.execute(group, id, async () => {
+        const start = performance.now();
+        await gate?.send('dispatch', { slot, job: group.key });
+        try {
+          return await run(group, slot, () => !!queue.url && queue.stopped);
+        } finally {
+          await gate?.send('complete', { slot, duration_ms: performance.now() - start });
+          wake();
+        }
+      });
       failures += count;
-      await gate.send('complete', { slot, duration_ms: performance.now() - start });
       if (plan.maxFailures && failures >= plan.maxFailures) {
         queue.stopped = true;
+        wake();
       }
     }
   }
-  const timer = setInterval(() => {
-    if (adaptive) {
-      gate.send('sample').catch(() => {
-        queue.stopped = true;
-      });
-    }
-  }, 250);
+  const timer = adaptive
+    ? setInterval(() => {
+        gate?.send('sample').then(wake, () => {
+          queue.stopped = true;
+          wake();
+        });
+      }, 250)
+    : undefined;
   try {
-    await gate.send('init', { workers: plan.workers });
+    await gate?.send('init', { workers: plan.workers });
     await Promise.all(Array.from({ length: plan.workers }, (_, slot) => loop(slot)));
     clearInterval(timer);
-    await gate.send('stats');
-    await gate.send('quit');
+    await gate?.send('stats');
+    await gate?.send('quit');
     return failures;
   } finally {
     queue.stopped = true;
+    wake();
     clearInterval(timer);
-    gate.child.stdin.end();
+    gate?.child.stdin.end();
+    stopScheduler();
   }
 }

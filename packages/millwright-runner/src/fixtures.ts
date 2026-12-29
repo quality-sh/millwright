@@ -1,103 +1,67 @@
-import { chromium, request } from 'playwright-core';
-import type { Browser, BrowserServer, BrowserContext, LaunchOptions, Page } from 'playwright-core';
-import { spawn } from 'node:child_process';
-import { createInterface } from 'node:readline';
-import { errorOf, type ActiveTest, type Body, type Use, type Values } from './dsl.ts';
-
+import {
+  request,
+  type Browser,
+  type BrowserContext,
+  type Page,
+  type BrowserContextOptions,
+} from 'playwright-core';
+import { parse } from 'acorn';
+import { resolve } from 'node:path';
+import { errorOf, type ActiveTest, type Body, type Use, type Values, type Definitions } from './dsl.ts';
+import { pool } from './client.ts';
+import { packed } from './engine.ts';
+import { packedContext } from './packed.ts';
+import { validate } from './isolation.ts';
 const env = process.env;
-async function startProxy(binary: string) {
-  if (!env.MW_SUT_ORIGIN) {
-    throw Error('MW_SUT_ORIGIN required for asset proxy');
+const common =
+  'baseURL extraHTTPHeaders httpCredentials ignoreHTTPSErrors proxy storageState userAgent clientCertificates'.split(
+    ' ',
+  );
+const contextKeys = common.concat(
+  'acceptDownloads bypassCSP colorScheme contrast deviceScaleFactor forcedColors geolocation hasTouch isMobile javaScriptEnabled locale offline permissions recordHar recordVideo reducedMotion screen serviceWorkers strictSelectors timezoneId viewport'.split(
+    ' ',
+  ),
+);
+function contextOptions(options: Use, api = false): BrowserContextOptions {
+  const merged = { ...options, ...options.contextOptions };
+  validate(merged);
+  if (typeof merged.storageState === 'string') {
+    merged.storageState = resolve(options.configDir ?? '.', merged.storageState);
   }
-  const child = spawn(binary, ['--asset-cache', `--sut-origin=${env.MW_SUT_ORIGIN}`], {
-    stdio: ['ignore', 'pipe', 'inherit'],
-  });
-  const lines = createInterface({ input: child.stdout });
-  child.on('error', (e) => lines.emit('error', e));
-  try {
-    for await (const line of lines) {
-      const { server, pin }: { server: string; pin: string } = JSON.parse(line);
-      if (!server || !pin) {
-        throw Error('Invalid asset proxy response');
-      }
-      return { child, server, pin };
-    }
-    throw Error('Asset proxy exited before ready');
-  } catch (e) {
-    child.kill();
-    throw e;
-  }
+
+  const keys = api ? common : contextKeys;
+  return Object.fromEntries(Object.entries(merged).filter(([k]) => keys.includes(k)));
 }
-class BrowserPool {
-  pending?: Promise<Browser>;
-  server?: BrowserServer;
-  proxy?: Awaited<ReturnType<typeof startProxy>>;
-  async launch(options: LaunchOptions) {
-    const shim = env.MW_CDP_SHIM;
-    const args = [...(options.args ?? [])];
-    if (process.argv.includes('--fast-headless')) {
-      args.push(
-        '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4,imagesEnabled=false',
-      );
-    }
-    if (env.MW_ASSET_PROXY) {
-      this.proxy ??= await startProxy(env.MW_ASSET_PROXY);
-      options = { ...options, proxy: { server: this.proxy.server } };
-      args.push(`--ignore-certificate-errors-spki-list=${this.proxy.pin}`);
-    }
-    if (!shim) {
-      return chromium.launch({ ...options, args });
-    }
-    await this.server?.close();
-    this.server = await chromium.launchServer({ ...options, args, executablePath: shim });
-    return chromium.connect(this.server.wsEndpoint());
-  }
-  async get(options: LaunchOptions = {}) {
-    this.pending ??= this.launch(options)
-      .then((browser) => {
-        browser.once('disconnected', () => {
-          this.pending = undefined;
-        });
-        return browser;
-      })
-      .catch((e) => {
-        this.pending = undefined;
-        throw e;
-      });
-    return this.pending;
-  }
-  async close() {
-    try {
-      await (await this.pending)?.close();
-    } finally {
-      this.proxy?.child.kill('SIGINT');
-      await this.server?.close();
-    }
-  }
-}
-export const pool = new BrowserPool();
-function contextOptions(options: Use) {
-  const { trace, screenshot, launchOptions, contextOptions, ...rest } = options;
-  const merged = { ...rest, ...contextOptions };
-  if (
-    process.argv.includes('--strict-isolation') &&
-    (merged.ignoreHTTPSErrors || merged.clientCertificates?.length)
-  ) {
-    throw Error('Strict isolation disallows ignoreHTTPSErrors and clientCertificates');
-  }
-  return merged;
+function tracing(options: Use, retry: number) {
+  const mode = typeof options.trace === 'string' ? options.trace : options.trace?.mode;
+  const capture =
+    mode === 'on' ||
+    mode === 'retain-on-failure' ||
+    (mode === 'on-first-retry' && retry === 1) ||
+    (mode === 'on-all-retries' && retry > 0) ||
+    (mode === 'retain-on-first-failure' && !retry);
+  return { capture, retain: mode?.startsWith('retain-') };
 }
 type Provide<T> = (value: T) => Promise<void>;
 async function withContext(options: Use, browser: Browser, use: Provide<BrowserContext>, info: ActiveTest) {
-  const context = await browser.newContext(contextOptions(options));
+  const config = contextOptions(options);
+  const context = packed
+    ? await packedContext(browser, config, pool.origins?.[info.parallelIndex])
+    : await browser.newContext(config);
   try {
-    const trace = options.trace === 'on' || options.trace === 'retain-on-failure';
+    if (options.actionTimeout !== undefined) {
+      context.setDefaultTimeout(options.actionTimeout);
+    }
+    if (options.navigationTimeout !== undefined) {
+      context.setDefaultNavigationTimeout(options.navigationTimeout);
+    }
+    const { capture: trace, retain } = tracing(options, info.retry);
     if (trace) {
       await context.tracing.start({ screenshots: true, snapshots: true });
     }
     await use(context);
     if (trace) {
-      const save = options.trace === 'on' || info.status !== info.expectedStatus;
+      const save = info.status !== 'skipped' && (!retain || info.status !== info.expectedStatus);
       await context.tracing.stop(save ? { path: info.outputPath('trace.zip') } : {});
       if (save) {
         info.attachments.push({
@@ -129,17 +93,23 @@ function builtins(options: Use): Values {
     browserName: 'chromium',
     ...options,
     browser: [
-      async ({}, use: Provide<Browser>) => use(await pool.get(options.launchOptions)),
+      async ({}, use: Provide<Browser>) =>
+        use(
+          await pool.get({ headless: options.headless, channel: options.channel, ...options.launchOptions }),
+        ),
       { scope: 'worker' },
     ],
     context: async ({ browser }: { browser: Browser }, use: Provide<BrowserContext>, info: ActiveTest) =>
       withContext(options, browser, use, info),
     page: async ({ context }: { context: BrowserContext }, use: Provide<unknown>, info: ActiveTest) => {
       const page = await context.newPage();
-      await exposeClock(page);
+      if (options.exposeClock !== false && env.MW_EXPOSE_CLOCK !== '0') {
+        await exposeClock(page);
+      }
       await use(page);
       const failed = info.status !== info.expectedStatus;
       if (
+        info.status !== 'skipped' &&
         !page.isClosed() &&
         (options.screenshot === 'on' || (failed && options.screenshot === 'only-on-failure'))
       ) {
@@ -155,7 +125,7 @@ function builtins(options: Use): Values {
       }
     },
     request: async ({}, use: Provide<unknown>) => {
-      const client = await request.newContext(contextOptions(options));
+      const client = await request.newContext(contextOptions(options, true));
       try {
         await use(client);
       } finally {
@@ -165,12 +135,40 @@ function builtins(options: Use): Values {
   };
 }
 function dependencies(fn: Function) {
-  const source = fn.toString().replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '');
-  const params = source.match(/^[^(]*\(\s*\{([^}]*)\}/)?.[1] ?? '';
-  return params
-    .split(',')
-    .map((part) => part.split(/[:=]/)[0].trim())
-    .filter(Boolean);
+  const source = fn.toString();
+  let tree;
+  try {
+    tree = parse(`(${source})`, { ecmaVersion: 'latest' });
+  } catch {
+    tree = parse(`({${source}})`, { ecmaVersion: 'latest' });
+  }
+  const statement = tree.body[0];
+  if (statement.type !== 'ExpressionStatement') {
+    return [];
+  }
+  const expr = statement.expression;
+  const prop = expr.type === 'ObjectExpression' ? expr.properties[0] : undefined;
+  const value = prop?.type === 'Property' ? prop.value : expr;
+  if (value.type !== 'FunctionExpression' && value.type !== 'ArrowFunctionExpression') {
+    return [];
+  }
+  const first = value.params[0];
+  const param = first?.type === 'AssignmentPattern' ? first.left : first;
+  if (param?.type !== 'ObjectPattern') {
+    return [];
+  }
+  return param.properties.flatMap((p) => {
+    if (p.type === 'RestElement') {
+      return [];
+    }
+    if (p.key.type === 'Identifier') {
+      return [p.key.name];
+    }
+    if (p.key.type === 'Literal') {
+      return [String(p.key.value)];
+    }
+    throw Error('Unsupported fixture key');
+  });
 }
 type Factory = (args: Values, use: Provide<unknown>, info: ActiveTest) => unknown;
 function factory(value: unknown): value is Factory {
@@ -180,6 +178,7 @@ function tuple(value: unknown): value is [unknown, { scope?: string; auto?: bool
   return Array.isArray(value) && value.length === 2 && value[1] !== null && typeof value[1] === 'object';
 }
 export class Scope {
+  closed = false;
   cache = new Map<string, unknown>();
   cleanup: (() => Promise<void>)[] = [];
   async start(name: string, fn: Factory, args: Values, info: ActiveTest) {
@@ -202,19 +201,33 @@ export class Scope {
     );
     done.then(() => ready.reject(Error(`Fixture ${name} did not call use`)), ready.reject);
     const value = await ready.promise;
-    this.cleanup.push(async () => {
+    const dispose = async () => {
       release.resolve();
       await done;
-    });
+    };
+    if (this.closed) {
+      await dispose();
+      throw Error('Scope closed');
+    }
+    this.cleanup.push(dispose);
     this.cache.set(name, value);
     return value;
   }
   async close(info: ActiveTest) {
-    for (const dispose of this.cleanup.reverse()) {
+    this.closed = true;
+    const until = Date.now() + (info.timeout || 30000);
+    for (const dispose of this.cleanup.splice(0).reverse()) {
+      const timeout = Promise.withResolvers<never>();
+      const timer = setTimeout(
+        () => timeout.reject(Error('Fixture teardown timeout')),
+        Math.max(1, until - Date.now()),
+      );
       try {
-        await dispose();
+        await Promise.race([dispose(), timeout.promise]);
       } catch (error) {
         info.record(errorOf(error));
+      } finally {
+        clearTimeout(timer);
       }
     }
     this.cleanup = [];
@@ -225,25 +238,46 @@ export class Fixtures {
   local = new Scope();
   worker: Scope;
   info: ActiveTest;
-  definitions: Values;
+  definitions: Definitions = new Map();
   options: Use;
-  constructor(worker: Scope, info: ActiveTest, definitions: Values, options: Use) {
-    if (!pool.pending && !Object.hasOwn(definitions, 'browser')) {
-      worker.cache.delete('browser');
-    }
+  constructor(worker: Scope, info: ActiveTest, definitions: Definitions, options: Use) {
     this.worker = worker;
     this.info = info;
     this.options = options;
-    this.definitions = { ...builtins(options), ...definitions };
-  }
-  async resolve(name: string, chain: string[], workerOnly: boolean): Promise<unknown> {
-    if (chain.includes(name)) {
-      throw Error(`Fixture cycle: ${[...chain, name].join(' -> ')}`);
+    for (const [name, value] of Object.entries(builtins(options))) {
+      this.definitions.set(name, [value]);
     }
-    if (!Object.hasOwn(this.definitions, name)) {
+    for (const [name, values] of definitions) {
+      this.definitions.set(name, [...(this.definitions.get(name) ?? []), ...values]);
+    }
+    const browser = worker.cache.get('browser:0');
+    if (
+      browser &&
+      typeof browser === 'object' &&
+      'isConnected' in browser &&
+      typeof browser.isConnected === 'function' &&
+      !browser.isConnected()
+    ) {
+      worker.cache.delete('browser:0');
+    }
+  }
+  layer(name: string, chain: string[]) {
+    const defs = this.definitions.get(name);
+    if (!defs) {
       throw Error(`Unknown fixture ${name}`);
     }
-    const def = this.definitions[name];
+    const parent = chain.at(-1);
+    const index = parent?.startsWith(name + ':')
+      ? Number(parent.slice(name.length + 1)) - 1
+      : defs.length - 1;
+    const key = `${name}:${index}`;
+    if (index < 0 || chain.includes(key)) {
+      throw Error(`Fixture cycle: ${[...chain, key].join(' -> ')}`);
+    }
+    return { key, def: defs[index] };
+  }
+  async resolve(name: string, chain: string[], workerOnly: boolean): Promise<unknown> {
+    const { key, def } = this.layer(name, chain);
     const [value, flags] = tuple(def) ? def : [def, {}];
     if (flags.option && Object.hasOwn(this.options, name)) {
       return this.options[name];
@@ -256,11 +290,11 @@ export class Fixtures {
       throw Error(`Worker cannot depend on ${name}`);
     }
     const scope = worker ? this.worker : this.local;
-    if (scope.cache.has(name)) {
-      return scope.cache.get(name);
+    if (scope.cache.has(key)) {
+      return scope.cache.get(key);
     }
-    const args = await this.args(value, [...chain, name], worker);
-    return scope.start(name, value, args, this.info);
+    const args = await this.args(value, [...chain, key], worker);
+    return scope.start(key, value, args, this.info);
   }
   async args(fn: Function, chain: string[], worker: boolean) {
     const args: Values = {};
@@ -270,7 +304,8 @@ export class Fixtures {
     return args;
   }
   async auto() {
-    for (const [name, value] of Object.entries(this.definitions)) {
+    for (const [name, stack] of this.definitions) {
+      const value = stack.at(-1);
       if (tuple(value) && value[1].auto) {
         await this.resolve(name, [], false);
       }
