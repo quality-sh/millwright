@@ -9,6 +9,10 @@ async function main() {
   assert.equal(require('@playwright/test/package.json').version, '1.62.1');
   const api = await request.newContext({ baseURL: TARGET_URL });
   try {
+    const health = await api.get('/api/health', { timeout: 15000 });
+    const data = await health.json();
+    assert.equal(data.database, 'ok');
+    assert.equal(data.version, '11.4.0');
     const response = await api.post('/login', { data: { user: 'admin', password: ADMIN_PASSWORD } });
     assert.equal(response.status(), 200);
     await api.storageState({ path: 'auth.json' });
@@ -45,7 +49,14 @@ async function main() {
   const [code] = await once(child, 'exit');
   process.exitCode = code ?? 1;
 }
-main()
+require('./transport.cjs')()
+  .then(async (bridge) => {
+    try {
+      await main();
+    } finally {
+      bridge.close();
+    }
+  })
   .catch((e) => {
     console.error(e);
     process.exitCode = 1;

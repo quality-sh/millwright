@@ -1,14 +1,16 @@
 set -euo pipefail
-for attempt in {1..5}; do
-  nohup /tmp/cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:3000 </dev/null >/tmp/tunnel.log 2>&1 &
-  tunnel=$!
-  node bench/lexical-ready.mjs tunnel &
-  ready=$!
-  if wait -n -p finished "$tunnel" "$ready" && [[ "$finished" = "$ready" ]] && bash packages/millwright-runner/bench/health.sh; then
-    exit 0
-  fi
-  tail -n 25 /tmp/tunnel.log
-  kill "$ready" "$tunnel" 2>/dev/null || true
-  wait "$tunnel" 2>/dev/null || true
+here=$(realpath "$(dirname "$0")")
+openssl req -newkey rsa:2048 -nodes -x509 -days 1 -subj /CN=grafana.test -addext 'subjectAltName=DNS:grafana.test' -keyout /tmp/site.key -out /tmp/tunnel-handoff/site.crt 2>/dev/null
+nohup node "$here/transport.cjs" </dev/null >/tmp/transport.log 2>&1 &
+curl -fsSL https://github.com/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-x86_64-unknown-linux-musl.tar.gz -o /tmp/bore.tar.gz
+echo 'e484d1e3acba77169b773f31a5bfb34192d4b660f44a094a658a2522cd2270f7  /tmp/bore.tar.gz' | sha256sum -c -
+tar xzf /tmp/bore.tar.gz -C /tmp
+nohup /tmp/bore local 3443 --to bore.pub </dev/null >/tmp/tunnel.log 2>&1 &
+relay=$!
+for n in {1..45}; do
+  if grep -Eo 'bore\.pub:[0-9]+' /tmp/tunnel.log | head -1 | cut -d: -f2 > /tmp/tunnel-handoff/port; then exit 0; fi
+  if ! kill -0 "$relay"; then break; fi
+  sleep 1
 done
+cat /tmp/tunnel.log /tmp/transport.log
 exit 1
