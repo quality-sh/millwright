@@ -139,6 +139,9 @@ async def browser_arm(mode):
             await proxy.cleanup()
             trace.close()
     peak, mean = overlap(spans, row['wall'])
+    for group in (bench, driver, browser):
+        for name in ('cpu.stat', 'memory.peak', 'memory.events', 'memory.max', 'memory.swap.max'):
+            (dest / f'{group.name}-{name}').write_bytes((group / name).read_bytes())
     oom = stat(bench / 'memory.events', 'oom_kill')
     total = 2 if W == 2 else 64
     valid = (row['exit'] == 0 and not oom and row['counts'] == {'passed': total} and peak == W

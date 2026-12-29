@@ -89,8 +89,11 @@ jobs:
         run: timeout 145m /usr/bin/python3 "$BENCH/run.py"
       - if: always() && matrix.role == 'sut'
         run: |
+          sudo chown -R "$USER" results
           sudo tail -200 /var/log/apache2/error.log > results/apache.log || true
           sudo cat /var/log/apache2/moodle.log > results/access.log || true
+          awk '{print $9}' results/access.log | sort | uniq -c
+          grep -h '<failure' results/*/junit-*/*.xml | cut -c1-300 || true
           git -C upstream diff --exit-code HEAD -- '*.feature'
       - uses: actions/upload-artifact@v4
         if: always()
