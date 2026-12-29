@@ -50,13 +50,13 @@ pub enum AttemptOutcome {
 impl AttemptOutcome {
     /// Playwright `dispatcher.ts:358`: a result is a failure when status !== 'skipped' && status !== expectedStatus.
     pub fn is_unexpected_for(self, expected: ExpectedStatus) -> bool {
-        match (self, expected) {
-            (AttemptOutcome::Skipped, _) => false,
-            (AttemptOutcome::Passed, ExpectedStatus::Passed) => false,
-            (AttemptOutcome::Failed, ExpectedStatus::Failed) => false,
-            (AttemptOutcome::Interrupted, _) => false,
-            _ => true,
-        }
+        !matches!(
+            (self, expected),
+            (AttemptOutcome::Skipped, _)
+                | (AttemptOutcome::Passed, ExpectedStatus::Passed)
+                | (AttemptOutcome::Failed, ExpectedStatus::Failed)
+                | (AttemptOutcome::Interrupted, _)
+        )
     }
 }
 
@@ -247,7 +247,10 @@ impl SchedulerState {
     }
 
     pub fn active_count(&self) -> usize {
-        self.slots.iter().filter(|s| s.active_lease.is_some()).count()
+        self.slots
+            .iter()
+            .filter(|s| s.active_lease.is_some())
+            .count()
     }
 
     pub fn active_count_for_project(&self, project_id: ProjectId) -> usize {
@@ -395,7 +398,8 @@ impl SchedulerState {
             return TransitionEffect::Changed;
         }
 
-        let worker_index = self.allocate_worker(slot_idx, spec.worker_hash, spec.project_id, mutant);
+        let worker_index =
+            self.allocate_worker(slot_idx, spec.worker_hash, spec.project_id, mutant);
         let rec = self.tests.get_mut(&entry.test_id).unwrap();
         let attempt = rec.attempts_started;
         rec.attempts_started += 1;
@@ -444,8 +448,8 @@ impl SchedulerState {
         non_retriable: bool,
         mutant: Mutant,
     ) -> TransitionEffect {
-        let is_live_lease = token.slot < self.workers
-            && self.slots[token.slot].active_lease == Some(token);
+        let is_live_lease =
+            token.slot < self.workers && self.slots[token.slot].active_lease == Some(token);
 
         if !is_live_lease {
             if mutant == Mutant::StaleCompletionMutatesState
@@ -477,7 +481,8 @@ impl SchedulerState {
 
         let is_failure = {
             let rec = self.tests.get_mut(&token.test_id).unwrap();
-            rec.results.push((token.attempt, token.worker_index, outcome));
+            rec.results
+                .push((token.attempt, token.worker_index, outcome));
             if non_retriable {
                 rec.non_retriable = true;
             }
@@ -556,7 +561,10 @@ impl SchedulerState {
                 let eligible = !rec.non_retriable
                     && ((rec.results.len() as u32) < rec.spec.retries + 1
                         || mutant == Mutant::RetryUnbounded);
-                if eligible && !self.is_dispatch_blocked() && !self.is_queued_or_active(token.test_id) {
+                if eligible
+                    && !self.is_dispatch_blocked()
+                    && !self.is_queued_or_active(token.test_id)
+                {
                     self.enqueue_retry(token.test_id);
                 }
             }
@@ -570,7 +578,10 @@ impl SchedulerState {
                 && rec.has_exhausted_retries()
         };
         if should_count_failure {
-            self.tests.get_mut(&token.test_id).unwrap().counted_in_max_failures = true;
+            self.tests
+                .get_mut(&token.test_id)
+                .unwrap()
+                .counted_in_max_failures = true;
             self.failed_test_count += 1;
             if let Some(max_f) = self.max_failures {
                 if max_f > 0
@@ -638,8 +649,11 @@ impl SchedulerState {
         for slot in &mut self.slots {
             if let Some(token) = slot.active_lease.take() {
                 let rec = self.tests.get_mut(&token.test_id).unwrap();
-                rec.results
-                    .push((token.attempt, token.worker_index, AttemptOutcome::Interrupted));
+                rec.results.push((
+                    token.attempt,
+                    token.worker_index,
+                    AttemptOutcome::Interrupted,
+                ));
                 self.terminal_log.push((token, AttemptOutcome::Interrupted));
             }
             slot.live_worker = None;
@@ -652,7 +666,8 @@ impl SchedulerState {
         if self.phase_kind == PhaseKind::Teardown || self.active_count() > 0 {
             return TransitionEffect::NoOp;
         }
-        if !self.is_dispatch_blocked() && (!self.queue.is_empty() || !self.isolated_queue.is_empty())
+        if !self.is_dispatch_blocked()
+            && (!self.queue.is_empty() || !self.isolated_queue.is_empty())
         {
             return TransitionEffect::NoOp;
         }

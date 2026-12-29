@@ -234,6 +234,11 @@ pub struct LinuxCpuSampler {
     previous: Option<(std::time::Instant, u64)>,
 }
 
+impl Default for LinuxCpuSampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl LinuxCpuSampler {
     pub fn new() -> Self {
         let stat = fs::read_to_string("/proc/self/cgroup")
