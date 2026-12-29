@@ -144,7 +144,12 @@ impl Session {
         Ok(value)
     }
     async fn find(&self, op: &str, b: &Value, id: &str, scope: &str) -> Result {
-        text(&b["using"])?;
+        if !matches!(
+            text(&b["using"])?,
+            "css selector" | "tag name" | "link text" | "partial link text" | "xpath"
+        ) {
+            return Err(invalid());
+        }
         text(&b["value"])?;
         let until = Instant::now() + self.limit("implicit");
         loop {
@@ -167,6 +172,7 @@ impl Session {
         let (method, params) = match op {
             "url" => {
                 let url = text(&b["url"])?;
+                url::Url::parse(url).map_err(|_| invalid())?;
                 let url = match &self.page.site {
                     Some(site) => site.wrap(url)?,
                     None => url.to_owned(),
@@ -286,7 +292,11 @@ impl Session {
     }
     async fn handle_prompt(&mut self, accept: bool) -> Result {
         let mut params = json!({"accept":accept});
-        if let Some(t) = self.prompt_text.take() {
+        if let Some(t) = self.prompt_text.take().or_else(|| {
+            self.page
+                .dialog()
+                .and_then(|d| d["defaultPrompt"].as_str().map(str::to_owned))
+        }) {
             if accept {
                 params["promptText"] = json!(t);
             }
@@ -441,7 +451,10 @@ impl Session {
                     Ok(Value::Null)
                 }
                 ("POST", "text") => Err(Fault::new("element not interactable")),
-                ("POST", "accept" | "dismiss") => self.handle_prompt(*op == "accept").await,
+                ("POST", "accept" | "dismiss") => {
+                    self.handle_prompt(*op == "accept").await?;
+                    self.page.settle(self.limit("pageLoad")).await
+                }
                 _ => Err(Fault::new("unknown command")),
             };
         }
@@ -524,7 +537,21 @@ impl Session {
             }
             ("GET", ["window", "rect"]) => p.geometry("get", &b).await,
             ("POST", ["window", op @ ("rect" | "maximize" | "minimize" | "fullscreen")]) => {
-                p.geometry(op, &b).await
+                let mut bounds = b;
+                for key in ["x", "y", "width", "height"] {
+                    if let Some(n) = bounds[key].as_f64() {
+                        let min = if matches!(key, "width" | "height") {
+                            0.
+                        } else {
+                            i32::MIN as f64
+                        };
+                        if !(min..=i32::MAX as f64).contains(&n) {
+                            return Err(invalid());
+                        }
+                        bounds[key] = json!(n as i32);
+                    }
+                }
+                p.geometry(op, &bounds).await
             }
             ("GET", ["screenshot"]) => p.screenshot(None).await,
             ("GET", ["element", id, "screenshot"]) => {

@@ -100,7 +100,10 @@
     if (op === 'registerShadow') return ref(b);
     const el = id ? get(id, name === 'shadow' && (op === 'element' || op === 'elements')) : null;
     if (op === 'shadow') return el.shadowRoot ? ref(el.shadowRoot) : null;
-    if (op === 'active') return ref(document.activeElement || document.documentElement);
+    if (op === 'active') {
+      if (!document.activeElement) fail('no such element');
+      return ref(document.activeElement);
+    }
     if (op === 'node') return el;
     if (op === 'element' || op === 'elements') {
       const nodes = locate(el ?? document,b);
@@ -141,15 +144,21 @@
     switch (op) {
       case 'text': {
         if (!visible()) return '';
-        const text = el.innerText ?? el.textContent;
+        const rendered = node => {
+          if (node.nodeType === Node.TEXT_NODE) return node.data;
+          if (node.nodeType !== Node.ELEMENT_NODE || getComputedStyle(node).display === 'none') return '';
+          const children = node instanceof HTMLSlotElement ? node.assignedNodes({flatten:true}) : (node.shadowRoot ?? node).childNodes;
+          return Array.from(children,rendered).join('');
+        };
+        const text = el.shadowRoot ? rendered(el) : el.innerText ?? el.textContent;
         if (!el.children.length && getComputedStyle(el).textTransform === 'uppercase')
           return el.textContent.trim().toUpperCase();
         return text.trim().replace(/\t/g,' ').replace(/\u00a0/g,' ');
       }
       case 'tagname':
-      case 'name': return el.localName;
+      case 'name': return el.prefix ? `${el.prefix}:${el.localName}` : el.localName;
       case 'selected': return el.matches('option') ? el.selected : el.matches('input:checked');
-      case 'enabled': return !el.matches(':disabled');
+      case 'enabled': return ['text/html','application/xhtml+xml'].includes(document.contentType) && !el.matches(':disabled');
       case 'displayed': return visible();
       case 'attribute':
         if (/^(allowfullscreen|async|autofocus|autoplay|checked|controls|default|defer|disabled|formnovalidate|hidden|inert|ismap|itemscope|loop|multiple|muted|nomodule|novalidate|open|playsinline|readonly|required|reversed|selected)$/i.test(name))
@@ -176,7 +185,10 @@
           return {file:true,multiple:el.multiple};
         }
         if (op === 'click' && el.matches('input[type=file]')) fail('invalid argument');
-        if (op === 'clear' && (el.readOnly || el.matches(':disabled,input[type=hidden],input[type=image],input[type=reset]'))) fail('invalid element state');
+        if (op === 'clear') {
+          const editable = el.isContentEditable || el.matches('textarea,input:not([type=checkbox],[type=radio],[type=hidden],[type=image],[type=reset],[type=button],[type=submit])');
+          if (!editable || el.readOnly || el.matches(':disabled')) fail('invalid element state');
+        }
         if (!visible() && el !== document.body) fail('element not interactable');
         if (el === document.body && op === 'value') return null;
         if (op === 'click' && el.matches('option')) {
@@ -195,7 +207,8 @@
         const box = el.getBoundingClientRect();
         if ((op !== 'click' && op !== 'move') || box.right <= 0 || box.bottom <= 0 || box.left >= innerWidth || box.top >= innerHeight)
           el.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
-        const rect = el.getBoundingClientRect();
+        const first = el.getClientRects()[0];
+        const rect = first?.width && first.height ? first : el.getBoundingClientRect();
         if ((op === 'click' || op === 'clear') &&
             (rect.right <= 0 || rect.bottom <= 0 || rect.left >= innerWidth || rect.top >= innerHeight))
           fail('element not interactable');
@@ -206,6 +219,12 @@
           if (op === 'click') {
             x = Math.floor(x);
             y = Math.floor(y);
+            for (let parent = el.parentElement; parent; parent = parent.parentElement) {
+              const style = getComputedStyle(parent), bounds = parent.getBoundingClientRect();
+              if ((['hidden','clip'].includes(style.overflowX) && (rect.right <= bounds.left || rect.left >= bounds.right)) ||
+                  (['hidden','clip'].includes(style.overflowY) && (rect.bottom <= bounds.top || rect.top >= bounds.bottom)))
+                fail('element not interactable');
+            }
             for (let node = el; node; node = node.getRootNode().host) {
               if (!node.contains(node.getRootNode().elementFromPoint(x,y))) fail('element click intercepted');
             }
@@ -226,8 +245,7 @@
         if (document.activeElement !== el) fail('element not interactable');
         if (op === 'clear') {
           if (el.isContentEditable) el.textContent = '';
-          else if (el.matches('input:not([type=checkbox],[type=radio],[type=submit],[type=button]),textarea')) el.value = '';
-          else fail('invalid element state');
+          else el.value = '';
           if (!el.isContentEditable) for (const type of ['input','change']) el.dispatchEvent(new Event(type,{bubbles:true}));
           el.blur();
         }

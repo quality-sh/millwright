@@ -103,7 +103,7 @@ pub fn select(caps: &Value, version: &str) -> Result {
             && merged["browserName"].as_str().is_none_or(|s| s == "chrome")
             && merged["platformName"]
                 .as_str()
-                .is_none_or(|s| s.eq_ignore_ascii_case(std::env::consts::OS))
+                .is_none_or(|s| s == std::env::consts::OS)
             && merged["browserVersion"]
                 .as_str()
                 .is_none_or(|s| s == version)
