@@ -1,0 +1,100 @@
+name: WebDriver Classic WPT
+on:
+  push:
+    branches: [exp/rust-wd-wpt-scorecard, exp/rust-wd-wpt-burndown, exp/rust-wd-enterprise]
+    paths: ['conformance/webdriver-wpt/*.py', '.github/workflows/webdriver-wpt.yml', 'crates/millwright-webdriver/src/**', 'crates/millwright-engine/src/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  classic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [chrome, pool]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    env:
+      ARM: ${{ matrix.arm }}
+      SHARD: ${{ matrix.shard }}
+      CFT: 151.0.7922.34
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+      - uses: astral-sh/setup-uv@v6
+      - name: Prepare servers
+        run: |
+          shell=chrome-headless-shell
+          curl -fsSL --retry 3 "https://storage.googleapis.com/chrome-for-testing-public/$CFT/linux64/$shell-linux64.zip" -o "$RUNNER_TEMP/shell.zip"
+          unzip -q "$RUNNER_TEMP/shell.zip" -d "$RUNNER_TEMP"
+          bin="$RUNNER_TEMP/$shell-linux64/$shell"
+          "$bin" --version | grep -F "$CFT"
+          sha256sum "$bin"
+          if [[ $ARM == pool ]]; then
+            cargo build --release --locked -p millwright-webdriver
+            echo "CHROME_BIN=$bin" >> "$GITHUB_ENV"
+            echo "MW_NO_SANDBOX=1" >> "$GITHUB_ENV"
+            echo "SERVER=$PWD/target/release/millwright-webdriver" >> "$GITHUB_ENV"
+          else
+            curl -fsSL --retry 3 "https://storage.googleapis.com/chrome-for-testing-public/$CFT/linux64/chromedriver-linux64.zip" -o "$RUNNER_TEMP/driver.zip"
+            unzip -q "$RUNNER_TEMP/driver.zip" -d "$RUNNER_TEMP"
+            "$RUNNER_TEMP/chromedriver-linux64/chromedriver" --version | grep -F "ChromeDriver $CFT "
+            echo "ORACLE_BIN=$bin" >> "$GITHUB_ENV"
+            echo "SERVER=$RUNNER_TEMP/chromedriver-linux64/chromedriver --port=4444" >> "$GITHUB_ENV"
+          fi
+      - name: Configure WPT DNS and certificate trust
+        working-directory: conformance/webdriver-wpt
+        run: |
+          uv run run.py --hosts | sudo tee -a /etc/hosts
+          if ! command -v certutil; then sudo apt-get update && sudo apt-get install -y libnss3-tools; fi
+          for db in "$HOME/.pki/nssdb" "$HOME/.local/share/pki/nssdb"; do
+            mkdir -p "$db"
+            if [[ ! -f $db/cert9.db ]]; then certutil -N -d "sql:$db" --empty-password; fi
+            certutil -A -d "sql:$db" -n WPT -t 'C,,' -i .wpt/tools/certs/cacert.pem
+          done
+      - name: Classic
+        working-directory: conformance/webdriver-wpt
+        env:
+          WPT_REPORT_ONLY: '1'
+          WPT_CASE_TIMEOUT: '60'
+          PYTHONHASHSEED: '0'
+        run: |
+          caps='{}'
+          if [[ $ARM == chrome ]]; then
+            caps=$(jq -nc --arg bin "$ORACLE_BIN" '{"goog:chromeOptions":{binary:$bin,args:["--headless","--no-sandbox","--disable-dev-shm-usage"]}}')
+          fi
+          mkdir results
+          uv run run.py --shard "$SHARD/10" --server-cmd "$SERVER" --capabilities "$caps" > results/log 2>&1 || { tail -60 results/log; exit 1; }
+          tail -1 results/log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.arm }}-${{ matrix.shard }}
+          path: conformance/webdriver-wpt/results
+      - name: Selenium Python and JavaScript
+        if: matrix.shard == 0
+        working-directory: conformance/webdriver-wpt
+        run: |
+          npm install --prefix "$RUNNER_TEMP/js" selenium-webdriver@4.36.0
+          export NODE_PATH="$RUNNER_TEMP/js/node_modules"
+          $SERVER &
+          trap 'kill $!' EXIT
+          curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:4444/status
+          rc=0
+          uv run --no-project --with selenium==4.36.0 python client.py http://127.0.0.1:4444 || rc=1
+          node client.mjs http://127.0.0.1:4444 || rc=1
+          exit "$rc"
+  parity:
+    needs: classic
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: results
+      - run: python3 conformance/webdriver-wpt/score.py results 10 | tee "$GITHUB_STEP_SUMMARY"
+        shell: bash

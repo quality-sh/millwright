@@ -57,16 +57,30 @@ fn script_references_are_recursive() {
 #[test]
 fn reference_history_is_context_local() {
     let refs = references::References::default();
-    refs.result("one", &[1], &json!({"issued":[["a",false],["b",true]]}))
-        .unwrap();
+    refs.result(
+        "one",
+        &["frame".into()],
+        &json!({"issued":[["a",false],["b",true]]}),
+    )
+    .unwrap();
     for (id, unknown, stale) in [
         ("a", "no such element", "stale element reference"),
         ("b", "no such shadow root", "detached shadow root"),
     ] {
         let missing = json!({"error":unknown,"missing":id});
-        assert_eq!(refs.result("two", &[1], &missing).unwrap_err().0, unknown);
+        assert_eq!(
+            refs.result("two", &["frame".into()], &missing)
+                .unwrap_err()
+                .0,
+            unknown
+        );
         assert_eq!(refs.result("one", &[], &missing).unwrap_err().0, unknown);
-        assert_eq!(refs.result("one", &[1], &missing).unwrap_err().0, stale);
+        assert_eq!(
+            refs.result("one", &["frame".into()], &missing)
+                .unwrap_err()
+                .0,
+            stale
+        );
     }
 }
 
@@ -340,5 +354,29 @@ async fn url_does_not_wait_for_ready_state_and_webauthn_preserves_errors() -> Re
         .unwrap_err();
     assert_eq!(e.0, "unknown error");
     assert!(e.1.contains("WebAuthn.getCredentials"));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Chromium"]
+async fn contact_devices_emit_native_pointer_types() -> Result<()> {
+    let (_server, mut s) = session().await;
+    s.command(
+        "POST",
+        &["execute", "sync"],
+        json!({"args":[],"script":"window.events=[];onpointerdown=e=>events.push(e.pointerType)"}),
+    )
+    .await?;
+    for device in ["pen", "touch"] {
+        s.command("POST",&["actions"],json!({"actions":[{"type":"pointer","id":device,"parameters":{"pointerType":device},"actions":[{"type":"pointerMove","x":50,"y":50},{"type":"pointerDown","button":0},{"type":"pointerUp","button":0}]}]})).await?;
+    }
+    let result = s
+        .command(
+            "POST",
+            &["execute", "sync"],
+            json!({"args":[],"script":"return events"}),
+        )
+        .await?;
+    assert_eq!(result, json!(["pen", "touch"]));
     Ok(())
 }

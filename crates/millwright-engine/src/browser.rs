@@ -21,6 +21,7 @@ use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
 
 #[derive(Clone)]
 struct Cdp {
+    endpoint: String,
     anchor: Option<String>,
     state: Arc<SyncMutex<state::State>>,
     tx: mpsc::Sender<Request>,
@@ -139,6 +140,7 @@ impl Cdp {
                                 tx,
                                 state: registry.clone(),
                                 loads: events.clone(),
+                                endpoint: String::new(),
                                 anchor: None,
                                 script,
                             };
@@ -156,6 +158,7 @@ impl Cdp {
             tx,
             state,
             loads,
+            endpoint: url.into(),
             anchor: None,
             script,
         })
@@ -338,7 +341,7 @@ impl Page {
                     .send("Network.setBlockedURLs", site.network_rules(), Some(sid))
                     .await?;
             }
-            let source = format!("{}('{}')", self.cdp.script, self.slot);
+            let source = format!("{}('{}','{}')", self.cdp.script, self.slot, handle);
             self.cdp
                 .send(
                     "Page.addScriptToEvaluateOnNewDocument",
@@ -515,10 +518,75 @@ impl Page {
         self.context.clear();
         Ok(Value::Null)
     }
+    pub fn page_endpoint(&self) -> String {
+        let base = self
+            .cdp
+            .endpoint
+            .split("/devtools/")
+            .next()
+            .unwrap_or_default();
+        format!("{base}/devtools/page/{}", self.handle)
+    }
+    pub async fn context_command(&self, method: &str, mut params: Value) -> Result {
+        if self.packed() {
+            return Err(invalid());
+        }
+        params["browserContextId"] = json!(self.context);
+        self.cdp.send(method, params, None).await
+    }
+    fn frame_session(&self, frames: &[String]) -> String {
+        let state = self.cdp.state.lock().unwrap();
+        frames.iter().fold(self.sid.clone(), |sid, id| {
+            state
+                .children
+                .get(&(sid.clone(), id.clone()))
+                .cloned()
+                .unwrap_or(sid)
+        })
+    }
+    pub async fn enable_frames(&self, frames: &[String]) -> Result {
+        let sid = self.frame_session(frames);
+        self.cdp.send("Target.setAutoAttach",json!({"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true,"filter":[{"type":"iframe"}]}),Some(&sid)).await?;
+        self.cdp
+            .send("Runtime.enable", json!({}), Some(&sid))
+            .await?;
+        if let Some((_, parents)) = frames.split_last() {
+            if sid != self.frame_session(parents) {
+                let source = format!("{}('{}','{}')", self.cdp.script, self.slot, self.handle);
+                self.cdp.send("Page.enable", json!({}), Some(&sid)).await?;
+                self.cdp
+                    .send(
+                        "Page.addScriptToEvaluateOnNewDocument",
+                        json!({"source":source,"runImmediately":true}),
+                        Some(&sid),
+                    )
+                    .await?;
+            }
+        }
+        Ok(Value::Null)
+    }
+    pub async fn frame_call(&self, frames: &[String], method: &str, mut params: Value) -> Result {
+        let Some(frame) = frames.last() else {
+            return self.call(method, params).await;
+        };
+        let sid = self.frame_session(frames);
+        if method == "Runtime.evaluate" {
+            let state = self.cdp.state.lock().unwrap();
+            let world = state
+                .worlds
+                .get(&(sid.clone(), frame.clone()))
+                .ok_or_else(|| Fault::new("no such window"))?;
+            params["uniqueContextId"] = json!(world);
+        }
+        self.call_session(&sid, method, params).await
+    }
     pub async fn call(&self, method: &str, params: Value) -> Result {
-        let events = self.cdp.loads.subscribe(&self.sid);
+        self.call_session(&self.sid, method, params).await
+    }
+    async fn call_session(&self, sid: &str, method: &str, params: Value) -> Result {
+        let events = self.cdp.loads.subscribe(sid);
         let destroyed = self.cdp.loads.subscribe(&self.handle);
-        let send = self.cdp.send(method, params, Some(&self.sid));
+        let send = self.cdp.send(method, params, Some(sid));
         tokio::pin!(send);
         loop {
             let event = tokio::select! {

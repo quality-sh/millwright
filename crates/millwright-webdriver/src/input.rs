@@ -2,8 +2,19 @@ use crate::{browser, invalid, json, Duration, Result, Value};
 use browser::Page;
 use tokio::time::{sleep, Instant};
 
+#[derive(Default, Clone, Copy, PartialEq)]
+pub enum Pointer {
+    #[default]
+    Mouse,
+    Pen,
+    Touch,
+}
+
 #[derive(Default)]
 pub struct Input {
+    device: Pointer,
+    properties: Value,
+    touching: bool,
     pub position: (f64, f64),
     buttons: u8,
     modifiers: u8,
@@ -179,6 +190,51 @@ impl Input {
         }
         self.release_keys(p).await
     }
+    pub fn pointer(&mut self, device: Pointer, action: &Value) {
+        self.device = device;
+        let mut properties = json!({"force":action["pressure"].as_f64().unwrap_or(0.5)});
+        for key in ["twist", "tangentialPressure", "tiltX", "tiltY"] {
+            if let Some(v) = action.get(key) {
+                properties[key] = v.clone()
+            }
+        }
+        if let Some(altitude) = action["altitudeAngle"].as_f64() {
+            let azimuth = action["azimuthAngle"].as_f64().unwrap_or_default();
+            for (key, component) in [("tiltX", azimuth.cos()), ("tiltY", azimuth.sin())] {
+                properties[key] =
+                    json!(component.atan2(altitude.tan()).to_degrees().round() as i64);
+            }
+        }
+        if device == Pointer::Touch {
+            properties["radiusX"] = json!(action["width"].as_f64().unwrap_or(1.) / 2.);
+            properties["radiusY"] = json!(action["height"].as_f64().unwrap_or(1.) / 2.);
+        }
+        self.properties = properties;
+    }
+    async fn touch(&mut self, p: &Page, kind: &str) -> Result {
+        let event = match kind {
+            "mousePressed" if !self.touching => "touchStart",
+            "mouseMoved" if self.touching => "touchMove",
+            "mouseReleased" if self.touching => "touchEnd",
+            "pointerCancel" if self.touching => "touchCancel",
+            _ => return Ok(Value::Null),
+        };
+        let active = matches!(event, "touchStart" | "touchMove");
+        let mut points = Vec::new();
+        if active {
+            let mut point = self.properties.clone();
+            point["x"] = json!(self.position.0);
+            point["y"] = json!(self.position.1);
+            points.push(point);
+        }
+        p.call(
+            "Input.dispatchTouchEvent",
+            json!({"type":event,"touchPoints":points,"modifiers":self.modifiers}),
+        )
+        .await?;
+        self.touching = active;
+        Ok(Value::Null)
+    }
     pub async fn mouse(
         &mut self,
         p: &Page,
@@ -186,6 +242,9 @@ impl Input {
         button: u8,
         delta: Option<(f64, f64)>,
     ) -> Result {
+        if self.device == Pointer::Touch {
+            return self.touch(p, kind).await;
+        }
         let (x, y) = self.position;
         let (name, mask) = match button {
             0 => ("left", 1),
@@ -214,6 +273,14 @@ impl Input {
         }
         let mut data = json!({"type":kind,"button":if count==0{"none"}else{name},"buttons":self.buttons,"clickCount":count,
             "x":x,"y":y,"modifiers":self.modifiers});
+        if self.device == Pointer::Pen {
+            data["pointerType"] = json!("pen");
+            if self.buttons != 0 {
+                data.as_object_mut()
+                    .unwrap()
+                    .extend(self.properties.as_object().unwrap().clone());
+            }
+        }
         if let Some((dx, dy)) = delta {
             data["deltaX"] = json!(dx);
             data["deltaY"] = json!(dy);
@@ -222,6 +289,9 @@ impl Input {
         Ok(Value::Null)
     }
     pub async fn release(&mut self, p: &Page) -> Result {
+        if self.touching {
+            self.touch(p, "pointerCancel").await?;
+        }
         for (button, mask) in [1, 4, 2, 8, 16].into_iter().enumerate() {
             if self.buttons & mask != 0 {
                 self.mouse(p, "mouseReleased", button as u8, None).await?;

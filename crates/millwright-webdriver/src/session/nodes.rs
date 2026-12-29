@@ -5,12 +5,13 @@ impl Session {
         let expression = format!(
             "window['{}']({},'node',{{}},{}).then(r=>r.value)",
             self.page.slot,
-            json!(self.frames),
+            json!([]),
             json!(id)
         );
         let node = self
             .page
-            .call(
+            .frame_call(
+                &self.frames,
                 "Runtime.evaluate",
                 json!({"expression":expression,"awaitPromise":true}),
             )
@@ -40,7 +41,11 @@ impl Session {
             self.accessible(&object, op).await
         };
         self.page
-            .call("Runtime.releaseObject", json!({"objectId":object}))
+            .frame_call(
+                &self.frames,
+                "Runtime.releaseObject",
+                json!({"objectId":object}),
+            )
             .await?;
         result
     }
@@ -48,7 +53,8 @@ impl Session {
     async fn accessible(&self, object: &Value, op: &str) -> Result {
         let tree = self
             .page
-            .call(
+            .frame_call(
+                &self.frames,
                 "Accessibility.getPartialAXTree",
                 json!({"objectId":object,"fetchRelatives":false}),
             )
@@ -60,7 +66,8 @@ impl Session {
     async fn closed_root(&self, object: &Value) -> Result {
         let desc = self
             .page
-            .call(
+            .frame_call(
+                &self.frames,
                 "DOM.describeNode",
                 json!({"objectId":object,"depth":1,"pierce":true}),
             )
@@ -71,7 +78,8 @@ impl Session {
             .ok_or_else(|| Fault::new("no such shadow root"))?;
         let root = self
             .page
-            .call(
+            .frame_call(
+                &self.frames,
                 "DOM.resolveNode",
                 json!({"backendNodeId":backend["backendNodeId"]}),
             )
@@ -81,9 +89,13 @@ impl Session {
             "function(){{return window['{}']([],'registerShadow',this)}}",
             self.page.slot
         );
-        let reply=self.page.call("Runtime.callFunctionOn",json!({"objectId":id,"functionDeclaration":register,"awaitPromise":true,"returnByValue":true})).await;
+        let reply=self.page.frame_call(&self.frames,"Runtime.callFunctionOn",json!({"objectId":id,"functionDeclaration":register,"awaitPromise":true,"returnByValue":true})).await;
         self.page
-            .call("Runtime.releaseObject", json!({"objectId":id}))
+            .frame_call(
+                &self.frames,
+                "Runtime.releaseObject",
+                json!({"objectId":id}),
+            )
             .await?;
         self.refs
             .result(&self.page.handle, &self.frames, &reply?["result"]["value"])

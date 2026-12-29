@@ -1,5 +1,9 @@
 // Executed inside Chromium. A replaced document loses both reference maps.
-(slot => {
+((slot, handle) => {
+  const windowKey = 'window-fcc6-11e5-b4f8-330a88ab9d7f';
+  const frameKey = 'frame-075b-4da1-b6ba-e579c2d3230a';
+  const windows = new Map([[handle, top]]);
+  const NativePromise = Promise;
   const key = 'element-6066-11e4-a52e-4f735466cecf';
   const shadowKey = 'shadow-6066-11e4-a52e-4f735466cecf';
   const refs = new Map(), ids = new WeakMap();
@@ -25,14 +29,32 @@
     return el;
   }
   function clone(v, input = false, ancestors = new WeakSet()) {
+    if (v === document.all) return Array.from(v, ref);
     if (!v || typeof v !== 'object') return v ?? null;
     if (input && key in v) return get(v[key]);
     if (input && shadowKey in v) return get(v[shadowKey],true);
+    if (input && (windowKey in v || frameKey in v)) {
+      const frame = frameKey in v;
+      const target = windows.get(v[frame ? frameKey : windowKey]);
+      if (!target || target.closed || frame !== (target !== target.top)) fail(frame ? 'no such frame' : 'no such window');
+      return target;
+    }
+    if (!input && v.window === v && v.self === v) {
+      if (v.closed) fail('no such window');
+      if (!ids.has(v)) {
+        const id = v === top ? handle : crypto.getRandomValues(new Uint32Array(4)).join('-');
+        ids.set(v,id);
+        windows.set(id,v);
+      }
+      return {[v === v.top ? windowKey : frameKey]:ids.get(v)};
+    }
+    if (v instanceof File) return {name:v.name,size:v.size,type:v.type,lastModified:v.lastModified};
     if (v instanceof Element || v instanceof ShadowRoot) return ref(v);
     if (ancestors.has(v)) throw new Error('cyclic script result');
     ancestors.add(v);
     try {
-      if (Array.isArray(v) || v instanceof NodeList || v instanceof HTMLCollection)
+      if (Array.isArray(v) || v instanceof NodeList || v instanceof HTMLCollection ||
+          v instanceof DOMTokenList || v instanceof FileList || Object.prototype.toString.call(v) === '[object Arguments]')
         return Array.from(v, x => clone(x, input, ancestors));
       return Object.fromEntries(Object.entries(v).map(([k,x]) => [k,clone(x,input,ancestors)]));
     } finally { ancestors.delete(v); }
@@ -71,18 +93,20 @@
       return op === 'elements' ? nodes.map(ref) : nodes.length ? ref(nodes[0]) : null;
     }
     if (op === 'frame') {
-      const target = typeof b.id === 'number' ? frames[b.id] : clone(b.id,true)?.contentWindow;
-      const i = Array.from(frames).indexOf(target);
-      if (i < 0) fail('no such frame');
-      return i;
+      const owner = typeof b.id === 'number'
+        ? [...document.querySelectorAll('iframe,frame')].find(f => f.contentWindow && f.contentWindow === frames[b.id])
+        : clone(b.id,true);
+      if (!owner?.matches('iframe,frame') || !owner.contentWindow) fail('no such frame');
+      return ref(owner);
     }
     if (op === 'sync' || op === 'async') {
       const args = clone(b.args,true);
       if (op === 'sync') return clone(await fn.apply(window,args));
-      return clone(await new Promise((resolve,reject) => {
-        Promise.resolve(fn.apply(window,[...args,resolve])).catch(reject);
+      return clone(await new NativePromise((resolve,reject) => {
+        NativePromise.resolve(fn.apply(window,[...args,resolve])).catch(reject);
       }));
     }
+    if (op === 'origin') return location.origin;
     if (op === 'url') return location.href;
     if (op === 'viewport') return [innerWidth, innerHeight];
     if (op === 'title') return document.title;
@@ -93,7 +117,7 @@
         return !!select && visible(select);
       }
       // Transparent controls still participate in pointer hit testing.
-      const pointer = op === 'click' || op === 'move';
+      const pointer = op === 'click' || op === 'move' || op === 'value';
       if (!node.checkVisibility({visibilityProperty:true,opacityProperty:!pointer})) return false;
       const r = node.getBoundingClientRect();
       if (r.width > 0 && r.height > 0) return true;
@@ -123,11 +147,7 @@
         if (op === 'clip') el.scrollIntoView({block:'nearest',behavior:'instant'});
         let {x,y,width,height} = el.getBoundingClientRect();
         if (op === 'clip') {
-          for (let w = window; w !== top; w = w.parent) {
-            const f = w.frameElement, r = f.getBoundingClientRect();
-            x += r.x + f.clientLeft; y += r.y + f.clientTop;
-          }
-          return {x:x+top.scrollX,y:y+top.scrollY,width,height,scale:1};
+          return {x:x+scrollX,y:y+scrollY,width,height,scale:1};
         }
         return {x:x+scrollX,y:y+scrollY,width,height};
       }
@@ -135,7 +155,12 @@
       case 'click':
       case 'clear':
       case 'value': {
-        if (op === 'value' && el.matches('input[type=file]')) return {file:true,multiple:el.multiple};
+        if (op === 'value' && el.matches('input[type=file]')) {
+          if (b.strict && !visible()) fail('element not interactable');
+          if (b.strict) el.focus();
+          return {file:true,multiple:el.multiple};
+        }
+        if (op === 'click' && el.matches('input[type=file]')) fail('invalid argument');
         if (op === 'clear' && (el.readOnly || el.matches(':disabled'))) fail('invalid element state');
         if (!visible() && el !== document.body) fail('element not interactable');
         if (el === document.body && op === 'value') return null;
@@ -152,7 +177,9 @@
           for (const type of ['mouseup','click']) select.dispatchEvent(new MouseEvent(type,{bubbles:true}));
           return null;
         }
-        el.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
+        const box = el.getBoundingClientRect();
+        if (op !== 'click' || box.right <= 0 || box.bottom <= 0 || box.left >= innerWidth || box.top >= innerHeight)
+          el.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
         if (op === 'click' || op === 'move') {
           const rect = el.getBoundingClientRect();
           let x = (Math.max(0,rect.left)+Math.min(innerWidth,rect.right))/2;
@@ -162,14 +189,17 @@
               if (!node.contains(node.getRootNode().elementFromPoint(x,y))) fail('element click intercepted');
             }
           }
-          for (let w = window; w !== top; w = w.parent) {
-            const f = w.frameElement, r = f.getBoundingClientRect();
-            x += r.x + f.clientLeft; y += r.y + f.clientTop;
-          }
           return {x,y};
         }
         if (document.activeElement !== el) {
           el.focus();
+          if (op === 'value' && el.isContentEditable) {
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            range.collapse(false);
+            getSelection().removeAllRanges();
+            getSelection().addRange(range);
+          }
           if (op === 'value' && el.selectionEnd != null) el.setSelectionRange(el.value.length,el.value.length);
         }
         if (document.activeElement !== el) fail('element not interactable');
@@ -188,11 +218,6 @@
   if (window[slot]) return;
   Object.defineProperty(window,slot,{value:async (path,...args) => {
     try {
-      if (path.length) {
-        const frame = frames[path[0]];
-        if (!frame?.[slot]) fail('no such window');
-        return frame[slot](path.slice(1),...args);
-      }
       const value = await run(...args);
       return {value,issued};
     } catch (e) {

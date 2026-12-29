@@ -5,13 +5,17 @@ use crate::{
 use browser::Page;
 use percent_encoding::percent_decode_str;
 use tokio::time::{sleep, timeout, Instant};
+mod cookies;
+mod frames;
 mod nodes;
 
 pub struct Session {
     pub session_end: Option<tokio::sync::oneshot::Sender<()>>,
     pub page: Page,
     pub timeouts: Value,
-    frames: Vec<usize>,
+    frames: Vec<String>,
+    pub strict_files: bool,
+    pub options: crate::chrome_options::ChromeOptions,
     refs: references::References,
     sources: HashMap<String, String>,
     input: input::Input,
@@ -26,6 +30,8 @@ impl Session {
             session_end: None,
             timeouts: json!({"implicit":0,"pageLoad":300000,"script":30000}),
             frames: vec![],
+            strict_files: false,
+            options: Default::default(),
             refs: Default::default(),
             sources: Default::default(),
             input: Default::default(),
@@ -96,29 +102,27 @@ impl Session {
             &self.frames[..]
         };
         let reply = if matches!(op, "sync" | "async") {
-            let expression = frames
-                .iter()
-                .fold("window".to_owned(), |path, i| format!("{path}.frames[{i}]"));
+            let expression = "window";
             let window = self
                 .page
-                .call("Runtime.evaluate", json!({"expression":expression}))
+                .frame_call(frames, "Runtime.evaluate", json!({"expression":expression}))
                 .await?;
             let object =
                 text(&window["result"]["objectId"]).map_err(|_| Fault::new("no such frame"))?;
             let script = text(&b["script"])?;
             let declaration=format!("function(args){{return this['{}']([],'{op}',{{args}},'','',function(){{\n{script}\n}})}}",self.page.slot);
-            let result=self.page.call("Runtime.callFunctionOn",json!({"objectId":object,"functionDeclaration":declaration,"arguments":[{"value":b["args"]}],"awaitPromise":true,"returnByValue":true,"userGesture":true})).await;
+            let result=self.page.frame_call(frames,"Runtime.callFunctionOn",json!({"objectId":object,"functionDeclaration":declaration,"arguments":[{"value":b["args"]}],"awaitPromise":true,"returnByValue":true,"userGesture":true})).await;
             if self.page.dialog().is_none() {
                 let _ = self
                     .page
-                    .call("Runtime.releaseObject", json!({"objectId":object}))
+                    .frame_call(frames, "Runtime.releaseObject", json!({"objectId":object}))
                     .await;
             }
             result?
         } else {
-            let args = json!([frames, op, b, id, name]);
+            let args = json!([[], op, b, id, name]);
             let expression = format!("window['{}'](...{})", self.page.slot, args);
-            self.page.call("Runtime.evaluate",json!({"expression":expression,"returnByValue":true,"awaitPromise":true,"userGesture":true})).await?
+            self.page.frame_call(frames,"Runtime.evaluate",json!({"expression":expression,"returnByValue":true,"awaitPromise":true,"userGesture":true})).await?
         };
         if !reply["exceptionDetails"].is_null() {
             return Err(Fault::detail(
@@ -126,8 +130,13 @@ impl Session {
                 &reply["exceptionDetails"],
             ));
         }
-        self.refs
-            .result(&self.page.handle, frames, &reply["result"]["value"])
+        let mut value = self
+            .refs
+            .result(&self.page.handle, frames, &reply["result"]["value"])?;
+        if matches!(op, "click" | "move" | "clip") && !value.is_null() {
+            self.frame_offset(frames, &mut value).await?;
+        }
+        Ok(value)
     }
     async fn find(&self, op: &str, b: &Value, id: &str, scope: &str) -> Result {
         text(&b["using"])?;
@@ -179,83 +188,19 @@ impl Session {
             .navigate(method, params, self.limit("pageLoad"))
             .await;
         self.refs.navigated(&self.page.handle);
-        result
+        result?;
+        self.finish_navigation().await
     }
-    async fn cookie(&self, verb: &str, name: Option<&str>, b: &Value) -> Result {
-        let url = self.dom("url", &Value::Null, "", "").await?;
-        if let Some(site) = &self.page.site {
-            site.unwrap_url(text(&url)?)?;
-        }
-        if verb == "POST" && name.is_none() {
-            let mut c = b["cookie"].clone();
-            if let Some(site) = &self.page.site {
-                if c["domain"]
-                    .as_str()
-                    .is_some_and(|v| v.trim_start_matches('.') != site.host())
-                {
-                    return Err(Fault::new("invalid cookie domain"));
-                }
-                c.as_object_mut().ok_or_else(invalid)?.remove("domain");
-            }
-            text(&c["name"])?;
-            text(&c["value"])?;
-            c["url"] = url;
-            if !c["expiry"].is_null() {
-                c["expires"] = c["expiry"].take();
-            }
-            if c["path"].is_null() {
-                c["path"] = json!("/")
-            }
-            let result = self.page.call("Network.setCookie", c).await?;
-            if result["success"] != true {
-                return Err(Fault::new("unable to set cookie"));
-            }
-            return Ok(Value::Null);
-        }
-        let response = self
+    async fn finish_navigation(&mut self) -> Result {
+        if self
             .page
-            .call("Network.getCookies", json!({"urls":[url]}))
-            .await?;
-        let mut list = vec![];
-        for c in response["cookies"].as_array().ok_or_else(invalid)? {
-            if name.is_some_and(|n| c["name"] != n) {
-                continue;
-            }
-            if verb == "DELETE" {
-                self.page
-                    .call(
-                        "Network.deleteCookies",
-                        json!({"name":c["name"],"domain":c["domain"],"path":c["path"]}),
-                    )
-                    .await?;
-            } else {
-                let mut cookie = json!({});
-                for field in [
-                    "name", "value", "domain", "path", "secure", "httpOnly", "sameSite",
-                ] {
-                    if !c[field].is_null() {
-                        cookie[field] = c[field].clone()
-                    }
-                }
-                if c["session"] == false {
-                    cookie["expiry"] = json!(c["expires"].as_f64().unwrap_or_default() as u64);
-                }
-                if let Some(site) = &self.page.site {
-                    cookie["domain"] = json!(site.host());
-                }
-                if name.is_some() {
-                    return Ok(cookie);
-                }
-                list.push(cookie);
-            }
+            .dialog()
+            .is_some_and(|d| d["type"] == "beforeunload")
+        {
+            self.handle_prompt(true).await?;
+            self.page.settle(self.limit("pageLoad")).await?;
         }
-        if verb == "DELETE" {
-            Ok(Value::Null)
-        } else if name.is_some() {
-            Err(Fault::new("no such cookie"))
-        } else {
-            Ok(json!(list))
-        }
+        Ok(Value::Null)
     }
     async fn upload(&mut self, b: Value) -> Result {
         let (dir, path) = tokio::task::spawn_blocking(move || Self::extract(&b))
@@ -293,17 +238,45 @@ impl Session {
             return Err(invalid());
         }
         let object = self.node(id).await?;
-        let result = self
-            .page
-            .call(
-                "DOM.setFileInputFiles",
-                json!({"objectId":object,"files":files}),
-            )
-            .await;
+        let result = self.set_files(&object, files, multiple).await;
         self.page
-            .call("Runtime.releaseObject", json!({"objectId":object}))
+            .frame_call(
+                &self.frames,
+                "Runtime.releaseObject",
+                json!({"objectId":object}),
+            )
             .await?;
-        result?;
+        result
+    }
+    async fn set_files(&self, object: &Value, files: Vec<&str>, multiple: bool) -> Result {
+        let mut paths = Vec::new();
+        if multiple {
+            let count=self.page.frame_call(&self.frames,"Runtime.callFunctionOn",json!({"objectId":object,"functionDeclaration":"function(){return this.files.length}"})).await?;
+            for index in 0..count["result"]["value"].as_u64().ok_or_else(invalid)? {
+                let file=self.page.frame_call(&self.frames,"Runtime.callFunctionOn",json!({"objectId":object,"functionDeclaration":"function(i){return this.files[i]}","arguments":[{"value":index}]})).await?;
+                let id = &file["result"]["objectId"];
+                let info = self
+                    .page
+                    .frame_call(&self.frames, "DOM.getFileInfo", json!({"objectId":id}))
+                    .await;
+                self.page
+                    .frame_call(
+                        &self.frames,
+                        "Runtime.releaseObject",
+                        json!({"objectId":id}),
+                    )
+                    .await?;
+                paths.push(info?["path"].clone());
+            }
+        }
+        paths.extend(files.into_iter().map(Value::from));
+        self.page
+            .frame_call(
+                &self.frames,
+                "DOM.setFileInputFiles",
+                json!({"objectId":object,"files":paths}),
+            )
+            .await?;
         Ok(Value::Null)
     }
     async fn handle_prompt(&mut self, accept: bool) -> Result {
@@ -353,6 +326,14 @@ impl Session {
                     continue;
                 };
                 any = true;
+                if s["type"] == "pointer" || s["type"] == "wheel" {
+                    let device = match s["parameters"]["pointerType"].as_str() {
+                        Some("pen") => input::Pointer::Pen,
+                        Some("touch") => input::Pointer::Touch,
+                        _ => input::Pointer::Mouse,
+                    };
+                    self.input.pointer(device, a);
+                }
                 let duration =
                     if matches!(a["type"].as_str(), Some("pause" | "pointerMove" | "scroll")) {
                         a["duration"].as_f64().unwrap_or_default() as u64
@@ -429,6 +410,7 @@ impl Session {
             ("GET", ["window", "handles"]) => return Ok(json!(self.page.handles())),
             ("POST", ["window"]) => {
                 self.page.switch(text(&b["handle"])?).await?;
+                self.options.apply(&self.page).await?;
                 self.frames.clear();
                 return Ok(Value::Null);
             }
@@ -483,6 +465,20 @@ impl Session {
             ("GET", ["url"]) => self.current_url().await,
             ("GET", ["timeouts"]) => Ok(self.timeouts.clone()),
             ("GET", [op @ ("source" | "title")]) => self.dom(op, &b, "", "").await,
+            ("POST", ["permissions"]) => {
+                text(&b["descriptor"]["name"])?;
+                if !matches!(text(&b["state"])?, "granted" | "denied" | "prompt") {
+                    return Err(invalid());
+                }
+                let origin = self.dom("origin", &Value::Null, "", "").await?;
+                p.context_command(
+                    "Browser.setPermission",
+                    json!({"permission":b["descriptor"],"setting":b["state"],"origin":origin}),
+                )
+                .await
+                .map_err(|_| invalid())?;
+                Ok(Value::Null)
+            }
             ("POST", ["print"]) => print::execute(p, &b).await,
             (_, ["webauthn", "authenticator", rest @ ..]) => {
                 webauthn::execute(p, verb, rest, &b).await
@@ -497,15 +493,7 @@ impl Session {
                     .await
                     .map_err(|_| Fault::new("script timeout"))?
             }
-            ("POST", ["frame"]) => {
-                if b["id"].is_null() {
-                    self.frames.clear()
-                } else {
-                    let i = self.dom("frame", &b, "", "").await?;
-                    self.frames.push(i.as_u64().ok_or_else(invalid)? as usize)
-                }
-                Ok(Value::Null)
-            }
+            ("POST", ["frame"]) => self.switch_frame(&b).await,
             ("POST", ["frame", "parent"]) => {
                 self.frames.pop();
                 Ok(Value::Null)
@@ -568,19 +556,24 @@ impl Session {
                     pos["x"].as_f64().ok_or_else(invalid)?,
                     pos["y"].as_f64().ok_or_else(invalid)?,
                 );
+                self.input.pointer(input::Pointer::Mouse, &Value::Null);
                 self.input.move_to(p, point, 0).await?;
                 self.input.mouse(p, "mousePressed", 0, None).await?;
                 self.input.mouse(p, "mouseReleased", 0, None).await?;
-                p.settle(self.limit("pageLoad")).await
+                p.settle(self.limit("pageLoad")).await?;
+                self.finish_navigation().await
             }
             ("POST", ["element", id, "value"]) => {
                 let input = text(&b["text"])?;
-                let info = self.dom("value", &b, id, "").await?;
+                let info = self
+                    .dom("value", &json!({"strict":self.strict_files}), id, "")
+                    .await?;
                 if info["file"] == true {
                     return self.files(id, input, info["multiple"] == true).await;
                 }
                 self.input.type_text(p, input).await?;
-                p.settle(self.limit("pageLoad")).await
+                p.settle(self.limit("pageLoad")).await?;
+                self.finish_navigation().await
             }
             _ => Err(Fault::new("unknown command")),
         }

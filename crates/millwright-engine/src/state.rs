@@ -7,6 +7,8 @@ use std::collections::HashMap;
 pub struct State {
     pub(crate) rules: HashMap<String, Value>,
     pub(crate) top: HashMap<String, String>,
+    pub(crate) children: HashMap<(String, String), String>,
+    pub(crate) worlds: HashMap<(String, String), String>,
     documents: HashMap<String, String>,
     targets: Vec<(String, String)>,
     pub dialogs: HashMap<String, Value>,
@@ -27,6 +29,32 @@ impl State {
     }
     pub fn event(&mut self, method: &str, sid: &str, p: &Value) {
         match method {
+            "Target.attachedToTarget" if p["targetInfo"]["type"] == "iframe" => {
+                if let (Some(frame), Some(child)) = (
+                    p["targetInfo"]["targetId"].as_str(),
+                    p["sessionId"].as_str(),
+                ) {
+                    self.children
+                        .insert((sid.into(), frame.into()), child.into());
+                }
+            }
+            "Runtime.executionContextCreated" if p["context"]["auxData"]["isDefault"] == true => {
+                let c = &p["context"];
+                if let (Some(frame), Some(world)) =
+                    (c["auxData"]["frameId"].as_str(), c["uniqueId"].as_str())
+                {
+                    self.worlds.insert((sid.into(), frame.into()), world.into());
+                }
+            }
+            "Runtime.executionContextDestroyed" => self.worlds.retain(|(session, _), world| {
+                session != sid || p["executionContextUniqueId"] != *world
+            }),
+            "Runtime.executionContextsCleared" => {
+                self.worlds.retain(|(session, _), _| session != sid)
+            }
+            "Page.frameDetached" => self
+                .worlds
+                .retain(|(session, frame), _| session != sid || p["frameId"] != *frame),
             "Target.targetCreated" => {
                 let t = &p["targetInfo"];
                 if t["type"] == "page" {
@@ -56,6 +84,9 @@ impl State {
             }
             "Target.detachedFromTarget" => {
                 if let Some(s) = p["sessionId"].as_str() {
+                    self.children
+                        .retain(|(parent, _), child| parent != s && child != s);
+                    self.worlds.retain(|(session, _), _| session != s);
                     self.dialogs.remove(s);
                     self.loading.remove(s);
                     self.top.remove(s);

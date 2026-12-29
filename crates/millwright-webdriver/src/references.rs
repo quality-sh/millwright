@@ -19,7 +19,7 @@ pub fn validate(v: &Value) -> Result<()> {
 
 struct Owner {
     handle: String,
-    frames: Vec<usize>,
+    frames: Vec<String>,
     shadow: bool,
 }
 
@@ -43,7 +43,7 @@ impl References {
         self.1.lock().unwrap().retain(|(_, v)| v.handle != handle);
     }
 
-    pub fn result(&self, handle: &str, frames: &[usize], reply: &Value) -> Result {
+    pub fn result(&self, handle: &str, frames: &[String], reply: &Value) -> Result {
         if let Some(code) = reply["error"].as_str() {
             if let Some(id) = reply["missing"].as_str() {
                 let live = self.0.lock().unwrap();

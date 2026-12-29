@@ -3,6 +3,7 @@ use millwright_engine::{browser, invalid, text, Fault, Result};
 mod state;
 const DOM: &str = include_str!("dom.js");
 mod capabilities;
+mod chrome_options;
 #[cfg(test)]
 mod classic_tests;
 mod input;
@@ -85,6 +86,7 @@ async fn route(
         ("GET", ["status"]) => json!({"ready":true,"message":"Millwright"}),
         ("POST", ["session"]) => {
             let caps = capabilities::select(&b["capabilities"], &server.pool.version)?;
+            let options = chrome_options::ChromeOptions::parse(&caps)?;
             let id = Uuid::new_v4().to_string();
             let mut s = Session::new(
                 server
@@ -93,11 +95,14 @@ async fn route(
                     .await
                     .map_err(|e| Fault::detail("session not created", e.1))?,
             );
+            options.apply(&s.page).await?;
+            s.options = options;
+            s.strict_files = caps["strictFileInteractability"] == true;
             if !caps["timeouts"].is_null() {
                 s.set_timeouts(&caps["timeouts"])?;
             }
             s.prompt = state::behavior(&caps["unhandledPromptBehavior"])?;
-            let result = json!({"sessionId":id,"capabilities":{"browserName":"chrome","browserVersion":server.pool.version,"platformName":std::env::consts::OS,"setWindowRect":true,"timeouts":s.timeouts,"pageLoadStrategy":caps["pageLoadStrategy"].as_str().unwrap_or("normal"),"unhandledPromptBehavior":s.prompt,"strictFileInteractability":caps["strictFileInteractability"].as_bool().unwrap_or(false),"acceptInsecureCerts":caps["acceptInsecureCerts"].as_bool().unwrap_or(false),"proxy":caps.get("proxy").cloned().unwrap_or(json!({}))}});
+            let result = json!({"sessionId":id,"capabilities":{"se:cdp":s.page.page_endpoint(),"browserName":"chrome","browserVersion":server.pool.version,"platformName":std::env::consts::OS,"setWindowRect":true,"timeouts":s.timeouts,"pageLoadStrategy":caps["pageLoadStrategy"].as_str().unwrap_or("normal"),"unhandledPromptBehavior":s.prompt,"strictFileInteractability":caps["strictFileInteractability"].as_bool().unwrap_or(false),"acceptInsecureCerts":caps["acceptInsecureCerts"].as_bool().unwrap_or(false),"proxy":caps.get("proxy").cloned().unwrap_or(json!({}))}});
             let disconnected = s.page.on_disconnect();
             let (done, closed) = tokio::sync::oneshot::channel();
             s.session_end = Some(done);

@@ -142,3 +142,45 @@ async fn classic_navigation_accepts_beforeunload_without_notifying() {
     assert!(session.page.dialog().is_none());
     result.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn detached_child_interrupts_pending_evaluation() {
+    let (page, mut requests, state, loads) = closing_page();
+    {
+        let mut registry = state.lock().unwrap();
+        registry.event(
+            "Target.attachedToTarget",
+            "s",
+            &json!({"sessionId":"child","targetInfo":{"type":"iframe","targetId":"f"}}),
+        );
+        registry.event(
+            "Runtime.executionContextCreated",
+            "child",
+            &json!({"context":{"uniqueId":"realm","auxData":{"isDefault":true,"frameId":"f"}}}),
+        );
+    }
+    let peer = tokio::spawn(async move {
+        let (request, mut reply) = requests.recv().await.unwrap();
+        assert_eq!(request["sessionId"], "child");
+        assert_eq!(request["params"]["uniqueContextId"], "realm");
+        state.lock().unwrap().event(
+            "Target.detachedFromTarget",
+            "s",
+            &json!({"sessionId":"child"}),
+        );
+        loads.destroyed("child");
+        reply.closed().await;
+    });
+    let path = ["f".to_string()];
+    let eval = || page.frame_call(&path, "Runtime.evaluate", json!({"expression":"window"}));
+    assert_eq!(
+        timeout(Duration::from_secs(1), eval())
+            .await
+            .unwrap()
+            .unwrap_err()
+            .0,
+        "no such window"
+    );
+    peer.await.unwrap();
+    assert_eq!(eval().await.unwrap_err().0, "no such window");
+}

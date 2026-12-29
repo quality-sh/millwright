@@ -22,6 +22,7 @@ pub fn closing_page() -> (Page, Requests, Arc<SyncMutex<state::State>>, Events) 
     }
     let page = Page {
         cdp: Cdp {
+            endpoint: String::new(),
             tx,
             loads: loads.clone(),
             state: state.clone(),
@@ -57,6 +58,7 @@ pub fn dialog_page() -> (Page, Requests) {
     let page = Page {
         site: None,
         cdp: Cdp {
+            endpoint: String::new(),
             tx,
             loads,
             state,
@@ -188,6 +190,7 @@ async fn screenshot_recovers_when_navigation_replaces_surface() {
     let page = Page {
         site: None,
         cdp: Cdp {
+            endpoint: String::new(),
             anchor: None,
             script: "(()=>{})",
             tx,
@@ -222,6 +225,7 @@ async fn burst_close_crash_and_timeout() {
     let loads = Events::default();
     let state = Arc::new(SyncMutex::new(state::State::default()));
     let cdp = Cdp {
+        endpoint: String::new(),
         anchor: None,
         script: "(()=>{})",
         tx,
