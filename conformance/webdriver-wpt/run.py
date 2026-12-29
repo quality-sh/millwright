@@ -15,27 +15,12 @@ import threading
 import time
 from collections import defaultdict
 from contextlib import ExitStack, contextmanager
-from http.client import HTTPConnection
 from pathlib import Path
-from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from score import outcome
 
 REV = "2c2e79b60e1c9448fe1bd76a8e851215fe6d038f"
-
-
-def json_transport(endpoint):
-    request = HTTPConnection.request
-
-    def send(conn, method, url, body=None, headers=None, **kwargs):
-        headers = dict(headers or {})
-        if (method == "POST" and (conn.host, conn.port) == (endpoint.hostname, endpoint.port)
-                and not any(key.lower() == "content-type" for key in headers)):
-            headers["Content-Type"] = "application/json"
-        return request(conn, method, url, body, headers, **kwargs)
-
-    return patch.object(HTTPConnection, "request", send)
 
 
 def checkout(root):
@@ -51,7 +36,7 @@ def checkout(root):
     if git("rev-parse", "HEAD") != REV or git("status", "--porcelain", "-uno"):
         raise SystemExit(f"Expected clean WPT {REV} at {root}")
     sys.path.insert(0, str(root))
-    import tools.localpaths  # WPT's vendored pytest, asyncio plugin, webdriver and wptserve
+    import tools.localpaths
 
 
 @contextmanager
@@ -93,7 +78,6 @@ def fixtures(hosts):
                 print("127.0.0.1", host)
             sys.exit(0)
         routing = serve.get_route_builder(logger, config.aliases, config)
-        # wptrunner.environment adds these outside the normal document root.
         tools = Path(serve.__file__).resolve().parents[1]
         for path, mime, route in [
             ("wptrunner/wptrunner/print_pdf_runner.html", "text/html", "/print_pdf_runner.html"),
@@ -183,7 +167,6 @@ def main():
                                           timeout_multiplier=1, headless=True, target_platform="linux",
                                           capabilities=args.capabilities)))
         os.environ["WDSPEC_CONFIG_FILE"] = str(config)
-        stack.enter_context(json_transport(url))
         cases = Cases(index, count, lambda: stack.enter_context(driver(args.server_cmd, url)))
         code = pytest.main(["-q", "--tb=short", "-o", "python_files=*.py",
                             f"--junitxml={out / 'pytest.xml'}",

@@ -1,4 +1,11 @@
 import sys
+import ssl
+import subprocess
+import json
+import os
+import websocket
+from urllib.request import urlopen
+from urllib.error import HTTPError
 import tempfile
 import threading
 import unittest
@@ -15,21 +22,33 @@ class Fixture(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path in ("/stall", "/image"):
+            self.server.waiting.set()
+            self.server.release.wait(5)
         self.send_response(200)
-        self.send_header('Content-Type', 'text/html')
+        self.send_header("Content-Type", "text/html")
         self.end_headers()
         html = '<meta name="viewport" content="width=device-width"><input><button onclick="document.title=\'clicked\'">Go</button><a download="test.txt" href="data:text/plain,downloaded">download</a>'
-        if self.path == '/before':
-            html += '<script>onbeforeunload=e=>e.preventDefault()</script>'
-        if self.path == '/':
+        if self.path == "/eager":
+            html += '<img src="/image">'
+        if self.path == "/cross":
+            html += f'<iframe src="http://127.0.0.1:{self.server.server_port}/deep"></iframe>'
+        if self.path == "/before":
+            html += "<script>onbeforeunload=e=>e.preventDefault()</script>"
+        if self.path == "/":
             html += f'<iframe src="/same"></iframe><iframe src="http://localhost:{self.server.server_port}/cross"></iframe>'
+        if self.server.packed:
+            html = html.replace(
+                f"http://localhost:{self.server.server_port}", ""
+            ).replace(f"http://127.0.0.1:{self.server.server_port}", "")
         self.wfile.write(html.encode())
 
 
-def fixture():
-    server = ThreadingHTTPServer(('127.0.0.1', 0), Fixture)
+def fixture(packed=False):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+    server.packed = packed
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    return f'http://127.0.0.1:{server.server_port}/'
+    return f"http://127.0.0.1:{server.server_port}/"
 
 
 class Enterprise(unittest.TestCase):
@@ -42,41 +61,231 @@ class Enterprise(unittest.TestCase):
         d.get(url)
         return d
 
+    def test_cdp(self):
+        d = self.start()
+        ws = d.capabilities["se:cdp"]
+        self.assertTrue(
+            ws.startswith(
+                endpoint.replace("http:", "ws:") + "/session/" + d.session_id + "/"
+            )
+        )
+        with self.assertRaises(HTTPError) as error:
+            urlopen(endpoint + "/json/list")
+        self.assertEqual(error.exception.code, 404)
+        error.exception.close()
+        for address, suppress in [(ws + "1", True), (ws, False)]:
+            with self.assertRaises(websocket.WebSocketBadStatusException):
+                websocket.create_connection(
+                    address, suppress_origin=suppress, timeout=2
+                )
+        socket = websocket.create_connection(ws, suppress_origin=True, timeout=2)
+        self.addCleanup(socket.close)
+        for method in [
+            "Runtime.evaluate",
+            "Target.getTargets",
+            "Network.setBlockedURLs",
+            "Storage.getCookies",
+            "Browser.getVersion",
+        ]:
+            socket.send(
+                json.dumps(dict(id=1, method=method, params={"expression": "1+1"}))
+            )
+            reply = json.loads(socket.recv())
+            if method == "Runtime.evaluate":
+                self.assertEqual(reply["result"]["result"]["value"], 2)
+            else:
+                self.assertIn("error", reply)
+
+    def test_download_isolation(self):
+        with (
+            tempfile.TemporaryDirectory() as outside,
+            tempfile.TemporaryDirectory(dir=os.environ["DOWNLOAD_ROOT"]) as inside,
+        ):
+            link = Path(inside) / "link"
+            link.symlink_to(outside)
+            for path in [outside, str(link), inside + "/.."]:
+                with self.assertRaises(InvalidArgumentException):
+                    self.start(prefs={"download.default_directory": path})
+
+    def test_preset(self):
+        d = self.start(mobileEmulation={"deviceName": "iPhone 12 Pro"})
+        self.assertEqual(
+            d.execute_script("return [screen.width,screen.height]"), [390, 844]
+        )
+
+    def test_child_dialog_and_cookie(self):
+        d = self.start()
+        d.switch_to.frame(1)
+        d.execute_script('alert("inside")')
+        self.assertEqual(d.switch_to.alert.text, "inside")
+        d.switch_to.alert.accept()
+        d.add_cookie({"name": "child", "value": "1", "domain": "localhost"})
+        self.assertEqual(d.get_cookie("child")["value"], "1")
+        d.switch_to.default_content()
+        self.assertIsNone(d.get_cookie("child"))
+
+    def test_focused_navigation(self):
+        d = self.start()
+        d.switch_to.frame(1)
+        d.switch_to.frame(0)
+        self.assertEqual(d.execute_script("return location.pathname"), "/deep")
+        d.switch_to.parent_frame()
+        d.execute_script("location.href=arguments[0]", url + "moved")
+        WebDriverWait(d, 3, ignored_exceptions=(JavascriptException,)).until(
+            lambda driver: driver.execute_script("return location.pathname") == "/moved"
+        )
+        d.execute_script("top.location.href=arguments[0]", url + "new")
+        WebDriverWait(d, 3).until(lambda driver: driver.current_url == url + "new")
+        self.assertTrue(d.execute_script("return window===top"))
+
+    def test_window_geometry(self):
+        options = webdriver.ChromeOptions()
+        options.add_argument("--window-size=750,540")
+        d = webdriver.Remote(endpoint, options=options)
+        self.addCleanup(d.quit)
+        self.assertEqual(d.get_window_rect()["width"], 750)
+        d.set_window_rect(width=650, height=450)
+        d.switch_to.window(d.current_window_handle)
+        self.assertEqual(d.get_window_rect()["width"], 650)
+
+    def test_beforeunload_dismiss(self):
+        options = webdriver.ChromeOptions()
+        options.set_capability("unhandledPromptBehavior", {"beforeUnload": "dismiss"})
+        d = webdriver.Remote(endpoint, options=options)
+        self.addCleanup(d.quit)
+        d.set_page_load_timeout(3)
+        d.get(url + "before")
+        d.find_element(By.TAG_NAME, "input").send_keys("active")
+        d.get(url + "after")
+        self.assertEqual(d.current_url, url + "before")
+
+    def test_navigation_strategy(self):
+        for strategy, path in [("none", "stall"), ("eager", "eager")]:
+            with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+                server.waiting = threading.Event()
+                server.release = threading.Event()
+                server.packed = False
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                options = webdriver.ChromeOptions()
+                options.page_load_strategy = strategy
+                with webdriver.Remote(endpoint, options=options) as d:
+                    d.set_page_load_timeout(2)
+                    try:
+                        d.get(f"http://127.0.0.1:{server.server_port}/{path}")
+                        self.assertTrue(server.waiting.wait(2))
+                        if strategy == "eager":
+                            self.assertEqual(
+                                d.execute_script("return document.readyState"),
+                                "interactive",
+                            )
+                    finally:
+                        server.release.set()
+                        server.shutdown()
+
+    def test_certificates(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server,
+        ):
+            key = Path(directory) / "key"
+            cert = Path(directory) / "cert"
+            subprocess.run(
+                [
+                    "openssl",
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-keyout",
+                    key,
+                    "-out",
+                    cert,
+                    "-subj",
+                    "/CN=localhost",
+                ],
+                check=True,
+                stderr=subprocess.PIPE,
+            )
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.load_cert_chain(cert, key)
+            server.socket = tls.wrap_socket(server.socket, server_side=True)
+            server.packed = False
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.shutdown)
+            options = webdriver.ChromeOptions()
+            options.accept_insecure_certs = True
+            with webdriver.Remote(endpoint, options=options) as d:
+                d.get(f"https://localhost:{server.server_port}/tls")
+                self.assertTrue(d.find_element(By.TAG_NAME, "button"))
+
     def test_mobile(self):
-        d = self.start(mobileEmulation=dict(deviceMetrics=dict(width=390, height=820, pixelRatio=2, touch=True), userAgent='Enterprise/1'))
-        self.assertEqual(d.execute_script('return [screen.width,screen.height,devicePixelRatio,navigator.maxTouchPoints>0,navigator.userAgent]'), [390,820,2,True,'Enterprise/1'])
-        self.assertTrue(d.capabilities['se:cdp'].startswith('ws://'))
+        d = self.start(
+            mobileEmulation=dict(
+                deviceMetrics=dict(width=390, height=820, pixelRatio=2, touch=True),
+                userAgent="Enterprise/1",
+            )
+        )
+        self.assertEqual(
+            d.execute_script(
+                "return [screen.width,screen.height,devicePixelRatio,navigator.maxTouchPoints>0,navigator.userAgent]"
+            ),
+            [390, 820, 2, True, "Enterprise/1"],
+        )
+        self.assertTrue(d.capabilities["se:cdp"].startswith("ws://"))
 
     def test_download(self):
-        with tempfile.TemporaryDirectory() as path:
-            d = self.start(prefs={'download.default_directory': path})
-            d.find_element(By.TAG_NAME,'a').click()
-            file = Path(path)/'test.txt'
+        with tempfile.TemporaryDirectory(dir=os.environ["DOWNLOAD_ROOT"]) as path:
+            d = self.start(prefs={"download.default_directory": path})
+            d.find_element(By.TAG_NAME, "a").click()
+            file = Path(path) / "test.txt"
             WebDriverWait(d, 3).until(lambda _: file.is_file())
-            self.assertEqual(file.read_text(), 'downloaded')
+            self.assertEqual(file.read_text(), "downloaded")
 
     def test_frame(self):
         d = self.start()
-        d.switch_to.frame(d.find_elements(By.TAG_NAME,'iframe')[1])
-        d.find_element(By.TAG_NAME,'input').send_keys('test')
-        d.find_element(By.TAG_NAME,'button').click()
-        self.assertEqual(d.execute_script('return [location.hostname,document.title,document.querySelector("input").value]'), ['localhost','clicked','test'])
+        d.switch_to.frame(d.find_elements(By.TAG_NAME, "iframe")[1])
+        d.find_element(By.TAG_NAME, "input").send_keys("test")
+        d.find_element(By.TAG_NAME, "button").click()
+        self.assertEqual(
+            d.execute_script(
+                'return [location.hostname,document.title,document.querySelector("input").value]'
+            ),
+            ["localhost", "clicked", "test"],
+        )
         d.switch_to.parent_frame()
-        self.assertEqual(d.execute_script('return location.hostname'), '127.0.0.1')
+        self.assertEqual(d.execute_script("return location.hostname"), "127.0.0.1")
 
     def test_serialization(self):
         d = self.start()
-        self.assertEqual(d.execute_async_script('arguments[0]([document.body.classList, document.querySelectorAll("input"),window])')[0], [])
-        self.assertEqual(d.execute_script('return await Promise.resolve({toJSON(){return [1,2]}})'), [1,2])
+        self.assertEqual(
+            d.execute_script("return new Date(0)"), "1970-01-01T00:00:00.000Z"
+        )
+        self.assertEqual(
+            d.execute_script("return {window:self,self:self}").keys(),
+            {"window", "self"},
+        )
+        self.assertEqual(
+            d.execute_async_script(
+                'arguments[0]([document.body.classList, document.querySelectorAll("input"),window])'
+            )[0],
+            [],
+        )
+        self.assertEqual(
+            d.execute_script("return await Promise.resolve({toJSON(){return [1,2]}})"),
+            [1, 2],
+        )
         with self.assertRaises(JavascriptException):
-            d.execute_script('let a = {}; a.a=a; return a')
+            d.execute_script("let a = {}; a.a=a; return a")
 
     def test_child_history(self):
         d = self.start()
         d.set_page_load_timeout(2)
         for index in (0, 1):
-            frame = d.find_elements(By.TAG_NAME, 'iframe')[index]
-            d.execute_async_script("const [f,done]=arguments; f.onload=()=>done(); f.src+='2'", frame)
+            frame = d.find_elements(By.TAG_NAME, "iframe")[index]
+            d.execute_async_script(
+                "const [f,done]=arguments; f.onload=()=>done(); f.src+='2'", frame
+            )
             d.back()
             d.switch_to.frame(frame)
             self.assertFalse(d.execute_script('return location.href.endsWith("2")'))
@@ -88,28 +297,31 @@ class Enterprise(unittest.TestCase):
 
     def test_window_handles(self):
         d = self.start()
-        windows = d.execute_script('return [window, {popup: window.open()}]')
-        self.assertEqual({next(iter(windows[0].values())), next(iter(windows[1]['popup'].values()))}, set(d.window_handles))
-        self.assertTrue(d.execute_script('return arguments[0] === window', windows[0]))
+        windows = d.execute_script("return [window, {popup: window.open()}]")
+        self.assertEqual(
+            {next(iter(windows[0].values())), next(iter(windows[1]["popup"].values()))},
+            set(d.window_handles),
+        )
+        self.assertTrue(d.execute_script("return arguments[0] === window", windows[0]))
 
     def test_forward(self):
         d = self.start()
-        d.get(url+'before')
-        d.get(url+'after')
+        d.get(url + "before")
+        d.get(url + "after")
         d.back()
-        d.find_element(By.TAG_NAME, 'input').send_keys('bar')
+        d.find_element(By.TAG_NAME, "input").send_keys("bar")
         d.forward()
-        self.assertEqual(d.current_url, url+'after')
+        self.assertEqual(d.current_url, url + "after")
 
     def test_cookie(self):
         d = self.start()
         with self.assertRaises(InvalidArgumentException):
-            d.add_cookie(dict(name='a',value='b',expiry=-1))
-        d.add_cookie(dict(name='a',value='b',httpOnly=True))
-        self.assertEqual(d.get_cookie('a')['sameSite'],'Lax')
+            d.add_cookie(dict(name="a", value="b", expiry=-1))
+        d.add_cookie(dict(name="a", value="b", httpOnly=True))
+        self.assertEqual(d.get_cookie("a")["sameSite"], "Lax")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     endpoint = sys.argv.pop(1)
     url = fixture()
     unittest.main()

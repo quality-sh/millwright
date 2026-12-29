@@ -40,36 +40,40 @@ struct Owner {
 }
 
 #[derive(Default)]
-pub struct References(
-    std::sync::Mutex<HashMap<String, Owner>>,
-    std::sync::Mutex<std::collections::VecDeque<(String, Owner)>>,
-);
-
+pub struct References(std::sync::Mutex<Registry>);
+#[derive(Default)]
+struct Registry {
+    owners: HashMap<String, Owner>,
+    order: std::collections::VecDeque<String>,
+}
 impl References {
     pub fn navigated(&self, handle: &str) {
-        let mut live = self.0.lock().unwrap();
-        let mut stale = self.1.lock().unwrap();
-        stale.extend(live.extract_if(|_, v| v.handle == handle));
-        while stale.len() > 4096 {
-            stale.pop_front();
-        }
+        let mut refs = self.0.lock().unwrap();
+        let Registry { owners, order } = &mut *refs;
+        let mut count = 0;
+        order.retain(|id| {
+            if owners.get(id).is_none_or(|owner| owner.handle != handle) {
+                return true;
+            }
+            count += 1;
+            if count > 4096 {
+                owners.remove(id);
+                return false;
+            }
+            true
+        });
     }
     pub fn closed(&self, handle: &str) {
-        self.0.lock().unwrap().retain(|_, v| v.handle != handle);
-        self.1.lock().unwrap().retain(|(_, v)| v.handle != handle);
+        let mut refs = self.0.lock().unwrap();
+        let Registry { owners, order } = &mut *refs;
+        owners.retain(|_, v| v.handle != handle);
+        order.retain(|id| owners.contains_key(id));
     }
-
     pub fn result(&self, handle: &str, frames: &[String], reply: &Value) -> Result {
         if let Some(code) = reply["error"].as_str() {
             if let Some(id) = reply["missing"].as_str() {
                 let live = self.0.lock().unwrap();
-                let stale = self.1.lock().unwrap();
-                if let Some(owner) = live.get(id).or_else(|| {
-                    stale
-                        .iter()
-                        .find(|(key, _)| key == id)
-                        .map(|(_, owner)| owner)
-                }) {
+                if let Some(owner) = live.owners.get(id) {
                     if owner.handle == handle
                         && owner.frames == frames
                         && owner.shadow == (code == "no such shadow root")
@@ -90,8 +94,17 @@ impl References {
         if let Some(issued) = reply["issued"].as_array() {
             let mut refs = self.0.lock().unwrap();
             for entry in issued {
-                refs.insert(
-                    text(&entry[0])?.into(),
+                let key = text(&entry[0])?.to_owned();
+                if !refs.owners.contains_key(&key) {
+                    refs.order.push_front(key.clone());
+                }
+                if refs.order.len() > 16384 {
+                    if let Some(old) = refs.order.pop_back() {
+                        refs.owners.remove(&old);
+                    }
+                }
+                refs.owners.insert(
+                    key,
                     Owner {
                         handle: handle.into(),
                         frames: frames.to_vec(),

@@ -3,9 +3,8 @@ use crate::{json, Fault, Result, Session, Value};
 impl Session {
     pub(super) async fn node(&self, id: &str) -> Result {
         let expression = format!(
-            "window['{}']({},'node',{{}},{}).then(r=>r.value)",
+            "window['{}']('node',{{}},{}).then(r=>r.value)",
             self.page.slot,
-            json!([]),
             json!(id)
         );
         let node = self
@@ -86,7 +85,7 @@ impl Session {
             .await?;
         let id = &root["object"]["objectId"];
         let register = format!(
-            "function(){{return window['{}']([],'registerShadow',this)}}",
+            "function(){{return window['{}']('registerShadow',this)}}",
             self.page.slot
         );
         let reply=self.page.frame_call(&self.frames,"Runtime.callFunctionOn",json!({"objectId":id,"functionDeclaration":register,"awaitPromise":true,"returnByValue":true})).await;

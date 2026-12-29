@@ -1,4 +1,3 @@
-// Executed inside Chromium. A replaced document loses both reference maps.
 ((slot, handle) => {
   const windowKey = 'window-fcc6-11e5-b4f8-330a88ab9d7f';
   const frameKey = 'frame-075b-4da1-b6ba-e579c2d3230a';
@@ -9,7 +8,11 @@
   const arrayPush = Array.prototype.push;
   const ownKeys = Object.keys;
   const define = Object.defineProperty;
-  const has = Object.hasOwn;
+  const nativeWindow = Object.getOwnPropertyDescriptor(window,'window').get;
+  function isWindow(value) {
+    try { return apply(nativeWindow,value,[]) === value; }
+    catch { return false; }
+  }
   const pending = new Map();
   const key = 'element-6066-11e4-a52e-4f735466cecf';
   const shadowKey = 'shadow-6066-11e4-a52e-4f735466cecf';
@@ -19,9 +22,10 @@
   function ref(el) {
     const shadow = el instanceof ShadowRoot;
     if (!el.isConnected) fail(shadow ? 'detached shadow root' : 'stale element reference');
-    if (!ids.has(el)) {
+    if (!ids.has(el) || !refs.has(ids.get(el))) {
       const uid = crypto.getRandomValues(new Uint32Array(4)).join('-');
       ids.set(el, uid);
+      if (refs.size >= 8192) refs.delete(refs.keys().next().value);
       refs.set(uid, el);
       issued.push([uid,shadow]);
     }
@@ -37,7 +41,8 @@
   }
   function clone(v, input = false, ancestors = new WeakSet()) {
     if (v === document.all) return Array.from(v, ref);
-    if (!v || typeof v !== 'object') return v ?? null;
+    if (typeof v === 'symbol' || typeof v === 'bigint') return null;
+    if (!v || (typeof v !== 'object' && typeof v !== 'function')) return v ?? null;
     if (input && key in v) return get(v[key]);
     if (input && shadowKey in v) return get(v[shadowKey],true);
     if (input && (windowKey in v || frameKey in v)) {
@@ -46,11 +51,12 @@
       if (!target || target.closed || frame !== (target !== target.top)) fail(frame ? 'no such frame' : 'no such window');
       return target;
     }
-    if (!input && v.window === v && v.self === v) {
+    if (!input && isWindow(v)) {
       if (v.closed) fail('no such window');
-      if (!ids.has(v)) {
+      if (!ids.has(v) || !windows.has(ids.get(v))) {
         const id = v === top ? handle : crypto.getRandomValues(new Uint32Array(4)).join('-');
         ids.set(v,id);
+        if (windows.size >= 512) windows.delete(windows.keys().next().value);
         windows.set(id,v);
         if (v !== top) pending.set(id,v);
       }
@@ -61,7 +67,7 @@
     if (ancestors.has(v)) throw new Error('cyclic script result');
     ancestors.add(v);
     try {
-      if (!input && has(v,'toJSON') && typeof v.toJSON === 'function') return clone(v.toJSON(), false, ancestors);
+      if (!input && typeof v.toJSON === 'function') return clone(v.toJSON(), false, ancestors);
       if (Array.isArray(v) || v instanceof NodeList || v instanceof HTMLCollection ||
           v instanceof DOMTokenList || v instanceof FileList || Object.prototype.toString.call(v) === '[object Arguments]')
         return apply(arrayMap, v, [x => clone(x, input, ancestors)]);
@@ -125,7 +131,7 @@
       }));
     }
     if (op === 'origin') return location.origin;
-    if (op === 'url') return location.href;
+    if (op === 'url' || op === 'documentUrl') return location.href;
     if (op === 'viewport') return [innerWidth, innerHeight];
     if (op === 'title') return document.title;
     if (op === 'source') return document.documentElement.outerHTML;
@@ -134,8 +140,7 @@
         const select = node.closest('select');
         return !!select && visible(select);
       }
-      // Transparent controls still participate in pointer hit testing.
-      const pointer = op === 'click' || op === 'move' || op === 'value';
+      const pointer = op === 'click' || op === 'move' || op === 'value' || op === 'clear';
       if (!node.checkVisibility({visibilityProperty:true,opacityProperty:!pointer})) return false;
       const r = node.getBoundingClientRect();
       if (r.width > 0 && r.height > 0) return true;
@@ -145,14 +150,19 @@
       case 'text': {
         if (!visible()) return '';
         const rendered = node => {
-          if (node.nodeType === Node.TEXT_NODE) return node.data;
+          if (node.nodeType === Node.TEXT_NODE) {
+            const parent = node.assignedSlot ?? node.parentElement;
+            const transform = parent && getComputedStyle(parent).textTransform;
+            if (transform === 'uppercase') return node.data.toUpperCase();
+            if (transform === 'lowercase') return node.data.toLowerCase();
+            if (transform === 'capitalize') return node.data.replace(/(^|[^\p{L}\p{N}_])\p{L}/gu, part => part.toUpperCase());
+            return node.data;
+          }
           if (node.nodeType !== Node.ELEMENT_NODE || getComputedStyle(node).display === 'none') return '';
           const children = node instanceof HTMLSlotElement ? node.assignedNodes({flatten:true}) : (node.shadowRoot ?? node).childNodes;
           return Array.from(children,rendered).join('');
         };
         const text = el.shadowRoot ? rendered(el) : el.innerText ?? el.textContent;
-        if (!el.children.length && getComputedStyle(el).textTransform === 'uppercase')
-          return el.textContent.trim().toUpperCase();
         return text.trim().replace(/\t/g,' ').replace(/\u00a0/g,' ');
       }
       case 'tagname':
@@ -171,7 +181,7 @@
         if (op === 'clip') el.scrollIntoView({block:'nearest',behavior:'instant'});
         let {x,y,width,height} = el.getBoundingClientRect();
         if (op === 'clip') {
-          return {x:x+scrollX,y:y+scrollY,width,height,scale:1};
+          return {x:x+(window===top?scrollX:0),y:y+(window===top?scrollY:0),width,height,scale:1};
         }
         return {x:x+scrollX,y:y+scrollY,width,height};
       }
@@ -180,7 +190,7 @@
       case 'clear':
       case 'value': {
         if (op === 'value' && el.matches('input[type=file]')) {
-          if (b.strict && !visible()) fail('element not interactable');
+          if (el.matches(':disabled') || (b.strict && !visible())) fail('element not interactable');
           if (b.strict) el.focus();
           return {file:true,multiple:el.multiple};
         }
@@ -220,6 +230,7 @@
             x = Math.floor(x);
             y = Math.floor(y);
             for (let parent = el.parentElement; parent; parent = parent.parentElement) {
+              if (['absolute','fixed'].includes(getComputedStyle(el).position) && (!el.offsetParent || !parent.contains(el.offsetParent))) continue;
               const style = getComputedStyle(parent), bounds = parent.getBoundingClientRect();
               if ((['hidden','clip'].includes(style.overflowX) && (rect.right <= bounds.left || rect.left >= bounds.right)) ||
                   (['hidden','clip'].includes(style.overflowY) && (rect.bottom <= bounds.top || rect.top >= bounds.bottom)))
@@ -255,22 +266,22 @@
     fail('unknown command');
   }
   if (window[slot]) return;
-  const dispatch = async (path,...args) => {
+  const dispatch = async (...args) => {
     try {
       const value = await apply(run, null, args);
       return {value,issued,contexts:Array.from(pending.keys())};
     } catch (e) {
       return {error:e?.error ?? 'javascript error',missing:e?.missing,message:String(e?.message ?? e?.error ?? e)};
-    } finally { issued = []; }
+    } finally { issued = []; pending.clear(); }
   };
-  dispatch.context = token => pending.get(token);
+  dispatch.context = token => windows.get(token);
   dispatch.bindContext = (token,id) => {
-    const target = pending.get(token);
+    const target = windows.get(token);
     if (!target) return;
     ids.set(target,id);
     windows.set(id,target);
     windows.delete(token);
-    pending.delete(token);
+
   };
   define(window,slot,{value:dispatch});
 })

@@ -10,6 +10,9 @@ mod frames;
 mod nodes;
 
 pub struct Session {
+    pub ticket: browser::Ticket,
+    loader: Option<String>,
+    upload_bytes: u64,
     pub session_end: Option<tokio::sync::oneshot::Sender<()>>,
     pub page: Page,
     pub timeouts: Value,
@@ -26,6 +29,9 @@ pub struct Session {
 impl Session {
     pub fn new(page: Page) -> Self {
         Self {
+            ticket: Default::default(),
+            loader: page.loader(),
+            upload_bytes: 0,
             page,
             session_end: None,
             timeouts: json!({"implicit":0,"pageLoad":300000,"script":30000}),
@@ -49,9 +55,6 @@ impl Session {
     fn limit(&self, key: &str) -> Duration {
         Duration::from_millis(self.timeouts[key].as_u64().unwrap_or(actions::MAX as u64))
     }
-    // A click can start a renderer swap between Selenium's URL polls.
-    // History can expose a provisional entry, or have no active page during
-    // the swap. Read the committed document and retry only this read.
     async fn current_url(&self) -> Result {
         let read = async {
             loop {
@@ -101,29 +104,14 @@ impl Session {
         } else {
             &self.frames[..]
         };
-        let reply = if matches!(op, "sync" | "async") {
-            let expression = "window";
-            let window = self
-                .page
-                .frame_call(frames, "Runtime.evaluate", json!({"expression":expression}))
-                .await?;
-            let object =
-                text(&window["result"]["objectId"]).map_err(|_| Fault::new("no such frame"))?;
-            let script = text(&b["script"])?;
-            let declaration=format!("function(args){{return this['{}']([],'{op}',{{args}},'','',async function(){{\n{script}\n}})}}",self.page.slot);
-            let result=self.page.frame_call(frames,"Runtime.callFunctionOn",json!({"objectId":object,"functionDeclaration":declaration,"arguments":[{"value":b["args"]}],"awaitPromise":true,"returnByValue":true,"userGesture":true})).await;
-            if self.page.dialog().is_none() {
-                let _ = self
-                    .page
-                    .frame_call(frames, "Runtime.releaseObject", json!({"objectId":object}))
-                    .await;
-            }
-            result?
+        let args = json!([op, b, id, name]);
+        let function = if matches!(op, "sync" | "async") {
+            format!(",async function(){{\n{}\n}}", text(&b["script"])?)
         } else {
-            let args = json!([[], op, b, id, name]);
-            let expression = format!("window['{}'](...{})", self.page.slot, args);
-            self.page.frame_call(frames,"Runtime.evaluate",json!({"expression":expression,"returnByValue":true,"awaitPromise":true,"userGesture":true})).await?
+            String::new()
         };
+        let expression = format!("window['{}'](...{args}{function})", self.page.slot);
+        let reply=self.page.frame_call(frames,"Runtime.evaluate",json!({"expression":expression,"returnByValue":true,"awaitPromise":true,"userGesture":true})).await?;
         if !reply["exceptionDetails"].is_null() {
             return Err(Fault::detail(
                 "javascript error",
@@ -134,12 +122,12 @@ impl Session {
             .refs
             .result(&self.page.handle, frames, &reply["result"]["value"])?;
         if let Some(contexts) = reply["result"]["value"]["contexts"].as_array() {
-            for token in contexts {
-                self.resolve_context(frames, token, &mut value).await?;
+            if !contexts.is_empty() {
+                self.resolve_context(frames, contexts, &mut value).await?;
             }
         }
         if matches!(op, "click" | "move" | "clip") && !value.is_null() {
-            self.frame_offset(frames, &mut value).await?;
+            self.frame_offset(frames, &mut value, op == "clip").await?;
         }
         Ok(value)
     }
@@ -169,6 +157,7 @@ impl Session {
     }
     async fn navigation(&mut self, op: &str, b: &Value) -> Result {
         self.frames.clear();
+        self.prompt_text = None;
         let (method, params) = match op {
             "url" => {
                 let url = text(&b["url"])?;
@@ -187,7 +176,10 @@ impl Session {
                     .await?;
                 let index = history["currentIndex"].as_i64().ok_or_else(invalid)?
                     + if op == "back" { -1 } else { 1 };
-                let entry = &history["entries"][index as usize]["id"];
+                let Ok(index) = usize::try_from(index) else {
+                    return Ok(Value::Null);
+                };
+                let entry = &history["entries"][index]["id"];
                 if entry.is_null() {
                     return Ok(Value::Null);
                 }
@@ -200,30 +192,52 @@ impl Session {
             .await;
         self.refs.navigated(&self.page.handle);
         result?;
-        if matches!(op, "back" | "forward") && self.page.dialog().is_none() {
-            self.page.settle(self.limit("pageLoad")).await?;
-        }
         self.finish_navigation().await
     }
+    async fn resolve_prompt(&mut self, d: Value) -> Result<()> {
+        let action = if d["type"] == "beforeunload" {
+            self.prompt["beforeUnload"]
+                .as_str()
+                .or_else(|| self.prompt["default"].as_str())
+                .unwrap_or("accept")
+        } else {
+            self.prompt
+                .as_str()
+                .or_else(|| self.prompt[d["type"].as_str()?].as_str())
+                .or_else(|| self.prompt["default"].as_str())
+                .unwrap_or("dismiss and notify")
+        }
+        .to_owned();
+        if action != "ignore" {
+            self.handle_prompt(action.starts_with("accept")).await?;
+        }
+        if action == "ignore" || action.ends_with("notify") {
+            return Err(Fault::detail("unexpected alert open", text(&d["message"])?));
+        }
+        Ok(())
+    }
     async fn finish_navigation(&mut self) -> Result {
-        if self
-            .page
-            .dialog()
-            .is_some_and(|d| d["type"] == "beforeunload")
-        {
-            self.handle_prompt(true).await?;
+        if let Some(d) = self.page.dialog().filter(|d| d["type"] == "beforeunload") {
+            self.resolve_prompt(d).await?;
             self.page.settle(self.limit("pageLoad")).await?;
         }
         Ok(Value::Null)
     }
     async fn upload(&mut self, b: Value) -> Result {
-        let (dir, path) = tokio::task::spawn_blocking(move || Self::extract(&b))
+        if self.uploads.len() >= 128 {
+            return Err(invalid());
+        }
+        let (dir, path, size) = tokio::task::spawn_blocking(move || Self::extract(&b))
             .await
             .map_err(Fault::internal)??;
+        if self.upload_bytes + size > 128 * 1024 * 1024 {
+            return Err(invalid());
+        }
+        self.upload_bytes += size;
         self.uploads.push(dir);
         Ok(path)
     }
-    fn extract(b: &Value) -> Result<(tempfile::TempDir, Value)> {
+    fn extract(b: &Value) -> Result<(tempfile::TempDir, Value, u64)> {
         use base64::Engine;
         use std::io::{Cursor, Read};
         let data = base64::engine::general_purpose::STANDARD
@@ -242,13 +256,20 @@ impl Session {
         if std::io::copy(&mut file.take(max + 1), &mut out).map_err(Fault::internal)? > max {
             return Err(invalid());
         }
-        Ok((dir, json!(path)))
+        Ok((
+            dir,
+            json!(path),
+            out.metadata().map_err(Fault::internal)?.len(),
+        ))
     }
     async fn files(&self, id: &str, input: &str, multiple: bool) -> Result {
         let files: Vec<_> = input.split('\n').collect();
-        if (!multiple && files.len() != 1)
-            || files.iter().any(|f| !std::path::Path::new(f).is_file())
-        {
+        for file in &files {
+            if !tokio::fs::metadata(file).await.is_ok_and(|m| m.is_file()) {
+                return Err(invalid());
+            }
+        }
+        if !multiple && files.len() != 1 {
             return Err(invalid());
         }
         let object = self.node(id).await?;
@@ -265,23 +286,24 @@ impl Session {
     async fn set_files(&self, object: &Value, files: Vec<&str>, multiple: bool) -> Result {
         let mut paths = Vec::new();
         if multiple {
-            let count=self.page.frame_call(&self.frames,"Runtime.callFunctionOn",json!({"objectId":object,"functionDeclaration":"function(){return this.files.length}"})).await?;
-            for index in 0..count["result"]["value"].as_u64().ok_or_else(invalid)? {
-                let file=self.page.frame_call(&self.frames,"Runtime.callFunctionOn",json!({"objectId":object,"functionDeclaration":"function(i){return this.files[i]}","arguments":[{"value":index}]})).await?;
-                let id = &file["result"]["objectId"];
-                let info = self
-                    .page
-                    .frame_call(&self.frames, "DOM.getFileInfo", json!({"objectId":id}))
-                    .await;
-                self.page
-                    .frame_call(
-                        &self.frames,
-                        "Runtime.releaseObject",
-                        json!({"objectId":id}),
-                    )
-                    .await?;
-                paths.push(info?["path"].clone());
-            }
+            let group = &self.page.slot;
+            let collect=async {
+                let list=self.page.frame_call(&self.frames,"Runtime.callFunctionOn",json!({"objectId":object,"functionDeclaration":"function(){return Array.from(this.files)}","objectGroup":group})).await?;
+                let props=self.page.frame_call(&self.frames,"Runtime.getProperties",json!({"objectId":list["result"]["objectId"],"ownProperties":true})).await?;
+                for file in props["result"].as_array().ok_or_else(invalid)?.iter().filter(|v|v["enumerable"]==true){
+                    let info=self.page.frame_call(&self.frames,"DOM.getFileInfo",json!({"objectId":file["value"]["objectId"]})).await?;
+                    paths.push(info["path"].clone());
+                }
+                Ok::<(),Fault>(())
+            }.await;
+            self.page
+                .frame_call(
+                    &self.frames,
+                    "Runtime.releaseObjectGroup",
+                    json!({"objectGroup":group}),
+                )
+                .await?;
+            collect?;
         }
         paths.extend(files.into_iter().map(Value::from));
         self.page
@@ -315,7 +337,7 @@ impl Session {
                 p["y"].as_f64().ok_or_else(invalid)?,
             )
         } else if a["origin"] == "pointer" {
-            self.input.position
+            self.input.current.position
         } else {
             (0., 0.)
         };
@@ -351,7 +373,7 @@ impl Session {
                         Some("touch") => input::Pointer::Touch,
                         _ => input::Pointer::Mouse,
                     };
-                    self.input.pointer(device, a);
+                    self.input.pointer(Some(text(&s["id"])?), device, a);
                 }
                 let duration =
                     if matches!(a["type"].as_str(), Some("pause" | "pointerMove" | "scroll")) {
@@ -363,7 +385,7 @@ impl Session {
                 match text(&a["type"])? {
                     "pause" => (),
                     "pointerCancel" => {
-                        self.input.release(&self.page).await?;
+                        self.input.cancel(&self.page).await?;
                     }
                     "keyDown" | "keyUp" => {
                         let mut chars = text(&a["value"])?.chars();
@@ -382,12 +404,12 @@ impl Session {
                                 a["deltaX"].as_f64().ok_or_else(invalid)?,
                                 a["deltaY"].as_f64().ok_or_else(invalid)?,
                             );
-                            let old = self.input.position;
-                            self.input.position = end;
+                            let old = self.input.current.position;
+                            self.input.current.position = end;
                             self.input
                                 .mouse(&self.page, "mouseWheel", 0, Some(delta))
                                 .await?;
-                            self.input.position = old;
+                            self.input.current.position = old;
                         } else {
                             self.input.move_to(&self.page, end, duration).await?;
                         }
@@ -426,6 +448,13 @@ impl Session {
         Ok(Value::Null)
     }
     pub async fn command(&mut self, verb: &str, path: &[&str], b: Value) -> Result {
+        let loader = self.page.loader();
+        if loader != self.loader {
+            self.frames.clear();
+            self.prompt_text = None;
+            self.refs.navigated(&self.page.handle);
+            self.loader = loader;
+        }
         match (verb, path) {
             ("GET", ["window"]) if self.page.handles().contains(&self.page.handle) => {
                 return Ok(json!(self.page.handle))
@@ -433,8 +462,14 @@ impl Session {
             ("POST", ["timeouts"]) => return self.set_timeouts(&b),
             ("GET", ["window", "handles"]) => return Ok(json!(self.page.handles())),
             ("POST", ["window"]) => {
-                self.page.switch(text(&b["handle"])?).await?;
-                self.options.apply(&self.page).await?;
+                let handle = text(&b["handle"])?;
+                let fresh = !self.page.attached(handle);
+                self.page.switch(handle).await?;
+                if fresh {
+                    self.options.apply(&self.page).await?;
+                }
+                self.loader = self.page.loader();
+                self.prompt_text = None;
                 self.frames.clear();
                 return Ok(Value::Null);
             }
@@ -462,27 +497,7 @@ impl Session {
             };
         }
         if let Some(d) = dialog {
-            // CDP spells beforeUnload in lowercase. Classic's string fallback
-            // applies only to other prompt types, not navigation confirmations.
-            let action = if d["type"] == "beforeunload" {
-                self.prompt["beforeUnload"]
-                    .as_str()
-                    .or_else(|| self.prompt["default"].as_str())
-                    .unwrap_or("accept")
-            } else {
-                self.prompt
-                    .as_str()
-                    .or_else(|| self.prompt[d["type"].as_str()?].as_str())
-                    .or_else(|| self.prompt["default"].as_str())
-                    .unwrap_or("dismiss and notify")
-            }
-            .to_owned();
-            if action != "ignore" {
-                self.handle_prompt(action.starts_with("accept")).await?;
-            }
-            if action == "ignore" || action.ends_with("notify") {
-                return Err(Fault::detail("unexpected alert open", text(&d["message"])?));
-            }
+            self.resolve_prompt(d).await?;
         }
         let p = &self.page;
         match (verb, path) {
@@ -493,6 +508,9 @@ impl Session {
             ("GET", ["timeouts"]) => Ok(self.timeouts.clone()),
             ("GET", [op @ ("source" | "title")]) => self.dom(op, &b, "", "").await,
             ("POST", ["permissions"]) => {
+                if p.packed() || b.get("oneRealm").is_some_and(|v| !v.is_boolean()) {
+                    return Err(invalid());
+                }
                 text(&b["descriptor"]["name"])?;
                 if !matches!(text(&b["state"])?, "granted" | "denied" | "prompt") {
                     return Err(invalid());
@@ -502,8 +520,7 @@ impl Session {
                     "Browser.setPermission",
                     json!({"permission":b["descriptor"],"setting":b["state"],"origin":origin}),
                 )
-                .await
-                .map_err(|_| invalid())?;
+                .await?;
                 Ok(Value::Null)
             }
             ("POST", ["print"]) => print::execute(p, &b).await,
@@ -540,6 +557,9 @@ impl Session {
             }
             ("GET", ["window", "rect"]) => p.geometry("get", &b).await,
             ("POST", ["window", op @ ("rect" | "maximize" | "minimize" | "fullscreen")]) => {
+                if *op != "rect" {
+                    return p.geometry(op, &b).await;
+                }
                 let mut bounds = b;
                 for key in ["x", "y", "width", "height"] {
                     if let Some(n) = bounds[key].as_f64() {
@@ -551,7 +571,7 @@ impl Session {
                         if !(min..=i32::MAX as f64).contains(&n) {
                             return Err(invalid());
                         }
-                        bounds[key] = json!(n as i32);
+                        bounds[key] = json!(n.floor() as i32);
                     }
                 }
                 p.geometry(op, &bounds).await
@@ -600,7 +620,8 @@ impl Session {
                     pos["x"].as_f64().ok_or_else(invalid)?,
                     pos["y"].as_f64().ok_or_else(invalid)?,
                 );
-                self.input.pointer(input::Pointer::Mouse, &Value::Null);
+                self.input
+                    .pointer(None, input::Pointer::Mouse, &Value::Null);
                 self.input.move_to(p, point, 0).await?;
                 self.input.mouse(p, "mousePressed", 0, None).await?;
                 self.input.mouse(p, "mouseReleased", 0, None).await?;

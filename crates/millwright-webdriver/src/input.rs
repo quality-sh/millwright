@@ -12,14 +12,65 @@ pub enum Pointer {
 
 #[derive(Default)]
 pub struct Input {
+    active: Option<String>,
+    pointers: std::collections::HashMap<Option<String>, PointerState>,
+    pub current: PointerState,
+    modifiers: u8,
+    held: Vec<char>,
+}
+#[derive(Default)]
+pub struct PointerState {
     device: Pointer,
-    properties: Value,
+    properties: PointerProps,
     touch_target: Option<String>,
     pub position: (f64, f64),
     buttons: u8,
-    modifiers: u8,
-    held: Vec<char>,
+
     click: Option<(u8, Instant, (f64, f64), u32)>,
+}
+#[derive(Default)]
+struct PointerProps {
+    force: f64,
+    twist: Option<u64>,
+    tangential: Option<f64>,
+    tilt: [Option<i64>; 2],
+    radii: [f64; 2],
+}
+impl PointerProps {
+    fn new(a: &Value) -> Self {
+        let mut tilt = [a["tiltX"].as_i64(), a["tiltY"].as_i64()];
+        if let Some(altitude) = a["altitudeAngle"].as_f64() {
+            let azimuth = a["azimuthAngle"].as_f64().unwrap_or_default();
+            tilt = [azimuth.cos(), azimuth.sin()].map(|component| {
+                Some(if component.abs() < f64::EPSILON * 2. {
+                    0
+                } else {
+                    component.atan2(altitude.tan()).to_degrees().round() as i64
+                })
+            });
+        }
+        Self {
+            force: a["pressure"].as_f64().unwrap_or(0.5),
+            twist: a["twist"].as_u64(),
+            tangential: a["tangentialPressure"].as_f64(),
+            tilt,
+            radii: ["width", "height"].map(|key| a[key].as_f64().unwrap_or(1.) / 2.),
+        }
+    }
+    fn apply(&self, v: &mut Value) {
+        v["force"] = json!(self.force);
+        if let Some(t) = self.twist {
+            v["twist"] = json!(t)
+        }
+        if let Some(t) = self.tangential {
+            v["tangentialPressure"] = json!(t)
+        }
+        for (key, t) in ["tiltX", "tiltY"].into_iter().zip(self.tilt) {
+            if let Some(t) = t {
+                v[key] = json!(t)
+            }
+        }
+    }
 }
 fn key(c: char) -> (String, u32, u8) {
     let n = c as u32;
@@ -65,7 +116,9 @@ fn key(c: char) -> (String, u32, u8) {
             return (
                 c.to_string(),
                 match c {
-                    '@' => 50,
+                    c if ")!@#$%^&*(".contains(c) => {
+                        48 + ")!@#$%^&*(".find(c).unwrap_or_default() as u32
+                    }
                     ';' | ':' => 186,
                     '=' | '+' => 187,
                     ',' | '<' => 188,
@@ -110,6 +163,13 @@ fn physical(c: char, name: &str, vk: u32) -> (String, u8) {
                     186 => "Semicolon".into(),
                     187 => "Equal".into(),
                     188 => "Comma".into(),
+                    189 => "Minus".into(),
+                    190 => "Period".into(),
+                    191 => "Slash".into(),
+                    192 => "Backquote".into(),
+                    219 => "BracketLeft".into(),
+                    220 => "Backslash".into(),
+                    221 => "BracketRight".into(),
                     222 => "Quote".into(),
                     0 | 244 => String::new(),
                     _ => name.into(),
@@ -196,29 +256,22 @@ impl Input {
         }
         self.release_keys(p).await
     }
-    pub fn pointer(&mut self, device: Pointer, action: &Value) {
-        self.device = device;
-        let mut properties = json!({"force":action["pressure"].as_f64().unwrap_or(0.5)});
-        for key in ["twist", "tangentialPressure", "tiltX", "tiltY"] {
-            if let Some(v) = action.get(key) {
-                properties[key] = v.clone()
-            }
+    fn select(&mut self, id: Option<String>) {
+        if self.active != id {
+            let next = self.pointers.remove(&id).unwrap_or_default();
+            self.pointers.insert(
+                std::mem::replace(&mut self.active, id),
+                std::mem::replace(&mut self.current, next),
+            );
         }
-        if let Some(altitude) = action["altitudeAngle"].as_f64() {
-            let azimuth = action["azimuthAngle"].as_f64().unwrap_or_default();
-            for (key, component) in [("tiltX", azimuth.cos()), ("tiltY", azimuth.sin())] {
-                properties[key] =
-                    json!(component.atan2(altitude.tan()).to_degrees().round() as i64);
-            }
-        }
-        if device == Pointer::Touch {
-            properties["radiusX"] = json!(action["width"].as_f64().unwrap_or(1.) / 2.);
-            properties["radiusY"] = json!(action["height"].as_f64().unwrap_or(1.) / 2.);
-        }
-        self.properties = properties;
+    }
+    pub fn pointer(&mut self, id: Option<&str>, device: Pointer, action: &Value) {
+        self.select(id.map(str::to_owned));
+        self.current.device = device;
+        self.current.properties = PointerProps::new(action);
     }
     async fn touch(&mut self, p: &Page, kind: &str) -> Result {
-        let touching = self.touch_target.as_deref() == Some(&p.handle);
+        let touching = self.current.touch_target.as_deref() == Some(&p.handle);
         let event = match kind {
             "mousePressed" if !touching => "touchStart",
             "mouseMoved" if touching => "touchMove",
@@ -229,9 +282,10 @@ impl Input {
         let active = matches!(event, "touchStart" | "touchMove");
         let mut points = Vec::new();
         if active {
-            let mut point = self.properties.clone();
-            point["x"] = json!(self.position.0);
-            point["y"] = json!(self.position.1);
+            let mut point = json!({"radiusX":self.current.properties.radii[0],"radiusY":self.current.properties.radii[1]});
+            self.current.properties.apply(&mut point);
+            point["x"] = json!(self.current.position.0);
+            point["y"] = json!(self.current.position.1);
             points.push(point);
         }
         p.call(
@@ -239,7 +293,7 @@ impl Input {
             json!({"type":event,"touchPoints":points,"modifiers":self.modifiers}),
         )
         .await?;
-        self.touch_target = active.then(|| p.handle.clone());
+        self.current.touch_target = active.then(|| p.handle.clone());
         Ok(Value::Null)
     }
     pub async fn mouse(
@@ -249,10 +303,10 @@ impl Input {
         button: u8,
         delta: Option<(f64, f64)>,
     ) -> Result {
-        if self.device == Pointer::Touch {
+        if self.current.device == Pointer::Touch {
             return self.touch(p, kind).await;
         }
-        let (x, y) = self.position;
+        let (x, y) = self.current.position;
         let (name, mask) = match button {
             0 => ("left", 1),
             1 => ("middle", 4),
@@ -263,29 +317,27 @@ impl Input {
         };
         let mut count = 0;
         if kind == "mousePressed" {
-            self.buttons |= mask;
+            self.current.buttons |= mask;
             count = 1;
-            if let Some((prev, t, pos, n)) = self.click {
+            if let Some((prev, t, pos, n)) = self.current.click {
                 if prev == button
                     && t.elapsed() < Duration::from_millis(500)
-                    && pos == self.position
+                    && pos == self.current.position
                 {
                     count = n + 1;
                 }
             }
-            self.click = Some((button, Instant::now(), self.position, count));
+            self.current.click = Some((button, Instant::now(), self.current.position, count));
         } else if kind == "mouseReleased" {
-            self.buttons &= !mask;
-            count = self.click.map_or(1, |c| c.3);
+            self.current.buttons &= !mask;
+            count = self.current.click.map_or(1, |c| c.3);
         }
-        let mut data = json!({"type":kind,"button":if count==0{"none"}else{name},"buttons":self.buttons,"clickCount":count,
+        let mut data = json!({"type":kind,"button":if count==0{"none"}else{name},"buttons":self.current.buttons,"clickCount":count,
             "x":x,"y":y,"modifiers":self.modifiers});
-        if self.device == Pointer::Pen {
+        if self.current.device == Pointer::Pen {
             data["pointerType"] = json!("pen");
-            if self.buttons != 0 {
-                data.as_object_mut()
-                    .unwrap()
-                    .extend(self.properties.as_object().unwrap().clone());
+            if self.current.buttons != 0 {
+                self.current.properties.apply(&mut data);
             }
         }
         if let Some((dx, dy)) = delta {
@@ -295,25 +347,33 @@ impl Input {
         p.call("Input.dispatchMouseEvent", data).await?;
         Ok(Value::Null)
     }
-    pub async fn release(&mut self, p: &Page) -> Result {
-        if self.touch_target.is_some() {
+    pub async fn cancel(&mut self, p: &Page) -> Result {
+        if self.current.touch_target.is_some() {
             self.touch(p, "pointerCancel").await?;
         }
         for (button, mask) in [1, 4, 2, 8, 16].into_iter().enumerate() {
-            if self.buttons & mask != 0 {
+            if self.current.buttons & mask != 0 {
                 self.mouse(p, "mouseReleased", button as u8, None).await?;
             }
+        }
+        Ok(Value::Null)
+    }
+    pub async fn release(&mut self, p: &Page) -> Result {
+        self.cancel(p).await?;
+        for id in self.pointers.keys().cloned().collect::<Vec<_>>() {
+            self.select(id);
+            self.cancel(p).await?;
         }
         self.release_keys(p).await?;
         *self = Self::default();
         Ok(Value::Null)
     }
     pub async fn move_to(&mut self, p: &Page, end: (f64, f64), ms: u64) -> Result {
-        let (x, y) = self.position;
+        let (x, y) = self.current.position;
         let steps = ms.div_ceil(16).max(1);
         for i in 1..=steps {
             let f = i as f64 / steps as f64;
-            self.position = (x + (end.0 - x) * f, y + (end.1 - y) * f);
+            self.current.position = (x + (end.0 - x) * f, y + (end.1 - y) * f);
             self.mouse(p, "mouseMoved", 0, None).await?;
             if i < steps {
                 sleep(Duration::from_millis(ms / steps)).await;
@@ -329,6 +389,9 @@ mod tests {
     #[test]
     fn keypad_and_right_modifiers() {
         for (c, code, location) in [
+            ('!', "Digit1", 0),
+            ('?', "Slash", 0),
+            ('_', "Minus", 0),
             ('\u{e007}', "NumpadEnter", 1),
             ('\u{e018}', "", 0),
             ('\u{e051}', "ControlRight", 2),
@@ -338,6 +401,24 @@ mod tests {
             let (name, vk, _) = key(c);
             assert_eq!(physical(c, &name, vk), (code.into(), location));
         }
+    }
+    #[test]
+    fn independent_pointers() {
+        let mut i = super::Input::default();
+        for id in ["a", "b", "a"] {
+            i.pointer(
+                Some(id),
+                super::Pointer::Pen,
+                &super::json!({"altitudeAngle":0,"azimuthAngle":std::f64::consts::FRAC_PI_2}),
+            );
+            assert_eq!(i.current.properties.tilt, [Some(0), Some(90)]);
+            if id == "b" {
+                assert_eq!(i.current.position, (0., 0.));
+            } else {
+                i.current.position.0 += 1.;
+            }
+        }
+        assert_eq!(i.current.position.0, 2.);
     }
     #[test]
     fn printable_keys_do_not_navigate() {

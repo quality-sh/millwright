@@ -120,6 +120,7 @@ async fn session() -> (Arc<Server>, Session) {
     (
         Arc::new(Server {
             pool,
+            config: Default::default(),
             sessions: Sessions::default(),
         }),
         session,
@@ -273,22 +274,26 @@ fn loopback_only_json_post() {
     ] {
         headers.insert("host", bad.parse().unwrap());
         assert_eq!(
-            crate::authorize(&Method::GET, &headers),
+            crate::authorize(&Method::GET, &headers, &[]),
             Err(StatusCode::FORBIDDEN)
         );
     }
     headers.insert("host", "LOCALHOST:4444".parse().unwrap());
+    assert!(crate::authorize(&Method::POST, &headers, &[]).is_ok());
+    headers.insert("host", "[::1]:4444".parse().unwrap());
+    assert!(crate::authorize(&Method::POST, &headers, &[]).is_ok());
+    headers.insert("content-type", "text/plain".parse().unwrap());
     assert_eq!(
-        crate::authorize(&Method::POST, &headers),
+        crate::authorize(&Method::POST, &headers, &[]),
         Err(StatusCode::UNSUPPORTED_MEDIA_TYPE)
     );
     headers.insert(
         "content-type",
         "application/json; charset=utf-8".parse().unwrap(),
     );
-    assert!(crate::authorize(&Method::POST, &headers).is_ok());
+    assert!(crate::authorize(&Method::POST, &headers, &[]).is_ok());
     headers.insert("origin", "null".parse().unwrap());
-    assert!(crate::authorize(&Method::POST, &headers).is_err());
+    assert!(crate::authorize(&Method::POST, &headers, &[]).is_err());
 }
 #[tokio::test]
 #[ignore = "requires Chromium"]
@@ -301,7 +306,7 @@ async fn large_file_through_axum() -> Result<()> {
     use std::io::{Cursor, Write};
     use tower::ServiceExt;
     let pool = browser::Pool::with_script(1, None, DOM).await?;
-    let app = crate::application(pool);
+    let app = crate::application(pool, Default::default());
     let post = |path: String, body: Value| {
         let service = app.clone();
         async move {
@@ -347,7 +352,12 @@ async fn url_does_not_wait_for_ready_state_and_webauthn_preserves_errors() -> Re
     let e = s
         .command(
             "GET",
-            &["webauthn", "authenticator", "missing", "credentials"],
+            &[
+                "webauthn",
+                "authenticator",
+                "00000000-0000-0000-0000-000000000000",
+                "credentials",
+            ],
             json!({}),
         )
         .await
@@ -379,4 +389,80 @@ async fn contact_devices_emit_native_pointer_types() -> Result<()> {
         .await?;
     assert_eq!(result, json!(["pen", "touch"]));
     Ok(())
+}
+
+#[test]
+fn unsafe_options_rejected_before_matching() {
+    for options in [
+        json!({"args":["--lang=en\r"]}),
+        json!({"args":["--user-agent=x\n"]}),
+        json!({"mobileEmulation":{"deviceMetrics":{"width":16385,"height":5}}}),
+        json!({"mobileEmulation":{"deviceMetrics":{"width":1,"height":5,"pixelRatio":17}}}),
+        json!({"prefs":{"download.default_directory":"/tmp"}}),
+        json!({"unknown":true}),
+    ] {
+        assert!(
+            capabilities::select(
+                &json!({"alwaysMatch":{"goog:chromeOptions":options}}),
+                "151"
+            )
+            .is_err(),
+            "{options}"
+        );
+    }
+}
+#[test]
+fn options_fallback() {
+    let result=capabilities::select(&json!({"firstMatch":[{"goog:chromeOptions":{"args":["--unsupported"]}},{"browserName":"chrome"}]}),"151").unwrap();
+    assert_eq!(result["browserName"], "chrome");
+}
+
+#[test]
+fn packed_options_fail_before_allocation() {
+    let temp = tempfile::tempdir().unwrap();
+    for request in [
+        json!({"proxy":{"proxyType":"direct"}}),
+        json!({"acceptInsecureCerts":true}),
+        json!({"goog:chromeOptions":{"prefs":{"download.default_directory":temp.path()}}}),
+    ] {
+        assert!(capabilities::select_for(
+            &json!({"alwaysMatch":request}),
+            "151",
+            Some(temp.path()),
+            true
+        )
+        .is_err());
+    }
+}
+#[test]
+fn manual_proxy_is_bound_to_context() {
+    let params=capabilities::context(&json!({"proxyType":"manual","httpProxy":"proxy.test:80","sslProxy":"proxy.test:443","noProxy":["internal.test","localhost"]})).unwrap();
+    assert_eq!(
+        params.proxy_server.as_deref(),
+        Some("http=proxy.test:80;https=proxy.test:443")
+    );
+    assert_eq!(params.bypass, "internal.test;localhost");
+}
+#[test]
+fn allowed_hosts_do_not_bypass_origin_or_media_policy() {
+    let hosts = vec!["grid.test".to_owned()];
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("host", "grid.test:4444".parse().unwrap());
+    assert!(crate::authorize(&Method::POST, &headers, &hosts).is_ok());
+    for content in [
+        "text/plain",
+        "application/x-www-form-urlencoded",
+        "multipart/form-data; boundary=x",
+    ] {
+        headers.insert("content-type", content.parse().unwrap());
+        assert_eq!(
+            crate::authorize(&Method::POST, &headers, &hosts),
+            Err(StatusCode::UNSUPPORTED_MEDIA_TYPE)
+        );
+    }
+    headers.insert("origin", "https://grid.test".parse().unwrap());
+    assert_eq!(
+        crate::authorize(&Method::GET, &headers, &hosts),
+        Err(StatusCode::FORBIDDEN)
+    );
 }

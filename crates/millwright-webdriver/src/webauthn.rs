@@ -137,6 +137,7 @@ pub async fn execute(page: &browser::Page, verb: &str, path: &[&str], b: &Value)
         }
         _ => return Err(Fault::new("unknown command")),
     };
+    uuid::Uuid::parse_str(id).map_err(|_| invalid())?;
     let mut r = page.call(&format!("WebAuthn.{method}"), p).await?;
     if method == "getCredentials" {
         decode(r["credentials"].take())

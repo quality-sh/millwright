@@ -3,11 +3,11 @@ impl Session {
     pub(super) async fn resolve_context(
         &self,
         frames: &[String],
-        token: &Value,
+        tokens: &[Value],
         value: &mut Value,
     ) -> Result<()> {
         let slot = &self.page.slot;
-        let expression = format!("window['{slot}'].context({token})");
+        let expression = format!("{}.map(window['{slot}'].context)", json!(tokens));
         let result=self.page.frame_call(frames,"Runtime.evaluate",json!({"expression":expression,"serializationOptions":{"serialization":"deep"},"objectGroup":slot})).await?;
         self.page
             .frame_call(
@@ -16,19 +16,27 @@ impl Session {
                 json!({"objectGroup":slot}),
             )
             .await?;
-        let id = &result["result"]["deepSerializedValue"]["value"]["context"];
-        if !id.is_string() {
-            return Err(Fault::new("no such window"));
+        let mut bind = String::new();
+        for (index, token) in tokens.iter().enumerate() {
+            let id = &result["result"]["deepSerializedValue"]["value"][index]["value"]["context"];
+            if !id.is_string() {
+                return Err(Fault::new("no such window"));
+            }
+            bind.push_str(&format!("window['{slot}'].bindContext({token},{id});"));
+            references::bind_context(value, token, id);
         }
-        let bind = format!("window['{slot}'].bindContext({token},{id})");
         self.page
             .frame_call(frames, "Runtime.evaluate", json!({"expression":bind}))
             .await?;
-        references::bind_context(value, token, id);
         Ok(())
     }
 
-    pub(super) async fn frame_offset(&self, frames: &[String], value: &mut Value) -> Result<()> {
+    pub(super) async fn frame_offset(
+        &self,
+        frames: &[String],
+        value: &mut Value,
+        clip: bool,
+    ) -> Result<()> {
         for (depth, frame) in frames.iter().enumerate() {
             let parent = &frames[..depth];
             let owner = self
@@ -44,7 +52,7 @@ impl Session {
                 )
                 .await?;
             let id = &object["object"]["objectId"];
-            let offset=self.page.frame_call(parent,"Runtime.callFunctionOn",json!({"objectId":id,"functionDeclaration":"function(){this.scrollIntoView({block:'nearest',inline:'nearest'});const r=this.getBoundingClientRect();return {x:r.x+this.clientLeft,y:r.y+this.clientTop}}","returnByValue":true})).await;
+            let offset=self.page.frame_call(parent,"Runtime.callFunctionOn",json!({"objectId":id,"functionDeclaration":"function(){this.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});const r=this.getBoundingClientRect(),s=getComputedStyle(this);return {x:r.x+this.clientLeft+parseFloat(s.paddingLeft)+(arguments[0]?scrollX:0),y:r.y+this.clientTop+parseFloat(s.paddingTop)+(arguments[0]?scrollY:0)}}","arguments":[{"value":clip && depth==0}],"returnByValue":true})).await;
             self.page
                 .frame_call(parent, "Runtime.releaseObject", json!({"objectId":id}))
                 .await?;
@@ -82,11 +90,7 @@ impl Session {
                 let frame = text(&result?["node"]["frameId"])
                     .map_err(|_| Fault::new("no such frame"))?
                     .to_owned();
-                self.page.enable_frames(&self.frames).await?;
-                let mut path = self.frames.clone();
-                path.push(frame);
-                self.page.enable_frames(&path).await?;
-                self.frames = path;
+                self.frames.push(frame);
             }
             _ => return Err(invalid()),
         }

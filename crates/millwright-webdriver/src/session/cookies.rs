@@ -2,7 +2,7 @@ use crate::{actions, invalid, json, text, Fault, Result, Session, Value};
 
 impl Session {
     pub(super) async fn cookie(&self, verb: &str, name: Option<&str>, b: &Value) -> Result {
-        let url = self.dom("url", &Value::Null, "", "").await?;
+        let url = self.dom("documentUrl", &Value::Null, "", "").await?;
         if let Some(site) = &self.page.site {
             site.unwrap_url(text(&url)?)?;
         }
@@ -45,7 +45,13 @@ impl Session {
                     .ok_or_else(invalid)?
                     .to_ascii_lowercase();
                 let d = text(domain)?.trim_start_matches('.').to_ascii_lowercase();
-                let address = host.parse::<std::net::IpAddr>().is_ok();
+                if d.is_empty() {
+                    return Err(Fault::new("invalid cookie domain"));
+                }
+                let address = host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok();
                 if host != d && (address || !host.ends_with(&format!(".{d}"))) {
                     return Err(Fault::new("invalid cookie domain"));
                 }

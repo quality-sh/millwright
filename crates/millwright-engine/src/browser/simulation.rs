@@ -1,4 +1,3 @@
-//! Exercise the real page lifecycle with a deterministic CDP peer.
 #[cfg(test)]
 use super::healthy;
 use super::{
@@ -20,7 +19,9 @@ pub fn closing_page() -> (Page, Requests, Arc<SyncMutex<state::State>>, Events) 
             &json!({"targetInfo":{"type":"page","targetId":id,"browserContextId":"c"}}),
         );
     }
+    state.lock().unwrap().top.insert("s".into(), "a".into());
     let page = Page {
+        strategy: Default::default(),
         cdp: Cdp {
             endpoint: String::new(),
             tx,
@@ -55,7 +56,9 @@ pub fn dialog_page() -> (Page, Requests) {
             &json!({"type":"beforeunload","message":"leave?"}),
         );
     }
+    state.lock().unwrap().top.insert("s".into(), "t".into());
     let page = Page {
+        strategy: Default::default(),
         site: None,
         cdp: Cdp {
             endpoint: String::new(),
@@ -187,7 +190,9 @@ async fn screenshot_recovers_when_navigation_replaces_surface() {
         "",
         &json!({"targetInfo":{"type":"page","targetId":"t","browserContextId":"c"}}),
     );
+    state.lock().unwrap().top.insert("s".into(), "t".into());
     let page = Page {
+        strategy: Default::default(),
         site: None,
         cdp: Cdp {
             endpoint: String::new(),
@@ -273,6 +278,8 @@ async fn burst_close_crash_and_timeout() {
                 "Page.navigate" => json!({"loaderId":"never-completes"}),
                 "Page.stopLoading"
                 | "Target.activateTarget"
+                | "Target.setAutoAttach"
+                | "Runtime.enable"
                 | "Page.enable"
                 | "Network.enable"
                 | "Page.addScriptToEvaluateOnNewDocument" => json!({}),
@@ -287,7 +294,7 @@ async fn burst_close_crash_and_timeout() {
     for i in 0..64 {
         let client = cdp.clone();
         jobs.spawn(async move {
-            let mut page = Page::open(client, None).await.unwrap();
+            let mut page = Page::open(client, None, Default::default()).await.unwrap();
             let original = page.handle.clone();
             let popup = page.create(false).await.unwrap();
             page.switch(&popup).await.unwrap();
@@ -311,7 +318,7 @@ async fn burst_close_crash_and_timeout() {
                     );
                     assert_eq!(page.switch(&popup).await.unwrap_err().0, "no such window");
                 }
-                _ => return, // cancellation path: Drop owns cleanup.
+                _ => return,
             }
             page.switch(&original).await.unwrap();
             page.close().await.unwrap();
@@ -322,4 +329,58 @@ async fn burst_close_crash_and_timeout() {
     }
     drop(cdp);
     assert_eq!(peer.await.unwrap(), 64);
+}
+
+#[tokio::test(start_paused = true)]
+async fn packed_frame_is_configured_before_resume() {
+    let (page, mut requests, state, _) = closing_page();
+    let child = "child";
+    state.lock().unwrap().event(
+        "Target.attachedToTarget",
+        "s",
+        &json!({"sessionId":child,"targetInfo":{"targetId":"iframe","type":"iframe"}}),
+    );
+    let rules = json!({"urlPatterns":[{"urlPattern":"*://*","block":true}]});
+    let cdp = page.cdp.clone();
+    let expected = rules.clone();
+    let initialize = tokio::spawn(async move {
+        cdp.initialize(child, "script".into(), Some(rules))
+            .await
+            .unwrap();
+        cdp.resume(child, None).await.unwrap();
+    });
+    for method in [
+        "Network.enable",
+        "Network.setBlockedURLs",
+        "Page.enable",
+        "Runtime.enable",
+        "Page.addScriptToEvaluateOnNewDocument",
+        "Target.setAutoAttach",
+        "Runtime.runIfWaitingForDebugger",
+    ] {
+        let (msg, reply) = requests.recv().await.unwrap();
+        assert_eq!(msg["sessionId"], child);
+        assert_eq!(msg["method"], method);
+        if method == "Network.setBlockedURLs" {
+            assert_eq!(msg["params"], expected);
+        }
+        if method == "Target.setAutoAttach" {
+            assert_eq!(msg["params"]["waitForDebuggerOnStart"], true);
+        }
+        reply.send(Ok(json!({}))).unwrap();
+    }
+    initialize.await.unwrap();
+    state.lock().unwrap().event(
+        "Target.detachedFromTarget",
+        "s",
+        &json!({"sessionId":child}),
+    );
+    assert_eq!(
+        page.call_session(child, "Runtime.evaluate", json!({}))
+            .await
+            .unwrap_err()
+            .0,
+        "no such window"
+    );
+    assert!(requests.try_recv().is_err());
 }

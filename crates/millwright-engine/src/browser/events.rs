@@ -6,6 +6,8 @@ use tokio::sync::Notify;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum CdpEvent {
     Loaded,
+    Interactive,
+    Ready,
     ChildLoaded,
     Dialog,
     DialogClosed,

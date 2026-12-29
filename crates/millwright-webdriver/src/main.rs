@@ -31,19 +31,33 @@ trait FaultResponse {
 }
 impl FaultResponse for Fault {
     fn into_response(self) -> Response {
-        let status = match self.0.as_str() {
-            "invalid session id"
-            | "unknown command"
-            | "stale element reference"
-            | "detached shadow root" => StatusCode::NOT_FOUND,
-            s if s.starts_with("no such ") => StatusCode::NOT_FOUND,
-            "invalid argument"
-            | "invalid cookie domain"
-            | "invalid selector"
-            | "element not interactable"
-            | "invalid element state"
-            | "element click intercepted" => StatusCode::BAD_REQUEST,
-            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        use millwright_engine::ErrorCode as E;
+        let status = match self.0 {
+            E::InvalidSessionId
+            | E::UnknownCommand
+            | E::StaleElementReference
+            | E::DetachedShadowRoot
+            | E::NoSuchAlert
+            | E::NoSuchCookie
+            | E::NoSuchElement
+            | E::NoSuchFrame
+            | E::NoSuchShadowRoot
+            | E::NoSuchWindow => StatusCode::NOT_FOUND,
+            E::InvalidArgument
+            | E::InvalidCookieDomain
+            | E::InvalidSelector
+            | E::ElementNotInteractable
+            | E::InvalidElementState
+            | E::ElementClickIntercepted => StatusCode::BAD_REQUEST,
+            E::UnknownError
+            | E::JavascriptError
+            | E::MoveTargetOutOfBounds
+            | E::ScriptTimeout
+            | E::SessionNotCreated
+            | E::Timeout
+            | E::UnableToSetCookie
+            | E::UnexpectedAlertOpen
+            | E::UnsupportedOperation => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let mut value = json!({"error":self.0,"message":self.1,"stacktrace":""});
         if self.0 == "unexpected alert open" {
@@ -61,7 +75,14 @@ fn wire(value: Value) -> Response {
 }
 #[derive(Default)]
 struct Sessions(AsyncMutex<HashMap<String, Arc<AsyncMutex<Option<Session>>>>>);
+#[derive(Default, Clone)]
+struct Config {
+    root: Option<std::path::PathBuf>,
+    hosts: Vec<String>,
+    port: u16,
+}
 struct Server {
+    config: Config,
     pool: browser::Pool,
     sessions: Sessions,
 }
@@ -71,7 +92,7 @@ async fn route(
     uri: Uri,
     body: Bytes,
 ) -> Result<Response> {
-    let b: Value = if body.is_empty() && method != Method::POST {
+    let b: Value = if body.is_empty() {
         json!({})
     } else {
         serde_json::from_slice(&body).map_err(|_| invalid())?
@@ -86,16 +107,28 @@ async fn route(
     ) {
         ("GET", ["status"]) => json!({"ready":true,"message":"Millwright"}),
         ("POST", ["session"]) => {
-            let caps = capabilities::select(&b["capabilities"], &server.pool.version)?;
-            let options = chrome_options::ChromeOptions::parse(&caps)?;
+            let root = server.config.root.clone();
+            let version = server.pool.version.clone();
+            let packed = server.pool.packed();
+            let (caps, options, context) = tokio::task::spawn_blocking(move || {
+                capabilities::select_for(&b["capabilities"], &version, root.as_deref(), packed)
+            })
+            .await
+            .map_err(Fault::internal)??;
             let id = Uuid::new_v4().to_string();
             let mut s = Session::new(
                 server
                     .pool
-                    .take()
+                    .take_with(context)
                     .await
                     .map_err(|e| Fault::detail("session not created", e.1))?,
             );
+            s.page.strategy = match caps["pageLoadStrategy"].as_str() {
+                Some("none") => browser::LoadStrategy::None,
+                Some("eager") => browser::LoadStrategy::Eager,
+                _ => browser::LoadStrategy::Normal,
+            };
+            options.context(&s.page).await?;
             options.apply(&s.page).await?;
             s.options = options;
             s.strict_files = caps["strictFileInteractability"] == true;
@@ -103,7 +136,14 @@ async fn route(
                 s.set_timeouts(&caps["timeouts"])?;
             }
             s.prompt = state::behavior(&caps["unhandledPromptBehavior"])?;
-            let result = json!({"sessionId":id,"capabilities":{"se:cdp":s.page.page_endpoint(),"browserName":"chrome","browserVersion":server.pool.version,"platformName":std::env::consts::OS,"setWindowRect":true,"timeouts":s.timeouts,"pageLoadStrategy":caps["pageLoadStrategy"].as_str().unwrap_or("normal"),"unhandledPromptBehavior":s.prompt,"strictFileInteractability":caps["strictFileInteractability"].as_bool().unwrap_or(false),"acceptInsecureCerts":caps["acceptInsecureCerts"].as_bool().unwrap_or(false),"proxy":caps.get("proxy").cloned().unwrap_or(json!({}))}});
+            let mut result = json!({"sessionId":id,"capabilities":{"browserName":"chrome","browserVersion":server.pool.version,"platformName":std::env::consts::OS,"setWindowRect":true,"timeouts":s.timeouts,"pageLoadStrategy":caps["pageLoadStrategy"].as_str().unwrap_or("normal"),"unhandledPromptBehavior":s.prompt,"strictFileInteractability":caps["strictFileInteractability"].as_bool().unwrap_or(false),"acceptInsecureCerts":caps["acceptInsecureCerts"].as_bool().unwrap_or(false),"proxy":caps.get("proxy").cloned().unwrap_or(json!({}))}});
+            if !packed {
+                result["capabilities"]["se:cdp"] = json!(format!(
+                    "ws://127.0.0.1:{}/session/{id}/cdp/{}",
+                    server.config.port,
+                    s.ticket.encoded()
+                ));
+            }
             let disconnected = s.page.on_disconnect();
             let (done, closed) = tokio::sync::oneshot::channel();
             s.session_end = Some(done);
@@ -143,9 +183,6 @@ async fn route(
                 guard.take();
                 return Err(missing());
             }
-            if let ["webauthn", "authenticator", authenticator, ..] = path {
-                Uuid::parse_str(authenticator).map_err(|_| invalid())?;
-            }
             let result = if verb == "DELETE" && path.is_empty() {
                 Value::Null
             } else {
@@ -167,8 +204,26 @@ async fn route(
     Ok(wire(value))
 }
 
-fn application(pool: browser::Pool) -> Router {
+async fn gateway(
+    State(server): State<Arc<Server>>,
+    axum::extract::Path((id, token)): axum::extract::Path<(String, String)>,
+    req: axum::extract::Request,
+) -> std::result::Result<Response, StatusCode> {
+    let session = server
+        .sessions
+        .0
+        .lock()
+        .await
+        .get(&id)
+        .cloned()
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let guard = session.lock().await;
+    let s = guard.as_ref().ok_or(StatusCode::FORBIDDEN)?;
+    s.ticket.upgrade(&token, &s.page, req)
+}
+fn application(pool: browser::Pool, config: Config) -> Router {
     Router::new()
+        .route("/session/{id}/cdp/{token}", axum::routing::get(gateway))
         .fallback(|state, method, uri, body| async move {
             route(state, method, uri, body)
                 .await
@@ -176,12 +231,17 @@ fn application(pool: browser::Pool) -> Router {
         })
         .with_state(Arc::new(Server {
             pool,
+            config: config.clone(),
             sessions: Sessions::default(),
         }))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
-        .layer(axum::middleware::from_fn(guard))
+        .layer(axum::middleware::from_fn_with_state(config, guard))
 }
-fn authorize(method: &Method, h: &axum::http::HeaderMap) -> std::result::Result<(), StatusCode> {
+fn authorize(
+    method: &Method,
+    h: &axum::http::HeaderMap,
+    hosts: &[String],
+) -> std::result::Result<(), StatusCode> {
     let host = h
         .get("host")
         .and_then(|v| v.to_str().ok())
@@ -190,12 +250,15 @@ fn authorize(method: &Method, h: &axum::http::HeaderMap) -> std::result::Result<
         || h.get_all("host").iter().count() != 1
         || !host.is_some_and(|a| {
             !a.as_str().contains('@')
-                && (a.host().eq_ignore_ascii_case("localhost") || a.host() == "127.0.0.1")
+                && (a.host().eq_ignore_ascii_case("localhost")
+                    || matches!(a.host(), "127.0.0.1" | "[::1]")
+                    || hosts.iter().any(|h| a.host().eq_ignore_ascii_case(h)))
         })
     {
         return Err(StatusCode::FORBIDDEN);
     }
     if method == Method::POST
+        && h.contains_key("content-type")
         && (h.get_all("content-type").iter().count() != 1
             || !h
                 .get("content-type")
@@ -213,10 +276,11 @@ fn authorize(method: &Method, h: &axum::http::HeaderMap) -> std::result::Result<
     Ok(())
 }
 async fn guard(
+    State(config): State<Config>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> std::result::Result<Response, StatusCode> {
-    authorize(req.method(), req.headers())?;
+    authorize(req.method(), req.headers(), &config.hosts)?;
     Ok(next.run(req).await)
 }
 #[tokio::main]
@@ -225,9 +289,31 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}"))
         .await
         .map_err(Fault::internal)?;
-    let (count, proxy) = millwright_engine::cli::configure(std::env::args().skip(1)).await?;
+    let mut config = Config {
+        port: listener.local_addr().map_err(Fault::internal)?.port(),
+        ..Config::default()
+    };
+    let mut args = Vec::new();
+    for arg in std::env::args().skip(1) {
+        if let Some(root) = arg.strip_prefix("--download-root=") {
+            let path = tokio::fs::canonicalize(root)
+                .await
+                .map_err(Fault::internal)?;
+            if !path.is_dir() {
+                return Err(invalid());
+            }
+            config.root = Some(path);
+        } else if let Some(hosts) = arg.strip_prefix("--allowed-hosts=") {
+            config
+                .hosts
+                .extend(hosts.split(',').map(|s| s.trim().to_owned()));
+        } else {
+            args.push(arg);
+        }
+    }
+    let (count, proxy) = millwright_engine::cli::configure(args).await?;
     let pool = browser::Pool::with_script(count, proxy, DOM).await?;
-    let app = application(pool);
+    let app = application(pool, config);
     println!("http://{}", listener.local_addr().map_err(Fault::internal)?);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(Fault::internal)?;

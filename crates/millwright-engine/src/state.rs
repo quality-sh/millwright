@@ -1,10 +1,16 @@
 #[cfg(test)]
 use serde_json::json;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub struct State {
+    pub(crate) initialized: HashSet<String>,
+    pub(crate) sources: HashMap<String, String>,
+    pub(crate) loaders: HashMap<String, String>,
+    pub(crate) closed: Vec<String>,
+    pub(crate) interactive: HashSet<String>,
+
     pub(crate) rules: HashMap<String, Value>,
     pub(crate) top: HashMap<String, String>,
     pub(crate) children: HashMap<(String, String), String>,
@@ -27,15 +33,53 @@ impl State {
         let (owner, _) = self.targets.iter().find(|(_, id)| id == opener)?;
         self.rules.get(owner).cloned()
     }
+    pub(crate) fn root<'a>(&'a self, mut sid: &'a str) -> &'a str {
+        while let Some(((parent, _), _)) = self
+            .children
+            .iter()
+            .find(|(_, child)| child.as_str() == sid)
+        {
+            sid = parent;
+        }
+        sid
+    }
+    fn prune(&mut self, sid: &str) {
+        let mut pending = vec![sid.to_owned()];
+        while let Some(s) = pending.pop() {
+            self.children.retain(|(parent, _), child| {
+                if parent == &s {
+                    pending.push(child.clone());
+                }
+                parent != &s && child != &s
+            });
+            self.worlds.retain(|(session, _), _| session != &s);
+            self.dialogs.remove(&s);
+            self.finish(&s);
+            self.top.remove(&s);
+            self.initialized.remove(&s);
+            self.sources.remove(&s);
+            self.loaders.remove(&s);
+            self.interactive.remove(&s);
+            self.closed.push(s);
+        }
+    }
     pub fn event(&mut self, method: &str, sid: &str, p: &Value) {
+        self.closed.clear();
         match method {
             "Target.attachedToTarget" if p["targetInfo"]["type"] == "iframe" => {
                 if let (Some(frame), Some(child)) = (
                     p["targetInfo"]["targetId"].as_str(),
                     p["sessionId"].as_str(),
                 ) {
-                    self.children
-                        .insert((sid.into(), frame.into()), child.into());
+                    if let Some(old) = self
+                        .children
+                        .insert((sid.into(), frame.into()), child.into())
+                    {
+                        if old != child {
+                            self.prune(&old);
+                        }
+                    }
+                    self.top.insert(child.into(), frame.into());
                 }
             }
             "Runtime.executionContextCreated" if p["context"]["auxData"]["isDefault"] == true => {
@@ -74,7 +118,16 @@ impl State {
                 }
             }
             "Target.targetDestroyed" | "Target.targetCrashed" => {
-                self.targets.retain(|(_, h)| p["targetId"] != *h)
+                self.targets.retain(|(_, h)| p["targetId"] != *h);
+                let sessions: Vec<_> = self
+                    .top
+                    .iter()
+                    .filter(|(_, id)| p["targetId"] == **id)
+                    .map(|(s, _)| s.clone())
+                    .collect();
+                for session in sessions {
+                    self.prune(&session)
+                }
             }
             "Page.javascriptDialogOpening" => {
                 self.dialogs.insert(sid.into(), p.clone());
@@ -84,18 +137,19 @@ impl State {
             }
             "Target.detachedFromTarget" => {
                 if let Some(s) = p["sessionId"].as_str() {
-                    self.children
-                        .retain(|(parent, _), child| parent != s && child != s);
-                    self.worlds.retain(|(session, _), _| session != s);
-                    self.dialogs.remove(s);
-                    self.loading.remove(s);
-                    self.top.remove(s);
-                    self.documents.remove(s);
+                    self.prune(s);
                 }
+            }
+            "Inspector.detached" | "Inspector.targetCrashed" => self.prune(sid),
+            "Page.domContentEventFired" => {
+                self.interactive.insert(sid.into());
             }
             "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
                 if let Some(id) = p["frame"]["id"].as_str() {
                     self.top.insert(sid.into(), id.into());
+                    if let Some(loader) = p["frame"]["loaderId"].as_str() {
+                        self.loaders.insert(sid.into(), loader.into());
+                    }
                 }
             }
             "Network.requestWillBeSent" if p["type"] == "Document" && self.is_top(sid, p) => {
@@ -105,6 +159,7 @@ impl State {
             }
             "Page.frameRequestedNavigation" if p["disposition"] != "currentTab" => (),
             "Page.frameRequestedNavigation" | "Page.frameStartedLoading" if self.is_top(sid, p) => {
+                self.interactive.remove(sid);
                 self.loading.insert(sid.into(), self.top[sid].clone());
             }
             "Page.loadEventFired" | "Page.stopLoading" => self.finish(sid),
@@ -243,5 +298,35 @@ fn top_frame_only() {
         assert!(s.loading.contains_key("a"));
         s.event(end, "a", &json!({"frameId":"top","type":"Document"}));
         assert!(s.loading.is_empty(), "{end}");
+    }
+}
+
+#[test]
+fn nested_detach_prunes_descendants() {
+    for event in [
+        "Target.detachedFromTarget",
+        "Target.targetDestroyed",
+        "Target.targetCrashed",
+    ] {
+        let mut s = State::default();
+        for (parent, child) in [("root", "a"), ("a", "b")] {
+            s.event(
+                "Target.attachedToTarget",
+                parent,
+                &json!({"sessionId":child,"targetInfo":{"type":"iframe","targetId":child}}),
+            );
+            s.event(
+                "Page.javascriptDialogOpening",
+                child,
+                &json!({"message":"hi"}),
+            );
+            s.event(
+                "Runtime.executionContextCreated",
+                child,
+                &json!({"context":{"uniqueId":"w","auxData":{"frameId":child,"isDefault":true}}}),
+            );
+        }
+        s.event(event, "root", &json!({"sessionId":"a","targetId":"a"}));
+        assert!(s.children.is_empty() && s.dialogs.is_empty() && s.worlds.is_empty());
     }
 }
