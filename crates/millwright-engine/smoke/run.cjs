@@ -29,6 +29,17 @@ async function verify(mode) {
       [router,endpoint]=await start('mw-daemon',[endpoint.replace('localhost','127.0.0.1')]);
       const response=await fetch(new URL('/json',endpoint.replace('ws:','http:'))).catch(()=>null);
       assert(!response?.ok);
+      await Promise.all(Array.from({length:6}, async () => {
+        const browser = await chromium.connect(endpoint, {timeout:15000});
+        try {
+          const page = await browser.newPage();
+          await page.setContent('<input>');
+          await page.locator('input').focus();
+          assert(await page.evaluate(() => document.activeElement.tagName === 'INPUT'));
+        } finally {
+          await browser.close();
+        }
+      }));
     }
     const env={...process.env,PW_TEST_CONNECT_WS_ENDPOINT:endpoint};
     if(reference)env.MW_REFERENCE='1';

@@ -2,7 +2,19 @@ const fs = require('node:fs');
 module.exports = class Reporter {
   events = [];
   passed = 0;
+  active = 0;
+  observed = 0;
+  onTestBegin() {
+    this.active++;
+    if (this.active > this.observed) {
+      this.observed = this.active;
+      fs.writeFileSync(process.env.MW_RESULT, JSON.stringify({
+        status: 'interrupted', peakOverlap: this.observed, passed: this.passed,
+      }));
+    }
+  }
   onTestEnd(test, result) {
+    this.active--;
     const start = result.startTime.getTime();
     this.events.push([start, 1], [start + result.duration, -1]);
     if (result.status === 'passed') this.passed++;

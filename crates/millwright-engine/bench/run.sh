@@ -42,6 +42,12 @@ const oom_kill=Number(read(cg+'/memory.events').match(/^oom_kill (\d+)$/m)[1]);
 const valid=+rc===0 && !oom_kill && result.peakOverlap===+W && result.passed===+W && result.status==='passed';
 const row={W:+W,arm:ARM,chromium:'151.0.7922.34',playwright:'1.62.1',...result,elapsed_ms:+elapsed,memory_peak:+read(cg+'/memory.peak'),oom_kill,exit:+rc,valid,tests_min:valid?60000*W/elapsed:0,stats:fs.existsSync(file+'.stats')?JSON.parse(read(file+'.stats')):null};
 console.log(row);fs.writeFileSync(file,JSON.stringify(row));
+if (!valid) console.log(`::warning::${ARM} W=${W}: invalid run, 0 valid tests/min (overlap=${result.peakOverlap ?? 'unknown'}, oom_kill=${oom_kill})`);
 JS
   done
 done
+node <<'JS'
+const fs=require('node:fs');
+const rows=fs.readdirSync('/tmp/mw-results').filter(f=>f.endsWith('.json')).map(f=>JSON.parse(fs.readFileSync('/tmp/mw-results/'+f)));
+if (rows.length!==8 || rows.some(r=>!r.valid && !r.oom_kill)) process.exitCode=1;
+JS

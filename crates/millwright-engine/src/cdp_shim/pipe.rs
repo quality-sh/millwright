@@ -247,7 +247,9 @@ pub async fn run() -> Result<()> {
                     w.write_all(&bytes).await?;
                     continue;
                 }
-                scheduler.queue(serde_json::from_slice(&bytes)?);
+                if let Some(cmd) = scheduler.queue(serde_json::from_slice(&bytes)?) {
+                    send(&mut w,format,&cmd).await?;
+                }
             }
             msg = from_chrome.recv() => {
                 let Some(Ok(mut bytes)) = msg else { break };

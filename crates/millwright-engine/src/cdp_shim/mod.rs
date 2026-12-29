@@ -20,6 +20,21 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_cannot_block_another_targets_debugger_resume() {
+        let mut scheduler = BrowserBeginFrameScheduler::default();
+        scheduler.event(&json!({"method":"Target.attachedToTarget","params":{"sessionId":"b","waitingForDebugger":true,"targetInfo":{"type":"page"}}}));
+        assert!(!scheduler.active());
+        scheduler.queue(json!({"sessionId":"a","method":"Page.captureScreenshot","id":1}));
+        assert_eq!(
+            scheduler.next().unwrap()["method"],
+            "HeadlessExperimental.beginFrame"
+        );
+        let resume = json!({"sessionId":"b","method":"Runtime.runIfWaitingForDebugger","id":2});
+        assert_eq!(scheduler.queue(resume.clone()), Some(resume));
+        assert!(scheduler.active());
+    }
+
+    #[test]
     fn serialized_detach() {
         let mut scheduler = BrowserBeginFrameScheduler::default();
         for (session, method) in [

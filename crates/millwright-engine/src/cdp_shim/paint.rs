@@ -8,6 +8,7 @@ struct Job {
 }
 #[derive(Default)]
 struct Activity {
+    paused: bool,
     burst: u8,
     cast: bool,
     pending: HashSet<i64>,
@@ -16,11 +17,12 @@ struct Activity {
 }
 impl Activity {
     fn active(&self) -> bool {
-        self.burst > 0
-            || self.cast
-            || !self.pending.is_empty()
-            || !self.network.is_empty()
-            || !self.animations.is_empty()
+        !self.paused
+            && (self.burst > 0
+                || self.cast
+                || !self.pending.is_empty()
+                || !self.network.is_empty()
+                || !self.animations.is_empty())
     }
 }
 #[derive(Default)]
@@ -84,7 +86,9 @@ impl BrowserBeginFrameScheduler {
         }
         if method == "Target.attachedToTarget" && p["targetInfo"]["type"] == "page" {
             let id = p["sessionId"].as_str()?.to_owned();
-            self.pages.entry(id.clone()).or_default().burst = 3;
+            let page = self.pages.entry(id.clone()).or_default();
+            page.paused = p["waitingForDebugger"] == true;
+            page.burst = 3;
             return Some(id);
         }
         let a = self.pages.get_mut(sid)?;
@@ -110,7 +114,7 @@ impl BrowserBeginFrameScheduler {
         }
         None
     }
-    pub fn queue(&mut self, msg: Value) {
+    pub fn queue(&mut self, msg: Value) -> Option<Value> {
         let sid = msg["sessionId"].as_str().unwrap_or_default().to_owned();
         let method = msg["method"].as_str().unwrap_or_default();
         let mut ticks = match method {
@@ -134,6 +138,7 @@ impl BrowserBeginFrameScheduler {
         if let Some(a) = self.pages.get_mut(&sid) {
             a.burst = 4;
             match method {
+                "Runtime.runIfWaitingForDebugger" => a.paused = false,
                 "Page.startScreencast" => a.cast = true,
                 "Page.stopScreencast" => a.cast = false,
                 _ => {}
@@ -146,11 +151,24 @@ impl BrowserBeginFrameScheduler {
         } else if sid.is_empty() {
             ticks = 0;
         }
+        // An external frame can depend on a different renderer being resumed.
+        // Only the requesting session's paint barrier may delay ordinary CDP.
+        if ticks == 0
+            && method != "HeadlessExperimental.beginFrame"
+            && (method == "Runtime.runIfWaitingForDebugger"
+                || !self
+                    .queue
+                    .iter()
+                    .any(|j| j.session == sid && j.command.is_some()))
+        {
+            return Some(msg);
+        }
         self.queue.push_back(Job {
             session: sid,
             ticks,
             command: Some(msg),
         });
+        None
     }
     pub fn next(&mut self) -> Option<Value> {
         loop {
