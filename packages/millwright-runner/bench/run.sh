@@ -3,6 +3,7 @@ here=$(realpath "$(dirname "$0")")
 export MW_BIN="$GITHUB_WORKSPACE/target/release"
 export MW_REAL_CHROME="$HOME/.cache/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-linux64/chrome-headless-shell"
 export NODE_PATH="$RUNNER_TEMP/grafana/node_modules"
+bash "$here/health.sh"
 export TARGET_URL=$(node bench/quick-tunnel.mjs /tmp/tunnel-handoff/url.txt)
 export ADMIN_PASSWORD=$(openssl pkeyutl -decrypt -inkey "$RUNNER_TEMP/bench.key" -pkeyopt rsa_padding_mode:oaep -in /tmp/tunnel-handoff/session.enc)
 echo "::add-mask::$ADMIN_PASSWORD"
@@ -42,6 +43,7 @@ import json
 from pathlib import Path
 rows = [json.loads(p.read_text()) for p in Path('/tmp/mw-results').glob('*.json')]
 assert {(r['W'],r['arm']) for r in rows} == {(w,a) for w in [16,32,64,128] for a in 'ABC'}
+assert any(r["catalog"] for r in rows), "No arm reached test discovery"
 for row in rows:
     if not row['valid']:
         print(f"::warning::{row['arm']} W={row['W']}: 0 valid tests/min")

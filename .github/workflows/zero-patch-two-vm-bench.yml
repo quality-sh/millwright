@@ -34,7 +34,7 @@ jobs:
             if grep -Eo 'https://[a-z0-9.-]+\.trycloudflare\.com' /tmp/tunnel.log > /tmp/tunnel-handoff/url.txt; then break; fi
             sleep 1
           done
-          node bench/quick-tunnel.mjs /tmp/tunnel-handoff/url.txt
+          bash packages/millwright-runner/bench/health.sh
       - uses: actions/upload-artifact@v4
         with:
           name: grafana-${{ github.run_attempt }}
