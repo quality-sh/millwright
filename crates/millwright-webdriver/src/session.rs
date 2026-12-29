@@ -200,6 +200,9 @@ impl Session {
             .await;
         self.refs.navigated(&self.page.handle);
         result?;
+        if matches!(op, "back" | "forward") && self.page.dialog().is_none() {
+            self.page.settle(self.limit("pageLoad")).await?;
+        }
         self.finish_navigation().await
     }
     async fn finish_navigation(&mut self) -> Result {

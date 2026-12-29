@@ -45,13 +45,15 @@ impl Session {
                     .ok_or_else(invalid)?
                     .to_ascii_lowercase();
                 let d = text(domain)?.trim_start_matches('.').to_ascii_lowercase();
-                if host != d
-                    && (host.parse::<std::net::IpAddr>().is_ok()
-                        || !host.ends_with(&format!(".{d}")))
-                {
+                let address = host.parse::<std::net::IpAddr>().is_ok();
+                if host != d && (address || !host.ends_with(&format!(".{d}"))) {
                     return Err(Fault::new("invalid cookie domain"));
                 }
-                c["domain"] = domain.clone();
+                c["domain"] = if address || !d.contains('.') {
+                    json!(d)
+                } else {
+                    json!(format!(".{d}"))
+                };
             }
             if let Some(site) = &self.page.site {
                 if c["domain"]
