@@ -123,6 +123,11 @@ impl Cdp {
                         "Page.navigatedWithinDocument" if state.is_top(sid, p) => {
                             events.send(sid, CdpEvent::Loaded)
                         }
+                        "Page.frameStoppedLoading" | "Page.navigatedWithinDocument"
+                            if !state.is_top(sid, p) =>
+                        {
+                            events.send(sid, CdpEvent::ChildLoaded);
+                        }
                         "Target.attachedToTarget" if packed && p["waitingForDebugger"] == true => {
                             let (Some(session), Some(tx)) =
                                 (p["sessionId"].as_str(), sender.upgrade())
@@ -620,6 +625,7 @@ impl Page {
     pub async fn navigate(&self, method: &str, params: Value, limit: Duration) -> Result {
         let loads = self.cdp.loads.subscribe(&self.sid);
         let nav = async {
+            let entry = params.get("entryId").cloned();
             let r = self.call(method, params).await?;
             if let Some(e) = r["errorText"].as_str() {
                 return Err(Fault::internal(e));
@@ -630,6 +636,14 @@ impl Page {
             loop {
                 match loads.recv().await {
                     CdpEvent::Loaded | CdpEvent::Dialog => break,
+                    CdpEvent::ChildLoaded if entry.is_some() && !self.loading() => {
+                        let history = self.call("Page.getNavigationHistory", json!({})).await?;
+                        if let Some(index) = history["currentIndex"].as_u64() {
+                            if history["entries"][index as usize].get("id") == entry.as_ref() {
+                                break;
+                            }
+                        }
+                    }
                     CdpEvent::Closed => return Err(Fault::new("no such window")),
                     _ => (),
                 }

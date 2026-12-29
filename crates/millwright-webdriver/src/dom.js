@@ -4,6 +4,13 @@
   const frameKey = 'frame-075b-4da1-b6ba-e579c2d3230a';
   const windows = new Map([[handle, top]]);
   const NativePromise = Promise;
+  const apply = Reflect.apply;
+  const arrayMap = Array.prototype.map;
+  const arrayPush = Array.prototype.push;
+  const ownKeys = Object.keys;
+  const define = Object.defineProperty;
+  const has = Object.hasOwn;
+  const pending = new Map();
   const key = 'element-6066-11e4-a52e-4f735466cecf';
   const shadowKey = 'shadow-6066-11e4-a52e-4f735466cecf';
   const refs = new Map(), ids = new WeakMap();
@@ -45,6 +52,7 @@
         const id = v === top ? handle : crypto.getRandomValues(new Uint32Array(4)).join('-');
         ids.set(v,id);
         windows.set(id,v);
+        if (v !== top) pending.set(id,v);
       }
       return {[v === v.top ? windowKey : frameKey]:ids.get(v)};
     }
@@ -53,10 +61,16 @@
     if (ancestors.has(v)) throw new Error('cyclic script result');
     ancestors.add(v);
     try {
+      if (!input && has(v,'toJSON') && typeof v.toJSON === 'function') return clone(v.toJSON(), false, ancestors);
       if (Array.isArray(v) || v instanceof NodeList || v instanceof HTMLCollection ||
           v instanceof DOMTokenList || v instanceof FileList || Object.prototype.toString.call(v) === '[object Arguments]')
-        return Array.from(v, x => clone(x, input, ancestors));
-      return Object.fromEntries(Object.entries(v).map(([k,x]) => [k,clone(x,input,ancestors)]));
+        return apply(arrayMap, v, [x => clone(x, input, ancestors)]);
+      const result = {}, keys = ownKeys(v);
+      for (let i = 0; i < keys.length; ++i) {
+        const k = keys[i];
+        define(result, k, {value:clone(v[k],input,ancestors),enumerable:true,writable:true,configurable:true});
+      }
+      return result;
     } finally { ancestors.delete(v); }
   }
   function locate(root, {using, value}) {
@@ -103,7 +117,8 @@
       const args = clone(b.args,true);
       if (op === 'sync') return clone(await fn.apply(window,args));
       return clone(await new NativePromise((resolve,reject) => {
-        NativePromise.resolve(fn.apply(window,[...args,resolve])).catch(reject);
+        apply(arrayPush,args,[resolve]);
+        NativePromise.resolve(apply(fn,window,args)).catch(reject);
       }));
     }
     if (op === 'origin') return location.origin;
@@ -216,12 +231,22 @@
     fail('unknown command');
   }
   if (window[slot]) return;
-  Object.defineProperty(window,slot,{value:async (path,...args) => {
+  const dispatch = async (path,...args) => {
     try {
-      const value = await run(...args);
-      return {value,issued};
+      const value = await apply(run, null, args);
+      return {value,issued,contexts:Array.from(pending.keys())};
     } catch (e) {
       return {error:e?.error ?? 'javascript error',missing:e?.missing,message:String(e?.message ?? e?.error ?? e)};
     } finally { issued = []; }
-  }});
+  };
+  dispatch.context = token => pending.get(token);
+  dispatch.bindContext = (token,id) => {
+    const target = pending.get(token);
+    if (!target) return;
+    ids.set(target,id);
+    windows.set(id,target);
+    windows.delete(token);
+    pending.delete(token);
+  };
+  define(window,slot,{value:dispatch});
 })

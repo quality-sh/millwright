@@ -110,7 +110,7 @@ impl Session {
             let object =
                 text(&window["result"]["objectId"]).map_err(|_| Fault::new("no such frame"))?;
             let script = text(&b["script"])?;
-            let declaration=format!("function(args){{return this['{}']([],'{op}',{{args}},'','',function(){{\n{script}\n}})}}",self.page.slot);
+            let declaration=format!("function(args){{return this['{}']([],'{op}',{{args}},'','',async function(){{\n{script}\n}})}}",self.page.slot);
             let result=self.page.frame_call(frames,"Runtime.callFunctionOn",json!({"objectId":object,"functionDeclaration":declaration,"arguments":[{"value":b["args"]}],"awaitPromise":true,"returnByValue":true,"userGesture":true})).await;
             if self.page.dialog().is_none() {
                 let _ = self
@@ -133,6 +133,11 @@ impl Session {
         let mut value = self
             .refs
             .result(&self.page.handle, frames, &reply["result"]["value"])?;
+        if let Some(contexts) = reply["result"]["value"]["contexts"].as_array() {
+            for token in contexts {
+                self.resolve_context(frames, token, &mut value).await?;
+            }
+        }
         if matches!(op, "click" | "move" | "clip") && !value.is_null() {
             self.frame_offset(frames, &mut value).await?;
         }

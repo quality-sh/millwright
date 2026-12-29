@@ -1,5 +1,33 @@
 use crate::{invalid, json, references, text, Fault, Result, Session, Value};
 impl Session {
+    pub(super) async fn resolve_context(
+        &self,
+        frames: &[String],
+        token: &Value,
+        value: &mut Value,
+    ) -> Result<()> {
+        let slot = &self.page.slot;
+        let expression = format!("window['{slot}'].context({token})");
+        let result=self.page.frame_call(frames,"Runtime.evaluate",json!({"expression":expression,"serializationOptions":{"serialization":"deep"},"objectGroup":slot})).await?;
+        self.page
+            .frame_call(
+                frames,
+                "Runtime.releaseObjectGroup",
+                json!({"objectGroup":slot}),
+            )
+            .await?;
+        let id = &result["result"]["deepSerializedValue"]["value"]["context"];
+        if !id.is_string() {
+            return Err(Fault::new("no such window"));
+        }
+        let bind = format!("window['{slot}'].bindContext({token},{id})");
+        self.page
+            .frame_call(frames, "Runtime.evaluate", json!({"expression":bind}))
+            .await?;
+        references::bind_context(value, token, id);
+        Ok(())
+    }
+
     pub(super) async fn frame_offset(&self, frames: &[String], value: &mut Value) -> Result<()> {
         for (depth, frame) in frames.iter().enumerate() {
             let parent = &frames[..depth];

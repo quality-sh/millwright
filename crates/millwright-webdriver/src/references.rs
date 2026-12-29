@@ -4,6 +4,22 @@ const SHADOW: &str = "shadow-6066-11e4-a52e-4f735466cecf";
 const WINDOW: &str = "window-fcc6-11e5-b4f8-330a88ab9d7f";
 const FRAME: &str = "frame-075b-4da1-b6ba-e579c2d3230a";
 
+pub fn bind_context(value: &mut Value, token: &Value, id: &Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(|v| bind_context(v, token, id)),
+        Value::Object(fields) => {
+            for (key, v) in fields {
+                if matches!(key.as_str(), WINDOW | FRAME) && v == token {
+                    *v = id.clone()
+                } else {
+                    bind_context(v, token, id)
+                }
+            }
+        }
+        _ => (),
+    }
+}
+
 pub fn validate(v: &Value) -> Result<()> {
     match v {
         Value::Array(items) => items.iter().try_for_each(validate),

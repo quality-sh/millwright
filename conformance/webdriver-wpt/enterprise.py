@@ -67,8 +67,30 @@ class Enterprise(unittest.TestCase):
     def test_serialization(self):
         d = self.start()
         self.assertEqual(d.execute_async_script('arguments[0]([document.body.classList, document.querySelectorAll("input"),window])')[0], [])
+        self.assertEqual(d.execute_script('return await Promise.resolve({toJSON(){return [1,2]}})'), [1,2])
         with self.assertRaises(JavascriptException):
             d.execute_script('let a = {}; a.a=a; return a')
+
+    def test_child_history(self):
+        d = self.start()
+        d.set_page_load_timeout(2)
+        for index in (0, 1):
+            frame = d.find_elements(By.TAG_NAME, 'iframe')[index]
+            d.execute_async_script("const [f,done]=arguments; f.onload=()=>done(); f.src+='2'", frame)
+            d.back()
+            d.switch_to.frame(frame)
+            self.assertFalse(d.execute_script('return location.href.endsWith("2")'))
+            d.switch_to.parent_frame()
+            d.forward()
+            d.switch_to.frame(frame)
+            self.assertTrue(d.execute_script('return location.href.endsWith("2")'))
+            d.switch_to.parent_frame()
+
+    def test_window_handles(self):
+        d = self.start()
+        windows = d.execute_script('return [window, {popup: window.open()}]')
+        self.assertEqual({next(iter(windows[0].values())), next(iter(windows[1]['popup'].values()))}, set(d.window_handles))
+        self.assertTrue(d.execute_script('return arguments[0] === window', windows[0]))
 
     def test_forward(self):
         d = self.start()
