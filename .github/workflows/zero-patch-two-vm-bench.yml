@@ -29,12 +29,7 @@ jobs:
           curl -fsSL https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64 -o /tmp/cloudflared
           echo '758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2  /tmp/cloudflared' | sha256sum -c -
           chmod +x /tmp/cloudflared
-          nohup /tmp/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:3000 </dev/null >/tmp/tunnel.log 2>&1 &
-          for n in {1..60}; do
-            if grep -Eo 'https://[a-z0-9.-]+\.trycloudflare\.com' /tmp/tunnel.log > /tmp/tunnel-handoff/url.txt; then break; fi
-            sleep 1
-          done
-          bash packages/millwright-runner/bench/health.sh
+          bash packages/millwright-runner/bench/tunnel.sh
       - uses: actions/upload-artifact@v4
         with:
           name: grafana-${{ github.run_attempt }}
