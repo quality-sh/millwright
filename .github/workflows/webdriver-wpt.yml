@@ -1,7 +1,7 @@
 name: WebDriver Classic WPT
 on:
   push:
-    branches: [exp/rust-wd-wpt-scorecard]
+    branches: [exp/rust-wd-wpt-scorecard, exp/rust-wd-wpt-burndown]
     paths: ['conformance/webdriver-wpt/*.py', '.github/workflows/webdriver-wpt.yml', 'crates/millwright-webdriver/src/**']
   workflow_dispatch:
 permissions:

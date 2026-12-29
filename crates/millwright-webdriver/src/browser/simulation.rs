@@ -2,6 +2,63 @@
 use super::*;
 use std::collections::HashSet;
 
+// @provenance verification: property
+// @provenance rule: rule_mw_webdriver_windows
+#[tokio::test(start_paused = true)]
+async fn close_waits_for_target_destruction() {
+    let (tx, mut requests) = mpsc::unbounded_channel::<(Value, oneshot::Sender<Result>)>();
+    let (loads, _) = broadcast::channel(8);
+    let state = Arc::new(SyncMutex::new(state::State::default()));
+    for id in ["a", "b"] {
+        state.lock().unwrap().event(
+            "Target.targetCreated",
+            "",
+            &json!({"targetInfo":{"type":"page","targetId":id,"browserContextId":"c"}}),
+        );
+    }
+    let mut session = Session::new(Page {
+        cdp: Cdp {
+            tx,
+            loads: loads.clone(),
+            state: state.clone(),
+            anchor: None,
+        },
+        handle: "a".into(),
+        context: "c".into(),
+        sid: "s".into(),
+        slot: "test".into(),
+        attached: HashMap::new(),
+        site: None,
+        session_end: None,
+    });
+    let peer = tokio::spawn(async move {
+        let (msg, reply) = requests.recv().await.unwrap();
+        assert_eq!(msg["method"], "Target.closeTarget");
+        reply.send(Ok(json!({"success":true}))).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        state
+            .lock()
+            .unwrap()
+            .event("Target.targetDestroyed", "", &json!({"targetId":"a"}));
+        let _ = loads.send("destroyed:a".into());
+    });
+    let handles = session
+        .command("DELETE", &["window"], json!({}))
+        .await
+        .unwrap();
+    assert_eq!(handles, json!(["b"]));
+    assert_eq!(session.page.handles(), ["b"]);
+    assert_eq!(
+        session
+            .command("GET", &["window"], json!({}))
+            .await
+            .unwrap_err()
+            .0,
+        "no such window"
+    );
+    peer.await.unwrap();
+}
+
 pub(super) fn trace(method: &str, params: &Value, events: &broadcast::Sender<String>) {
     if method == "Tracing.tracingComplete" {
         let _ = events.send("trace-end".into());

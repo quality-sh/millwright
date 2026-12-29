@@ -53,6 +53,9 @@ impl Cdp {
                             let sid=v["sessionId"].as_str().unwrap_or_default();
                             if trace{eprintln!("event {sid} {method} {} {} {}",v["params"]["frameId"],v["params"]["reason"],v["params"]["disposition"]);}
                             registry.lock().unwrap().event(method,sid,&v["params"]);
+                            if matches!(method,"Target.targetDestroyed"|"Target.targetCrashed"){
+                                if let Some(id)=v["params"]["targetId"].as_str(){let _=events.send(format!("destroyed:{id}"));}
+                            }
                             if method=="Target.detachedFromTarget"{
                                 if let Some(id)=v["params"]["sessionId"].as_str(){let _=events.send(format!("closed:{id}"));}
                             }
@@ -249,12 +252,26 @@ impl Page {
         Ok(Value::Null)
     }
     pub async fn close_window(&self) -> Result {
+        let mut events = self.cdp.loads.subscribe();
         self.cdp
             .send("Target.closeTarget", json!({"targetId":self.handle}), None)
             .await?;
-        let mut handles = self.handles();
-        handles.retain(|h| h != &self.handle);
-        Ok(json!(handles))
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let handles = self.handles();
+                if !handles.contains(&self.handle) {
+                    return Ok(json!(handles));
+                }
+                if matches!(
+                    events.recv().await,
+                    Err(broadcast::error::RecvError::Closed)
+                ) {
+                    return Err(Fault::new("no such window"));
+                }
+            }
+        })
+        .await
+        .map_err(|_| Fault::new("timeout"))?
     }
     pub async fn screenshot(&self, clip: Option<Value>) -> Result {
         let mut params = json!({"format":"png"});
@@ -581,6 +598,9 @@ async fn healthy<T>(
 impl Pool {
     pub async fn start() -> Result<Self> {
         let (count, proxy) = proxy::configure().await?;
+        Self::with_options(count, proxy).await
+    }
+    pub async fn with_options(count: usize, proxy: Option<proxy::Proxy>) -> Result<Self> {
         let mut roots = Vec::new();
         let mut version = String::new();
         for _ in 0..count {

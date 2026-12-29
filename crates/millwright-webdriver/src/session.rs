@@ -2,11 +2,14 @@ use super::*;
 use browser::Page;
 use percent_encoding::percent_decode_str;
 use tokio::time::{sleep, timeout, Instant};
+mod nodes;
 
 pub struct Session {
     pub page: Page,
     pub timeouts: Value,
     frames: Vec<usize>,
+    refs: references::References,
+    sources: HashMap<String, String>,
     input: input::Input,
     pub prompt: Value,
     prompt_text: Option<String>,
@@ -18,6 +21,8 @@ impl Session {
             page,
             timeouts: json!({"implicit":0,"pageLoad":300000,"script":30000}),
             frames: vec![],
+            refs: Default::default(),
+            sources: Default::default(),
             input: Default::default(),
             prompt: Value::Null,
             prompt_text: None,
@@ -25,20 +30,13 @@ impl Session {
         }
     }
     pub fn set_timeouts(&mut self, b: &Value) -> Result {
-        let mut next = self.timeouts.clone();
-        for (k, v) in b.as_object().ok_or_else(invalid)? {
-            if !matches!(k.as_str(), "script" | "pageLoad" | "implicit")
-                || v.as_u64().is_none_or(|n| n > 9007199254740991)
-            {
-                return Err(invalid());
-            }
-            next[k] = v.clone();
+        for (k, v) in capabilities::timeouts(b, false)?.as_object().unwrap() {
+            self.timeouts[k] = v.clone();
         }
-        self.timeouts = next;
         Ok(Value::Null)
     }
     fn limit(&self, key: &str) -> Duration {
-        Duration::from_millis(self.timeouts[key].as_u64().unwrap())
+        Duration::from_millis(self.timeouts[key].as_u64().unwrap_or(actions::MAX as u64))
     }
     // A click can start a renderer swap between Selenium's URL polls.
     // History can expose a provisional entry, or have no active page during
@@ -92,18 +90,15 @@ impl Session {
                 &reply["exceptionDetails"],
             ));
         }
-        let r = &reply["result"]["value"];
-        if let Some(e) = r["error"].as_str() {
-            return Err(Fault::detail(e, r["message"].as_str().unwrap_or(e)));
-        }
-        Ok(r["value"].clone())
+        self.refs
+            .result(&self.page.handle, frames, &reply["result"]["value"])
     }
-    async fn find(&self, op: &str, b: &Value, id: &str) -> Result {
+    async fn find(&self, op: &str, b: &Value, id: &str, scope: &str) -> Result {
         text(&b["using"])?;
         text(&b["value"])?;
         let until = Instant::now() + self.limit("implicit");
         loop {
-            let result = self.dom(op, b, id, "").await?;
+            let result = self.dom(op, b, id, scope).await?;
             if !result.is_null() && result.as_array().is_none_or(|a| !a.is_empty()) {
                 return Ok(result);
             }
@@ -252,23 +247,7 @@ impl Session {
         {
             return Err(invalid());
         }
-        let expression = format!(
-            "window['{}']({},'node',{{}},{}).then(r=>r.value)",
-            self.page.slot,
-            json!(self.frames),
-            json!(id)
-        );
-        let node = self
-            .page
-            .call(
-                "Runtime.evaluate",
-                json!({"expression":expression,"awaitPromise":true}),
-            )
-            .await?;
-        let object = &node["result"]["objectId"];
-        if !object.is_string() {
-            return Err(Fault::new("stale element reference"));
-        }
+        let object = self.node(id).await?;
         let result = self
             .page
             .call(
@@ -296,6 +275,7 @@ impl Session {
     }
     async fn actions(&mut self, b: &Value) -> Result {
         let sources = b["actions"].as_array().ok_or_else(invalid)?;
+        actions::validate(sources, &mut self.sources)?;
         let mut tick = 0usize;
         loop {
             let mut any = false;
@@ -306,10 +286,18 @@ impl Session {
                     continue;
                 };
                 any = true;
-                let duration = a["duration"].as_u64().unwrap_or_default();
+                let duration =
+                    if matches!(a["type"].as_str(), Some("pause" | "pointerMove" | "scroll")) {
+                        a["duration"].as_f64().unwrap_or_default() as u64
+                    } else {
+                        0
+                    };
                 pause = pause.max(duration);
                 match text(&a["type"])? {
                     "pause" => (),
+                    "pointerCancel" => {
+                        self.input.release(&self.page).await?;
+                    }
                     "keyDown" | "keyUp" => {
                         let mut chars = text(&a["value"])?.chars();
                         let c = chars.next().ok_or_else(invalid)?;
@@ -384,6 +372,10 @@ impl Session {
     }
     pub async fn command(&mut self, verb: &str, path: &[&str], b: Value) -> Result {
         match (verb, path) {
+            ("GET", ["window"]) if self.page.handles().contains(&self.page.handle) => {
+                return Ok(json!(self.page.handle))
+            }
+            ("POST", ["timeouts"]) => return self.set_timeouts(&b),
             ("GET", ["window", "handles"]) => return Ok(json!(self.page.handles())),
             ("POST", ["window"]) => {
                 self.page.switch(text(&b["handle"])?).await?;
@@ -439,14 +431,18 @@ impl Session {
                 self.navigation(op, &b).await
             }
             ("GET", ["url"]) => self.current_url().await,
-            ("GET", [op @ ("source" | "title")]) => self.dom(op, &b, "", "").await,
             ("GET", ["timeouts"]) => Ok(self.timeouts.clone()),
-            ("POST", ["timeouts"]) => self.set_timeouts(&b),
+            ("GET", [op @ ("source" | "title")]) => self.dom(op, &b, "", "").await,
+            ("POST", ["print"]) => print::execute(p, &b).await,
+            (_, ["webauthn", "authenticator", rest @ ..]) => {
+                webauthn::execute(p, verb, rest, &b).await
+            }
             ("POST", ["execute", op @ ("sync" | "async")]) => {
                 text(&b["script"])?;
                 if !b["args"].is_array() {
                     return Err(invalid());
                 }
+                references::validate(&b["args"])?;
                 timeout(self.limit("script"), self.dom(op, &b, "", ""))
                     .await
                     .map_err(|_| Fault::new("script timeout"))?
@@ -465,7 +461,6 @@ impl Session {
                 Ok(Value::Null)
             }
             ("GET", ["element", "active"]) => self.dom("active", &b, "", "").await,
-            ("GET", ["window"]) => Ok(json!(p.handle)),
             ("POST", ["window", "new"]) => {
                 let window = b["type"] == "window";
                 Ok(json!({"handle":p.create(window).await?,"type":if window{"window"}else{"tab"}}))
@@ -481,7 +476,10 @@ impl Session {
                     .await
             }
             ("POST", ["actions"]) => self.actions(&b).await,
-            ("DELETE", ["actions"]) => self.input.release(p).await,
+            ("DELETE", ["actions"]) => {
+                self.sources.clear();
+                self.input.release(p).await
+            }
             ("GET" | "POST" | "DELETE", ["cookie"]) => self.cookie(verb, None, &b).await,
             ("GET" | "DELETE", ["cookie", name]) => {
                 self.cookie(
@@ -491,8 +489,13 @@ impl Session {
                 )
                 .await
             }
-            ("POST", [op @ ("element" | "elements")]) => self.find(op, &b, "").await,
-            ("POST", ["element", id, op @ ("element" | "elements")]) => self.find(op, &b, id).await,
+            ("POST", [op @ ("element" | "elements")]) => self.find(op, &b, "", "").await,
+            ("POST", [scope @ ("element" | "shadow"), id, op @ ("element" | "elements")]) => {
+                self.find(op, &b, id, scope).await
+            }
+            ("GET", ["element", id, op @ ("shadow" | "computedlabel" | "computedrole")]) => {
+                self.inspect(id, op).await
+            }
             ("GET", ["element", id, op @ ("css" | "attribute" | "property"), name]) => {
                 self.dom(op, &b, id, &percent_decode_str(name).decode_utf8_lossy())
                     .await

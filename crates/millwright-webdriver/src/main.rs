@@ -1,8 +1,15 @@
+mod actions;
 mod browser;
+mod capabilities;
+#[cfg(test)]
+mod classic_tests;
 mod input;
+mod print;
 mod proxy;
+mod references;
 mod session;
 mod state;
+mod webauthn;
 use axum::{
     body::Bytes,
     extract::State,
@@ -33,9 +40,10 @@ impl Fault {
 impl IntoResponse for Fault {
     fn into_response(self) -> Response {
         let status = match self.0.as_str() {
-            "invalid session id" | "unknown command" | "stale element reference" => {
-                StatusCode::NOT_FOUND
-            }
+            "invalid session id"
+            | "unknown command"
+            | "stale element reference"
+            | "detached shadow root" => StatusCode::NOT_FOUND,
             s if s.starts_with("no such ") => StatusCode::NOT_FOUND,
             "invalid argument"
             | "invalid selector"
@@ -91,18 +99,7 @@ async fn route(
     ) {
         ("GET", ["status"]) => json!({"ready":true,"message":"Millwright"}),
         ("POST", ["session"]) => {
-            let mut caps = b["capabilities"]["alwaysMatch"].clone();
-            if let Some(first) = b["capabilities"]["firstMatch"][0].as_object() {
-                for (key, v) in first {
-                    if !caps[key].is_null() {
-                        return Err(invalid());
-                    }
-                    caps[key] = v.clone();
-                }
-            }
-            if caps["browserName"].as_str().is_some_and(|s| s != "chrome") {
-                return Err(Fault::new("session not created"));
-            }
+            let caps = capabilities::select(&b["capabilities"], &server.pool.version)?;
             let id = Uuid::new_v4().to_string();
             let mut s = Session::new(
                 server
@@ -115,7 +112,7 @@ async fn route(
                 s.set_timeouts(&caps["timeouts"])?;
             }
             s.prompt = state::behavior(&caps["unhandledPromptBehavior"])?;
-            let result = json!({"sessionId":id,"capabilities":{"browserName":"chrome","browserVersion":server.pool.version,"platformName":std::env::consts::OS,"setWindowRect":true,"timeouts":s.timeouts,"pageLoadStrategy":"normal","unhandledPromptBehavior":s.prompt}});
+            let result = json!({"sessionId":id,"capabilities":{"browserName":"chrome","browserVersion":server.pool.version,"platformName":std::env::consts::OS,"setWindowRect":true,"timeouts":s.timeouts,"pageLoadStrategy":caps["pageLoadStrategy"].as_str().unwrap_or("normal"),"unhandledPromptBehavior":s.prompt,"strictFileInteractability":caps["strictFileInteractability"].as_bool().unwrap_or(false),"acceptInsecureCerts":caps["acceptInsecureCerts"].as_bool().unwrap_or(false),"proxy":caps.get("proxy").cloned().unwrap_or(json!({}))}});
             let disconnected = s.page.on_disconnect();
             let (done, closed) = tokio::sync::oneshot::channel();
             s.page.session_end = Some(done);
@@ -204,7 +201,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires CHROME_BIN pointing to Chromium Headless Shell"]
     async fn transparent_checkbox_is_pointer_interactable() -> Result<()> {
-        let pool = browser::Pool::start().await?;
+        let pool = browser::Pool::with_options(1, None).await?;
         let mut session = Session::new(pool.take().await?);
         session
             .command(

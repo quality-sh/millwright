@@ -1,25 +1,34 @@
 // Executed inside Chromium. A replaced document loses both reference maps.
 (slot => {
   const key = 'element-6066-11e4-a52e-4f735466cecf';
+  const shadowKey = 'shadow-6066-11e4-a52e-4f735466cecf';
   const refs = new Map(), ids = new WeakMap();
+  let issued = [];
   const fail = error => { throw {error}; };
   function ref(el) {
+    const shadow = el instanceof ShadowRoot;
+    if (!el.isConnected) fail(shadow ? 'detached shadow root' : 'stale element reference');
     if (!ids.has(el)) {
       const uid = crypto.getRandomValues(new Uint32Array(4)).join('-');
       ids.set(el, uid);
       refs.set(uid, el);
+      issued.push([uid,shadow]);
     }
-    return {[key]: ids.get(el)};
+    return {[shadow ? shadowKey : key]: ids.get(el)};
   }
-  function get(id) {
+  function get(id, shadow = false) {
     const el = refs.get(id);
-    if (!el?.isConnected || el.ownerDocument !== document) fail('stale element reference');
+    if (!el || (el instanceof ShadowRoot) !== shadow)
+      throw {error:shadow ? 'no such shadow root' : 'no such element',missing:id};
+    if (!el.isConnected || el.ownerDocument !== document)
+      fail(shadow ? 'detached shadow root' : 'stale element reference');
     return el;
   }
   function clone(v, input = false) {
     if (!v || typeof v !== 'object') return v ?? null;
     if (input && key in v) return get(v[key]);
-    if (v instanceof Element) return ref(v);
+    if (input && shadowKey in v) return get(v[shadowKey],true);
+    if (v instanceof Element || v instanceof ShadowRoot) return ref(v);
     if (Array.isArray(v) || v instanceof NodeList || v instanceof HTMLCollection)
       return Array.from(v, x => clone(x, input));
     return Object.fromEntries(Object.entries(v).map(([k,x]) => [k,clone(x,input)]));
@@ -28,7 +37,9 @@
     try {
       switch (using) {
         case 'css selector': return [...root.querySelectorAll(value)];
-        case 'tag name': return [...root.getElementsByTagName(value)];
+        case 'tag name': return root instanceof ShadowRoot
+          ? [...root.querySelectorAll('*')].filter(el => value === '*' || el.localName === value)
+          : [...root.getElementsByTagName(value)];
         case 'link text':
         case 'partial link text':
           return [...root.querySelectorAll('a')].filter(a => using === 'link text'
@@ -46,7 +57,9 @@
     fail('invalid argument');
   }
   async function run(op, b, id, name) {
-    const el = id ? get(id) : null;
+    if (op === 'registerShadow') return ref(b);
+    const el = id ? get(id, name === 'shadow' && (op === 'element' || op === 'elements')) : null;
+    if (op === 'shadow') return el.shadowRoot ? ref(el.shadowRoot) : null;
     if (op === 'active') return ref(document.activeElement || document.documentElement);
     if (op === 'node') return el;
     if (op === 'element' || op === 'elements') {
@@ -168,12 +181,15 @@
     try {
       if (path.length) {
         const frame = frames[path[0]];
-        if (!frame?.[slot]) fail('no such frame');
+        if (!frame?.[slot]) fail('no such window');
         return frame[slot](path.slice(1),...args);
       }
-      return {value:await run(...args)};
+      const value = await run(...args);
+      const result = {value,issued};
+      issued = [];
+      return result;
     } catch (e) {
-      return {error:e?.error ?? 'javascript error',message:String(e?.message ?? e?.error ?? e)};
+      return {error:e?.error ?? 'javascript error',missing:e?.missing,message:String(e?.message ?? e?.error ?? e)};
     }
   }});
 })

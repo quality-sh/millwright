@@ -13,6 +13,9 @@ pub struct Input {
 fn key(c: char) -> (String, u32, u8) {
     let n = c as u32;
     let (name, vk, m) = match n {
+        0xe000 => ("Unidentified", 0, 0),
+        0xe040 => ("ZenkakuHankaku", 244, 0),
+        0xe054..=0xe05d => return key(char::from_u32(n - 0x46).unwrap()),
         0xe001 => ("Cancel", 3, 0),
         0xe002 => ("Help", 47, 0),
         0xe003 => ("Backspace", 8, 0),
@@ -45,7 +48,8 @@ fn key(c: char) -> (String, u32, u8) {
         0xe028 => (".", 110, 0),
         0xe029 => ("/", 111, 0),
         0xe031..=0xe03c => return (format!("F{}", n - 0xe030), 112 + n - 0xe031, 0),
-        0xe03d | 0xe053 => ("Meta", 91, 4),
+        0xe03d => ("Meta", 91, 4),
+        0xe053 => ("Meta", 92, 4),
         _ => {
             return (
                 c.to_string(),
@@ -71,6 +75,37 @@ fn key(c: char) -> (String, u32, u8) {
     (name.into(), vk, m)
 }
 
+fn physical(c: char, name: &str, vk: u32) -> (String, u8) {
+    let n = c as u32;
+    let pad = match n {
+        0xe007 => "Enter",
+        0xe01a..=0xe023 => return (format!("Numpad{}", n - 0xe01a), 3),
+        0xe024..=0xe029 => {
+            ["Multiply", "Add", "Comma", "Subtract", "Decimal", "Divide"][(n - 0xe024) as usize]
+        }
+        0xe054..=0xe05d => {
+            ["9", "3", "1", "7", "4", "8", "6", "2", "0", "Decimal"][(n - 0xe054) as usize]
+        }
+        0xe008..=0xe00a | 0xe03d => return (format!("{name}Left"), 1),
+        0xe050..=0xe053 => return (format!("{name}Right"), 2),
+        _ => {
+            return (
+                match vk {
+                    65..=90 => format!("Key{}", vk as u8 as char),
+                    48..=57 => format!("Digit{}", vk as u8 as char),
+                    32 => "Space".into(),
+                    186 => "Semicolon".into(),
+                    187 => "Equal".into(),
+                    0 | 244 => String::new(),
+                    _ => name.into(),
+                },
+                0,
+            )
+        }
+    };
+    (format!("Numpad{pad}"), 3)
+}
+
 impl Input {
     pub async fn key(&mut self, p: &Page, c: char, down: bool) -> Result {
         let (mut name, vk, m) = key(c);
@@ -81,8 +116,8 @@ impl Input {
                 self.held.push(c);
             }
         } else {
-            self.modifiers &= !m;
             self.held.retain(|k| *k != c);
+            self.modifiers = self.held.iter().fold(0, |mask, c| mask | key(*c).2);
         }
         if self.modifiers & 8 != 0 && name.len() == 1 {
             let plain = "`1234567890-=[]\\;',./";
@@ -101,18 +136,12 @@ impl Input {
         } else {
             ""
         };
-        let code = match vk {
-            65..=90 => format!("Key{}", vk as u8 as char),
-            48..=57 => format!("Digit{}", vk as u8 as char),
-            32 => "Space".into(),
-            _ if m != 0 => format!("{name}Left"),
-            _ => name.clone(),
-        };
+        let (code, location) = physical(c, &name, vk);
         p.call(
             "Input.dispatchKeyEvent",
             json!({"type":if !down{"keyUp"}else if text.is_empty(){"rawKeyDown"}else{"keyDown"},
             "key":name,"code":code,"autoRepeat":repeat&&down,"modifiers":self.modifiers,
-            "windowsVirtualKeyCode":vk,"text":text}),
+            "windowsVirtualKeyCode":vk,"text":text,"location":location,"isKeypad":location==3}),
         )
         .await
     }
@@ -219,6 +248,18 @@ impl Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn keypad_and_right_modifiers() {
+        for (c, code, location) in [
+            ('\u{e007}', "NumpadEnter", 3),
+            ('\u{e051}', "ControlRight", 2),
+            ('\u{e05d}', "NumpadDecimal", 3),
+            ('\u{e009}', "ControlLeft", 1),
+        ] {
+            let (name, vk, _) = key(c);
+            assert_eq!(physical(c, &name, vk), (code.into(), location));
+        }
+    }
     #[test]
     fn printable_keys_do_not_navigate() {
         for c in ' '..='~' {
