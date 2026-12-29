@@ -38,14 +38,16 @@ fn movement(a: &Value, wheel: bool) -> Result<()> {
             text(&origin[references::ELEMENT])?;
         }
     }
-    for k in ["x", "y"] {
-        integer(&a[k], -MAX, MAX)?;
-    }
     if wheel {
-        for k in ["deltaX", "deltaY"] {
+        for k in ["x", "y", "deltaX", "deltaY"] {
             integer(&a[k], -MAX, MAX)?;
         }
     } else {
+        for k in ["x", "y"] {
+            if a[k].as_f64().is_none_or(|v| v.abs() > MAX as f64) {
+                return Err(invalid());
+            }
+        }
         pointer(a)?
     }
     Ok(())

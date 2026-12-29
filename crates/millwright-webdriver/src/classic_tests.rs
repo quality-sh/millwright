@@ -188,6 +188,22 @@ async fn shadow_accessibility_and_navigation() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires Chromium"]
+async fn pointer_coordinates_are_fractional_and_viewport_bounded() -> Result<()> {
+    let (_server, mut s) = session().await;
+    let movement = |x: f64| json!({"actions":[{"type":"pointer","id":"m","actions":[{"type":"pointerMove","x":x,"y":10.25}]}]});
+    s.command("POST", &["actions"], movement(5.75)).await?;
+    assert_eq!(
+        s.command("POST", &["actions"], movement(-1.))
+            .await
+            .unwrap_err()
+            .0,
+        "move target out of bounds"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Chromium"]
 async fn special_key_metadata() -> Result<()> {
     let (_server, mut s) = session().await;
     s.command("POST",&["execute","sync"],json!({"args":[],"script":"window.keys=[];onkeydown=e=>keys.push([e.key,e.code,e.location])"})).await?;

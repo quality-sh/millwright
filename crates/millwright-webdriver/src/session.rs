@@ -76,7 +76,7 @@ impl Session {
             .map_err(|_| Fault::new("timeout"))?
     }
     async fn dom(&self, op: &str, b: &Value, id: &str, name: &str) -> Result {
-        let frames = if matches!(op, "title" | "url") {
+        let frames = if matches!(op, "title" | "url" | "viewport") {
             &[][..]
         } else {
             &self.frames[..]
@@ -273,6 +273,30 @@ impl Session {
             .await?;
         Ok(Value::Null)
     }
+    async fn target_position(&self, a: &Value) -> Result<(f64, f64)> {
+        let (x, y) = if let Some(id) = a["origin"][references::ELEMENT].as_str() {
+            let p = self.dom("move", a, id, "").await?;
+            (
+                p["x"].as_f64().ok_or_else(invalid)?,
+                p["y"].as_f64().ok_or_else(invalid)?,
+            )
+        } else if a["origin"] == "pointer" {
+            self.input.position
+        } else {
+            (0., 0.)
+        };
+        let end = (
+            x + a["x"].as_f64().ok_or_else(invalid)?,
+            y + a["y"].as_f64().ok_or_else(invalid)?,
+        );
+        let viewport = self.dom("viewport", &Value::Null, "", "").await?;
+        for (coord, size) in [(end.0, &viewport[0]), (end.1, &viewport[1])] {
+            if coord < 0. || coord > size.as_f64().ok_or_else(invalid)? {
+                return Err(Fault::new("move target out of bounds"));
+            }
+        }
+        Ok(end)
+    }
     async fn actions(&mut self, b: &Value) -> Result {
         let sources = b["actions"].as_array().ok_or_else(invalid)?;
         actions::validate(sources, &mut self.sources)?;
@@ -309,23 +333,7 @@ impl Session {
                             .await?;
                     }
                     "pointerMove" | "scroll" => {
-                        let (x, y) = if let Some(id) =
-                            a["origin"]["element-6066-11e4-a52e-4f735466cecf"].as_str()
-                        {
-                            let p = self.dom("move", b, id, "").await?;
-                            (
-                                p["x"].as_f64().ok_or_else(invalid)?,
-                                p["y"].as_f64().ok_or_else(invalid)?,
-                            )
-                        } else if a["origin"] == "pointer" {
-                            self.input.position
-                        } else {
-                            (0., 0.)
-                        };
-                        let end = (
-                            x + a["x"].as_f64().ok_or_else(invalid)?,
-                            y + a["y"].as_f64().ok_or_else(invalid)?,
-                        );
+                        let end = self.target_position(a).await?;
                         if a["type"] == "scroll" {
                             let delta = (
                                 a["deltaX"].as_f64().ok_or_else(invalid)?,
@@ -342,8 +350,7 @@ impl Session {
                         }
                     }
                     "pointerDown" | "pointerUp" => {
-                        let button = u8::try_from(a["button"].as_u64().ok_or_else(invalid)?)
-                            .map_err(|_| invalid())?;
+                        let button = actions::integer(&a["button"], 0, 4)? as u8;
                         self.input
                             .mouse(
                                 &self.page,

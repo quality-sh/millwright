@@ -80,6 +80,7 @@
       }));
     }
     if (op === 'url') return location.href;
+    if (op === 'viewport') return [innerWidth, innerHeight];
     if (op === 'title') return document.title;
     if (op === 'source') return document.documentElement.outerHTML;
     const visible = (node = el) => {

@@ -78,7 +78,8 @@ fn key(c: char) -> (String, u32, u8) {
 fn physical(c: char, name: &str, vk: u32) -> (String, u8) {
     let n = c as u32;
     let pad = match n {
-        0xe007 => "Enter",
+        0xe007 => return ("NumpadEnter".into(), 1),
+        0xe018 => return (String::new(), 0),
         0xe01a..=0xe023 => return (format!("Numpad{}", n - 0xe01a), 3),
         0xe024..=0xe029 => {
             ["Multiply", "Add", "Comma", "Subtract", "Decimal", "Divide"][(n - 0xe024) as usize]
@@ -251,7 +252,8 @@ mod tests {
     #[test]
     fn keypad_and_right_modifiers() {
         for (c, code, location) in [
-            ('\u{e007}', "NumpadEnter", 3),
+            ('\u{e007}', "NumpadEnter", 1),
+            ('\u{e018}', "", 0),
             ('\u{e051}', "ControlRight", 2),
             ('\u{e05d}', "NumpadDecimal", 3),
             ('\u{e009}', "ControlLeft", 1),
