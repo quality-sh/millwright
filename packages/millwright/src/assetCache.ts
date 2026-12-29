@@ -3,26 +3,6 @@ type Headers = http.IncomingHttpHeaders;
 type CacheResult = ReturnType<SharedAssetProxy['_store']> | false;
 type SettleCache = (entry: CacheResult) => void;
 
-// Strict RFC-9111 Shared Read-Only Loopback HTTP Asset Cache Proxy (--asset-cache).
-//
-// Replaces CDP context.route() / route.fulfill() (which base64-encodes every response over
-// the single CDP pipe) with a zero-base64 native TCP loopback proxy bound strictly to
-// 127.0.0.1:0 (Tier-1 loopback security).
-//
-// Isolation & correctness guarantees:
-// 1. Only explicitly pinned origins and registered packed HTTPS aliases terminate locally.
-// 2. Only static HTTP GET 200 responses with EXPLICIT RFC-9111 shared-cache headers are cached:
-//    - Must contain Cache-Control with `immutable` OR positive `s-maxage`/`max-age`.
-//    - Unmarked responses (no Cache-Control) are NEVER cached.
-//    - `private`, `no-store`, `no-cache`, `must-revalidate`, `proxy-revalidate` are NEVER cached.
-//    - Responses with `Set-Cookie`, non-empty Vary other than `Accept-Encoding`, or origin-specific
-//      CORS (`Access-Control-Allow-Origin` != `*` on Origin requests) are NEVER cached.
-//    - Requests with `Authorization`, `Range`, conditional headers (`If-None-Match`,
-//      `If-Modified-Since`), or `Cache-Control: no-cache|no-store|max-age=0` bypass cache.
-//    - Requests carrying `Cookie` may only hit/store entries explicitly marked `public` or `immutable`.
-// 3. Test-defined page.route() / context.route() runs inside Chromium CDP BEFORE the proxy,
-//    so user route mocks ALWAYS take precedence with zero LIFO hacks.
-
 import http = require('node:http');
 import https = require('node:https');
 const upstreamStats: typeof import('./upstreamStats') | null = process.env.MILLWRIGHT_UPSTREAM_STATS === '1' ? require('./upstreamStats') : null;
@@ -31,8 +11,8 @@ import tls = require('node:tls');
 import { localIdentity } from './localIdentity.js';
 import { SyntheticOriginRouter, MAX_REWRITE_BODY_BYTES } from './syntheticOriginRouter.js';
 
-const MAX_ENTRY_BYTES = 10 * 1024 * 1024; // 10 MiB per asset
-const MAX_TOTAL_BYTES = 128 * 1024 * 1024; // 128 MiB bounded LRU
+const MAX_ENTRY_BYTES = 10 * 1024 * 1024;
+const MAX_TOTAL_BYTES = 128 * 1024 * 1024;
 const DEFAULT_IMMUTABLE_TTL_SEC = 3600;
 const HASHED_MODULE = /^\/assets\/[\w.-]+-[\w-]{8,}\.js$/;
 const HASHED_CLASSIC = /^\/public\/build\/[\w-]+\.[a-f0-9]{20}\.js$/;
@@ -55,19 +35,19 @@ function pinnedDigest(url: URL) {
 }
 
 // @provenance rule: rule_mw_packed_modules
-function shareableModule(url: string, request: Headers, response: Headers, body: Buffer) {
+function shareableModule(url: string, request: Headers, response: Headers, body: Buffer): URL | null {
   if (process.env.MILLWRIGHT_PACK_V8CC !== '1' || request.cookie || request.authorization ||
       request['sec-fetch-dest'] !== 'script' || request['sec-fetch-mode'] !== 'cors' ||
       response['content-encoding'] || response['cross-origin-resource-policy'] ||
-      !/^(?:application|text)\/javascript(?:;|$)/i.test(String(response['content-type']))) return false;
+      !/^(?:application|text)\/javascript(?:;|$)/i.test(String(response['content-type']))) return null;
   const cc = parseCacheControl(response['cache-control']);
+  if (!cc.has('public') || !cc.has('immutable')) return null;
   const parsed = new URL(url);
-  if (!cc.has('public') || !cc.has('immutable') || parsed.search || !HASHED_MODULE.test(parsed.pathname)) return false;
-  // Fail closed on origin-sensitive chunks, including comments between import and .meta.
+  if (parsed.search || !HASHED_MODULE.test(parsed.pathname)) return null;
   if (!/\b(?:Worker\b|SharedWorker\b|import\s*(?:\.\s*meta\b|\/[/*]|\.\s*\/))/.test(body.toString('utf8')))
-    return true;
+    return parsed;
   const reviewed = process.env.MILLWRIGHT_PACK_REVIEWED_SHA256;
-  return !!reviewed && require('node:crypto').createHash('sha256').update(body).digest('hex') === reviewed;
+  return reviewed && require('node:crypto').createHash('sha256').update(body).digest('hex') === reviewed ? parsed : null;
 }
 
 const HOP_BY_HOP_HEADERS = new Set([
@@ -104,13 +84,6 @@ function parseCacheControl(headerValue: unknown) {
   return directives;
 }
 
-function parsePositiveInt(val: unknown) {
-  if (typeof val !== 'string' || !/^\d+$/.test(val))
-    return null;
-  const n = Number(val);
-  return Number.isSafeInteger(n) && n > 0 ? n : null;
-}
-
 function parseNonNegativeInt(val: unknown) {
   if (typeof val !== 'string' || !/^\d+$/.test(val))
     return null;
@@ -129,25 +102,19 @@ function isEligibleRequest(method: string | undefined, url: string, headers: Hea
     return false;
   if (!headers)
     return false;
-  // Fetch and XHR have destination "empty", even for URLs ending in .js.
-  // Plain HTTP can omit Fetch Metadata. Restrict that fallback to asset paths.
   const destination = headers['sec-fetch-dest'];
   if (destination !== undefined ? typeof destination !== 'string' || !ASSET_DESTINATIONS.has(destination) : !ASSET_PATH.test(url.split(/[?#]/, 1)[0]))
     return false;
   if (headers.authorization || headers.range || headers['if-none-match'] || headers['if-modified-since'])
     return false;
-  const reqCc = parseCacheControl(headers['cache-control']);
-  if (reqCc.has('no-store') || reqCc.has('no-cache'))
-    return false;
-  if (reqCc.has('max-age') && parseNonNegativeInt(reqCc.get('max-age')) === 0)
-    return false;
-  const pragma = String(headers.pragma || '').toLowerCase();
-  if (pragma.includes('no-cache'))
-    return false;
-  return true;
+  if (headers['cache-control']) {
+    const directives = parseCacheControl(headers['cache-control']);
+    if (directives.has('no-store') || directives.has('no-cache') || parseNonNegativeInt(directives.get('max-age')) === 0)
+      return false;
+  }
+  return !headers.pragma || !String(headers.pragma).toLowerCase().includes('no-cache');
 }
 
-// Returns null if NOT cacheable, else { ttlSeconds, publicOrImmutable, varyAcceptEncoding }.
 // @provenance rule: rule_mw_proxy_rfc9111_cacheability
 function evaluateCacheableResponse(status: number, resHeaders: Headers, reqHeaders: Headers = {}) {
   if (status !== 200)
@@ -159,7 +126,7 @@ function evaluateCacheableResponse(status: number, resHeaders: Headers, reqHeade
 
   const rawCc = resHeaders['cache-control'];
   if (!rawCc || typeof rawCc !== 'string')
-    return null; // Strict RFC-9111: unmarked responses are NEVER cached
+    return null;
 
   const cc = parseCacheControl(rawCc);
   if (
@@ -177,10 +144,8 @@ function evaluateCacheableResponse(status: number, resHeaders: Headers, reqHeade
   const isImmutable = cc.has('immutable');
   const isPublic = cc.has('public');
 
-  // If s-maxage is explicitly 0, shared caches must not reuse without revalidation
   if (cc.has('s-maxage') && (sMaxAge === null || sMaxAge === 0))
     return null;
-  // If max-age is explicitly 0 and there is no positive s-maxage, reject
   if (sMaxAge === null && cc.has('max-age') && (maxAge === null || maxAge === 0))
     return null;
 
@@ -196,11 +161,9 @@ function evaluateCacheableResponse(status: number, resHeaders: Headers, reqHeade
   }
 
   const publicOrImmutable = isPublic || isImmutable;
-  // If request carried Cookie, require explicit `public` or `immutable` to store in shared cache
   if (reqHeaders.cookie && !publicOrImmutable)
     return null;
 
-  // Check Vary header: allow only empty or Accept-Encoding
   let varyAcceptEncoding = false;
   const rawVary = resHeaders.vary;
   if (rawVary) {
@@ -212,14 +175,11 @@ function evaluateCacheableResponse(status: number, resHeaders: Headers, reqHeade
       if (token === 'accept-encoding') {
         varyAcceptEncoding = true;
       } else {
-        // Reject `*`, `cookie`, `authorization`, `origin`, or any other request-varying header
         return null;
       }
     }
   }
 
-  // Extra CORS guard: never cache responses carrying an origin-specific Access-Control-Allow-Origin (anything other than `*`),
-  // even when the triggering request omitted Origin, so a later cross-origin request cannot read a mismatched ACAO header.
   const acao = resHeaders['access-control-allow-origin'];
   if (acao && String(acao).trim() !== '*')
     return null;
@@ -231,19 +191,22 @@ function isCacheableResponse(status: number, resHeaders: Headers, reqHeaders: He
   return evaluateCacheableResponse(status, resHeaders, reqHeaders) !== null;
 }
 
-function stripHopByHopRawHeaders(rawHeaders: string[], extraDrop: string[] = []) {
-  if (!Array.isArray(rawHeaders) || rawHeaders.length === 0)
-    return [];
-  const drop = new Set(HOP_BY_HOP_HEADERS);
-  for (const h of extraDrop)
-    drop.add(h.toLowerCase());
+const CACHE_HEADER_EXCLUSIONS = new Set([...HOP_BY_HOP_HEADERS, 'content-length', 'set-cookie']);
+
+function connectionExclusions(base: ReadonlySet<string>, connection: string) {
+  const drop = new Set(base);
+  for (const token of connection.split(',')) {
+    const name = token.trim().toLowerCase();
+    if (name) drop.add(name);
+  }
+  return drop;
+}
+
+function stripHopByHopRawHeaders(rawHeaders: string[]) {
+  let drop = HOP_BY_HOP_HEADERS;
   for (let i = 0; i < rawHeaders.length; i += 2) {
-    if (String(rawHeaders[i]).toLowerCase() === 'connection') {
-      for (const token of String(rawHeaders[i + 1] || '').split(',')) {
-        const t = token.trim().toLowerCase();
-        if (t) drop.add(t);
-      }
-    }
+    if (rawHeaders[i].toLowerCase() === 'connection')
+      drop = connectionExclusions(drop, rawHeaders[i + 1] || '');
   }
   const out = [];
   for (let i = 0; i < rawHeaders.length; i += 2) {
@@ -256,19 +219,11 @@ function stripHopByHopRawHeaders(rawHeaders: string[], extraDrop: string[] = [])
   return out;
 }
 
-function stripHopByHopHeaders(headers: Headers, extraDrop: string[] = []) {
-  const drop = new Set(HOP_BY_HOP_HEADERS);
-  for (const h of extraDrop)
-    drop.add(h.toLowerCase());
-  const conn = headers.connection;
-  if (typeof conn === 'string') {
-    for (const token of conn.split(',')) {
-      const t = token.trim().toLowerCase();
-      if (t) drop.add(t);
-    }
-  }
+function stripHopByHopHeaders(headers: Headers, base = HOP_BY_HOP_HEADERS) {
+  const drop = typeof headers.connection === 'string' ? connectionExclusions(base, headers.connection) : base;
   const clean: http.OutgoingHttpHeaders = {};
-  for (const [k, v] of Object.entries(headers)) {
+  for (const k of Object.keys(headers)) {
+    const v = headers[k];
     if (v === undefined)
       continue;
     if (drop.has(k.toLowerCase()))
@@ -302,7 +257,7 @@ function parseConnectTarget(authority: string | undefined) {
     host = authority.slice(0, idx);
     portStr = authority.slice(idx + 1);
   }
-  const port = parsePositiveInt(portStr);
+  const port = parseNonNegativeInt(portStr);
   if (!host || !port || port > 65535)
     return null;
   return { host, port };
@@ -350,11 +305,8 @@ class SharedAssetProxy {
     this._h2 = new Map();
     this._maxBytes = maxBytes;
     this._totalBytes = 0;
-    // Map preserves insertion order for O(1) LRU eviction:
-    // key -> { status, headers, body, size, expiresAt, publicOrImmutable }
     this._entries = new Map<string, NonNullable<ReturnType<SharedAssetProxy['_store']>>>();
     this._moduleHosts = new Map();
-    // Deduplicate concurrent unauthenticated cold fetches: url -> Promise<entry | null>
     this._inflight = new Map();
     this._requests = new Set();
     this._router = new SyntheticOriginRouter();
@@ -373,42 +325,35 @@ class SharedAssetProxy {
 
   _lookup(url: string, reqHeaders: Headers) {
     const now = Date.now();
-    const ae = reqHeaders['accept-encoding'];
-    const hasCookie = Boolean(reqHeaders.cookie);
+    return this._lookupKey(url, reqHeaders, now) ??
+      this._lookupKey(buildCacheKey(url, reqHeaders['accept-encoding'], true), reqHeaders, now);
+  }
 
-    // Check plain key first, then Vary: Accept-Encoding key
-    const candidates = [
-      buildCacheKey(url, ae, false),
-      buildCacheKey(url, ae, true),
-    ];
-    for (const key of candidates) {
-      const entry = this._entries.get(key);
-      if (!entry)
-        continue;
-      if (now >= entry.expiresAt) {
-        this._entries.delete(key);
-        this._totalBytes -= entry.size;
-        continue;
-      }
-      if (!withinRequestAge(entry.generatedAt, now, reqHeaders)) continue;
-      if (hasCookie && !entry.publicOrImmutable)
-        continue;
-      entry.headers.age = String(Math.floor((now - entry.generatedAt) / 1000));
-      // Refresh LRU recency
+  private _lookupKey(key: string, reqHeaders: Headers, now: number) {
+    const entry = this._entries.get(key);
+    if (!entry)
+      return null;
+    if (now >= entry.expiresAt) {
       this._entries.delete(key);
-      this._entries.set(key, entry);
-      this.hits++;
-      this.bytesSaved += entry.size;
-      return entry;
+      this._totalBytes -= entry.size;
+      return null;
     }
-    return null;
+    if (!withinRequestAge(entry.generatedAt, now, reqHeaders)) return null;
+    if (reqHeaders.cookie && !entry.publicOrImmutable)
+      return null;
+    entry.headers.age = String(Math.floor((now - entry.generatedAt) / 1000));
+    this._entries.delete(key);
+    this._entries.set(key, entry);
+    this.hits++;
+    this.bytesSaved += entry.size;
+    return entry;
   }
 
   _store(url: string, reqHeaders: Headers, status: number, statusMessage: string | undefined, resHeaders: Headers, body: Buffer, policy: NonNullable<ReturnType<typeof evaluateCacheableResponse>>, requestAt = Date.now(), responseAt = requestAt) {
-    // RFC 9111 §4.2.3: apparent age and corrected Age are alternatives, not additive.
     const age = parseNonNegativeInt(resHeaders.age ?? '0');
     const date = resHeaders.date ? Date.parse(resHeaders.date) : responseAt;
     if (age === null || !Number.isFinite(date)) return null;
+    // RFC 9111 §4.2.3: apparent age and corrected Age are alternatives, not additive.
     const generatedAt = Math.min(date, requestAt - age * 1000, responseAt);
     const expiresAt = generatedAt + policy.ttlSeconds * 1000;
     if (Date.now() >= expiresAt) return null;
@@ -416,8 +361,9 @@ class SharedAssetProxy {
     if (size > MAX_ENTRY_BYTES)
       return null;
     const key = buildCacheKey(url, reqHeaders['accept-encoding'], policy.varyAcceptEncoding);
-    if (this._entries.has(key)) {
-      this._totalBytes -= this._entries.get(key)!.size;
+    const previous = this._entries.get(key);
+    if (previous) {
+      this._totalBytes -= previous.size;
       this._entries.delete(key);
     }
     while (this._totalBytes + size > this._maxBytes && this._entries.size > 0) {
@@ -426,8 +372,7 @@ class SharedAssetProxy {
       this._entries.delete(oldestKey);
       this._totalBytes -= oldest!.size;
     }
-    // Keep content-encoding intact because body is stored raw (zero decode/re-encode CPU)
-    const cleanHeaders = stripHopByHopHeaders(resHeaders, ['content-length', 'set-cookie']);
+    const cleanHeaders = stripHopByHopHeaders(resHeaders, CACHE_HEADER_EXCLUSIONS);
     cleanHeaders['content-length'] = String(size);
     cleanHeaders.age = String(Math.floor((Date.now() - generatedAt) / 1000));
     const script = process.env.MILLWRIGHT_PACK_ZERO_CHURN === '1' && process.env.MILLWRIGHT_PACK_V8CC === '1' &&
@@ -442,7 +387,7 @@ class SharedAssetProxy {
     const entry = {
       loader,
       classic: classic && !loader && !/\b(?:Worker|SharedWorker|currentScript)\b|\bimport\s*[.(\/]/.test(body.toString('utf8')) ? classic : null,
-      moduleUrl: shareableModule(url, reqHeaders, resHeaders, body) ? new URL(url) : null,
+      moduleUrl: shareableModule(url, reqHeaders, resHeaders, body),
       status,
       statusMessage: statusMessage || undefined,
       headers: cleanHeaders,
@@ -460,11 +405,6 @@ class SharedAssetProxy {
     this._router.register(syntheticHost, realHost);
   }
 
-  /**
-   * Use only modules already inspected during a normal, unmodified load. A prefix
-   * mapping sends unknown, mutable and origin-sensitive relative imports back to
-   * the document; exact entries override it for reviewed immutable dependencies.
-   */
   _mapModules(body: Buffer, syn: NonNullable<import('./syntheticOriginRouter').Route>) {
     const html = body.toString('utf8');
     if (process.env.MILLWRIGHT_PACK_ZERO_CHURN === '1' && html.includes('public/build/') &&
@@ -586,7 +526,6 @@ class SharedAssetProxy {
         }
       });
 
-      // Tier-1 Security: bind strictly to 127.0.0.1 on an ephemeral port
       server.listen(0, '127.0.0.1', () => {
         const address = server.address();
         if (!address || typeof address === 'string') {
@@ -596,7 +535,6 @@ class SharedAssetProxy {
         }
         this._server = server;
         this._port = address.port;
-        // Never keep the Node process alive solely for the proxy
         server.unref();
         resolve(this.url()!);
       });
@@ -757,7 +695,6 @@ class SharedAssetProxy {
       clientRes.end();
       return;
     }
-    // This alias is cache-only. Never forward a miss, credentials or an API call.
     if (syn && this._moduleHosts.get(syn.realOrigin) === syn.syntheticHost) {
       const classic = HASHED_CLASSIC.test(parsed.pathname) && clientReq.headers['sec-fetch-mode'] === 'no-cors';
       const caller = classic ? clientReq.headers.referer?.split('/').slice(0, 3).join('/') : clientReq.headers.origin;
@@ -784,10 +721,6 @@ class SharedAssetProxy {
       return;
     }
 
-    // Compute safe cache key URL:
-    // - In explicit 'rewrite' mode or when hostInvariantAssets: true, share across synthetic aliases.
-    // - In default 'passthrough' mode without hostInvariantAssets, keep cache slot-scoped so
-    //   host-dependent assets without Vary: Host can never leak across tests.
     const cacheKeyUrl = this._router.getCacheKeyUrl(parsed, syn);
     const cacheEnabled = process.env.MILLWRIGHT_ASSET_CACHE === '1' || (!syn && !this.slotCache);
     const eligible = cacheEnabled && isEligibleRequest(clientReq.method, cacheKeyUrl, clientReq.headers, !!secureOrigin);
@@ -798,14 +731,11 @@ class SharedAssetProxy {
       return;
     }
 
-    // 1. Fast path: zero-base64 in-memory cache hit
     const cache = this.slotCache || this;
     const cached = cache._lookup(cacheKeyUrl, clientReq.headers);
     if (cached) {
       if (syn?.mode === 'rewrite' && cached.loader && clientReq.headers['sec-fetch-dest'] === 'script' &&
           clientReq.headers['sec-fetch-mode'] === 'no-cors') {
-        // Only the explicitly reviewed loader is patched. Keep publicPath and
-        // the loader's own URL intact; unknown chunks still load locally.
         const paths = [...this._classicPaths(syn)];
         const origin = this._assetOrigin(syn);
         const body = Buffer.from(cached.body.toString('utf8').replace('d.src=a', () =>
@@ -818,9 +748,8 @@ class SharedAssetProxy {
       return;
     }
 
-    // 2. Coalesce concurrent unauthenticated cold fetches to prevent thundering herd
     const canCoalesce = !clientReq.headers.cookie;
-    const inflightKey = `${cacheKeyUrl}\0ae=${String(clientReq.headers['accept-encoding'] || '').toLowerCase()}`;
+    const inflightKey = canCoalesce ? buildCacheKey(cacheKeyUrl, clientReq.headers['accept-encoding'], true) : '';
     const inflight = canCoalesce && cache._inflight.get(inflightKey);
     if (inflight) {
       inflight.then((entry) => {
@@ -836,7 +765,6 @@ class SharedAssetProxy {
           clientRes.end(entry.body);
           return;
         }
-        // In-flight request turned out non-cacheable (or failed): forward independently
         this._streamForward(parsed, cacheKeyUrl, targetHost, targetPort, clientReq, clientRes, false, null, syn);
       });
       return;
@@ -930,7 +858,7 @@ class SharedAssetProxy {
 
         let policy = tryCache ? evaluateCacheableResponse(status, upstreamRes.headers, clientReq.headers) : null;
         const digest = syn?.mode === 'rewrite' && process.env.MILLWRIGHT_PACK_ZERO_CHURN === '1' &&
-          clientReq.headers['sec-fetch-dest'] === 'script' && pinnedDigest(new URL(canonicalUrl));
+          clientReq.headers['sec-fetch-dest'] === 'script' && process.env.MILLWRIGHT_PACK_MANIFEST && pinnedDigest(new URL(canonicalUrl));
         if (policy && !digest && (parsed.protocol === 'https:' || (syn && process.env.MILLWRIGHT_PACK_V8CC === '1')) &&
             !parseCacheControl(upstreamRes.headers['cache-control']).has('immutable'))
           policy = null;
@@ -940,11 +868,9 @@ class SharedAssetProxy {
         const tooLarge = contentLength !== null && contentLength > MAX_ENTRY_BYTES;
 
         if (!policy || tooLarge) {
-          // Immediately unblock any coalesced waiters so non-cacheable HTML/API never stalls
           if (resolveInflight) resolveInflight(null);
           if (tryCache) this.bypassed++;
 
-          // Dynamic HTML/JSON origin rewrite for packed-renderer synthetic origins
           if (this._router.shouldInspectBody(syn, status, upstreamRes.headers, false, parsed.pathname)) {
             const chunks: Buffer[] = [];
             let total = 0;
@@ -976,7 +902,7 @@ class SharedAssetProxy {
                 clientRes.end();
                 return;
               }
-              const rawBody = Buffer.concat(chunks, total);
+              const rawBody = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
               const rewritten = this._router.rewriteDynamicBody(rawBody, syn);
               const body = syn && process.env.MILLWRIGHT_PACK_V8CC === '1' && status === 200 &&
                 clientReq.headers['sec-fetch-dest'] === 'document' && !upstreamRes.headers['content-security-policy'] &&
@@ -1007,7 +933,6 @@ class SharedAssetProxy {
           return;
         }
 
-        // Buffer cacheable response up to MAX_ENTRY_BYTES, falling back to streaming if exceeded
         const chunks: Buffer[] = [];
         let total = 0;
         let overflowed = false;
@@ -1039,7 +964,7 @@ class SharedAssetProxy {
             clientRes.end();
             return;
           }
-          const body = Buffer.concat(chunks, total);
+          const body = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
           const entry = digest && require('node:crypto').createHash('sha256').update(body).digest('hex') !== digest
             ? null : (this.slotCache || this)._store(canonicalUrl, clientReq.headers, status, statusMessage, upstreamRes.headers, body, policy, requestAt, responseAt);
           if (resolveInflight) resolveInflight(entry);

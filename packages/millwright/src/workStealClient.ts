@@ -2,8 +2,6 @@ import type {
   ClaimReply, ClaimRequest, ClaimResult, CompletionRequest, CompletionResult,
   HeartbeatReply, HeartbeatRequest, Lease, LeaseRequest, TestGroup,
 } from './types/contracts.js';
-// HTTP client connecting Playwright's live Dispatcher to Millwright's zero-dependency
-// Rust dynamic cross-runner work-stealing coordinator (`millwright-sched serve`).
 
 import crypto = require('node:crypto');
 import http = require('node:http');
@@ -90,7 +88,7 @@ class WorkStealClient {
   _waitForReclaim = process.env.MILLWRIGHT_WAIT_FOR_RECLAIM === '1';
 
   _groupByKey = new Map<string, TestGroup>();
-  _activeLeases = new Map<number, Lease>(); // leaseId -> leaseMeta
+  _activeLeases = new Map<number, Lease>();
   _drained = false;
   _stoppedByCoord = false;
   _inFlightClaims = 0;
@@ -122,7 +120,6 @@ class WorkStealClient {
     this._stoppedByCoord = false;
     this._inFlightClaims = 0;
 
-    // Sort deterministically so every runner registers the exact same catalog
     const specs = [];
     const seen = new Map<string, number>();
     for (const group of testGroups) {
@@ -171,9 +168,7 @@ class WorkStealClient {
           this._stoppedByCoord = true;
           onStop?.();
         }
-      } catch {
-        // Transient network hiccup; next heartbeat retries
-      }
+      } catch {}
     }, intervalMs);
     this._heartbeatTimer.unref?.();
   }

@@ -10,22 +10,7 @@ interface PaintPage {
   once(event: 'close', callback: () => void): void;
 }
 
-// Zero-Fork Stock-Chromium Lazy Paint Driver (--lazy-paint).
-//
-// Uses stock chrome-headless-shell's built-in `--enable-begin-frame-control` +
-// `--run-all-compositor-stages-before-draw` flags with `HeadlessExperimental.beginFrame`:
-// - Serializes `HeadlessExperimental.beginFrame` PER BROWSER INSTANCE (round-robin across
-//   open pages) because Chromium's Viz GPU process crashes with
-//   `Got overlapping IssueExternalBeginFrame` if two pages in the same browser issue
-//   beginFrame concurrently.
-// - Damage-adaptive & activity-driven pacing: ticks quickly (default 12ms) while a page has
-//   active CDP commands or pending visual damage, and backs off (120ms) while a page is idle
-//   waiting on network/API I/O to eliminate wasted CDP chatter.
-// - Pulses `noDisplayUpdates: true` during normal test interactions (~92% less Skia tile
-//   raster, 0 ms SoftwareRenderer::DoDrawQuad, full Blink layout / hit-test / rAF parity).
-// - Elevates to `noDisplayUpdates: false` on demand for Page.captureScreenshot,
-//   Page.startScreencast (video / trace screenshots), and Page.printToPDF.
-
+// Chromium Viz rejects overlapping BeginFrame calls even across pages in one browser.
 const browserSchedulers = new WeakMap<object, BrowserBeginFrameScheduler>();
 
 class BrowserBeginFrameScheduler {
@@ -95,17 +80,18 @@ class BrowserBeginFrameScheduler {
     this._running = true;
     try {
       const now = Date.now();
-      const list = Array.from(this._drivers).filter(d => d._enabled && !d._closed && d._isDue(now, this._activeIntervalMs, this._idleIntervalMs));
+      const list = [];
+      for (const driver of this._drivers) {
+        if (driver._enabled && !driver._closed && driver._isDue(now, this._activeIntervalMs, this._idleIntervalMs))
+          list.push(driver);
+      }
       if (list.length === 0)
         return;
       const start = this._rrIndex % list.length;
       for (let i = 0; i < list.length; i++) {
-        const d = list[(start + i) % list.length];
-        if (d._closed || !d._enabled)
-          continue;
-        await d._sendOneFrame(false);
+        await list[(start + i) % list.length]._sendOneFrame(false);
       }
-      this._rrIndex = (start + 1) % Math.max(1, list.length);
+      this._rrIndex = (start + 1) % list.length;
     } finally {
       this._running = false;
       this._flushIdleWaiters();
@@ -132,8 +118,6 @@ function getBrowserScheduler(client: Session) {
   const key = client._connection || client;
   let sched = browserSchedulers.get(key);
   if (!sched) {
-    // Keep idle cadence fast (32ms ~ 30Hz) so Playwright's 2-rAF click stability checks
-    // and framework hydration never stall waiting for an external BeginFrame tick.
     const activeMs = Math.max(8, Number(process.env.MILLWRIGHT_LAZY_PAINT_INTERVAL_MS || 10));
     const idleMs = Math.max(activeMs, Number(process.env.MILLWRIGHT_LAZY_PAINT_IDLE_MS || 32));
     sched = new BrowserBeginFrameScheduler(activeMs, idleMs);
@@ -148,13 +132,8 @@ const COMPOSITOR_COMMIT_INPUT_METHODS = new Set([
 ]);
 
 function requiresCompositorCommit(method: string, params?: CommandParams) {
-  if (typeof method !== 'string')
-    return false;
-  if (COMPOSITOR_COMMIT_INPUT_METHODS.has(method))
-    return true;
-  if (method === 'Input.dispatchMouseEvent' && params && params.type === 'mouseWheel')
-    return true;
-  return false;
+  return COMPOSITOR_COMMIT_INPUT_METHODS.has(method) ||
+    (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseWheel');
 }
 
 // @provenance rule: rule_mw_chromium_prepaint_cut
@@ -221,20 +200,13 @@ class LazyPaintDriver {
   // @provenance rule: rule_mw_render_callbacks
   // @provenance rule: rule_mw_render_input
   async _flushGeometry() {
-    // ResizeObserver runs after animation callbacks. A layout adjustment it
-    // schedules with requestAnimationFrame therefore needs the following frame.
-    // Do this before Playwright reads coordinates, never after the mouse moves.
-    // A BeginFrame acknowledgement doesn't guarantee a renderer animation
-    // tick. Observe both ticks in Playwright's isolated world, so page scripts
-    // and mocked clocks cannot replace the frame callback.
+    // ResizeObserver can schedule a layout change for the following animation frame.
     const utility = await this._page.mainFrame().utilityContext();
     await this.withPaint(() => utility.evaluate(() => new Promise(resolve => {
       requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)));
     })));
   }
 
-  // Explicit context.newCDPSession(page) channels have their own send path.
-  // Share the page's existing frame scheduler; never drive a second frame loop.
   wrapSession(client: Session) {
     const orig = client.send.bind(client);
     client.send = (method, params) => {
@@ -256,13 +228,8 @@ class LazyPaintDriver {
     if (this._page && typeof this._page.once === 'function') {
       this._page.once('close', () => this.stop());
     }
-    // Wrap client.send lightly to wake adaptive pacing on any page-level CDP activity,
-    // and elevate to withPaint() for wheel/touch input events whose Chromium compositor
-    // gesture queues require a display commit ACK before resolving.
     if (typeof this._client.send === 'function' && !this._origSend)
       this._origSend = this.wrapSession(this._client);
-    // Also wake immediately on browser-pushed navigation/network/DOM events so hydration
-    // and requestAnimationFrame ticks never wait on idle backoff after server responses.
     if (typeof this._client.on === 'function') {
       const wake = () => this.noteActivity();
       for (const evt of [

@@ -13,7 +13,6 @@ const require = createRequire(import.meta.url);
 const { resolveMillwrightOptions } = require('../dist/configLoader.js');
 
 async function main() {
-  // V8 sizes the young generation at startup, before the virtual coordinator runs.
   const semi = process.env.MILLWRIGHT_NODE_SEMI_SPACE_MB;
   if (semi !== undefined) {
     if (!/^[1-9]\d*$/.test(semi) || !Number.isSafeInteger(Number(semi)))
@@ -31,7 +30,6 @@ async function main() {
       return;
     }
   }
-  // Subcommand: `millwright coord [args...]` launches the Rust work-stealing HTTP coordinator
   if (process.argv[2] === 'coord') {
     const { resolveSchedBinary } = require('../dist/schedulerBridge.js');
     const bin = resolveSchedBinary();
@@ -53,8 +51,6 @@ async function main() {
     return;
   }
 
-  // Subcommand: `millwright profile [options] [-- <playwright-args...>]` audits suite
-  // compatibility and measures concurrency density + skew to recommend a millwright.config.json
   if (process.argv[2] === 'profile') {
     const {
       parseProfileCliArgs,
@@ -112,7 +108,6 @@ async function main() {
     printBudget,
     passthrough,
   } = await resolveMillwrightOptions(process.argv.slice(2), process.env, process.cwd());
-  // Resolve once before patch installation; child coordinators inherit explicit false too.
   Object.assign(process.env, {
     MILLWRIGHT_STRICT_ISOLATION: strictIsolation ? '1' : '0',
     MILLWRIGHT_ADAPTIVE: adaptive ? '1' : '0',
@@ -159,8 +154,6 @@ async function main() {
   if (v8CodeCache)
     process.env.MILLWRIGHT_V8_FAST_RESET ??= '1';
 
-  // Fast path: in 'virtual' mode, run Playwright coordinator directly IN-PROCESS with lazy CDP-pipe
-  // shared browser roots (saves extra wrapper Node process, WebSocket proxy, and N*142 MiB V8 isolates!)
   if (workerIsolation === 'virtual') {
     process.env.MILLWRIGHT_WORKER_ISOLATION = 'virtual';
     process.env.MILLWRIGHT_NODE_HOSTS = String(nodeHosts);
@@ -192,7 +185,6 @@ async function main() {
     return;
   }
 
-  // 'thread' and 'process' modes: launch pooled loopback BrowserServer roots + spawn coordinator
   const { sharedAssetProxy } = require('../dist/assetCache.js');
   let proxyUrl = null;
   if (assetCache && rootCount > 0) {

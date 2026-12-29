@@ -4,14 +4,6 @@ import type {
 } from './types/contracts.js';
 export type { PackConfig, Pattern } from './types/contracts.js';
 
-// Declarative project configuration loader for Millwright (`millwright.config.*` / `.millwrightrc.json`).
-//
-// Precedence (lowest to highest):
-//   built-in defaults < named profile defaults < project config file < MILLWRIGHT_* env vars < explicit CLI flags.
-//
-// Validates every key and enum up front so typos or invalid origin-routing modes fail fast
-// before launching Chromium or Playwright.
-
 import fs = require('node:fs');
 import path = require('node:path');
 import { pathToFileURL } from 'node:url';
@@ -93,7 +85,6 @@ function serializeIsolatePattern(pat: Pattern, idx: number): SerializedPattern {
     return { __re: pat.source, flags: pat.flags };
   }
   if (pat && typeof pat === 'object' && typeof pat.__re === 'string') {
-    // Already serialized regex descriptor
     new RegExp(pat.__re, pat.flags || '');
     return { __re: pat.__re, flags: pat.flags || '' };
   }
@@ -292,7 +283,6 @@ async function loadConfigFile(configPath: string) {
     const resolved = typeof val === 'function' ? await val() : val;
     return validateAndNormalizeConfig(resolved, configPath);
   }
-  // .mjs or .js — use dynamic import with cache-busting query when needed
   const mod = await import(`${pathToFileURL(configPath).href}?t=${fs.statSync(configPath).mtimeMs}`);
   const val = mod && 'default' in mod ? mod.default : mod;
   const resolved = typeof val === 'function' ? await val() : val;
@@ -463,7 +453,6 @@ async function resolveMillwrightOptions(argv: string[], env = process.env, cwd =
     }
   }
 
-  // Profile selection precedence: fileCfg.profile < env.MILLWRIGHT_PROFILE < cli.profile
   if (cli.profile === '') {
     throw new Error(`[millwright] Unknown profile "" (valid profiles: ${VALID_PROFILES.join(', ')})`);
   }
@@ -474,7 +463,6 @@ async function resolveMillwrightOptions(argv: string[], env = process.env, cwd =
   const filePack = fileCfg.packRenderers || {};
   const fileCoord = fileCfg.coordinator || {};
 
-  // Precedence: built-in defaults < named profile defaults < config file < env < explicit CLI flags
   const workerIsolation = pick(cli.workerIsolation, env.MILLWRIGHT_WORKER_ISOLATION || undefined, fileCfg.workerIsolation, profileCfg.workerIsolation, 'virtual');
   const nodeHosts = pick(cli.nodeHosts, env.MILLWRIGHT_NODE_HOSTS || undefined, fileCfg.nodeHosts, profileCfg.nodeHosts, '1');
   const browserRootsArg = pick(cli.browserRootsArg, env.MILLWRIGHT_BROWSER_ROOTS || undefined, fileCfg.browserRoots, profileCfg.browserRoots, 'auto');

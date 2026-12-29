@@ -1,6 +1,4 @@
 import type { SchedulerCommand, SchedulerReplies } from './types/contracts.js';
-// Live bridge between Playwright's Dispatcher and Millwright's verified Rust
-// `millwright-sched` coprocess (AIMD 3-gate admission controller + 12-invariant shadow monitor).
 
 import { spawn } from 'node:child_process';
 import fs = require('node:fs');
@@ -44,9 +42,7 @@ function resolveOptionalDepBinary() {
     const candidate = path.join(path.dirname(pkgJsonPath), 'bin', binName);
     if (fs.existsSync(candidate))
       return candidate;
-  } catch {
-    // Optional dependency not installed for this platform
-  }
+  } catch {}
   return null;
 }
 
@@ -183,7 +179,6 @@ class SchedulerBridge {
       proc.stdin.on('error', fail);
       rl.on('error', fail);
       proc.once('exit', code => {
-        // A normal exit can precede delivery of buffered stdout.
         if (!this._closing || code !== 0) fail(`unexpected exit ${code}`);
       });
       rl.once('close', () => fail('unexpected EOF'));

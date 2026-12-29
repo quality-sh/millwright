@@ -15,8 +15,6 @@ interface Job {
   fallback: () => void;
 }
 
-// One connection per real origin. Only unsent requests enter the queue;
-// neither GOAWAY nor a stream error can put a dispatched request back.
 class OriginPool {
   private readonly pending: Job[] = [];
   private used = false;
@@ -131,7 +129,6 @@ class OriginPool {
       const rawHeaders = [];
       for (let i = 0; i < raw.length; i += 2)
         if (!raw[i].startsWith(':')) rawHeaders.push(raw[i], raw[i + 1]);
-      // Never let a reset produce an 'end' on a partial cache entry.
       const body = Object.assign(new PassThrough(), {
         statusCode, statusMessage: http.STATUS_CODES[statusCode] || '', headers, rawHeaders,
       });

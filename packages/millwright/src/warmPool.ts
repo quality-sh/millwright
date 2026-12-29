@@ -1,9 +1,5 @@
 import type { Browser, BrowserContextOptions as ContextOptions } from 'playwright';
 import type { WarmContext, WarmEntry } from './types/contracts.js';
-// Pre-warmed ephemeral BrowserContext (+ optional blank Page) pool for Millwright.
-// Every test STILL receives a brand-new, never-used ephemeral BrowserContext (zero state reuse,
-// zero cookie/storage/visited-link leakage) — we only overlap the ~22ms Chromium context/page
-// creation latency asynchronously with the previous test's execution.
 
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { workerStorage, sharedBrowserPool } from './asyncContext.js';
@@ -53,8 +49,6 @@ class WarmContextPool {
   _allWarm = new Set<WarmEntry>();
   _refills = new Set<Promise<void>>();
   _generation = 0;
-  // Only the in-process dispatcher knows the local test budget. Separate
-  // hosts and work stealing retain the unbounded refill policy.
   remainingTests = Infinity;
   _pendingPages = 0;
   hits = 0;
@@ -121,7 +115,6 @@ class WarmContextPool {
       candidate.context?.close?.().catch(() => {});
     }
 
-    // Trigger background pre-warm for the next test (non-blocking)
     this._scheduleRefill(browser, bucketKey, options, withBlankPage);
 
     if (taken) {
@@ -160,8 +153,6 @@ class WarmContextPool {
     for (let i = 0; i < needed; i++) {
       if (withBlankPage) this._pendingPages++;
       inFlightMap.set(bucketKey, (inFlightMap.get(bucketKey) || 0) + 1);
-      // Exit AsyncLocalStorage before scheduling so background pre-warm NEVER fires
-      // any live test's csiListener (runBeforeCreateBrowserContext / artifactsRecorder).
       const refill: Promise<void> = workerStorage.exit(async () => {
         await nextTurn();
         let context: WarmContext | undefined;
@@ -193,10 +184,8 @@ class WarmContextPool {
           const entry = { context, page };
           q.push(entry);
           this._allWarm.add(entry);
-          context = undefined; // ownership transferred to the bucket
-        } catch {
-          // Browser may have closed while pre-warming; ignore cleanly
-        } finally {
+          context = undefined;
+        } catch {} finally {
           if (context) {
             try { await context.close(); } catch {}
           }

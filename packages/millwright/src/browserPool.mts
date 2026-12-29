@@ -4,8 +4,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-// Chromium only honors the last occurrence of a valued switch. Merge after
-// Playwright has assembled its defaults, keeping caller V8 overrides last.
 // @provenance rule: rule_mw_mega_stack
 export function experimentArgs(args: string[], arm: string) {
   const lifecycle = ['page-lifecycle', 'chromium-combo', 'st-bs-notf'].includes(arm);
@@ -46,7 +44,6 @@ export function resolveChromiumExecutable(explicitPath?: string) {
   const cacheDir = process.env.PLAYWRIGHT_BROWSERS_PATH || path.join(os.homedir(), '.cache', 'ms-playwright');
   if (fs.existsSync(cacheDir)) {
     const entries = fs.readdirSync(cacheDir);
-    // Prefer chromium_headless_shell (lowest memory & fastest startup for headless CI), newest revision first
     const headlessShells = entries
       .filter(e => e.startsWith('chromium_headless_shell-'))
       .sort((a, b) => Number(b.split('-').pop()) - Number(a.split('-').pop()));
@@ -91,8 +88,6 @@ export class BrowserPool {
     if (this._rootCount <= 0)
       return [];
     const launches = Array.from({ length: this._rootCount }, async () => {
-      // Tier-1 Security: bind strictly to 127.0.0.1 with 256-bit cryptographically random wsPath.
-      // Spread caller launchOptions BEFORE security defaults so callers cannot override host/wsPath/headless.
       const wsPath = '/' + crypto.randomBytes(32).toString('hex');
       const server = await this._chromium.launchServer({
         ...this._launchOptions,

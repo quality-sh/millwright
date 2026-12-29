@@ -72,7 +72,6 @@ export interface RuntimeOptions extends Record<Flag, boolean> {
   passthrough: string[];
 }
 
-// CLI values are still unvalidated, and absent flags must not mask file or env values.
 export interface CliOverrides extends Partial<Omit<RuntimeOptions,
   'packConfig' | 'passthrough' | 'workerIsolation' | 'packOriginMode'>> {
   configPath?: string;

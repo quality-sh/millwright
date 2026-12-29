@@ -1,8 +1,6 @@
 import type { Browser, BrowserContextOptions, LaunchOptions } from 'playwright';
 import type { PlaywrightWorkerOptions, PlaywrightTestOptions } from '@playwright/test';
 import type { Flights, PackedProfile, WorkerStore } from './types/contracts.js';
-// Shared AsyncLocalStorage context & in-process pooled Browser manager for
-// Millwright's single-isolate virtual worker engine (--worker-isolation=virtual).
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { sharedAssetProxy } from './assetCache.js';
@@ -81,10 +79,6 @@ function applyFastHeadlessLaunchArgs(effectiveOpts: LaunchOptions) {
   if (process.env.MILLWRIGHT_FAST_HEADLESS !== '1')
     return;
   const existingArgs = Array.isArray(effectiveOpts.args) ? [...effectiveOpts.args] : [];
-  // Verified by docs/research/chromium-spikes/stock-chromium-tuning.md + real GHA ubuntu-latest:
-  // Merge Playwright's 4 hover/pointer blink settings with imagesEnabled=false
-  // (-31.5% wall time, -35.3% steady PSS, preserves hover/pointer media queries & WebGL).
-  // NOTE: --in-process-gpu is intentionally omitted because SwANGLE EGL fails in-process on headless GHA VMs.
   const mergedBlink = '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4,imagesEnabled=false';
   const filteredArgs = existingArgs.filter(a => !String(a).startsWith('--blink-settings='));
   filteredArgs.push(mergedBlink);
@@ -113,8 +107,6 @@ async function applyMillwrightChromiumLaunchOptions(launchOptions: LaunchOptions
     if (process.env.MILLWRIGHT_PACK_V8CC === '1') {
       const disabled = ['SplitCodeCacheByNetworkIsolationKey', 'BackgroundResourceFetch'];
       if (process.env.MILLWRIGHT_PACK_ZERO_CHURN === '1') {
-        // Blink rejects bytecode if its original HTTP response time changes.
-        // Only the shared asset alias has the same URL across packed tests.
         disabled.push('SplitCacheByNetworkIsolationKey');
         filtered.push('--enable-features=UsePersistentCacheForCodeCache', '--v8-cache-options=code');
       }
@@ -126,9 +118,6 @@ async function applyMillwrightChromiumLaunchOptions(launchOptions: LaunchOptions
 
   const fs = require('node:fs');
   if (process.env.MILLWRIGHT_LAZY_PAINT === '1' && effectiveOpts.headless !== false) {
-    // Zero-fork stock chrome-headless-shell lazy paint via HeadlessExperimental.beginFrame({ noDisplayUpdates: true }).
-    // --disable-threaded-animation keeps @keyframes opacity/transform animations on Blink's main thread so
-    // animationend / Radix UI / Tailwind exit animations still fire reliably with noDisplayUpdates: true.
     const args = Array.isArray(effectiveOpts.args) ? [...effectiveOpts.args] : [];
     if (!args.includes('--enable-begin-frame-control'))
       args.push('--enable-begin-frame-control');
@@ -145,7 +134,6 @@ async function applyMillwrightChromiumLaunchOptions(launchOptions: LaunchOptions
 }
 
 class SharedBrowserPool {
-  // key: `${browserName}:${rootIdx}:${launchSignature}` -> Promise<Browser>
   _browsers: Flights<string, Browser> = new Map();
   _onDisconnectCallbacks = new Set<(browser: Browser) => void>();
 
@@ -163,7 +151,6 @@ class SharedBrowserPool {
     const options = { handleSIGINT: false, ...use.launchOptions };
     options.headless = use.headless ?? options.headless ?? true;
     options.channel = use.channel ?? options.channel;
-    // A speculative failure should be reported by the actual browser fixture.
     const launches: Promise<Browser | void>[] = Array.from({ length: roots }, (_, index) =>
       this.acquire(require('playwright'), 'chromium', index, options, use.viewport, {
         userAgent: use.userAgent, deviceScaleFactor: use.deviceScaleFactor,
@@ -189,14 +176,12 @@ class SharedBrowserPool {
       return this.acquire(playwright, browserName, rootIdx, launchOptions, viewport, device);
     }
 
-    // Publish the entire flight before option preparation can yield or re-enter.
     const launchPromise = workerStorage.exit(() => Promise.resolve().then(async () => {
       const options = browserName === 'chromium'
         ? await applyMillwrightChromiumLaunchOptions(launchOptions)
         : { ...launchOptions };
       if (browserName === 'chromium' && process.env.MILLWRIGHT_PACK_RENDERERS === '1' &&
           process.env.MILLWRIGHT_PACK_V8CC === '1' && !launchOptions.proxy) {
-        // Empty path requests a fresh, Playwright-owned temporary profile per root.
         const defaults: BrowserContextOptions = {
           ...(process.env.MILLWRIGHT_PACK_ZERO_CHURN === '1' ? {
             userAgent: device?.userAgent, deviceScaleFactor: device?.deviceScaleFactor,
@@ -244,9 +229,7 @@ class SharedBrowserPool {
           const b = await p;
           if (b && b.isConnected())
             await b.close();
-        } catch {
-          // Ignore errors during shutdown
-        }
+        } catch {}
       }),
     );
     await sharedAssetProxy.close();
@@ -316,8 +299,6 @@ function installEnvOverlayProxy() {
     deleteProperty(target, prop) {
       const store = workerStorage.getStore();
       if (store && typeof prop === 'string') {
-        // Tombstone with undefined so deleting an inherited host env var masks it in this worker
-        // and lets _emitProducedEnv emit [prop, null] on teardown.
         store.envOverlay[prop] = undefined;
         return true;
       }
@@ -396,7 +377,6 @@ function installProcessHooks() {
   installVirtualExitHook();
   installVirtualChdirGuard();
 
-  // 4. Route unhandled rejections / uncaught exceptions to the owning virtual worker
   process.on('unhandledRejection', (reason) => {
     if (reason instanceof VirtualWorkerExitError)
       return;

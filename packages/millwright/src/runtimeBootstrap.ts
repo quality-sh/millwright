@@ -6,23 +6,13 @@ interface VirtualProcess {
   kill(signal?: NodeJS.Signals | number): boolean;
 }
 
-// Coordinator-side runtime bootstrap.
-// Supports 3 worker isolation modes via MILLWRIGHT_WORKER_ISOLATION:
-// - 'virtual' (default): single-isolate AsyncLocalStorage virtual workers sharing ONE loaded Playwright
-//   runtime + lazy in-process CDP-pipe pooled Chromium roots (~4x lower RAM, ~2-3x faster on 2 vCPU)
-// - 'thread': worker_threads.Worker V8-isolate workers + pooled loopback BrowserServer roots
-// - 'process': real OS child_process.fork workers (opt-in fallback for process.chdir() / native isolation)
-
 import child_process = require('node:child_process');
 import { EventEmitter } from 'node:events';
 import fs = require('node:fs');
 import path = require('node:path');
 import { Worker } from 'node:worker_threads';
 
-// Apply in-memory Provenance patches BEFORE any Playwright module is loaded.
 require('./patchLoader.js');
-// Pre-load @playwright/test through our patched Module._compile so Playwright's
-// ESM loader hook later reuses the already-patched cached module instances.
 require('@playwright/test');
 
 import {
@@ -84,7 +74,6 @@ if (!globalThis.__MILLWRIGHT_COORDINATOR_INSTALLED__) {
     return cachedWorkerFactory;
   }
 
-  // Mode 1 (default): Single-isolate AsyncLocalStorage virtual worker
   // @provenance rule: rule_mw_virtual_produced_env
   class AsyncVirtualWorkerProcess extends EventEmitter {
     pid;
@@ -111,7 +100,6 @@ if (!globalThis.__MILLWRIGHT_COORDINATOR_INSTALLED__) {
 
       virtualWorkersByPid.set(this.pid, this);
 
-      // Emit 'ready' on next tick, matching ProcessHost's startRunner handshake
       process.nextTick(() => {
         if (!this.killed && this.exitCode === null) {
           this.emit('message', { method: 'ready' });
@@ -149,7 +137,6 @@ if (!globalThis.__MILLWRIGHT_COORDINATOR_INSTALLED__) {
 
       if (message.method === '__init__') {
         const { processParams, runnerParams } = message.params;
-        // Tier-1 Security T1-18: owner-only 0700 artifactsDir
         if (runnerParams?.artifactsDir) {
           try { fs.chmodSync(runnerParams.artifactsDir, 0o700); } catch {}
         }
@@ -177,7 +164,6 @@ if (!globalThis.__MILLWRIGHT_COORDINATOR_INSTALLED__) {
           sendToHost: (msg) => {
             if (store.exited || this.exitCode !== null)
               return;
-            // Deliver asynchronously on microtask/nextTick so ProcessHost listeners behave identically to IPC
             process.nextTick(() => {
               if (!store.exited && this.exitCode === null)
                 this.emit('message', msg);
@@ -207,7 +193,6 @@ if (!globalThis.__MILLWRIGHT_COORDINATOR_INSTALLED__) {
             this._emitProducedEnv(store);
           } catch (err) {
             if (!(err instanceof VirtualWorkerExitError)) {
-              // Ignore teardown noise on exit
             }
           } finally {
             this._finishExit(0, null);
@@ -258,7 +243,6 @@ if (!globalThis.__MILLWRIGHT_COORDINATOR_INSTALLED__) {
     }
   }
 
-  // Mode 2: worker_threads.Worker V8-isolate virtual worker
   class ThreadVirtualWorkerProcess extends EventEmitter {
     pid;
     killed;
@@ -327,21 +311,17 @@ if (!globalThis.__MILLWRIGHT_COORDINATOR_INSTALLED__) {
     const normalized = String(modulePath || '').replace(/\\/g, '/');
     const isWorkerEntry = normalized.endsWith('/worker/workerProcessEntry.js');
 
+    const workerOptions = (Array.isArray(argsOrOptions) ? maybeOptions : argsOrOptions) ?? {};
     if (isWorkerEntry && isolationMode === 'virtual') {
-      const options = Array.isArray(argsOrOptions) ? (maybeOptions || {}) : (argsOrOptions || {});
       if (workerHostPool.isSharded())
-        return workerHostPool.spawnVirtualWorker(modulePath, options);
-      return new AsyncVirtualWorkerProcess(modulePath, options);
+        return workerHostPool.spawnVirtualWorker(modulePath, workerOptions);
+      return new AsyncVirtualWorkerProcess(modulePath, workerOptions);
     }
+    if (isWorkerEntry && isolationMode === 'thread')
+      return new ThreadVirtualWorkerProcess(modulePath, workerOptions);
 
-    if (isWorkerEntry && isolationMode === 'thread') {
-      const options = Array.isArray(argsOrOptions) ? (maybeOptions || {}) : (argsOrOptions || {});
-      return new ThreadVirtualWorkerProcess(modulePath, options);
-    }
-
-    // Process fallback mode (or loaderProcessEntry)
     const args = Array.isArray(argsOrOptions) ? argsOrOptions : [];
-    const options = Array.isArray(argsOrOptions) ? { ...(maybeOptions || {}) } : { ...(argsOrOptions || {}) };
+    const options = { ...workerOptions };
     if (isWorkerEntry) {
       const env = { ...(options.env || process.env) };
       const existingNodeOpts = env.NODE_OPTIONS || '';

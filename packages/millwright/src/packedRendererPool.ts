@@ -7,23 +7,6 @@ type RouteArgs = Parameters<Page['route']>;
 type ExpectOptions = {expectedText?: {string?: string}[]};
 type FrameExpect = (expression: string, options: ExpectOptions) => Promise<{received?: unknown}>;
 
-// Zero-Fork Single-Renderer Multi-Test Packing (--pack-renderers).
-//
-// Packs 16-96 concurrent isolated tests onto a small fixed pool of K warm Chromium
-// Renderer OS processes (--disable-site-isolation-trials --renderer-process-limit=K) inside
-// a shared BrowserContext, while isolating every test on its own RFC 6761 synthetic loopback
-// origin (`http://t<seq>.mw.localhost[:<port>]`) rewritten transparently by Millwright's
-// loopback proxy (`sharedAssetProxy`):
-// - Chromium natively isolates localStorage, sessionStorage, IndexedDB, CacheStorage,
-//   ServiceWorkers, and host-only cookies per synthetic origin — ZERO cross-test bleed.
-// - Eliminates per-test OS Renderer process spawns and shares warm V8/Blink JIT code inside
-//   the K renderer processes (measured ~3.9x throughput over Stock Playwright on 2 vCPUs).
-// - Transparently maps `page.goto()`, `page.url()`, `toHaveURL()`, `context.route()`,
-//   `context.cookies()`, and `context.pages()` so unmodified Playwright tests work drop-in.
-// - Automatically falls back to standard isolated `browser.newContext()` for tests using
-//   `trace`, `recordVideo`, `recordHar`, `storageState`, or custom
-//   context-level permission/header/proxy overrides.
-
 import { sharedAssetProxy } from './assetCache.js';
 import { workerStorage, sharedBrowserPool, packedProfiles } from './asyncContext.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -31,10 +14,6 @@ import { parsePackConfigFromEnv } from './configLoader.js';
 
 const warmups: WeakMap<Context, Map<string, {remaining:number, ready:Promise<void>}>> = new WeakMap();
 
-/**
- * One discovery load, then two shared-URL loads for Chromium's heat check.
- * Never replay a navigation or hold a test indefinitely on another test's load.
- */
 async function warmNavigation<T>(context: Context, url: string, navigate: () => Promise<T>) {
   const gates = warmups.get(context);
   if (!gates || !/^https?:/.test(url)) return navigate();
@@ -59,10 +38,6 @@ async function warmNavigation<T>(context: Context, url: string, navigate: () => 
     return await navigate();
   } finally {
     clearTimeout(timer);
-    // CodeCacheHost writes are asynchronous even after the load event.
-    // A 1.4 MB xyflow module still missed every W=64 load at 100 ms.
-    // Keep the generating document alive: immediate teardown can cancel
-    // Blink's posted ProduceCacheModuleTreeTopLevel task.
     if (remaining < 2) await new Promise(resolve => setTimeout(resolve, remaining ? 100 : 400));
     release();
   }
@@ -205,15 +180,11 @@ class PackedContextSession {
     this.baseURL = baseURL || null;
     this.testInfo = testInfo || null;
     this.ownedPages = new Set();
-    // Monotonic per-slot origin counter so multiple real origins on the same port
-    // (e.g. http://localhost:3000 and http://127.0.0.1:3000) get distinct 1-to-1 aliases.
     this._originSeq = 0;
-    // realOrigin -> { syntheticOrigin, syntheticHost, realHost, realOrigin }
     this.realToSyn = new Map<string, {
       syntheticOrigin: string; syntheticHost: string; realHost: string;
       realOrigin: string; readyPromise: Promise<void> | null;
     }>();
-    // syntheticOrigin -> realOrigin
     this.synToReal = new Map<string, string>();
     this.routes = [];
     this.initScripts = [];
@@ -223,19 +194,28 @@ class PackedContextSession {
     this.closed = false;
   }
 
-  toSyntheticUrl(rawUrl: string) {
+  private parseNavigation(rawUrl: string) {
     if (typeof rawUrl !== 'string' || !rawUrl)
-      return rawUrl;
+      return null;
     if (rawUrl.startsWith('about:') || rawUrl.startsWith('data:') || rawUrl.startsWith('blob:'))
-      return rawUrl;
+      return null;
     let parsed;
     try {
       parsed = this.baseURL ? new URL(rawUrl, this.baseURL) : new URL(rawUrl);
     } catch {
-      return rawUrl;
+      return null;
     }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
-      return rawUrl;
+      return null;
+    return parsed;
+  }
+
+  toSyntheticUrl(rawUrl: string) {
+    const parsed = this.parseNavigation(rawUrl);
+    return parsed ? this.mapNavigation(parsed) : rawUrl;
+  }
+
+  private mapNavigation(parsed: URL) {
     if (/^(?:h\d+g\d+-)?t\d+(?:-o\d+)?\.localhost$/i.test(parsed.hostname))
       return parsed.href;
 
@@ -261,15 +241,9 @@ class PackedContextSession {
   }
 
   async ensureSyntheticUrl(rawUrl: string) {
-    const mapped = this.toSyntheticUrl(rawUrl);
-    if (typeof rawUrl !== 'string' || !rawUrl)
-      return mapped;
-    let parsed;
-    try {
-      parsed = this.baseURL ? new URL(rawUrl, this.baseURL) : new URL(rawUrl);
-    } catch {
-      return mapped;
-    }
+    const parsed = this.parseNavigation(rawUrl);
+    if (!parsed) return rawUrl;
+    const mapped = this.mapNavigation(parsed);
     const rec = this.realToSyn.get(parsed.origin);
     if (rec && rec.readyPromise) {
       await rec.readyPromise;
@@ -355,14 +329,11 @@ class PackedContextSession {
     if (typeof page.waitForURL === 'function') {
       const origWaitForURL = page.waitForURL.bind(page);
       page.waitForURL = (url, options) => {
-        // Like Playwright, leave leading globs independent of baseURL. They
-        // match both the real frame.url() and synthetic navigation events.
         const mapped = typeof url === 'string' && !url.startsWith('*') ? this.toSyntheticUrl(url) : url;
         return origWaitForURL(mapped, options);
       };
     }
 
-    // Ensure page.context() returns the test-scoped PackedContextFacade, never raw sharedContext
     const facade = this.facade;
     if (facade) {
       page.context = () => facade;
@@ -379,7 +350,6 @@ class PackedContextSession {
       try { this._wrapUrlAccessor(res.request()); } catch {}
     });
 
-    // Apply any context-level timeouts synchronously; routes & init scripts are awaited in newPage()
     if (this.defaultTimeout !== undefined)
       page.setDefaultTimeout(this.defaultTimeout);
     if (this.defaultNavigationTimeout !== undefined)
@@ -396,8 +366,6 @@ class PackedContextSession {
       for (const s of this.initScripts) {
         await page.addInitScript(s.script, s.arg).catch(() => {});
       }
-      // Execute registered context init scripts on the initial about:blank document so
-      // tests using page.setContent() without page.goto() see them identically to stock Playwright.
       await page.goto('about:blank').catch(() => {});
     }
     for (const r of this.routes) {
@@ -414,8 +382,6 @@ class PackedContextSession {
     const pages = Array.from(this.ownedPages);
     this.ownedPages.clear();
 
-    // Best-effort clear synthetic-origin cookies/storage if any origin was visited so
-    // shared BrowserContext memory stays flat across long test suites.
     const origins = Array.from(this.synToReal.keys());
     if (origins.length > 0 && pages.length > 0 && !pages[0].isClosed()) {
       let cdp = null;
@@ -427,9 +393,7 @@ class PackedContextSession {
             storageTypes: 'cookies,local_storage,websql,indexeddb,cache_storage,service_workers',
           }).catch(() => {});
         }
-      } catch {
-        // Ignore cleanup errors if browser/page already closed
-      } finally {
+      } catch {} finally {
         if (cdp) await cdp.detach().catch(() => {});
       }
     }
@@ -466,8 +430,6 @@ function createPackedContextFacade(session: PackedContextSession) {
     return mapped;
   }
 
-  // Never use the shared context as the Proxy target: writes and reflection
-  // must not expose shared state or newly added Playwright methods.
   const facade: Context = new Proxy(Object.create(null), {
     get(local: Record<PropertyKey, unknown>, prop) {
       if (prop === '__bwPackedSession') return true;
@@ -501,7 +463,7 @@ function createPackedContextFacade(session: PackedContextSession) {
       if (prop === 'addInitScript') {
         return ((async (script, arg) => {
           session.initScripts.push({ script, arg });
-          await Promise.all(Array.from(session.ownedPages).map(p => p.addInitScript(script, arg).catch(() => {})));
+          await Promise.all(Array.from(session.ownedPages, p => p.addInitScript(script, arg).catch(() => {})));
         }) as (...args: Parameters<Page['addInitScript']>) => Promise<void>);
       }
       if (prop === 'exposeFunction' || prop === 'exposeBinding') {
@@ -517,19 +479,19 @@ function createPackedContextFacade(session: PackedContextSession) {
       if (prop === 'route') {
         return ((async (url, handler, options) => {
           session.routes.push({ url, handler, options });
-          await Promise.all(Array.from(session.ownedPages).map(p => p.route(url, handler, options).catch(() => {})));
+          await Promise.all(Array.from(session.ownedPages, p => p.route(url, handler, options).catch(() => {})));
         }) as (...args: RouteArgs) => Promise<void>);
       }
       if (prop === 'unroute') {
         return ((async (url, handler) => {
           session.routes = session.routes.filter(r => r.url !== url || (handler && r.handler !== handler));
-          await Promise.all(Array.from(session.ownedPages).map(p => p.unroute(url, handler).catch(() => {})));
+          await Promise.all(Array.from(session.ownedPages, p => p.unroute(url, handler).catch(() => {})));
         }) as Context['unroute']);
       }
       if (prop === 'unrouteAll') {
         return ((async (opts) => {
           session.routes.length = 0;
-          await Promise.all(Array.from(session.ownedPages).map(p => p.unrouteAll(opts).catch(() => {})));
+          await Promise.all(Array.from(session.ownedPages, p => p.unrouteAll(opts).catch(() => {})));
         }) as Context['unrouteAll']);
       }
       if (prop === 'cookies') {
@@ -555,7 +517,6 @@ function createPackedContextFacade(session: PackedContextSession) {
                 const bu = new URL(session.baseURL);
                 const cleanDom = String(c.domain).replace(/^\./, '').toLowerCase();
                 if (cleanDom === bu.hostname.toLowerCase()) {
-                  // Ensure synthetic origin is registered for baseURL and bind cookie to synthetic host
                   const synUrl = cookieUrl(session.baseURL);
                   const su = new URL(synUrl);
                   return { ...c, domain: su.hostname };
@@ -576,7 +537,6 @@ function createPackedContextFacade(session: PackedContextSession) {
           }
         };
       }
-      // Playwright emits frame and load events via page.context().
       if (prop === 'emit') return events.emit.bind(events);
       if (prop === 'on' || prop === 'once' || prop === 'off' || prop === 'removeListener' || prop === 'removeAllListeners') {
         return (((event, listener) => {
@@ -646,7 +606,6 @@ class PackedRendererPool {
     }
     const ctxPromise = singleFlight(bySig, bucketSig, () => {
       const profile = packedProfiles.get(browser);
-      // A persistent context is created at launch. Never silently drop context overrides.
       const defaults = profile && profile.options.userAgent === sharedOpts.userAgent &&
         profile.options.deviceScaleFactor === sharedOpts.deviceScaleFactor &&
         Object.entries(sharedOpts).every(([key, value]) =>
@@ -662,7 +621,6 @@ class PackedRendererPool {
         if (defaults && process.env.MILLWRIGHT_PACK_ZERO_CHURN === '1') {
           warmups.set(ctx, new Map());
           const count = Number(process.env.MILLWRIGHT_RENDERER_LIMIT || 4);
-          // Keep an unowned blank target in each renderer even between waves.
           return Promise.all(Array.from({ length: count - ctx.pages().length }, () => ctx.newPage())).then(() => ctx);
         }
         return ctx;

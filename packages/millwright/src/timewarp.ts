@@ -1,18 +1,3 @@
-// Opt-In Deterministic Clock & Animation Acceleration (--timewarp[=factor]).
-//
-// Accelerates client-side waits (JS setTimeout/setInterval debounces, CSS transitions,
-// Web Animations, and virtual Date/performance clocks) by a constant scale factor (default 10x)
-// on stock Chromium without any C++ browser fork:
-// 1. CDP Animation.setPlaybackRate({ playbackRate: factor }) speeds up CSS transitions and
-//    Web Animations in lockstep while still firing `transitionend` / `animationend` events.
-// 2. A monotonic browser init script scales `setTimeout` / `setInterval` delays (up to
-//    maxDelayMs, default 15s, so long session watchdogs are untouched) and advances
-//    `Date.now()`, `new Date()`, and `performance.now()` at the same rate so elapsed-time
-//    checks inside app debounces/throttles stay internally consistent.
-//
-// Strictly opt-in because accelerating client wall-clock time can affect TOTP/JWT clock-skew
-// checks or tests that assert exact real-world elapsed durations.
-
 function getTimewarpFactor() {
   const raw = process.env.MILLWRIGHT_TIMEWARP;
   if (!raw || raw === '0' || raw === 'false')
@@ -38,7 +23,6 @@ function attachTimewarpCDP(client: import('playwright').CDPSession) {
   client.send('Animation.enable').then(() => {
     return client.send('Animation.setPlaybackRate', { playbackRate: factor });
   }).catch(() => {
-    // Ignore if target closed before Animation domain enabled
   });
 }
 

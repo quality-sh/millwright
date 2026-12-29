@@ -14,17 +14,6 @@ interface HostSlot {
   shutdownResolvers: (() => void)[];
 }
 
-// Phase 3C Option B: Consolidated Multi-Isolate Worker-Host Pool (`M x K` Hybrid Sharding).
-//
-// Keeps ONE authoritative Playwright coordinator process (owning globalSetup/globalTeardown,
-// webServer, project dependency barriers, producedEnv, all user reporters, retry budgets,
-// --max-failures, Rust AIMD scheduler, remote work-stealing client, and shared loopback
-// RFC-9111 HTTP asset proxy), while pooling M lazily-spawned child_process.fork Node worker
-// hosts — each executing K virtual workers via AsyncLocalStorage + local Chromium roots.
-//
-// Conservative default: M = 1 (existing zero-overhead in-process path).
-// Explicit opt-in via --node-hosts=N / nodeHosts: N in millwright.config.* / MILLWRIGHT_NODE_HOSTS=N.
-
 import child_process = require('node:child_process');
 import { EventEmitter } from 'node:events';
 import fs = require('node:fs');
@@ -119,7 +108,6 @@ class ShardedVirtualWorkerHandle extends EventEmitter {
       this._vwId = vwId;
       hostSlot.activeWorkers.set(vwId, this);
 
-      // Send only env keys that differ from coordinator's base process.env to keep IPC tiny
       const envDiff: Record<string, string | null> = {};
       for (const [k, v] of Object.entries(this._startingEnv)) {
         if (process.env[k] !== v)
@@ -169,7 +157,6 @@ class ShardedVirtualWorkerHandle extends EventEmitter {
       vwId: this._vwId,
       signal: sig,
     });
-    // Escalate to SIGKILL on the host process if a wedged worker fails to acknowledge vwKill
     const targetSlot = this._hostSlot;
     this._killTimer = setTimeout(() => {
       if (this.exitCode === null && targetSlot && !targetSlot.exited && targetSlot.child) {
@@ -238,7 +225,6 @@ class WorkerHostPool {
 
   async prepare(actualWorkers = 1) {
     const requested = parseConfiguredNodeHosts(process.env);
-    // Clamp M to actualWorkers so we never configure more hosts than concurrent worker slots
     const maxUseful = Math.max(1, Number(actualWorkers) || 1);
     this._hostCount = Math.max(1, Math.min(requested, maxUseful));
 
@@ -271,9 +257,7 @@ class WorkerHostPool {
       MILLWRIGHT_WORKER_HOST_ID: String(hostId),
       MILLWRIGHT_WORKER_HOST_GEN: String(hostGen),
       MILLWRIGHT_COORD_PID: String(process.pid),
-      // Each child host runs its own local virtual-worker isolate (never recursively shards!)
       MILLWRIGHT_NODE_HOSTS: '1',
-      // Default to 1 local Chromium root per host unless explicitly overridden
       MILLWRIGHT_SHARED_BROWSER_ROOTS: '1',
     };
 
@@ -293,7 +277,6 @@ class WorkerHostPool {
       if (pin) env.MILLWRIGHT_SHARED_PROXY_PIN = pin;
     }
 
-    // Partition soft Chromium --renderer-process-limit target across M hosts
     const limitRaw = process.env.MILLWRIGHT_RENDERER_LIMIT;
     if (limitRaw !== undefined && limitRaw !== '') {
       const rawLimit = Number(limitRaw);
@@ -328,7 +311,7 @@ class WorkerHostPool {
       exited: false,
       shuttingDown: false,
       pendingQueue: [],
-      activeWorkers: new Map(), // vwId -> ShardedVirtualWorkerHandle
+      activeWorkers: new Map(),
       syntheticHosts: new Set(),
       v8Dirs: new Set(),
       shutdownResolvers: [],
@@ -338,7 +321,6 @@ class WorkerHostPool {
     child.on('message', (msg) => this._handleHostMessage(slot, msg as HostEvent));
     child.on('exit', (code, signal) => this._handleHostExit(slot, code, signal));
     child.on('error', () => {
-      // 'exit' always follows or we force cleanup if process failed to spawn
       if (!slot.exited) {
         this._handleHostExit(slot, 1, null);
       }
@@ -462,15 +444,11 @@ class WorkerHostPool {
       this._hosts.delete(slot.hostId);
     }
 
-    // 1. Bulk-unregister every synthetic origin owned by this host generation
     for (const synHost of slot.syntheticHosts) {
       sharedAssetProxy.unregisterSyntheticOrigin(synHost);
     }
     slot.syntheticHosts.clear();
 
-    // 2. Sweep any /dev/shm V8 code-cache directories left behind if host crashed/SIGKILLed.
-    //    Keep even a successfully removed path until shutdown: Chromium may
-    //    recreate Default/Cache/Cache_Data/index-dir when its pipe closes.
     const leftoverDirs: string[] = [];
     for (const dir of slot.v8Dirs) {
       if (!this._sweepV8Dir(dir, 5)) {
@@ -487,8 +465,6 @@ class WorkerHostPool {
       retryTimer.unref?.();
     }
 
-    // 3. Report exit ONLY for logical workers currently active on this host so Playwright
-    //    applies its normal retry budget and reports actual outcomes without silent replay
     const exitCode = signal ? null : (code ?? 1);
     const active = Array.from(slot.activeWorkers.values());
     slot.activeWorkers.clear();
@@ -530,8 +506,6 @@ class WorkerHostPool {
       })));
     }
 
-    // Final sweep for any /dev/shm V8 code-cache dirs left behind by crashed hosts whose Chromium
-    // child was still closing when _handleHostExit first fired
     if (this._allTrackedV8Dirs.size > 0) {
       for (const dir of Array.from(this._allTrackedV8Dirs)) {
         if (this._sweepV8Dir(dir, 10))
@@ -539,7 +513,6 @@ class WorkerHostPool {
       }
     }
 
-    // Print one unified pack-renderers fallback/mismatch diagnostic summary across all M hosts
     const total = this._aggPackStats.packed + this._aggPackStats.isolated;
     const routerDiag = this._ownsSharedProxy ? sharedAssetProxy.getRouterDiagnostics() : { passthroughOriginMismatches: {} };
     const mismatchEntries = Object.entries(routerDiag.passthroughOriginMismatches || {});

@@ -3,13 +3,6 @@ declare global {
   var __mwFastPathFallbacks: { stack: number; channel: number } | undefined;
 }
 
-// Millwright surgical in-memory runtime patcher for pinned Playwright v1.62.1 bundles.
-// Implements ratified Provenance decisions without mutating node_modules on disk:
-// - res_virtualized_workers_with_process_fallback (AsyncLocalStorage single-isolate virtual workers + shared pooled browsers)
-// - res_fix_four_upstream_playwright_defects (4 runtime bug fixes)
-// - res_fresh_context_default_and_clean_reuse (clean reuseContext permissions/geo/headers/offline)
-// - res_adopt_security_hardening_tiers (Tier-1 default fixes + Tier-2 --strict-isolation)
-
 import fs = require('node:fs');
 import Module = require('node:module');
 import path = require('node:path');
@@ -28,7 +21,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__ = true;
 
   const strictIsolation = process.env.MILLWRIGHT_STRICT_ISOLATION === '1';
-  // Sweeps can turn off the defaults and re-enable just the arm under test.
   const defaults = process.env.MILLWRIGHT_MEGA_STACK !== '0';
   const enabled = (value: string | undefined) => value === undefined ? defaults : value === '1';
   const diagnostics = process.env.MILLWRIGHT_FASTPATH_DIAGNOSTICS === '1';
@@ -37,7 +29,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   const chromiumArm = process.env.MILLWRIGHT_EXPERIMENT_CHROMIUM ?? (defaults ? 'chromium-combo' : '');
   const lifecycle = ['page-lifecycle', 'chromium-combo', 'st-bs-notf'].includes(chromiumArm);
 
-  // Keep executable source in Node's own compile-cache trust boundary.
   let cacheDir: string | undefined, loaderHash: string | undefined;
   const hash = (): import('node:crypto').Hash => require('node:crypto').createHash('sha256');
   if (process.env.MILLWRIGHT_PATCH_CACHE === '1' && Module.enableCompileCache) {
@@ -45,9 +36,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       loaderHash = hash().update(fs.readFileSync(__filename)).digest('hex');
       const result = Module.enableCompileCache();
       cacheDir = Module.getCompileCacheDir?.() ?? result.directory;
-    } catch {
-      // Read-only installations still use the exact in-memory patches.
-    }
+    } catch {}
   }
 
   // @provenance rule: rule_mw_patch_disk
@@ -57,7 +46,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       fastStacks, diagnostics, chromiumArm,
       enabled(env.MILLWRIGHT_EXPERIMENT_RACE_STACKS), enabled(env.MILLWRIGHT_EXP_CHANNEL_FASTPATH),
       env.MILLWRIGHT_EXPERIMENT_NO_STREAM === '1']);
-    // Hash the actual compiler input: other loaders may have transformed it.
     const key = hash().update(config).update(content, 'utf16le').digest('hex');
     const checksum = (body: Buffer) => hash().update(key).update(body).digest();
     const file = path.join(cacheDir!, key + '.mwpatch');
@@ -66,9 +54,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       const body = entry.subarray(32);
       if (checksum(body).equals(entry.subarray(0, 32)))
         return body.toString('utf16le');
-    } catch {
-      // Missing or unreadable entry.
-    }
+    } catch {}
     const patched = patchCoreBundleJs(content);
     const temp = file + '.' + require('node:crypto').randomUUID();
     try {
@@ -82,15 +68,14 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   }
 
   // @provenance rule: rule_mw_patch_count
-  function replaceExact(source: string, label: string, target: string, replacement: string, expectedCount = 1) {
-    let count = 0;
-    const patched = source.replaceAll(target, () => {
-      count++;
-      return replacement;
-    });
-    if (count !== expectedCount)
-      throw new Error(`[millwright] Failed to apply patch "${label}": expected ${expectedCount} target(s), found ${count} (Playwright v1.62.1 mismatch)`);
-    return patched;
+  function replaceExact(source: string, label: string, target: string, replacement: string) {
+    const first = source.indexOf(target);
+    const end = first + target.length;
+    if (first < 0 || source.indexOf(target, end) !== -1) {
+      const count = first < 0 ? 0 : source.split(target).length - 1;
+      throw new Error(`[millwright] Failed to apply patch "${label}": expected 1 target(s), found ${count} (Playwright v1.62.1 mismatch)`);
+    }
+    return source.slice(0, first) + replacement + source.slice(end);
   }
 
   function patchGlobalsJs(source: string) {
@@ -160,7 +145,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   function patchExpectJs(source: string) {
     const prelude = `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});\n`;
 
-    // Single-isolate virtual worker: isolate _expectConfig per worker via AsyncLocalStorage
     source = replaceExact(
       source,
       'virtual-expect-config-als',
@@ -187,7 +171,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       ].join('\n'),
     );
 
-    // Defect fix #2a: expectTypes null receiver guard (matcherHint.ts:60)
     source = replaceExact(
       source,
       'defect-expect-types-null',
@@ -195,7 +178,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       'if (receiver === null || typeof receiver !== "object" || !types.includes(receiver._apiName)) {',
     );
 
-    // Defect fix #2b: toHaveURL(predicate) receiver validation (toHaveURL.ts:35)
     source = replaceExact(
       source,
       'defect-toHaveURL-predicate-receiver',
@@ -203,7 +185,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       'async function toHaveURLWithPredicate(page, expected, options) {\n  const matcherName = "toHaveURL";\n  expectTypes(page, ["Page"], matcherName);',
     );
 
-    // Defect fix #3: allow expect.poll(...).toBeOK() on single-shot APIResponse probes (expect.ts:431)
     source = replaceExact(
       source,
       'defect-expect-poll-toBeOK',
@@ -218,7 +199,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
   function patchCommonIndexJs(source: string) {
     const prelude = `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});\n`;
 
-    // 1. Capture WorkerMain factory when loaded in-process by coordinator
     source = replaceExact(
       source,
       'virtual-startProcessRunner-capture',
@@ -226,7 +206,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       'function startProcessRunner(create) {\n  if (globalThis.__MILLWRIGHT_CAPTURE_WORKER_CREATE__) {\n    globalThis.__MILLWRIGHT_WORKER_CREATE__ = create;\n    return;\n  }\n  sendMessageToParent({ method: "ready" });',
     );
 
-    // 2. Route sendMessageToParent through AsyncLocalStorage virtual worker channel when active
     source = replaceExact(
       source,
       'virtual-sendMessageToParent-als',
@@ -234,7 +213,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       'function sendMessageToParent(message) {\n  const __bwStore = __bwAsyncCtx.workerStorage.getStore();\n  if (__bwStore && __bwStore.sendToHost) {\n    __bwStore.sendToHost(message);\n    return;\n  }\n  try {\n    process.send(message);',
     );
 
-    // 3. Per-worker cachedFileSuites map + per-worker isolated ESM/CJS spec module loading
     source = replaceExact(
       source,
       'virtual-requireOrImport-isolation',
@@ -252,8 +230,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       ].join('\n'),
     );
 
-    // Virtual ESM imports reuse the coordinator's compiled file. Its source
-    // map is indexed by the original URL, without the per-worker query.
     source = replaceExact(
       source,
       'virtual-esm-source-map',
@@ -303,8 +279,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         `entries.delete(tests[i].id);\n        require(${JSON.stringify(warmPoolPath)}).warmContextPool.testStarted();`);
     }
 
-    // Internal steps have no reporter or trace location. Keep the original
-    // capture for boxed steps and whenever a public location needs inference.
     if (enabled(process.env.MILLWRIGHT_EXPERIMENT_STEP_STACKS)) {
       source = replaceExact(
         source,
@@ -314,7 +288,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       );
     }
 
-    // Defect fix #4: test.skip() in afterEach/afterAll records an error instead of marking passed test skipped (workerMain.ts:429-430)
     source = replaceExact(
       source,
       'defect-after-hooks-disallow-skip',
@@ -322,9 +295,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       'testInfo.duration = testInfo._timeoutManager.defaultSlot().elapsed | 0;\n    testInfo._allowSkips = false;',
     );
 
-    // Exact testUsesPage detection via Playwright's resolved FixtureRunner dependency closure:
-    // handles custom Page Object fixtures (which transitively depend on `page`) and never
-    // false-positives on `{ context }` tests that mention `page` in their body.
     source = replaceExact(
       source,
       'virtual-track-test-uses-page',
@@ -332,7 +302,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       '    for (const name of names)\n      this._collectFixturesInSetupOrder(this.pool.resolve(name), collector);\n    const __bwS = __bwAsyncCtx.workerStorage.getStore();\n    if (__bwS && autoFixtures === "test") {\n      __bwS.testUsesPage = Array.from(collector).some((r) => r && r.name === "page");\n    }\n    for (const registration of collector)\n      await this._setupFixtureForRegistration(registration, testInfo, runnable);',
     );
 
-    // Single-isolate virtual worker: avoid clobbering coordinator stdout/stderr/global handlers per WorkerMain
     source = replaceExact(
       source,
       'virtual-workerMain-process-hooks',
@@ -380,7 +349,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       ].join('\n'),
     );
 
-    // Single-isolate virtual worker: never kill sibling workers' shared Chromium roots in gracefullyCloseAll()
     source = replaceExact(
       source,
       'virtual-workerMain-gracefullyClose',
@@ -416,7 +384,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       `}`,
     ].join('\n') + '\n';
 
-    // 0. Isolate per-worker properties on the shared playwright-core singleton
     source = replaceExact(
       source,
       'virtual-isolate-playwright-singleton',
@@ -424,7 +391,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       '  playwright: [async ({}, use) => {\n    const __bwPw = require("playwright-core");\n    if (__bwAsyncCtx.workerStorage.getStore()) __bwAsyncCtx.isolatePlaywrightSingleton(__bwPw);\n    await use(__bwPw);\n  }, { scope: "worker", box: true }],',
     );
 
-    // 1. Scope ALL _setupArtifacts csiListener hooks strictly to their own concurrent testInfo
     source = replaceExact(
       source,
       'virtual-csiListener-scope',
@@ -545,7 +511,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       ].join('\n'),
     );
 
-    // 1b. Scope SnapshotRecorder & ArtifactsRecorder to only contexts owned by this virtual worker's testInfo
     source = replaceExact(
       source,
       'virtual-snapshot-recorder-scope',
@@ -579,7 +544,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       ].join('\n'),
     );
 
-    // 2. Shared in-process CDP-pipe BrowserPool inside single-isolate virtual workers
     source = replaceExact(
       source,
       'virtual-shared-browser-fixture',
@@ -608,9 +572,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       ].join('\n'),
     );
 
-    // 3. Zero-fork V8 bytecode cache persistent slot pool (--v8-code-cache) OR pre-warmed
-    // ephemeral BrowserContext pool with full _combinedContextOptions key, trace bypass,
-    // owner tagging, and transparent pooled browser crash recovery.
     source = replaceExact(
       source,
       'virtual-warm-context-and-asset-cache',
@@ -651,8 +612,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       ].join('\n'),
     );
 
-    // 3b. Fire instrumentation before releasing a --v8-code-cache or --pack-renderers session
-    // so failure screenshots and error-context ARIA snapshots capture the live page before cleanup.
     source = replaceExact(
       source,
       'v8-code-cache-before-close-artifacts',
@@ -660,7 +619,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       '        const closeReason = testInfo.status === "timedOut" ? "Test timeout of " + testInfo.timeout + "ms exceeded." : "Test ended.";\n        if (context.__bwV8Slot || context.__bwPackedSession) {\n          const __mwPw = __bwStoreCtx?.browserAcquireArgs?.playwright;\n          if (__mwPw?._instrumentation?.runBeforeCloseBrowserContext) {\n            await __mwPw._instrumentation.runBeforeCloseBrowserContext(context).catch(() => {});\n          }\n        }\n        await context.close({ reason: closeReason });',
     );
 
-    // 4. Consume pre-warmed untouched blank page in page fixture (saves ~20ms newPage cold latency)
     source = replaceExact(
       source,
       'virtual-warm-page-consume',
@@ -692,7 +650,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         `const chromeArguments = (await import(${JSON.stringify(pool)})).experimentArgs(this._innerDefaultArgs(options), ${JSON.stringify(chromiumArm)});` + pipeArgs);
     }
     if (lifecycle) {
-      // Subsequent documents get the utility world from the new-document script.
       source = replaceExact(source, 'blank-world-init',
         '              this._client._sendMayFail("Page.createIsolatedWorld", {',
         `              const createWorld = () => this._client._sendMayFail("Page.createIsolatedWorld", {`);
@@ -713,8 +670,7 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         if (world === "utility" && this.__mwCreateWorld && !data.context && !this._detachedScope.isClosed()) {
           const create = this.__mwCreateWorld;
           if (!this.__mwPendingWorld) {
-            // _sendMayFail resolves undefined on protocol failure. A successful
-            // reply is not the context: only contextCreated confirms the world.
+            // Only contextCreated confirms the world; a successful command does not.
             const attempt = async () => {
               for (let i = 0; i < 2; ++i) {
                 const reply = await create().catch(() => undefined);
@@ -734,8 +690,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       source = replaceExact(source, 'blank-world-clear', 'contextCreated(world, context2) {',
         'contextCreated(world, context2) {\n        if (world === "utility") this.__mwCreateWorld = undefined;');
     }
-    // Treat the virtual worker's dispatch frame like Playwright's own runner
-    // frames. Otherwise test.step({box:true}) can point at runtimeBootstrap.
     source = replaceExact(
       source,
       'virtual-boxed-stack-prefix',
@@ -744,8 +698,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
     );
 
     if (enabled(process.env.MILLWRIGHT_EXPERIMENT_RACE_STACKS)) {
-      // Capture at the call site, but only pay for source mapping when
-      // LongStandingScope.close actually needs to clone the error.
       source = replaceExact(
         source,
         'experiment-race-stack-capture',
@@ -761,8 +713,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
     }
 
     if (fastStacks) {
-      // 1. Direct V8 CallSite extraction in captureLibraryStackTrace() — avoids formatting,
-      //    joining, splitting, and regex-parsing ~45 internal/node frames per Playwright API call.
       source = replaceExact(
         source,
         'exp-captureLibraryStackTrace-direct',
@@ -816,7 +766,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
           '  const mapFast = origPrepare ? __mwSmsRef._fastMapPosition : null;',
           '  const playwrightCoreDir = coreDir();',
           '  const len = callSites.length;',
-          '  // First pass: skip internal/node frames & detect eval fallback + find apiName boundary',
           '  let apiName = "";',
           '  let prevIsLib = false;',
           '  let prevSite = null;',
@@ -832,7 +781,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
           '    let line = cs.getLineNumber() || 0;',
           '    let column = cs.getColumnNumber() || 0;',
           '    let mappedPos = null;',
-          '    // Only check source maps if the raw file could be a user file (or not coreBundle)',
           '    const rawNorm = rawFile.startsWith("file://") ? fileURLToPath(rawFile) : rawFile;',
           '    const isRawLib = !!playwrightCoreDir && rawNorm.startsWith(playwrightCoreDir);',
           '    if (!isRawLib && mapFast) {',
@@ -876,9 +824,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         ].join('\n'),
       );
 
-      // 2. Skip 200-frame V8 stack walk in CRSession.send() when ProtocolError is never surfaced.
-      //    Reconstruct in the awaiting send frame (not the transport callback)
-      //    so V8 retains async callers. Diagnostics also preserve sync callers.
       source = replaceExact(
         source,
         'exp-protocol-error-lazy',
@@ -928,8 +873,8 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
           '        return this.send(method, params2).catch((error) => debugLogger.log("error", error));',
           '      }',
           '      _onMessage(object) {',
-          '        if (object.id && this._callbacks.has(object.id)) {',
-          '          const callback = this._callbacks.get(object.id);',
+          '        const callback = object.id && this._callbacks.get(object.id);',
+          '        if (callback) {',
           '          this._callbacks.delete(object.id);',
           '          if (object.error) {',
           '            callback.reject({ type: "error", message: object.error.message });',
@@ -965,7 +910,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
     }
 
     if (enabled(process.env.MILLWRIGHT_EXP_CHANNEL_FASTPATH)) {
-      // 1. Pooled CSPRNG createGuid() — 256x fewer OpenSSL randomFillSync crossings, 100% CSPRNG hex.
       source = replaceExact(
         source,
         'exp-pooled-createGuid',
@@ -986,7 +930,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         ].join('\n'),
       );
 
-      // 2. Cache maybeFindValidator lookups + hoist Object.entries(s) in tObject(s).
       source = replaceExact(
         source,
         'exp-maybeFindValidator-cache',
@@ -1050,7 +993,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         ].join('\n'),
       );
 
-      // 3. Cache validated channel method closures per owner in _createChannel().
       source = replaceExact(
         source,
         'exp-createChannel-cache',
@@ -1125,12 +1067,9 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
         ].join('\n'),
       );
     }
-    // Fold slot-specific switches into Playwright's defaults; Chromium only
-    // honors the last occurrence of --disable-features.
     source = replaceExact(
       source,
       'v8-slot-features',
-      // BiDi Chromium also initializes chromeArguments, but guards SwiftShader.
       '        const chromeArguments = [...chromiumSwitches()];\n        chromeArguments.push("--enable-unsafe-swiftshader");',
       `        const chromeArguments = [...chromiumSwitches()];
         if (args.includes("--disable-features=BackgroundResourceFetch")) {
@@ -1148,8 +1087,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
     );
 
     if (process.env.MILLWRIGHT_EXPERIMENT_NO_STREAM === '1') {
-      // Append to the pinned feature list. A second --disable-features
-      // argument would replace Playwright's defaults.
       source = replaceExact(
         source,
         'experiment-module-cache',
@@ -1158,7 +1095,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       );
     }
 
-    // Defect fix #1: trial: true never dispatches page input events even with force: true or dragAndDrop (dom.ts:456)
     source = replaceExact(
       source,
       'defect-trial-blocks-input-with-force-and-drag',
@@ -1166,7 +1102,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       'progress3.log(`  performing ${actionName} action`);\n          if (!(options.trial && (force || actionName === "move and up" || actionName === "move and down")))\n            await action(progress3, point);',
     );
 
-    // res_fresh_context_default_and_clean_reuse: resetForReuse clears permissions, geolocation, extraHTTPHeaders, offline
     source = replaceExact(
       source,
       'reuse-context-hygiene-reset',
@@ -1181,7 +1116,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       ].join('\n'),
     );
 
-    // Tier-1 Security T1-01: bind internal SOCKS5 forwarder strictly to 127.0.0.1 and close on browser launch failure
     source = replaceExact(
       source,
       'security-t1-01-socks-loopback',
@@ -1195,7 +1129,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       'let browser;\n        try {\n          browser = await controller.run((progress2) => browserType.launch(progress2, launchOptions), launchOptions.timeout);\n        } catch (launchErr) {\n          if (socksProxy) await socksProxy.close().catch(() => {});\n          throw launchErr;\n        }',
     );
 
-    // Tier-1 Security T1-02: never allow PWTEST_UNDER_TEST to bypass filterLaunchOptions remote RCE guards
     source = replaceExact(
       source,
       'security-t1-02-filter-launch-options-firefox',
@@ -1209,7 +1142,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       'executablePath: allowUnsafe ? options.executablePath : void 0,',
     );
 
-    // Tier-1 Security T1-03: GET /json on launchServer must never disclose secret wsPath token
     source = replaceExact(
       source,
       'security-t1-03-hide-wspath-json',
@@ -1217,7 +1149,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       'response2.end(JSON.stringify({\n                ok: true\n              }));',
     );
 
-    // Tier-1 Security T1-06: _isAllowedOrigin must validate exact host:port (prevent cross-port CSWSH on loopback)
     source = replaceExact(
       source,
       'security-t1-06-cswsh-origin-port',
@@ -1255,7 +1186,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       ].join('\n'),
     );
 
-    // Tier-1 Security T1-15: BrowserContextDispatcher.createTempFiles rejects '..' / '.' / path separators in rootDirName
     source = replaceExact(
       source,
       'security-t1-15-createTempFiles-rootDirName',
@@ -1263,9 +1193,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       'const tempDirWithRootName = params2.rootDirName ? (() => { const base = import_path35.default.basename(params2.rootDirName); if (!base || base === "." || base === ".." || base !== params2.rootDirName || /[\\\\/]/.test(params2.rootDirName)) throw new Error("Invalid rootDirName: " + params2.rootDirName); return import_path35.default.join(tmpDir, base); })() : tmpDir;',
     );
 
-    // Zero-Fork Stock-Chromium Lazy Paint Driver (--lazy-paint) on CRPage / CRPDF:
-    // Drives HeadlessExperimental.beginFrame({ noDisplayUpdates: true }) during normal test steps
-    // and wakes display paint on demand for Page.captureScreenshot, Page.startScreencast, and Page.printToPDF.
     const lazyPaintPrelude = [
       `const { attachLazyPaintDriver: __mwAttachLazyPaint } = require(${JSON.stringify(lazyPaintDriverPath)});`,
       `const { attachTimewarpCDP: __mwAttachTimewarp } = require(${JSON.stringify(timewarpPath)});`,
@@ -1279,8 +1206,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       'this._mainFrameSession = new FrameSession(this, client, targetId, null);\n        __mwAttachLazyPaint(client, this._page);\n        __mwAttachTimewarp(client);',
     );
 
-    // Focus runs in Playwright's utility world, bypassing DOM.getBoxModel.
-    // A target still hidden pending layout silently ignores focus in Chromium.
     source = replaceExact(
       source,
       'lazy-paint-focus-layout',
@@ -1369,7 +1294,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       `const { workerHostPool: __bwHostPool } = require(${JSON.stringify(workerHostPoolPath)});`,
     ].join('\n') + '\n';
 
-    // Hook Dispatcher.run to initialize Rust AIMD + optional cross-runner work-stealing + clean pool shutdown
     source = replaceExact(
       source,
       'sched-dispatcher-run-init',
@@ -1427,8 +1351,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       ].join('\n'),
     );
 
-    // Tear down worker-host pool and browser pools inside Dispatcher.stop() AFTER all workers
-    // have gracefully closed (so __env_produced__ and worker-scoped fixture teardown complete first).
     source = replaceExact(
       source,
       'sched-dispatcher-stop-teardown',
@@ -1465,12 +1387,10 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       ].join('\n'),
     );
 
-    // Only an explicitly skipped or executed group can acknowledge its lease.
     source = replaceExact(source, 'worksteal-skipped',
       '    if (jobDispatcher.skipWholeJob())\n      return;',
       '    if (jobDispatcher.skipWholeJob())\n      return true;');
 
-    // Keep retries/remaining jobs bound to their work-stealing lease until all local attempts complete
     source = replaceExact(
       source,
       'worksteal-preserve-lease-on-retries',
@@ -1509,7 +1429,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       ].join('\n'),
     );
 
-    // Keep Dispatcher open while cross-runner work-stealing claims or wait-retries are in-flight
     source = replaceExact(
       source,
       'worksteal-check-finished-and-redundancy',
@@ -1542,7 +1461,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       ].join('\n'),
     );
 
-    // Hook Dispatcher._scheduleJob to consult Rust AIMD admission ceiling & pull from Rust work-stealing coordinator
     source = replaceExact(
       source,
       'sched-dispatcher-schedule-job',
@@ -1681,8 +1599,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
       ].join('\n'),
     );
 
-    // Prune un-stolen tests from BlobReporter onProject payloads in work-stealing mode
-    // so `npx playwright merge-reports` merges dynamic-sharding blobs with zero phantom skips.
     source = replaceExact(
       source,
       'worksteal-blob-reporter-prune',
@@ -1725,8 +1641,6 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
     if (!fastStacks) {
       return source;
     }
-    // Zero-clone source-map-support prepareStackTrace + fast _fastMapPosition export.
-    // Format mapped frames directly instead of allocating a wrapper and closures per frame.
     source = replaceExact(
       source,
       'exp-sms-zero-clone-prepareStackTrace',
@@ -1857,12 +1771,10 @@ if (!globalThis.__MILLWRIGHT_PATCH_LOADER_INSTALLED__) {
     return source;
   }
 
-  // Hook Module.prototype._compile so Playwright's own transform/pirates hook on Module._extensions['.js']
-  // can never bypass Millwright's in-memory patches.
   const prototype = Module.prototype as Module & { _compile(content: string, filename: string): unknown };
   const origCompile = prototype._compile;
   prototype._compile = function millwrightCompile(content: string, filename: string) {
-    const normalized = String(filename || '').replace(/\\/g, '/');
+    const normalized = filename.includes('\\') ? filename.replaceAll('\\', '/') : filename;
     let patcher = null;
     if (normalized.endsWith('/playwright/lib/globals.js')) {
       patcher = patchGlobalsJs;

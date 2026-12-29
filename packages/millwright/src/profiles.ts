@@ -1,11 +1,5 @@
 import type { NormalizedConfig, Profile } from './types/contracts.js';
 
-// Named Millwright workload profiles (`--profile=<name>` / `MILLWRIGHT_PROFILE` / `profile` config key).
-//
-// Profiles are thin, explicit, overridable presets sitting between built-in defaults and
-// project config overrides:
-//   built-in defaults < named profile defaults < millwright.config.* < MILLWRIGHT_* env < explicit CLI flags.
-
 const PROFILES: Readonly<Record<Profile, Readonly<NormalizedConfig>>> = Object.freeze({
   compat: Object.freeze({
     workerIsolation: 'process',

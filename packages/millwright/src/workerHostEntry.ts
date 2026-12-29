@@ -12,15 +12,8 @@ interface WorkerEntry {
   exited: boolean;
 }
 
-// Child worker-host entrypoint for Millwright's Option B `M x K` Hybrid Node Sharding.
-//
-// Each child host is a normal OS Node process forked by the single Playwright coordinator.
-// Inside this host, K logical virtual workers share one loaded Playwright runtime and one
-// local pooled Chromium root over CDP pipes, multiplexed over a single Node IPC channel.
-
 import fs = require('node:fs');
 
-// Apply Millwright's in-memory Playwright patches BEFORE loading @playwright/test
 require('./patchLoader.js');
 require('@playwright/test');
 
@@ -52,7 +45,6 @@ function safeIpcSend(payload: HostEvent) {
   return false;
 }
 
-// Expose coordinator control bridge so packedRendererPool & v8CodeCachePool stay decoupled from IPC details
 globalThis.__MILLWRIGHT_HOST_BRIDGE__ = {
   hostId: Number(process.env.MILLWRIGHT_WORKER_HOST_ID || '0'),
   hostGen: Number(process.env.MILLWRIGHT_WORKER_HOST_GEN || '1'),
@@ -103,7 +95,6 @@ function getWorkerFactory(entryScript: string) {
   return cachedWorkerFactory;
 }
 
-// vwId -> { entryScript, startingEnv, store, exited }
 const activeWorkers = new Map<number, WorkerEntry>();
 
 function finishVirtualWorker(vwId: number, code: ExitCode, signal: NodeJS.Signals | null = null) {
@@ -135,7 +126,6 @@ async function teardownAndExit(code = 0, sendAck = false) {
     return;
   shuttingDown = true;
 
-  // Hard force-exit guard so a wedged Chromium close cannot leave an orphan host process
   const forceTimer = setTimeout(() => {
     process.exit(code || 1);
   }, 3500);
@@ -167,12 +157,10 @@ async function teardownAndExit(code = 0, sendAck = false) {
   }
 }
 
-// Kernel EOF on parent death (including SIGKILL) triggers 'disconnect' immediately
 process.on('disconnect', () => {
   void teardownAndExit(0, false);
 });
 
-// Belt-and-suspenders parent-PID watchdog in case parent dies and reparents this host
 if (expectedCoordPid > 0) {
   const ppidWatch = setInterval(() => {
     if (process.ppid !== expectedCoordPid) {
@@ -281,7 +269,6 @@ process.on('message', (packet: HostCommand) => {
           emitProducedEnv(vwId, entry);
         } catch (err) {
           if (!(err instanceof VirtualWorkerExitError)) {
-            // Ignore teardown noise on graceful stop
           }
         } finally {
           finishVirtualWorker(vwId, 0, null);

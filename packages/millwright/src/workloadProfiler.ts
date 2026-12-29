@@ -61,14 +61,6 @@ type Report = Omit<JSONReport, 'config'> & {
   };
 };
 
-// Compatibility & Concurrency-Density Workload Profiler (`millwright profile`).
-//
-// Audits Playwright config + spec files statically for Millwright mode compatibility,
-// optionally runs a lightweight instrumented sample execution to measure whole-tree PSS,
-// per-worker memory footprint, I/O-wait vs CPU ratio, coordinator event-loop lag, HTTP asset
-// cacheability, and test duration skew, then recommends a validated `millwright.config.json`
-// optimized for safe concurrency density (tests/min/GiB) and CI fleet tail elimination.
-
 import { spawn } from 'node:child_process';
 import fs = require('node:fs');
 import http = require('node:http');
@@ -78,7 +70,7 @@ import path = require('node:path');
 import { validateAndNormalizeConfig } from './configLoader.js';
 import { runAutotune, formatAutotune } from './autotuner.js';
 
-const CLK_TCK = 100; // Linux USER_HZ
+const CLK_TCK = 100;
 const SAMPLE_INTERVAL_MS = 200;
 const FIXED_BASELINE_MIB = 160;
 const MIN_MIB_PER_WORKER = 15;
@@ -303,7 +295,6 @@ function resolveBaseConfig(configPath: string | null, configSource: string) {
   if (candidates.length === 0)
     return null;
 
-  // Prefer a candidate that clearly looks like a Playwright config
   for (const cand of candidates) {
     const cClean = stripCommentLines(cand.source);
     if (
@@ -578,8 +569,6 @@ function buildCompatibilityAudit({
     if (/^http:\/\//i.test(u)) sawHttp = true;
     else if (/^https:\/\//i.test(u)) sawHttps = true;
   }
-  // The proxy also sees browser background traffic and third-party assets.
-  // Only infer the target from aggregate counts when no base URL is known.
   if (!baseUrls.length && assetCache) {
     if ((assetCache.hits || 0) + (assetCache.misses || 0) + (assetCache.bypassed || 0) > 0) {
       sawHttp = true;
@@ -811,9 +800,7 @@ class ProcessTreeTracker {
         statMap.set(pid, { ppid, pgrp, cpuSec });
         if (!children.has(ppid)) children.set(ppid, []);
         children.get(ppid)!.push(pid);
-      } catch {
-        // Exited mid-scan
-      }
+      } catch {}
     }
 
     const q: number[] = [];
@@ -1226,8 +1213,6 @@ process.on('exit', () => {
   );
 }
 
-// A renderer can be killed even if the coordinator survives. A shared
-// cgroup can over-report kills, so conservatively reject that measurement.
 function oomKillCount() {
   try {
     const group = fs.readFileSync('/proc/self/cgroup', 'utf8').match(/^0::(.*)$/m)?.[1] || '/';
@@ -1653,7 +1638,6 @@ function buildRecommendations(audit: Audit, sample: Sample | null) {
     reasons.push('Static-only audit found no virtual-worker blockers — using "balanced" default (run without --static-only to measure I/O wait).');
   }
 
-  // Concurrency capacity sizing on 2-vCPU / 8 GiB and 4-vCPU / 16 GiB CI runners (35% RAM headroom)
   const measuredMiBPerWorker = sample ? sample.estimatedMiBPerWorker : 80;
   const effectiveMiBPerWorker = recommendedProfile === 'io-dense'
     ? Math.max(MIN_MIB_PER_WORKER, Math.round(measuredMiBPerWorker * 0.45))
@@ -1662,7 +1646,7 @@ function buildRecommendations(audit: Audit, sample: Sample | null) {
   const ioRatio = sample ? Math.max(1, sample.testWallToCpuRatio) : 1.5;
 
   function sizeRunner(vcpus: number, ramGiB: number) {
-    const usableMiB = ramGiB * 1024 * 0.65; // Leave 35% RAM headroom
+    const usableMiB = ramGiB * 1024 * 0.65;
     const ramCeilingWorkers = Math.max(2, Math.floor((usableMiB - baseMiB) / effectiveMiBPerWorker));
     let cpuCap;
     if (recommendedProfile === 'compat') {
@@ -1686,8 +1670,6 @@ function buildRecommendations(audit: Audit, sample: Sample | null) {
       ? Math.max(2, Math.min(8, vcpus * 2))
       : null;
 
-    // nodeHosts=1 by default (always 1 on 2 vCPUs);
-    // nodeHosts=2 on >=4 vCPUs ONLY when projected high concurrency saturates Node coordinator.
     let nodeHosts = 1;
     let projectedNodeUtilPct = null;
     if (sample && sample.sampleWorkers > 0) {
@@ -1720,7 +1702,6 @@ function buildRecommendations(audit: Audit, sample: Sample | null) {
       rendererLimit,
       estimatedPeakMiB,
       projectedNodeUtilPct,
-      // Keep the schema, but do not extrapolate throughput from one worker count.
       projectedTestsPerMin: null,
       projectedTestsPerMinPerGiB: null,
     };
@@ -1744,7 +1725,6 @@ function buildRecommendations(audit: Audit, sample: Sample | null) {
       ? `Duration skew is balanced (${sample.durationSkew}x max/p50; max=${sample.maxMs}ms) — single-runner high density or static sharding is efficient; add \`millwright coord\` if suite grows skewed.`
       : 'Run without --static-only to measure duration skew and evaluate `millwright coord` dynamic work-stealing.');
 
-  // Build validated millwright.config.json object
   const recommendedConfig: FileConfig = {
     profile: recommendedProfile,
   };
@@ -1757,7 +1737,6 @@ function buildRecommendations(audit: Audit, sample: Sample | null) {
     };
   }
 
-  // Guarantee generated config passes Millwright's strict schema validator!
   validateAndNormalizeConfig(recommendedConfig, 'recommendedConfig');
 
   return {

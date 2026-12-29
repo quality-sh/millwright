@@ -4,12 +4,10 @@ import os = require('node:os');
 import path = require('node:path');
 import { parseCliOverrides, validateAndNormalizeConfig } from './configLoader.js';
 
-
 function modes(cpus: number): { name: CandidateName; config: FileConfig; flags: string[] }[] {
   const rendererLimit = cpus >= 4 ? 8 : 4;
   const common = { assetCache: true, lazyPaint: true, browserRoots: 'auto' as const };
   const flags = ['--asset-cache', '--lazy-paint', '--browser-roots=auto'];
-  // Packed module sharing is a distinct path from persistent per-worker slots.
   return [
     { name: 'default', config: common, flags },
     { name: 'v8-code-cache', config: { ...common, v8CodeCache: true }, flags: [...flags, '--v8-code-cache'] },
@@ -62,7 +60,6 @@ async function runAutotune(options: AutotuneOptions, measure: Measure): Promise<
   try {
     const list = path.join(dir, 'tests.txt');
     fs.writeFileSync(list, slice.join('\n'));
-    // Mirror order to balance cold starts and drift. Never retry a rejected arm.
     for (const order of [arms, [...arms].reverse()]) {
       for (const arm of order) {
         if (arm.probes.some(p => rejection(p, slice, memoryMiB))) continue;
@@ -77,7 +74,6 @@ async function runAutotune(options: AutotuneOptions, measure: Measure): Promise<
     const wallSec = probes.reduce((sum, p) => sum + p.wallSec, 0);
     const passed = probes.reduce((sum, p) => sum + p.testsPassed, 0);
     const peakMiB = Math.max(...probes.map(p => p.peakPssMiB));
-    // Nearest rank includes the slowest test for slices smaller than 20.
     const p95Ms = Math.max(...probes.map(p => p.durationsMs[Math.ceil(p.durationsMs.length * .95) - 1] ?? 0));
     const disqualified = probes.map(p => rejection(p, slice, memoryMiB)).find(Boolean) ?? null;
     return { name, passed, total: count * probes.length, wallSec, testsPerMin: passed * 60 / wallSec, p95Ms, peakMiB, disqualified };

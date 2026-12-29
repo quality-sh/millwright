@@ -1,21 +1,5 @@
 import { singleFlight } from './singleFlight.js';
 
-// Zero-Fork Stock-Chromium V8 Bytecode Cache Pool (--v8-code-cache).
-//
-// Uses slot-scoped persistent Chromium contexts backed by RAM tmpfs (/dev/shm when writable,
-// falling back to os.tmpdir()). A reused profile does not guarantee bytecode reuse.
-//
-// Between tests on a slot, Millwright resets browser state:
-// - Opens a fresh untouched about:blank anchor page and closes every page touched by the prior test.
-// - Clears all cookies via CDP Network.clearBrowserCookies.
-// - Evicts mutable HTTP responses through the slot's loopback proxy.
-// - Clears localStorage, sessionStorage, IndexedDB, CacheStorage, WebSQL, ServiceWorkers,
-//   shared storage, and interest groups for every origin touched during the test via
-//   CDP Storage.clearDataForOrigin.
-// - Clears permissions, unroutes custom handlers, and resets context overrides.
-//
-// launchPersistentContext adds one Chromium browser per slot.
-
 import fs = require('node:fs');
 import os = require('node:os');
 import path = require('node:path');
@@ -106,47 +90,39 @@ function stableContextSignature(options: Options) {
 
 function resolveTmpfsBaseDir() {
   try {
-    if (fs.existsSync('/dev/shm')) {
-      fs.accessSync('/dev/shm', fs.constants.W_OK | fs.constants.X_OK);
-      return '/dev/shm';
-    }
+    fs.accessSync('/dev/shm', fs.constants.W_OK | fs.constants.X_OK);
+    return '/dev/shm';
   } catch {
-    // Fall back to os.tmpdir()
-  }
-  return os.tmpdir();
-}
-
-function recordOriginFromUrl(rawUrl: string, originSet: Set<string>) {
-  if (!rawUrl || typeof rawUrl !== 'string')
-    return;
-  if (!rawUrl.startsWith('http://') && !rawUrl.startsWith('https://'))
-    return;
-  try {
-    const u = new URL(rawUrl);
-    if (u.origin && u.origin !== 'null')
-      originSet.add(u.origin);
-  } catch {
-    // Ignore malformed URLs
+    return os.tmpdir();
   }
 }
 
-function attachPageOriginTracker(page: Page, originSet: Set<string>) {
-  if (!page || page.__mwV8OriginTracked)
-    return;
-  page.__mwV8OriginTracked = true;
+function recordOriginFromUrl(rawUrl: string, origins: Set<string>) {
+  if (typeof rawUrl !== 'string' || (!rawUrl.startsWith('http://') && !rawUrl.startsWith('https://'))) return;
   try {
-    recordOriginFromUrl(page.url(), originSet);
+    const origin = new URL(rawUrl).origin;
+    origins.add(origin);
+    return origin;
   } catch {}
-  page.on('framenavigated', (frame) => {
+}
+
+function attachPageOriginTracker(page: Page, origins: Set<string>) {
+  if (!page || page.__mwV8OriginTracked) return;
+  page.__mwV8OriginTracked = true;
+  let lastOrigin = '';
+  const track = (source: { url(): string }) => {
+    let url;
     try {
-      recordOriginFromUrl(frame.url(), originSet);
-    } catch {}
-  });
-  page.on('request', (req) => {
-    try {
-      recordOriginFromUrl(req.url(), originSet);
-    } catch {}
-  });
+      url = source.url();
+    } catch {
+      return;
+    }
+    if (lastOrigin && url.startsWith(lastOrigin + '/') && origins.has(lastOrigin)) return;
+    lastOrigin = recordOriginFromUrl(url, origins) ?? '';
+  };
+  track(page);
+  page.on('framenavigated', track);
+  page.on('request', track);
 }
 
 class V8CodeCachePool {
@@ -159,7 +135,6 @@ class V8CodeCachePool {
   misses;
 
   constructor() {
-    // key -> slot { key, userDataDir, context, realClose, anchorPage, origins, defaultContextOptions, alive, leased, releasePromise }
     this._slots = new Map();
     this._creating = new Map();
     this._seeds = new Map();
@@ -181,9 +156,7 @@ class V8CodeCachePool {
       for (const dir of this._createdDirs) {
         try {
           fs.rmSync(dir, { recursive: true, force: true });
-        } catch {
-          // Ignore errors on process exit
-        }
+        } catch {}
       }
       this._createdDirs.clear();
     });
@@ -193,8 +166,6 @@ class V8CodeCachePool {
     if (process.env.MILLWRIGHT_V8_PRESEED_URL || count > 10 ||
         (use.trace && use.trace !== 'off') || (use.video && use.video !== 'off'))
       return;
-    // Predict the pinned Playwright fixture defaults. acquire() still requires
-    // an exact match at dispatch, including any per-test overrides.
     const options: Options = {
       acceptDownloads: true, bypassCSP: false, colorScheme: 'light', hasTouch: false,
       ignoreHTTPSErrors: false, isMobile: false, javaScriptEnabled: true, locale: 'en-US',
@@ -241,18 +212,15 @@ class V8CodeCachePool {
         }
         return slot;
       }
-      // Dead or stale slot — clean it up and recreate
       if (!slot.alive) {
         if (this._slots.get(key) !== slot) return null;
         this._slots.delete(key);
         this._removeDir(slot.userDataDir);
       } else {
-        // Slot is somehow currently leased (e.g. second concurrent context inside one test): fall back
         return null;
       }
     }
 
-    // Persistent slots are exclusive: a concurrent caller uses an isolated context.
     if (this._creating.has(key)) return null;
     return singleFlight(this._creating, key, async () => {
       this._ensureExitCleanup();
@@ -281,7 +249,6 @@ class V8CodeCachePool {
         if (!slot.alive) throw new Error('V8 seed reset failed');
       }
     } finally {
-      // Flush Simple Cache indexes before any reader can copy the profile.
       await slot.realClose();
     }
     console.log('[millwright] V8 seed ready after two loads');
@@ -292,7 +259,6 @@ class V8CodeCachePool {
   async _createSlot(playwright: Playwright, launchOptions: LaunchOptions, combinedContextOptions: Options, key: string, slotId: string|number, seed?: string) {
     const baseDir = resolveTmpfsBaseDir();
     const coordTag = process.env.MILLWRIGHT_COORD_PID ? `${process.env.MILLWRIGHT_COORD_PID}-` : '';
-    // Never reopen a retired profile, even if removal failed.
     const userDataDir = fs.mkdtempSync(path.join(baseDir, `millwright-v8cc-${coordTag}${process.pid}-${slotId}-`));
     this._createdDirs.add(userDataDir);
     globalThis.__MILLWRIGHT_HOST_BRIDGE__?.notifyV8DirAdd(userDataDir);
@@ -352,8 +318,6 @@ class V8CodeCachePool {
       releasePromise: null,
     };
 
-    // A storage reset cannot revoke code installed on the context. Retire
-    // the profile before creating any new page that could execute that code.
     for (const method of (['addInitScript', 'exposeFunction', 'exposeBinding', 'routeWebSocket'] as const)) {
       const install = context[method];
       Object.assign(context, {
@@ -365,7 +329,6 @@ class V8CodeCachePool {
     }
 
     context.__bwV8Slot = slot;
-    // Avoid broadcasting unchanged emulation options to every target.
     for (const method of (['setOffline', 'setExtraHTTPHeaders', 'setGeolocation'] as const)) {
       const apply = context[method];
       Object.assign(context, {
@@ -379,7 +342,6 @@ class V8CodeCachePool {
       context.__bwWarmPage = anchorPage;
     }
 
-    // Keep the Chromium process only if the slot can be reset.
     context.close = async () => {
       await this.release(slot);
     };
@@ -434,25 +396,16 @@ class V8CodeCachePool {
       const ctx = slot.context;
       const oldPages = ctx.pages();
 
-      // Session storage dies with the old pages. A cookie domain isn't a
-      // storage origin (it has no port); clear cookies profile-wide instead.
       for (const p of oldPages) {
         recordOriginFromUrl(p.url(), slot.origins);
         for (const f of p.frames())
           recordOriginFromUrl(f.url(), slot.origins);
       }
-      // Start the replacement before closing old targets. Do not clear data
-      // until all pagehide handlers have finished writing.
       const defaults = slot.defaultContextOptions || {};
       const fast = process.env.MILLWRIGHT_V8_FAST_RESET === '1';
-      // On clean slots Target.createTarget and Target.closeTarget travel
-      // in order on the same browser pipe. Overlap renderer initialization
-      // with close, but never race interception/emulation changes with it.
       const overlap = fast && ctx._routes?.length === 0 && !slot.overrides.size &&
         !defaults.offline && !defaults.extraHTTPHeaders;
       const closePages = () => oldPages.filter(p => !p.isClosed()).map(p => p.close());
-      // Only borrow a stateful session on a target we are about to destroy.
-      // Busy proxies, page routing and other partitions use the clean document.
       const old = (oldPages[0] as InternalPage);
       const delegate = overlap && process.env.MILLWRIGHT_V8_IN_PLACE !== '0' &&
         oldPages.length === 1 && old._routes?.length === 0 &&
@@ -473,7 +426,6 @@ class V8CodeCachePool {
         slot.overrides.has('setGeolocation') && ctx.setGeolocation(defaults.geolocation ?? null),
         ...closeOld(),
       ]);
-      // On the replacement target borrow only for stateless commands.
       const borrowed = overlap && !slot.proxy.mutable.size && ctx.newCDPSession === slot.sessionFactory &&
         pageDelegate(freshBlank)?._mainFrameSession?._client;
       const [cdp] = await Promise.all([
@@ -482,8 +434,6 @@ class V8CodeCachePool {
       ]);
       let anchor = freshBlank;
       try {
-        // A tunneled response has no observable cache policy. Never reuse
-        // its profile, or issue an eviction through an untrusted path.
         if ([...slot.origins].some(origin => origin.startsWith('https:') && origin !== slot.proxy.origin?.origin))
           throw new Error('Untracked HTTPS partition');
         await Promise.all([
@@ -496,8 +446,6 @@ class V8CodeCachePool {
         if (borrowed && slot.proxy.mutable.size)
           throw new Error('Late mutable response during cleanup');
         if (slot.proxy.mutable.size) {
-          // Keep the eviction document out of the next test's history.
-          // Build its untouched replacement while the local POSTs run.
           [anchor] = await Promise.all([
             workerStorage.exit(() => ctx.newPage()),
             slot.proxy.evict(freshBlank, slot.origins, cdp),
@@ -507,7 +455,6 @@ class V8CodeCachePool {
         if (!borrowed) await cdp.detach();
       }
 
-      // Reset Playwright-level context state
       if (defaults.extraHTTPHeaders) await ctx.setExtraHTTPHeaders(defaults.extraHTTPHeaders);
       if (defaults.offline) await ctx.setOffline(true);
       slot.overrides.clear();
@@ -543,7 +490,6 @@ class V8CodeCachePool {
     try {
       fs.rmSync(dir, { recursive: true, force: true });
     } catch {
-      // Leave the path registered for shutdown cleanup.
       return;
     }
     this._createdDirs.delete(dir);
@@ -562,9 +508,7 @@ class V8CodeCachePool {
             await slot.releasePromise.catch(() => {});
           if (slot.alive && slot.realClose)
             await slot.realClose().catch(() => {});
-        } catch {
-          // Ignore shutdown errors
-        } finally {
+        } catch {} finally {
           slot.alive = false;
           this._removeDir(slot.userDataDir);
         }
