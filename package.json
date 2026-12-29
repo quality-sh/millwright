@@ -8,6 +8,7 @@
     "millwright": "./packages/millwright/bin/millwright.mjs"
   },
   "scripts": {
+    "lint": "node --test eslint-rules/gates.test.mjs && eslint packages/millwright/src packages/millwright-effect/src packages/millwright-effect/test --max-warnings=0 && node scripts/check-effect-diagnostics.mjs",
     "build": "npm --prefix packages/millwright run build",
     "build:rust": "cargo build --release --bin millwright-sched",
     "stage:npm-binary": "node scripts/stage-npm-binary.mjs",
@@ -22,7 +23,11 @@
     "@playwright/test": "1.62.1"
   },
   "devDependencies": {
+    "@effect/language-service": "^0.87.5",
+    "@eslint/js": "^9.39.5",
     "@types/node": "^22.20.8",
-    "typescript": "5.9"
+    "eslint": "^9.39.5",
+    "typescript": "5.9",
+    "typescript-eslint": "^8.79.0"
   }
 }

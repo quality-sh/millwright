@@ -1,30 +1,37 @@
 import { replaceExact } from './exact.js';
-import { asyncContextPath, warmPoolPath, v8CodeCachePoolPath, packedRendererPoolPath, timewarpPath } from './runtime.js';
+import {
+  asyncContextPath,
+  warmPoolPath,
+  v8CodeCachePoolPath,
+  packedRendererPoolPath,
+  timewarpPath,
+} from './runtime.js';
 
-  // @provenance rule: rule_mw_virtual_artifact_scoping
+// @provenance rule: rule_mw_virtual_artifact_scoping
 export function patchPlaywrightIndexJs(source: string) {
-  const prelude = [
-    `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});`,
-    `const { warmContextPool: __bwWarmPool } = require(${JSON.stringify(warmPoolPath)});`,
-    `const { v8CodeCachePool: __bwV8Pool } = require(${JSON.stringify(v8CodeCachePoolPath)});`,
-    `const { packedRendererPool: __bwPackedPool } = require(${JSON.stringify(packedRendererPoolPath)});`,
-    `const { getTimewarpInitScript: __bwGetTimewarpScript } = require(${JSON.stringify(timewarpPath)});`,
-    `function __bwIsOwnTest(testInfo) {`,
-    `  const s = __bwAsyncCtx.workerStorage.getStore();`,
-    `  if (!s) return true;`,
-    `  return globals.currentTestInfo() === testInfo;`,
-    `}`,
-    `function __bwIsOwnContext(context, testInfo) {`,
-    `  const s = __bwAsyncCtx.workerStorage.getStore();`,
-    `  if (!s) return true;`,
-    `  if (context && context.__bwOwnerTestInfo) return context.__bwOwnerTestInfo === testInfo;`,
-    `  return globals.currentTestInfo() === testInfo;`,
-    `}`,
-    `function __bwFilterOwnedContexts(list, testInfo) {`,
-    `  if (!__bwAsyncCtx.workerStorage.getStore()) return list;`,
-    `  return list.filter((c) => c && c.__bwOwnerTestInfo === testInfo);`,
-    `}`,
-  ].join('\n') + '\n';
+  const prelude =
+    [
+      `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});`,
+      `const { warmContextPool: __bwWarmPool } = require(${JSON.stringify(warmPoolPath)});`,
+      `const { v8CodeCachePool: __bwV8Pool } = require(${JSON.stringify(v8CodeCachePoolPath)});`,
+      `const { packedRendererPool: __bwPackedPool } = require(${JSON.stringify(packedRendererPoolPath)});`,
+      `const { getTimewarpInitScript: __bwGetTimewarpScript } = require(${JSON.stringify(timewarpPath)});`,
+      `function __bwIsOwnTest(testInfo) {`,
+      `  const s = __bwAsyncCtx.workerStorage.getStore();`,
+      `  if (!s) return true;`,
+      `  return globals.currentTestInfo() === testInfo;`,
+      `}`,
+      `function __bwIsOwnContext(context, testInfo) {`,
+      `  const s = __bwAsyncCtx.workerStorage.getStore();`,
+      `  if (!s) return true;`,
+      `  if (context && context.__bwOwnerTestInfo) return context.__bwOwnerTestInfo === testInfo;`,
+      `  return globals.currentTestInfo() === testInfo;`,
+      `}`,
+      `function __bwFilterOwnedContexts(list, testInfo) {`,
+      `  if (!__bwAsyncCtx.workerStorage.getStore()) return list;`,
+      `  return list.filter((c) => c && c.__bwOwnerTestInfo === testInfo);`,
+      `}`,
+    ].join('\n') + '\n';
 
   source = scopeArtifacts(source);
   return prelude + patchBrowserFixtures(source);
@@ -58,10 +65,7 @@ function scopeArtifacts(source: string) {
   source = replaceExact(
     source,
     'virtual-csiListener-end-scope',
-    [
-      '      onApiCallEnd: (data) => {',
-      '        if (data.apiName === "tracing.group")',
-    ].join('\n'),
+    ['      onApiCallEnd: (data) => {', '        if (data.apiName === "tracing.group")'].join('\n'),
     [
       '      onApiCallEnd: (data) => {',
       '        if (!__bwIsOwnTest(testInfo))',

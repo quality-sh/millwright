@@ -1,11 +1,11 @@
+import { pathToFileURL } from 'node:url';
 import { replaceExact } from './exact.js';
-import path = require('node:path');
+import path from 'node:path';
 import { runtimeDir, lazyPaintDriverPath, timewarpPath } from './runtime.js';
-
 import { patchChannels } from './channels.js';
 import { patchStacks } from './stacks.js';
 
-interface CoreSettings {
+export interface CoreSettings {
   chromiumArm: string;
   lifecycle: boolean;
   strictIsolation: boolean;
@@ -16,12 +16,14 @@ interface CoreSettings {
   noStream: boolean;
 }
 
-  // @provenance rule: rule_mw_mega_stack
-  // @provenance rule: rule_mw_lazy_world
+// @provenance rule: rule_mw_mega_stack
+// @provenance rule: rule_mw_lazy_world
 export function patchCoreBundleJs(source: string, options: CoreSettings) {
   source = patchWorldLifecycle(source, options.chromiumArm, options.lifecycle);
   source = patchStacks(source, options.fastStacks, options.diagnostics, options.raceStacks);
-  if (options.channelFastPath) source = patchChannels(source, options.diagnostics);
+  if (options.channelFastPath) {
+    source = patchChannels(source, options.diagnostics);
+  }
   source = patchChromiumFeatures(source, options.noStream);
   source = patchIsolation(source, options.strictIsolation);
   return patchPaint(source);
@@ -29,17 +31,27 @@ export function patchCoreBundleJs(source: string, options: CoreSettings) {
 
 function patchWorldLifecycle(source: string, chromiumArm: string, lifecycle: boolean) {
   if (lifecycle || chromiumArm === 'v8-safe' || chromiumArm === 'v8-optin') {
-    const pool: string = require('node:url').pathToFileURL(path.join(runtimeDir, 'browserPool.mjs')).href;
-    const pipeArgs = '\n        chromeArguments.push(`--user-data-dir=${userDataDir}`);\n        chromeArguments.push("--remote-debugging-pipe");';
-    source = replaceExact(source, 'chromium-experiment-args',
+    const pool: string = pathToFileURL(path.join(runtimeDir, 'browserPool.mjs')).href;
+    const pipeArgs =
+      '\n        chromeArguments.push(`--user-data-dir=${userDataDir}`);\n        chromeArguments.push("--remote-debugging-pipe");';
+    source = replaceExact(
+      source,
+      'chromium-experiment-args',
       'const chromeArguments = this._innerDefaultArgs(options);' + pipeArgs,
-      `const chromeArguments = (await import(${JSON.stringify(pool)})).experimentArgs(this._innerDefaultArgs(options), ${JSON.stringify(chromiumArm)});` + pipeArgs);
+      `const chromeArguments = (await import(${JSON.stringify(pool)})).experimentArgs(this._innerDefaultArgs(options), ${JSON.stringify(chromiumArm)});` +
+        pipeArgs,
+    );
   }
   if (lifecycle) {
-    source = replaceExact(source, 'blank-world-init',
+    source = replaceExact(
+      source,
+      'blank-world-init',
       '              this._client._sendMayFail("Page.createIsolatedWorld", {',
-      `              const createWorld = () => this._client._sendMayFail("Page.createIsolatedWorld", {`);
-    source = replaceExact(source, 'blank-world-defer',
+      `              const createWorld = () => this._client._sendMayFail("Page.createIsolatedWorld", {`,
+    );
+    source = replaceExact(
+      source,
+      'blank-world-defer',
       '                worldName: this._crPage.utilityWorldName\n              });\n            }\n            const isInitialEmptyPage',
       `                worldName: this._crPage.utilityWorldName
               });
@@ -48,8 +60,11 @@ function patchWorldLifecycle(source: string, chromiumArm: string, lifecycle: boo
               else
                 createWorld();
             }
-            const isInitialEmptyPage`);
-    source = replaceExact(source, 'blank-world-demand',
+            const isInitialEmptyPage`,
+    );
+    source = replaceExact(
+      source,
+      'blank-world-demand',
       'return this._contextData.get(world).contextPromise.then(',
       `const data = this._contextData.get(world);
         let ready = data.contextPromise;
@@ -72,9 +87,14 @@ function patchWorldLifecycle(source: string, chromiumArm: string, lifecycle: boo
           }
           ready = this.__mwPendingWorld;
         }
-        return ready.then(`);
-    source = replaceExact(source, 'blank-world-clear', 'contextCreated(world, context2) {',
-      'contextCreated(world, context2) {\n        if (world === "utility") this.__mwCreateWorld = undefined;');
+        return ready.then(`,
+    );
+    source = replaceExact(
+      source,
+      'blank-world-clear',
+      'contextCreated(world, context2) {',
+      'contextCreated(world, context2) {\n        if (world === "utility") this.__mwCreateWorld = undefined;',
+    );
   }
   return source;
 }
@@ -212,19 +232,25 @@ function patchIsolation(source: string, strictIsolation: boolean) {
 
   if (strictIsolation) {
     const validate = 'function validateBrowserContextOptions(options, browserOptions) {';
-    source = replaceExact(source, 'strict-context-tls', validate, `${validate}
+    source = replaceExact(
+      source,
+      'strict-context-tls',
+      validate,
+      `${validate}
   if (options.ignoreHTTPSErrors || options.clientCertificates?.length)
-    throw new Error("[millwright] --strict-isolation forbids ignoreHTTPSErrors and clientCertificates");`);
+    throw new Error("[millwright] --strict-isolation forbids ignoreHTTPSErrors and clientCertificates");`,
+    );
   }
 
   return source;
 }
 
 function patchPaint(source: string) {
-  const lazyPaintPrelude = [
-    `const { attachLazyPaintDriver: __mwAttachLazyPaint } = require(${JSON.stringify(lazyPaintDriverPath)});`,
-    `const { attachTimewarpCDP: __mwAttachTimewarp } = require(${JSON.stringify(timewarpPath)});`,
-  ].join('\n') + '\n';
+  const lazyPaintPrelude =
+    [
+      `const { attachLazyPaintDriver: __mwAttachLazyPaint } = require(${JSON.stringify(lazyPaintDriverPath)});`,
+      `const { attachTimewarpCDP: __mwAttachTimewarp } = require(${JSON.stringify(timewarpPath)});`,
+    ].join('\n') + '\n';
   source = lazyPaintPrelude + source;
 
   source = replaceExact(

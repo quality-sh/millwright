@@ -1,31 +1,89 @@
 import type {
-  ClaimReply, ClaimRequest, ClaimResult, CompletionRequest, CompletionResult,
-  HeartbeatReply, HeartbeatRequest, Lease, LeaseRequest, TestGroup,
+  ClaimReply,
+  ClaimRequest,
+  ClaimResult,
+  CompletionRequest,
+  CompletionResult,
+  HeartbeatReply,
+  HeartbeatRequest,
+  Lease,
+  LeaseRequest,
+  TestGroup,
 } from './types/contracts.js';
-
-import crypto = require('node:crypto');
-import http = require('node:http');
-import https = require('node:https');
-import os = require('node:os');
-import path = require('node:path');
+import crypto from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
+import os from 'node:os';
+import path from 'node:path';
 
 function computeGroupKey(group: TestGroup, rootDir: string) {
   const projectId = String(group.projectId || '');
   const firstTest = group.tests && group.tests[0];
   const rawFile = firstTest?.location?.file || group.requireFile || '';
-  const relFile = rawFile && rootDir
-    ? path.relative(rootDir, rawFile).replace(/\\/g, '/')
-    : String(rawFile).replace(/\\/g, '/');
+  const relFile =
+    rawFile && rootDir ? path.relative(rootDir, rawFile).replace(/\\/g, '/') : String(rawFile).replace(/\\/g, '/');
   const testIds = (group.tests || [])
     .map((t) => (typeof t.titlePath === 'function' ? t.titlePath().join(' > ') : String(t.title || t.id || '')))
     .join(' | ');
-  const digest = crypto.createHash('sha1').update(`${projectId}\0${relFile}\0${testIds}`).digest('hex').slice(0, 12);
+  const digest = crypto
+    .createHash('sha1')
+    .update(`${projectId}\0${relFile}\0${testIds}`)
+    .digest('hex')
+    .slice(0, 12);
   return `${projectId}:${relFile}:${digest}`;
 }
 
-type SubmitCompletion = (url: string, method: 'POST', path: string, body: CompletionRequest, token: string) => Promise<unknown>;
+function isHeartbeat(value: unknown): value is HeartbeatReply {
+  return !!value && typeof value === 'object' && 'stop' in value && typeof value.stop === 'boolean';
+}
 
-function requestJson<T = unknown>(baseUrl: string, method: 'POST', routePath: string, bodyObj: object, authToken: string, timeoutMs = 15000): Promise<T> {
+function isCompletion(value: unknown): value is { accepted: boolean; stop: boolean } {
+  return isHeartbeat(value) && 'accepted' in value && typeof value.accepted === 'boolean';
+}
+
+function hasLease(value: object) {
+  return (
+    'lease_id' in value &&
+    typeof value.lease_id === 'number' &&
+    'group_key' in value &&
+    typeof value.group_key === 'string'
+  );
+}
+
+function isClaim(value: unknown): value is ClaimReply {
+  if (!value || typeof value !== 'object' || !('action' in value)) {
+    return false;
+  }
+  switch (value.action) {
+    case 'run':
+      return hasLease(value);
+    case 'stop':
+      return !('reason' in value) || typeof value.reason === 'string';
+    case 'wait':
+      return !('retry_after_ms' in value) || typeof value.retry_after_ms === 'number';
+    case 'done':
+      return true;
+    default:
+      return false;
+  }
+}
+
+type SubmitCompletion = (
+  url: string,
+  method: 'POST',
+  path: string,
+  body: CompletionRequest,
+  token: string,
+) => Promise<unknown>;
+
+function requestJson(
+  baseUrl: string,
+  method: 'POST',
+  routePath: string,
+  bodyObj: object,
+  authToken: string,
+  timeoutMs = 15000,
+): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const target = new URL(routePath, baseUrl.endsWith('/') ? baseUrl : baseUrl + '/');
     const transport = target.protocol === 'https:' ? https : http;
@@ -53,7 +111,7 @@ function requestJson<T = unknown>(baseUrl: string, method: 'POST', routePath: st
       (res) => {
         const chunks: Buffer[] = [];
         res.on('error', reject);
-        res.on('data', (c) => chunks.push(c));
+        res.on('data', (c: Buffer) => chunks.push(c));
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8');
           if ((res.statusCode || 500) >= 400) {
@@ -63,7 +121,11 @@ function requestJson<T = unknown>(baseUrl: string, method: 'POST', routePath: st
           try {
             resolve(text ? JSON.parse(text) : {});
           } catch (err) {
-            reject(new Error(`[millwright-coord] invalid JSON from ${routePath}: ${err instanceof Error ? err.message : String(err)}`));
+            reject(
+              new Error(
+                `[millwright-coord] invalid JSON from ${routePath}: ${err instanceof Error ? err.message : String(err)}`,
+              ),
+            );
           }
         });
       },
@@ -72,8 +134,9 @@ function requestJson<T = unknown>(baseUrl: string, method: 'POST', routePath: st
       req.destroy(new Error(`[millwright-coord] request timed out: ${method} ${routePath}`));
     });
     req.on('error', reject);
-    if (payload)
+    if (payload) {
       req.write(payload);
+    }
     req.end();
   });
 }
@@ -126,8 +189,9 @@ class WorkStealClient {
       let key = computeGroupKey(group, rootDir);
       const dup = seen.get(key) || 0;
       seen.set(key, dup + 1);
-      if (dup > 0)
+      if (dup > 0) {
         key = `${key}#${dup}`;
+      }
       this._groupByKey.set(key, group);
       specs.push({
         key,
@@ -135,7 +199,12 @@ class WorkStealClient {
         estimated_ms: Math.max(100, (group.tests?.length || 1) * 500),
       });
     }
-    specs.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    specs.sort((a, b) => {
+      if (a.key === b.key) {
+        return 0;
+      }
+      return a.key < b.key ? -1 : 1;
+    });
 
     const encRun = encodeURIComponent(this._runId);
     await requestJson(
@@ -148,27 +217,34 @@ class WorkStealClient {
   }
 
   startHeartbeat(onStop: () => void) {
-    if (this._heartbeatTimer)
+    if (this._heartbeatTimer) {
       return;
+    }
     const intervalMs = Math.max(1000, Number(process.env.MILLWRIGHT_HEARTBEAT_MS || 5000));
-    this._heartbeatTimer = setInterval(async () => {
-      if (this._activeLeases.size === 0 || this._stoppedByCoord)
+    const heartbeat = async () => {
+      if (this._activeLeases.size === 0 || this._stoppedByCoord) {
         return;
+      }
       const leaseIds = Array.from(this._activeLeases.keys());
       try {
         const encRun = encodeURIComponent(this._runId);
-        const res = await requestJson<HeartbeatReply>(
+        const res = await requestJson(
           this._coordUrl,
           'POST',
           `/v1/runs/${encRun}/heartbeat`,
           { runner_id: this._runnerId, lease_ids: leaseIds } satisfies HeartbeatRequest,
           this._authToken,
         );
-        if (res.stop && !this._stoppedByCoord) {
+        if (isHeartbeat(res) && res.stop && !this._stoppedByCoord) {
           this._stoppedByCoord = true;
           onStop?.();
         }
-      } catch {}
+      } catch {
+        return;
+      }
+    };
+    this._heartbeatTimer = setInterval(() => {
+      void heartbeat();
     }, intervalMs);
     this._heartbeatTimer.unref?.();
   }
@@ -185,13 +261,14 @@ class WorkStealClient {
   }
 
   async claimNext(preferredWorkerHashes: string[]): Promise<ClaimResult> {
-    if (this.isDrained())
+    if (this.isDrained()) {
       return { action: 'done' };
+    }
 
     this._inFlightClaims++;
     try {
       const encRun = encodeURIComponent(this._runId);
-      const res = await requestJson<ClaimReply>(
+      const res = await requestJson(
         this._coordUrl,
         'POST',
         `/v1/runs/${encRun}/claim`,
@@ -203,6 +280,9 @@ class WorkStealClient {
         this._authToken,
       );
 
+      if (!isClaim(res)) {
+        throw new Error('Invalid coordinator claim response');
+      }
       if (res.action === 'run' && res.group_key) {
         const group = this._groupByKey.get(res.group_key);
         if (!group) {
@@ -240,25 +320,37 @@ class WorkStealClient {
   }
 
   scheduleWaitRetry(delayMs: number, callback: () => void) {
-    if (this._waitTimer || this.isDrained())
+    if (this._waitTimer || this.isDrained()) {
       return;
-    this._waitTimer = setTimeout(() => {
-      this._waitTimer = null;
-      callback();
-    }, Math.max(50, delayMs));
+    }
+    this._waitTimer = setTimeout(
+      () => {
+        this._waitTimer = null;
+        callback();
+      },
+      Math.max(50, delayMs),
+    );
     this._waitTimer.unref?.();
   }
 
   // @provenance rule: rule_mw_lease_release
   async releaseLease(lease: Pick<Lease, 'leaseId' | 'groupKey'>) {
     this._activeLeases.delete(lease.leaseId);
-    await requestJson(this._coordUrl, 'POST', `/v1/runs/${encodeURIComponent(this._runId)}/release`, {
-      runner_id: this._runnerId, lease_id: lease.leaseId, group_key: lease.groupKey,
-    } satisfies LeaseRequest, this._authToken);
+    await requestJson(
+      this._coordUrl,
+      'POST',
+      `/v1/runs/${encodeURIComponent(this._runId)}/release`,
+      {
+        runner_id: this._runnerId,
+        lease_id: lease.leaseId,
+        group_key: lease.groupKey,
+      } satisfies LeaseRequest,
+      this._authToken,
+    );
   }
 
   async releaseAll() {
-    await Promise.all(Array.from(this._activeLeases.values(), lease => this.releaseLease(lease)));
+    await Promise.all(Array.from(this._activeLeases.values(), (lease) => this.releaseLease(lease)));
   }
 
   // @provenance rule: rule_mw_lease_ack
@@ -280,12 +372,16 @@ class WorkStealClient {
         },
         this._authToken,
       );
-      if (!res || typeof res !== 'object' || !('accepted' in res) || !('stop' in res) ||
-          typeof res.accepted !== 'boolean' || typeof res.stop !== 'boolean')
+      if (!isCompletion(res)) {
         throw new Error('Invalid coordinator completion response');
-      if (res.stop) this._stoppedByCoord = true;
+      }
+      if (res.stop) {
+        this._stoppedByCoord = true;
+      }
       lease.completionState = res.accepted ? 'acknowledged' : 'rejected';
-      if (res.accepted) this.completedCount++;
+      if (res.accepted) {
+        this.completedCount++;
+      }
       return res.accepted
         ? { ...res, accepted: true, stop: res.stop, state: 'acknowledged' }
         : { ...res, accepted: false, stop: res.stop, state: 'rejected' };
@@ -300,8 +396,4 @@ class WorkStealClient {
 
 const workStealClient = new WorkStealClient();
 
-export {
-  WorkStealClient,
-  workStealClient,
-  computeGroupKey,
-};
+export { WorkStealClient, workStealClient, computeGroupKey };

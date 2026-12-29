@@ -48,16 +48,18 @@ const PROFILES: Readonly<Record<Profile, Readonly<NormalizedConfig>>> = Object.f
 
 const VALID_PROFILES = Object.freeze(Object.keys(PROFILES));
 
+function isProfile(name: string): name is Profile {
+  return VALID_PROFILES.includes(name);
+}
 // @provenance rule: rule_mw_profile_preset_precedence
 function resolveProfileDefaults(name?: string | null): NormalizedConfig {
-  if (name === undefined || name === null || name === '')
+  if (name === undefined || name === null || name === '') {
     return {};
-  if (typeof name !== 'string' || !Object.prototype.hasOwnProperty.call(PROFILES, name)) {
-    throw new Error(
-      `[millwright] Unknown profile "${name}" (valid profiles: ${VALID_PROFILES.join(', ')})`,
-    );
   }
-  const preset = PROFILES[name as Profile];
+  if (!isProfile(name)) {
+    throw new Error(`[millwright] Unknown profile "${name}" (valid profiles: ${VALID_PROFILES.join(', ')})`);
+  }
+  const preset = PROFILES[name];
   const cloned = { ...preset };
   if (preset.packRenderers) {
     cloned.packRenderers = { ...preset.packRenderers };
@@ -65,8 +67,4 @@ function resolveProfileDefaults(name?: string | null): NormalizedConfig {
   return cloned;
 }
 
-export {
-  VALID_PROFILES,
-  PROFILES,
-  resolveProfileDefaults,
-};
+export { VALID_PROFILES, PROFILES, resolveProfileDefaults };

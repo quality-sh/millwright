@@ -1,18 +1,27 @@
 import { replaceExact } from './exact.js';
-import { asyncContextPath, schedulerBridgePath, warmPoolPath, v8CodeCachePoolPath, packedRendererPoolPath, workStealClientPath, workerHostPoolPath } from './runtime.js';
+import {
+  asyncContextPath,
+  schedulerBridgePath,
+  warmPoolPath,
+  v8CodeCachePoolPath,
+  packedRendererPoolPath,
+  workStealClientPath,
+  workerHostPoolPath,
+} from './runtime.js';
 
-  // @provenance rule: rule_mw_ws_blob_prune
-  // @provenance rule: rule_mw_wave_reservation
+// @provenance rule: rule_mw_ws_blob_prune
+// @provenance rule: rule_mw_wave_reservation
 export function patchRunnerIndexJs(source: string, lifecycle: boolean, pace: boolean) {
-  const prelude = [
-    `const { schedulerBridge: __bwSched } = require(${JSON.stringify(schedulerBridgePath)});`,
-    `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});`,
-    `const { warmContextPool: __bwWarmPool } = require(${JSON.stringify(warmPoolPath)});`,
-    `const { v8CodeCachePool: __bwV8Pool } = require(${JSON.stringify(v8CodeCachePoolPath)});`,
-    `const { packedRendererPool: __bwPackedPool } = require(${JSON.stringify(packedRendererPoolPath)});`,
-    `const { workStealClient: __bwWs } = require(${JSON.stringify(workStealClientPath)});`,
-    `const { workerHostPool: __bwHostPool } = require(${JSON.stringify(workerHostPoolPath)});`,
-  ].join('\n') + '\n';
+  const prelude =
+    [
+      `const { schedulerBridge: __bwSched } = require(${JSON.stringify(schedulerBridgePath)});`,
+      `const __bwAsyncCtx = require(${JSON.stringify(asyncContextPath)});`,
+      `const { warmContextPool: __bwWarmPool } = require(${JSON.stringify(warmPoolPath)});`,
+      `const { v8CodeCachePool: __bwV8Pool } = require(${JSON.stringify(v8CodeCachePoolPath)});`,
+      `const { packedRendererPool: __bwPackedPool } = require(${JSON.stringify(packedRendererPoolPath)});`,
+      `const { workStealClient: __bwWs } = require(${JSON.stringify(workStealClientPath)});`,
+      `const { workerHostPool: __bwHostPool } = require(${JSON.stringify(workerHostPoolPath)});`,
+    ].join('\n') + '\n';
 
   source = patchSchedulerLifecycle(source, lifecycle, pace);
   source = patchWorkStealing(source);
@@ -49,7 +58,9 @@ function patchSchedulerLifecycle(source: string, lifecycle: boolean, pace: boole
       '      this._queue = [];',
       '    } else {',
       '      this._queue = testGroups;',
-      ...(lifecycle ? ['      __bwWarmPool.remainingTests = testGroups.reduce((n, group) => n + group.tests.length, 0);'] : []),
+      ...(lifecycle
+        ? ['      __bwWarmPool.remainingTests = testGroups.reduce((n, group) => n + group.tests.length, 0);']
+        : []),
       '      for (const group of testGroups)',
       '        this._updateCounterForWorkerHash(group.workerHash, 1);',
       '    }',
@@ -117,9 +128,12 @@ function patchSchedulerLifecycle(source: string, lifecycle: boolean, pace: boole
 }
 
 function patchWorkStealing(source: string) {
-  source = replaceExact(source, 'worksteal-skipped',
+  source = replaceExact(
+    source,
+    'worksteal-skipped',
     '    if (jobDispatcher.skipWholeJob())\n      return;',
-    '    if (jobDispatcher.skipWholeJob())\n      return true;');
+    '    if (jobDispatcher.skipWholeJob())\n      return true;',
+  );
 
   source = replaceExact(
     source,

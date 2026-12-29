@@ -1,8 +1,7 @@
 import type { Browser, BrowserContextOptions as ContextOptions } from 'playwright';
 import type { WarmContext, WarmEntry } from './types/contracts.js';
-
 import { setImmediate as nextTurn } from 'node:timers/promises';
-import { workerStorage, sharedBrowserPool } from './asyncContext.js';
+import { workerStorage, sharedBrowserPool, contextSignature } from './asyncContext.js';
 import { getTimewarpInitScript } from './timewarp.js';
 
 const DISQUALIFYING_KEYS = new Set([
@@ -16,31 +15,12 @@ const DISQUALIFYING_KEYS = new Set([
 ]);
 
 function canPrewarmOptions(options: ContextOptions) {
-  if (!options || typeof options !== 'object')
-    return true;
   for (const key of Object.keys(options)) {
-    if (DISQUALIFYING_KEYS.has(key) && Reflect.get(options, key) !== undefined)
+    if (DISQUALIFYING_KEYS.has(key) && Reflect.get(options, key) !== undefined) {
       return false;
+    }
   }
   return true;
-}
-
-function stableSignature(options: ContextOptions) {
-  if (!options || typeof options !== 'object')
-    return '{}';
-  const keys = Object.keys(options).sort();
-  const clean: Record<string, unknown> = {};
-  for (const k of keys) {
-    const v = Reflect.get(options, k);
-    if (v === undefined) continue;
-    if (typeof v === 'function') return null;
-    clean[k] = v;
-  }
-  try {
-    return JSON.stringify(clean);
-  } catch {
-    return null;
-  }
 }
 
 class WarmContextPool {
@@ -73,8 +53,9 @@ class WarmContextPool {
 
   purgeBrowser(browser: Browser) {
     const browserBuckets = this._buckets.get(browser);
-    if (!browserBuckets)
+    if (!browserBuckets) {
       return;
+    }
     for (const q of browserBuckets.values()) {
       for (const entry of q) {
         this._allWarm.delete(entry);
@@ -84,14 +65,28 @@ class WarmContextPool {
     this._inFlight.delete(browser);
   }
 
+  private takeReady(queue: WarmEntry[] | undefined, withBlankPage: boolean) {
+    while (queue?.length) {
+      const candidate = queue.shift();
+      if (!candidate) {
+        break;
+      }
+      this._allWarm.delete(candidate);
+      const ready = !withBlankPage || (candidate.page && !candidate.page.isClosed());
+      if (ready && candidate.context.browser()?.isConnected()) {
+        return candidate;
+      }
+      void candidate.context.close().catch(() => {});
+    }
+  }
   async takeOrCreate(browser: Browser, options: ContextOptions, withBlankPage = false): Promise<WarmContext> {
     const enabled = process.env.MILLWRIGHT_WARM_CONTEXTS !== '0';
-    if (!enabled || !browser || !browser.isConnected?.() || !canPrewarmOptions(options)) {
+    if (!enabled || !browser.isConnected() || !canPrewarmOptions(options)) {
       this.misses++;
       return await browser.newContext(options);
     }
 
-    const sig = stableSignature(options);
+    const sig = contextSignature(options);
     if (!sig) {
       this.misses++;
       return await browser.newContext(options);
@@ -101,20 +96,7 @@ class WarmContextPool {
     const browserBuckets = this._getBrowserMap(browser, this._buckets);
     const queue = browserBuckets.get(bucketKey);
 
-    let taken = null;
-    while (queue && queue.length > 0) {
-      const candidate = queue.shift();
-      if (!candidate) break;
-      this._allWarm.delete(candidate);
-      if (candidate.context && candidate.context.browser?.()?.isConnected?.()) {
-        if (!withBlankPage || (candidate.page && !candidate.page.isClosed())) {
-          taken = candidate;
-          break;
-        }
-      }
-      candidate.context?.close?.().catch(() => {});
-    }
-
+    const taken = this.takeReady(queue, withBlankPage);
     this._scheduleRefill(browser, bucketKey, options, withBlankPage);
 
     if (taken) {
@@ -134,33 +116,45 @@ class WarmContextPool {
   _scheduleRefill(browser: Browser, bucketKey: string, options: ContextOptions, withBlankPage: boolean) {
     const browserBuckets = this._getBrowserMap(browser, this._buckets);
     const inFlightMap = this._getBrowserMap(browser, this._inFlight);
-    const currentReady = browserBuckets.get(bucketKey)?.length || 0;
+    const currentReady = browserBuckets.get(bucketKey)?.length ?? 0;
     const currentInFlight = inFlightMap.get(bucketKey) || 0;
-    if (currentReady + currentInFlight >= this._maxPerBucket)
+    if (currentReady + currentInFlight >= this._maxPerBucket) {
       return;
+    }
 
     let needed = this._maxPerBucket - (currentReady + currentInFlight);
-    if (withBlankPage && Number.isFinite(this.remainingTests)) {
+    if (withBlankPage) {
       let available = this._pendingPages;
-      for (const entry of this._allWarm)
-        if (entry.page) available++;
+      for (const entry of this._allWarm) {
+        if (entry.page) {
+          available++;
+        }
+      }
       needed = Math.min(needed, this.remainingTests - available);
-      if (needed <= 0) return;
+      if (needed <= 0) {
+        return;
+      }
     }
     const generation = this._generation;
-    const optionsClone = options ? { ...options } : {};
+    const optionsClone = { ...options };
 
     for (let i = 0; i < needed; i++) {
-      if (withBlankPage) this._pendingPages++;
+      if (withBlankPage) {
+        this._pendingPages++;
+      }
       inFlightMap.set(bucketKey, (inFlightMap.get(bucketKey) || 0) + 1);
+      const stale = () => generation !== this._generation || !browser.isConnected();
       const refill: Promise<void> = workerStorage.exit(async () => {
         await nextTurn();
         let context: WarmContext | undefined;
         try {
-          if (generation !== this._generation || !browser.isConnected?.())
+          if (stale()) {
             return;
+          }
           context = await browser.newContext(optionsClone);
-          if (generation !== this._generation) return;
+          if (generation !== this._generation) {
+            return;
+          }
           const twScript = getTimewarpInitScript();
           if (twScript) {
             context.__bwTimewarpApplied = true;
@@ -170,7 +164,7 @@ class WarmContextPool {
           if (withBlankPage) {
             page = await context.newPage();
           }
-          if (generation !== this._generation || !browser.isConnected?.()) {
+          if (stale()) {
             return;
           }
           let q = browserBuckets.get(bucketKey);
@@ -185,11 +179,15 @@ class WarmContextPool {
           q.push(entry);
           this._allWarm.add(entry);
           context = undefined;
-        } catch {} finally {
+        } catch {
+          return;
+        } finally {
           if (context) {
-            try { await context.close(); } catch {}
+            await context.close().catch(() => {});
           }
-          if (withBlankPage) this._pendingPages--;
+          if (withBlankPage) {
+            this._pendingPages--;
+          }
           const cur = inFlightMap.get(bucketKey) || 1;
           inFlightMap.set(bucketKey, Math.max(0, cur - 1));
           this._refills.delete(refill);
@@ -205,13 +203,10 @@ class WarmContextPool {
     this._inFlight = new WeakMap<Browser, Map<string, number>>();
     const entries = [...this._allWarm];
     this._allWarm.clear();
-    await Promise.all([...this._refills, ...entries.map(e => e.context.close().catch(() => {}))]);
+    await Promise.all([...this._refills, ...entries.map((e) => e.context.close().catch(() => {}))]);
   }
 }
 
 const warmContextPool = new WarmContextPool(2);
 
-export {
-  WarmContextPool,
-  warmContextPool,
-};
+export { WarmContextPool, warmContextPool };

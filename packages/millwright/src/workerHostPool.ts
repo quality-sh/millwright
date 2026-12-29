@@ -1,4 +1,17 @@
-import type { ExitCode, HostCommand, HostControl, HostEvent, WorkerCommand, WorkerEvent } from './types/contracts.js';
+import { restrictArtifacts } from './asyncContext.js';
+import type {
+  ExitCode,
+  HostCommand,
+  HostControl,
+  HostEvent,
+  WorkerCommand,
+  WorkerEvent,
+} from './types/contracts.js';
+import child_process from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
+import { sharedAssetProxy } from './assetCache.js';
 
 interface HostSlot {
   hostId: number;
@@ -14,12 +27,6 @@ interface HostSlot {
   shutdownResolvers: (() => void)[];
 }
 
-import child_process = require('node:child_process');
-import { EventEmitter } from 'node:events';
-import fs = require('node:fs');
-import path = require('node:path');
-import { sharedAssetProxy } from './assetCache.js';
-
 const origFork = child_process.fork.bind(child_process);
 const workerHostEntryPath = path.join(__dirname, 'workerHostEntry.js');
 
@@ -28,17 +35,20 @@ const HOST_SHUTDOWN_TIMEOUT_MS = 5000;
 
 function parseConfiguredNodeHosts(env = process.env) {
   const raw = env.MILLWRIGHT_NODE_HOSTS;
-  if (!raw || raw === '1' || raw === 'auto')
+  if (!raw || raw === '1' || raw === 'auto') {
     return 1;
+  }
   const n = Number(raw);
-  if (Number.isInteger(n) && n >= 1)
+  if (Number.isInteger(n) && n >= 1) {
     return Math.min(n, 32);
+  }
   return 1;
 }
 
 function partitionSoftRendererLimit(totalLimit: number, hostCount: number, hostId: number) {
-  if (!totalLimit || totalLimit < 1)
+  if (!totalLimit || totalLimit < 1) {
     return '';
+  }
   const base = Math.floor(totalLimit / hostCount);
   const rem = totalLimit % hostCount;
   return String(Math.max(1, base + (hostId < rem ? 1 : 0)));
@@ -55,8 +65,12 @@ class ShardedVirtualWorkerHandle extends EventEmitter {
   _vwId: number | null = null;
   _killTimer: NodeJS.Timeout | null = null;
 
-  constructor(readonly _pool: WorkerHostPool, readonly pid: number, readonly _entryScript: string,
-      options?: child_process.ForkOptions) {
+  constructor(
+    readonly _pool: WorkerHostPool,
+    readonly pid: number,
+    readonly _entryScript: string,
+    options?: child_process.ForkOptions,
+  ) {
     super();
     this._startingEnv = { ...(options?.env || {}) };
 
@@ -68,8 +82,9 @@ class ShardedVirtualWorkerHandle extends EventEmitter {
   }
 
   _finishExit(code: ExitCode, signal: NodeJS.Signals | null = null) {
-    if (this.exitCode !== null)
+    if (this.exitCode !== null) {
       return;
+    }
     if (this._killTimer) {
       clearTimeout(this._killTimer);
       this._killTimer = null;
@@ -86,20 +101,34 @@ class ShardedVirtualWorkerHandle extends EventEmitter {
   }
 
   _deliverMessage(msg: WorkerEvent) {
-    if (this.exitCode !== null)
+    if (this.exitCode !== null) {
       return;
+    }
     this.emit('message', msg);
   }
 
-  send(message: WorkerCommand) {
-    if (this.killed || this.exitCode !== null)
-      return false;
-
-    if (message && message.method === '__init__') {
-      const runnerParams = message.params?.runnerParams || {};
-      if (runnerParams.artifactsDir) {
-        try { fs.chmodSync(runnerParams.artifactsDir, 0o700); } catch {}
+  private envDiff() {
+    const envDiff: Record<string, string | null> = {};
+    for (const [k, v] of Object.entries(this._startingEnv)) {
+      if (process.env[k] !== v) {
+        envDiff[k] = v === undefined ? null : v;
       }
+    }
+    for (const k of Object.keys(process.env)) {
+      if (!(k in this._startingEnv)) {
+        envDiff[k] = null;
+      }
+    }
+    return envDiff;
+  }
+  send(message: WorkerCommand) {
+    if (this.killed || this.exitCode !== null) {
+      return false;
+    }
+
+    if (message.method === '__init__') {
+      const runnerParams = message.params.runnerParams;
+      restrictArtifacts(runnerParams.artifactsDir);
       const parallelIndex = Number.isInteger(runnerParams.parallelIndex) ? runnerParams.parallelIndex : 0;
       const hostId = parallelIndex % this._pool.getHostCount();
       const hostSlot = this._pool._getOrSpawnHost(hostId);
@@ -108,15 +137,7 @@ class ShardedVirtualWorkerHandle extends EventEmitter {
       this._vwId = vwId;
       hostSlot.activeWorkers.set(vwId, this);
 
-      const envDiff: Record<string, string | null> = {};
-      for (const [k, v] of Object.entries(this._startingEnv)) {
-        if (process.env[k] !== v)
-          envDiff[k] = v === undefined ? null : v;
-      }
-      for (const k of Object.keys(process.env)) {
-        if (!(k in this._startingEnv))
-          envDiff[k] = null;
-      }
+      const envDiff = this.envDiff();
 
       this._pool._sendToHost(hostSlot, {
         __mw: 'vwSpawn',
@@ -132,8 +153,9 @@ class ShardedVirtualWorkerHandle extends EventEmitter {
       return true;
     }
 
-    if (!this._hostSlot || this._vwId === null)
+    if (!this._hostSlot || this._vwId === null) {
       return false;
+    }
 
     this._pool._sendToHost(this._hostSlot, {
       __mw: 'vwMsg',
@@ -144,8 +166,9 @@ class ShardedVirtualWorkerHandle extends EventEmitter {
   }
 
   kill(signal?: NodeJS.Signals | number) {
-    if (this.killed || this.exitCode !== null)
+    if (this.killed || this.exitCode !== null) {
       return true;
+    }
     this.killed = true;
     const sig = typeof signal === 'string' ? signal : 'SIGTERM';
     if (!this._hostSlot || this._vwId === null) {
@@ -160,7 +183,7 @@ class ShardedVirtualWorkerHandle extends EventEmitter {
     const targetSlot = this._hostSlot;
     this._killTimer = setTimeout(() => {
       if (this.exitCode === null && targetSlot && !targetSlot.exited && targetSlot.child) {
-        try { targetSlot.child.kill('SIGKILL'); } catch {}
+        signalChild(targetSlot.child, 'SIGKILL');
       }
     }, VW_KILL_ESCALATE_MS);
     this._killTimer.unref?.();
@@ -183,7 +206,10 @@ class WorkerHostPool {
   _allTrackedV8Dirs = new Set<string>();
   _exitHookInstalled = false;
 
-  attachVirtualRegistry(virtualWorkersByPid: Map<number, Pick<ShardedVirtualWorkerHandle, 'kill'>>, nextPidFn: () => number) {
+  attachVirtualRegistry(
+    virtualWorkersByPid: Map<number, Pick<ShardedVirtualWorkerHandle, 'kill'>>,
+    nextPidFn: () => number,
+  ) {
     this._virtualWorkersByPid = virtualWorkersByPid;
     this._nextPidFn = nextPidFn;
   }
@@ -207,17 +233,22 @@ class WorkerHostPool {
   }
 
   _ensureExitSweepHook() {
-    if (this._exitHookInstalled)
+    if (this._exitHookInstalled) {
       return;
+    }
     this._exitHookInstalled = true;
     process.on('exit', () => {
       for (const dir of this._allTrackedV8Dirs) {
-        try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+        try {
+          fs.rmSync(dir, { recursive: true, force: true });
+        } catch {
+          continue;
+        }
       }
       this._allTrackedV8Dirs.clear();
       for (const slot of this._hosts.values()) {
         if (slot.child && !slot.exited) {
-          try { slot.child.kill('SIGKILL'); } catch {}
+          signalChild(slot.child, 'SIGKILL');
         }
       }
     });
@@ -265,16 +296,17 @@ class WorkerHostPool {
     if (explicitRaw !== undefined && explicitRaw !== '') {
       const explicitRoots = Number(explicitRaw);
       if (Number.isInteger(explicitRoots) && explicitRoots >= 0) {
-        env.MILLWRIGHT_SHARED_BROWSER_ROOTS = explicitRoots === 0
-          ? '0'
-          : partitionSoftRendererLimit(explicitRoots, this._hostCount, hostId);
+        env.MILLWRIGHT_SHARED_BROWSER_ROOTS =
+          explicitRoots === 0 ? '0' : partitionSoftRendererLimit(explicitRoots, this._hostCount, hostId);
       }
     }
 
     if (this._sharedProxyUrl) {
       env.MILLWRIGHT_SHARED_PROXY_URL = this._sharedProxyUrl;
       const pin = sharedAssetProxy.launchPin();
-      if (pin) env.MILLWRIGHT_SHARED_PROXY_PIN = pin;
+      if (pin) {
+        env.MILLWRIGHT_SHARED_PROXY_PIN = pin;
+      }
     }
 
     const limitRaw = process.env.MILLWRIGHT_RENDERER_LIMIT;
@@ -290,8 +322,9 @@ class WorkerHostPool {
 
   _getOrSpawnHost(hostId: number): HostSlot {
     const existing = this._hosts.get(hostId);
-    if (existing && !existing.exited && !existing.shuttingDown)
+    if (existing && !existing.exited && !existing.shuttingDown) {
       return existing;
+    }
 
     const hostGen = (this._genByHost.get(hostId) || 0) + 1;
     this._genByHost.set(hostId, hostGen);
@@ -318,7 +351,7 @@ class WorkerHostPool {
     };
     this._hosts.set(hostId, slot);
 
-    child.on('message', (msg) => this._handleHostMessage(slot, msg as HostEvent));
+    child.on('message', (msg: HostEvent) => this._handleHostMessage(slot, msg));
     child.on('exit', (code, signal) => this._handleHostExit(slot, code, signal));
     child.on('error', () => {
       if (!slot.exited) {
@@ -330,8 +363,9 @@ class WorkerHostPool {
   }
 
   _sendToHost(slot: HostSlot, payload: HostCommand) {
-    if (slot.exited)
+    if (slot.exited) {
       return false;
+    }
     if (!slot.ready) {
       slot.pendingQueue.push(payload);
       return true;
@@ -341,13 +375,27 @@ class WorkerHostPool {
         slot.child.send(payload);
         return true;
       }
-    } catch {}
+    } catch {
+      return false;
+    }
     return false;
   }
 
+  private aggregate(stats: Extract<HostEvent, { __mw: 'shutdownAck' }>['stats']) {
+    if (stats) {
+      this._aggPackStats.packed += stats.packed || 0;
+      this._aggPackStats.isolated += stats.isolated || 0;
+      if (stats.reasons && typeof stats.reasons === 'object') {
+        for (const [k, v] of Object.entries(stats.reasons)) {
+          this._aggPackStats.reasons.set(k, (this._aggPackStats.reasons.get(k) || 0) + v);
+        }
+      }
+    }
+  }
   _handleHostMessage(slot: HostSlot, msg: HostEvent) {
-    if (!msg || typeof msg !== 'object')
+    if (!msg || typeof msg !== 'object') {
       return;
+    }
 
     if (msg.__mw === 'hostReady') {
       slot.ready = true;
@@ -369,7 +417,7 @@ class WorkerHostPool {
     if (msg.__mw === 'vwExit') {
       const handle = slot.activeWorkers.get(msg.vwId);
       if (handle) {
-        handle._finishExit(msg.code ?? 0, msg.signal ?? null);
+        handle._finishExit(msg.code ?? 0, msg.signal);
       }
       return;
     }
@@ -380,15 +428,7 @@ class WorkerHostPool {
     }
 
     if (msg.__mw === 'shutdownAck') {
-      if (msg.stats) {
-        this._aggPackStats.packed += msg.stats.packed || 0;
-        this._aggPackStats.isolated += msg.stats.isolated || 0;
-        if (msg.stats.reasons && typeof msg.stats.reasons === 'object') {
-          for (const [k, v] of Object.entries(msg.stats.reasons)) {
-            this._aggPackStats.reasons.set(k, (this._aggPackStats.reasons.get(k) || 0) + v);
-          }
-        }
-      }
+      this.aggregate(msg.stats);
     }
   }
 
@@ -402,7 +442,12 @@ class WorkerHostPool {
         }
       } catch (err) {
         if (msg.reqId !== undefined) {
-          this._sendToHost(slot, { __mw: 'ctrlAck', reqId: msg.reqId, ok: false, error: err instanceof Error ? err.message : String(err) });
+          this._sendToHost(slot, {
+            __mw: 'ctrlAck',
+            reqId: msg.reqId,
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
         }
       }
       return;
@@ -427,28 +472,18 @@ class WorkerHostPool {
   }
 
   _sweepV8Dir(dir: string, retryCount = 5) {
-    if (!dir)
+    if (!dir) {
       return true;
+    }
     try {
       fs.rmSync(dir, { recursive: true, force: true, maxRetries: retryCount, retryDelay: 50 });
-    } catch {}
-    return !fs.existsSync(dir);
+    } catch {
+      return !fs.existsSync(dir);
+    }
+    return true;
   }
 
-  _handleHostExit(slot: HostSlot, code: number | null, signal: NodeJS.Signals | null) {
-    if (slot.exited)
-      return;
-    slot.exited = true;
-
-    if (this._hosts.get(slot.hostId) === slot) {
-      this._hosts.delete(slot.hostId);
-    }
-
-    for (const synHost of slot.syntheticHosts) {
-      sharedAssetProxy.unregisterSyntheticOrigin(synHost);
-    }
-    slot.syntheticHosts.clear();
-
+  private cleanupDirs(slot: HostSlot) {
     const leftoverDirs: string[] = [];
     for (const dir of slot.v8Dirs) {
       if (!this._sweepV8Dir(dir, 5)) {
@@ -464,6 +499,23 @@ class WorkerHostPool {
       }, 200);
       retryTimer.unref?.();
     }
+  }
+  _handleHostExit(slot: HostSlot, code: number | null, signal: NodeJS.Signals | null) {
+    if (slot.exited) {
+      return;
+    }
+    slot.exited = true;
+
+    if (this._hosts.get(slot.hostId) === slot) {
+      this._hosts.delete(slot.hostId);
+    }
+
+    for (const synHost of slot.syntheticHosts) {
+      sharedAssetProxy.unregisterSyntheticOrigin(synHost);
+    }
+    slot.syntheticHosts.clear();
+
+    this.cleanupDirs(slot);
 
     const exitCode = signal ? null : (code ?? 1);
     const active = Array.from(slot.activeWorkers.values());
@@ -477,55 +529,75 @@ class WorkerHostPool {
     }
   }
 
+  private reportPacking() {
+    const total = this._aggPackStats.packed + this._aggPackStats.isolated;
+    const routerDiag = this._ownsSharedProxy
+      ? sharedAssetProxy.getRouterDiagnostics()
+      : { passthroughOriginMismatches: {} };
+    const mismatchEntries = Object.entries(routerDiag.passthroughOriginMismatches || {});
+    if (
+      process.env.MILLWRIGHT_PACK_RENDERERS === '1' &&
+      total > 0 &&
+      (this._aggPackStats.isolated > 0 || mismatchEntries.length > 0)
+    ) {
+      const reasonParts = Array.from(this._aggPackStats.reasons.entries())
+        .map(([k, v]) => `${k}=${v}`)
+        .join(', ');
+      const suffix = reasonParts ? ` (${reasonParts})` : '';
+      console.error(
+        `[millwright] pack-renderers: ${this._aggPackStats.packed}/${total} packed, ${this._aggPackStats.isolated}/${total} native-isolated${suffix}`,
+      );
+      if (mismatchEntries.length > 0) {
+        const list = mismatchEntries.map(([orig, count]) => `${orig} (${count}x)`).join(', ');
+        console.error(
+          `[millwright] pack-renderers warning: passthrough origin(s) emitted real-origin Location headers: ${list}. Configure packRenderers.originMode: "rewrite" or add matching tests to packRenderers.isolateTests.`,
+        );
+      }
+    }
+  }
   async shutdownAll() {
     const slots = Array.from(this._hosts.values());
     if (slots.length > 0) {
-      await Promise.all(slots.map((slot) => new Promise<void>((resolve) => {
-        if (slot.exited) {
-          resolve();
-          return;
-        }
-        slot.shuttingDown = true;
-        const done = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        const timer = setTimeout(() => {
-          if (!slot.exited && slot.child) {
-            try { slot.child.kill('SIGKILL'); } catch {}
-          }
-          resolve();
-        }, HOST_SHUTDOWN_TIMEOUT_MS);
-        timer.unref?.();
+      await Promise.all(
+        slots.map(
+          (slot) =>
+            new Promise<void>((resolve) => {
+              if (slot.exited) {
+                resolve();
+                return;
+              }
+              slot.shuttingDown = true;
+              const done = () => {
+                clearTimeout(timer);
+                resolve();
+              };
+              const timer = setTimeout(() => {
+                if (!slot.exited && slot.child) {
+                  signalChild(slot.child, 'SIGKILL');
+                }
+                resolve();
+              }, HOST_SHUTDOWN_TIMEOUT_MS);
+              timer.unref?.();
 
-        slot.shutdownResolvers.push(done);
-        slot.child.once('exit', done);
-        if (!this._sendToHost(slot, { __mw: 'shutdown' })) {
-          try { slot.child.kill('SIGTERM'); } catch {}
-        }
-      })));
+              slot.shutdownResolvers.push(done);
+              slot.child.once('exit', done);
+              if (!this._sendToHost(slot, { __mw: 'shutdown' })) {
+                signalChild(slot.child, 'SIGTERM');
+              }
+            }),
+        ),
+      );
     }
 
     if (this._allTrackedV8Dirs.size > 0) {
       for (const dir of Array.from(this._allTrackedV8Dirs)) {
-        if (this._sweepV8Dir(dir, 10))
+        if (this._sweepV8Dir(dir, 10)) {
           this._allTrackedV8Dirs.delete(dir);
+        }
       }
     }
 
-    const total = this._aggPackStats.packed + this._aggPackStats.isolated;
-    const routerDiag = this._ownsSharedProxy ? sharedAssetProxy.getRouterDiagnostics() : { passthroughOriginMismatches: {} };
-    const mismatchEntries = Object.entries(routerDiag.passthroughOriginMismatches || {});
-    if (process.env.MILLWRIGHT_PACK_RENDERERS === '1' && total > 0 && (this._aggPackStats.isolated > 0 || mismatchEntries.length > 0)) {
-      const reasonParts = Array.from(this._aggPackStats.reasons.entries()).map(([k, v]) => `${k}=${v}`).join(', ');
-      const suffix = reasonParts ? ` (${reasonParts})` : '';
-      console.error(`[millwright] pack-renderers: ${this._aggPackStats.packed}/${total} packed, ${this._aggPackStats.isolated}/${total} native-isolated${suffix}`);
-      if (mismatchEntries.length > 0) {
-        const list = mismatchEntries.map(([orig, count]) => `${orig} (${count}x)`).join(', ');
-        console.error(`[millwright] pack-renderers warning: passthrough origin(s) emitted real-origin Location headers: ${list}. Configure packRenderers.originMode: "rewrite" or add matching tests to packRenderers.isolateTests.`);
-      }
-    }
-
+    this.reportPacking();
     if (this._ownsSharedProxy) {
       this._ownsSharedProxy = false;
       this._sharedProxyUrl = null;
@@ -536,9 +608,12 @@ class WorkerHostPool {
 
 const workerHostPool = new WorkerHostPool();
 
-export {
-  WorkerHostPool,
-  workerHostPool,
-  parseConfiguredNodeHosts,
-  partitionSoftRendererLimit,
-};
+export { WorkerHostPool, workerHostPool, parseConfiguredNodeHosts, partitionSoftRendererLimit };
+
+function signalChild(child: child_process.ChildProcess, signal: NodeJS.Signals) {
+  try {
+    child.kill(signal);
+  } catch {
+    return;
+  }
+}

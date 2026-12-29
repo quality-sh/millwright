@@ -1,33 +1,61 @@
+import type * as PlaywrightApi from 'playwright';
+import type { EventEmitter } from 'node:events';
+import type {
+  BrowserContext,
+  BrowserContextOptions,
+  CDPSession,
+  LaunchOptions,
+  Page as BrowserPage,
+} from 'playwright';
 import { singleFlight } from './singleFlight.js';
-
-import fs = require('node:fs');
-import os = require('node:os');
-import path = require('node:path');
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { SlotProxy } from './slotProxy.js';
-
 import {
   type ProjectUse,
+  contextSignature,
   workerStorage,
   launchOptionsSignature,
   applyMillwrightChromiumLaunchOptions,
 } from './asyncContext.js';
 
-type Playwright = typeof import('playwright');
-type LaunchOptions = import('playwright').LaunchOptions;
-type Options = import('playwright').BrowserContextOptions & Record<string, unknown>;
-type Page = import('playwright').Page & {__mwV8OriginTracked?: boolean};
-type InternalPage = Page & {_routes?: unknown[], _connection?: {toImpl?: (page: Page) => {
-  delegate?: {_targetId?: string, _mainFrameSession?: {_client?: import('playwright').CDPSession}}
-}}};
-type Context = import('playwright').BrowserContext & import('node:events').EventEmitter & {
-  __bwWarmPage?: Page | null, __bwOwnerTestInfo?: unknown, __bwV8Slot?: Slot, _routes?: unknown[]
+type Playwright = typeof PlaywrightApi;
+
+type Options = BrowserContextOptions & Record<string, unknown>;
+type Page = BrowserPage & { __mwV8OriginTracked?: boolean };
+type InternalPage = Page & {
+  _routes?: unknown[];
+  _connection?: {
+    toImpl?: (page: Page) => {
+      delegate?: { _targetId?: string; _mainFrameSession?: { _client?: CDPSession } };
+    };
+  };
 };
+type Context = BrowserContext &
+  EventEmitter & {
+    __bwWarmPage?: Page | null;
+    __bwOwnerTestInfo?: unknown;
+    __bwV8Slot?: Slot;
+    _routes?: unknown[];
+  };
 type Slot = {
-  key: string, userDataDir: string, context: Context, realClose: Context['close'],
-  sessionFactory: Context['newCDPSession'], proxy: SlotProxy, anchorPage: Page | null,
-  origins: Set<string>, defaultContextOptions: Options, alive: boolean, leased: boolean,
-  retireOnRelease: boolean, releasePromise: Promise<void> | null, prewarmed?: boolean,
-  overrides: Set<string>, listeners: Map<string | symbol, ReturnType<Context['rawListeners']>>
+  key: string;
+  userDataDir: string;
+  context: Context;
+  realClose: Context['close'];
+  sessionFactory: unknown;
+  proxy: SlotProxy;
+  anchorPage: Page | null;
+  origins: Set<string>;
+  defaultContextOptions: Options;
+  alive: boolean;
+  leased: boolean;
+  retireOnRelease: boolean;
+  releasePromise: Promise<void> | null;
+  prewarmed?: boolean;
+  overrides: Set<string>;
+  listeners: Map<string | symbol, readonly unknown[]>;
 };
 
 const DISQUALIFYING_CONTEXT_KEYS = new Set([
@@ -56,36 +84,18 @@ function pageDelegate(page: InternalPage) {
 }
 
 function canUsePersistentSlot(browserName: string, options: Options, captureVideo: boolean, traceActive: boolean) {
-  if (process.env.MILLWRIGHT_V8_CODE_CACHE !== '1')
+  if (process.env.MILLWRIGHT_V8_CODE_CACHE !== '1') {
     return false;
-  if (browserName !== 'chromium' || captureVideo || traceActive)
+  }
+  if (browserName !== 'chromium' || captureVideo || traceActive) {
     return false;
-  if (options && typeof options === 'object') {
-    for (const key of Object.keys(options)) {
-      if (DISQUALIFYING_CONTEXT_KEYS.has(key) && options[key] !== undefined)
-        return false;
+  }
+  for (const key of Object.keys(options)) {
+    if (DISQUALIFYING_CONTEXT_KEYS.has(key) && options[key] !== undefined) {
+      return false;
     }
   }
   return true;
-}
-
-function stableContextSignature(options: Options) {
-  if (!options || typeof options !== 'object')
-    return '{}';
-  const clean: Record<string, unknown> = {};
-  for (const k of Object.keys(options).sort()) {
-    const v = options[k];
-    if (v === undefined)
-      continue;
-    if (typeof v === 'function')
-      return null;
-    clean[k] = v;
-  }
-  try {
-    return JSON.stringify(clean);
-  } catch {
-    return null;
-  }
 }
 
 function resolveTmpfsBaseDir() {
@@ -98,16 +108,22 @@ function resolveTmpfsBaseDir() {
 }
 
 function recordOriginFromUrl(rawUrl: string, origins: Set<string>) {
-  if (typeof rawUrl !== 'string' || (!rawUrl.startsWith('http://') && !rawUrl.startsWith('https://'))) return;
+  if (!rawUrl.startsWith('http://') && !rawUrl.startsWith('https://')) {
+    return;
+  }
   try {
     const origin = new URL(rawUrl).origin;
     origins.add(origin);
     return origin;
-  } catch {}
+  } catch {
+    return;
+  }
 }
 
 function attachPageOriginTracker(page: Page, origins: Set<string>) {
-  if (!page || page.__mwV8OriginTracked) return;
+  if (page.__mwV8OriginTracked) {
+    return;
+  }
   page.__mwV8OriginTracked = true;
   let lastOrigin = '';
   const track = (source: { url(): string }) => {
@@ -117,7 +133,9 @@ function attachPageOriginTracker(page: Page, origins: Set<string>) {
     } catch {
       return;
     }
-    if (lastOrigin && url.startsWith(lastOrigin + '/') && origins.has(lastOrigin)) return;
+    if (lastOrigin && url.startsWith(lastOrigin + '/') && origins.has(lastOrigin)) {
+      return;
+    }
     lastOrigin = recordOriginFromUrl(url, origins) ?? '';
   };
   track(page);
@@ -125,128 +143,356 @@ function attachPageOriginTracker(page: Page, origins: Set<string>) {
   page.on('request', track);
 }
 
-class V8CodeCachePool {
-  declare _slots: Map<string, Slot>;
-  declare _creating: Map<string, Promise<Slot>>;
-  declare _seeds: Map<string, Promise<string>>;
-  _createdDirs;
-  _exitHookInstalled;
-  hits;
-  misses;
+function isEmitter(context: BrowserContext): context is Context {
+  return (
+    'rawListeners' in context &&
+    typeof context.rawListeners === 'function' &&
+    'eventNames' in context &&
+    typeof context.eventNames === 'function'
+  );
+}
 
-  constructor() {
-    this._slots = new Map();
-    this._creating = new Map();
-    this._seeds = new Map();
-    this._createdDirs = new Set<string>();
-    this._exitHookInstalled = false;
-    this.hits = 0;
-    this.misses = 0;
+async function launchContext(
+  playwright: Playwright,
+  proxy: SlotProxy,
+  userDataDir: string,
+  launchOptions: LaunchOptions,
+  combinedContextOptions: Options,
+) {
+  const args = [...(launchOptions.args || []), '--disable-features=BackgroundResourceFetch'];
+  if (
+    process.env.MILLWRIGHT_V8_FAST_RESET === '1' &&
+    !args.some((arg) => arg.startsWith('--renderer-process-limit='))
+  ) {
+    args.push('--renderer-process-limit=1');
   }
+  if (proxy.identity) {
+    args.push(`--ignore-certificate-errors-spki-list=${proxy.identity.pin}`);
+  }
+  const effectiveLaunch = await applyMillwrightChromiumLaunchOptions({
+    ...launchOptions,
+    args,
+    proxy: { server: await proxy.ensureStarted() },
+  });
+  const mergedOpts = { ...combinedContextOptions, ...effectiveLaunch };
+  const context = await workerStorage.exit(() =>
+    playwright.chromium.launchPersistentContext(userDataDir, mergedOpts),
+  );
+  if (!isEmitter(context)) {
+    await context.close();
+    throw new Error('Persistent context lacks listener introspection');
+  }
+  return context;
+}
+
+function canOverlap(slot: Slot) {
+  const { context: ctx, defaultContextOptions: defaults } = slot;
+  const fast = process.env.MILLWRIGHT_V8_FAST_RESET === '1';
+  return (
+    fast && ctx._routes?.length === 0 && !slot.overrides.size && !defaults.offline && !defaults.extraHTTPHeaders
+  );
+}
+
+function evictionDelegate(slot: Slot, pages: InternalPage[]) {
+  if (process.env.MILLWRIGHT_V8_IN_PLACE === '0' || pages.length !== 1) {
+    return;
+  }
+  if (!slot.proxy.mutable.size || slot.proxy.pending || slot.origins.size !== 1) {
+    return;
+  }
+  const [page] = pages;
+  if (page._routes?.length !== 0 || slot.context.newCDPSession !== slot.sessionFactory) {
+    return;
+  }
+  const [origin] = slot.origins;
+  if (!page.url().startsWith(`${origin}/`)) {
+    return;
+  }
+  return pageDelegate(page);
+}
+
+function trackOrigins(oldPages: Page[], slot: Slot) {
+  for (const p of oldPages) {
+    recordOriginFromUrl(p.url(), slot.origins);
+    for (const f of p.frames()) {
+      recordOriginFromUrl(f.url(), slot.origins);
+    }
+  }
+}
+
+async function prepareReset(slot: Slot) {
+  const ctx = slot.context;
+  const oldPages = ctx.pages();
+  trackOrigins(oldPages, slot);
+
+  const overlap = canOverlap(slot);
+  const closePages = () => oldPages.filter((p) => !p.isClosed()).map((p) => p.close());
+  const old = oldPages[0];
+  const delegate = overlap ? evictionDelegate(slot, oldPages) : undefined;
+  const evictionSession = delegate?._mainFrameSession?._client;
+  const closeOld = () => {
+    if (evictionSession && delegate?._targetId) {
+      return [slot.proxy.evictInPlace(slot.origins, evictionSession, delegate._targetId).then(() => old.close())];
+    }
+    return overlap ? closePages() : [];
+  };
+
+  const freshBlank = await resetContext(slot, closeOld);
+  const borrowed =
+    overlap &&
+    !slot.proxy.mutable.size &&
+    ctx.newCDPSession === slot.sessionFactory &&
+    pageDelegate(freshBlank)?._mainFrameSession?._client;
+  const [cdp] = await Promise.all([
+    borrowed || workerStorage.exit(() => ctx.newCDPSession(freshBlank)),
+    ...(overlap ? [] : closePages()),
+  ]);
+
+  return { freshBlank, cdp, borrowed: Boolean(borrowed) };
+}
+
+async function resetContext(slot: Slot, closeOld: () => Promise<void>[]) {
+  const { context: ctx, defaultContextOptions: defaults } = slot;
+  const [freshBlank] = await Promise.all([
+    workerStorage.exit(() => ctx.newPage()),
+    ctx.unrouteAll({ behavior: 'ignoreErrors' }),
+    (defaults.offline || slot.overrides.has('setOffline')) && ctx.setOffline(false),
+    (defaults.extraHTTPHeaders || slot.overrides.has('setExtraHTTPHeaders')) && ctx.setExtraHTTPHeaders({}),
+    ctx.clearPermissions(),
+    slot.overrides.has('setGeolocation') && ctx.setGeolocation(defaults.geolocation ?? null),
+    ...closeOld(),
+  ]);
+
+  return freshBlank;
+}
+
+async function clearStorage(slot: Slot, freshBlank: Page, cdp: CDPSession, borrowed: boolean) {
+  const ctx = slot.context;
+  let anchor = freshBlank;
+  try {
+    if ([...slot.origins].some((origin) => origin.startsWith('https:') && origin !== slot.proxy.origin?.origin)) {
+      throw new Error('Untracked HTTPS partition');
+    }
+    await Promise.all([
+      cdp.send('Network.clearBrowserCookies'),
+      ...Array.from(slot.origins, (origin) =>
+        cdp.send('Storage.clearDataForOrigin', {
+          origin,
+          storageTypes: CLEARABLE_STORAGE_TYPES,
+        }),
+      ),
+      !borrowed && cdp.send('Network.setBypassServiceWorker', { bypass: true }),
+    ]);
+    if (borrowed && slot.proxy.mutable.size) {
+      throw new Error('Late mutable response during cleanup');
+    }
+    if (slot.proxy.mutable.size) {
+      [anchor] = await Promise.all([
+        workerStorage.exit(() => ctx.newPage()),
+        slot.proxy.evict(freshBlank, slot.origins, cdp),
+      ]);
+    }
+  } finally {
+    if (!borrowed) {
+      await cdp.detach();
+    }
+  }
+
+  return anchor;
+}
+
+class V8CodeCachePool {
+  private readonly _slots = new Map<string, Slot>();
+  private readonly _creating = new Map<string, Promise<Slot>>();
+  private readonly _seeds = new Map<string, Promise<string>>();
+  private readonly _createdDirs = new Set<string>();
+  private _exitHookInstalled = false;
+  private hits = 0;
+  private misses = 0;
 
   isEnabled() {
     return process.env.MILLWRIGHT_V8_CODE_CACHE === '1';
   }
 
   _ensureExitCleanup() {
-    if (this._exitHookInstalled)
+    if (this._exitHookInstalled) {
       return;
+    }
     this._exitHookInstalled = true;
     process.once('exit', () => {
       for (const dir of this._createdDirs) {
         try {
           fs.rmSync(dir, { recursive: true, force: true });
-        } catch {}
+        } catch {
+          continue;
+        }
       }
       this._createdDirs.clear();
     });
   }
 
   async prewarm(use: ProjectUse, launchOptions: LaunchOptions, count: number) {
-    if (process.env.MILLWRIGHT_V8_PRESEED_URL || count > 10 ||
-        (use.trace && use.trace !== 'off') || (use.video && use.video !== 'off'))
+    if (
+      process.env.MILLWRIGHT_V8_PRESEED_URL ||
+      count > 10 ||
+      (use.trace && use.trace !== 'off') ||
+      (use.video && use.video !== 'off')
+    ) {
       return;
-    const options: Options = {
-      acceptDownloads: true, bypassCSP: false, colorScheme: 'light', hasTouch: false,
-      ignoreHTTPSErrors: false, isMobile: false, javaScriptEnabled: true, locale: 'en-US',
-      offline: false, viewport: { width: 1280, height: 720 }, serviceWorkers: 'allow',
-      baseURL: process.env.PLAYWRIGHT_TEST_BASE_URL, ...use.contextOptions,
-    };
-    for (const key of [...Object.keys(options), ...DISQUALIFYING_CONTEXT_KEYS, 'deviceScaleFactor',
-      'extraHTTPHeaders', 'geolocation', 'permissions', 'timezoneId', 'userAgent']) {
-      const value = use[key as keyof ProjectUse];
-      if (value !== undefined) options[key] = value;
     }
-    await Promise.allSettled(Array.from({ length: count }, async (_, index) => {
-      const slot = await this.acquire(require('playwright'), 'chromium', index, launchOptions, options, false, false);
-      if (slot) {
-        slot.prewarmed = true;
-        slot.leased = false;
+    const options: Options = {
+      acceptDownloads: true,
+      bypassCSP: false,
+      colorScheme: 'light',
+      hasTouch: false,
+      ignoreHTTPSErrors: false,
+      isMobile: false,
+      javaScriptEnabled: true,
+      locale: 'en-US',
+      offline: false,
+      viewport: { width: 1280, height: 720 },
+      serviceWorkers: 'allow',
+      baseURL: process.env.PLAYWRIGHT_TEST_BASE_URL,
+      ...use.contextOptions,
+    };
+    for (const key of [
+      ...Object.keys(options),
+      ...DISQUALIFYING_CONTEXT_KEYS,
+      'deviceScaleFactor',
+      'extraHTTPHeaders',
+      'geolocation',
+      'permissions',
+      'timezoneId',
+      'userAgent',
+    ]) {
+      const value: unknown = Reflect.get(use, key);
+      if (value !== undefined) {
+        options[key] = value;
       }
-    }));
+    }
+    const playwright = await import('playwright');
+    await Promise.allSettled(
+      Array.from({ length: count }, async (_, index) => {
+        const slot = await this.acquire(playwright, 'chromium', index, launchOptions, options, false, false);
+        if (slot) {
+          slot.prewarmed = true;
+          slot.leased = false;
+        }
+      }),
+    );
   }
 
-  async acquire(playwright: Playwright, browserName: string, slotId: number, launchOptions: LaunchOptions, combinedContextOptions: Options, captureVideo: boolean, traceActive: boolean) {
-    if (launchOptions?.proxy || launchOptions?.args?.some(arg => /^--(?:no-proxy|proxy-|ignore-certificate-errors)/.test(arg)) ||
-        !canUsePersistentSlot(browserName, combinedContextOptions, captureVideo, traceActive))
+  private async reuse(slot: Slot) {
+    const { key } = slot;
+    if (slot.releasePromise) {
+      await slot.releasePromise.catch(() => {});
+    }
+    if (slot.alive && !slot.leased) {
+      slot.leased = true;
+      this.hits++;
+      if (slot.anchorPage && !slot.anchorPage.isClosed()) {
+        slot.context.__bwWarmPage = slot.anchorPage;
+        slot.anchorPage = null;
+      }
+      return slot;
+    }
+    if (!slot.alive) {
+      if (this._slots.get(key) !== slot) {
+        return null;
+      }
+      this._slots.delete(key);
+      this._removeDir(slot.userDataDir);
+    } else {
       return null;
+    }
+  }
+  async acquire(
+    playwright: Playwright,
+    browserName: string,
+    slotId: number,
+    launchOptions: LaunchOptions,
+    combinedContextOptions: Options,
+    captureVideo: boolean,
+    traceActive: boolean,
+  ) {
+    if (
+      launchOptions.proxy ||
+      launchOptions.args?.some((arg) => /^--(?:no-proxy|proxy-|ignore-certificate-errors)/.test(arg)) ||
+      !canUsePersistentSlot(browserName, combinedContextOptions, captureVideo, traceActive)
+    ) {
+      return null;
+    }
 
-    const ctxSig = stableContextSignature(combinedContextOptions);
-    if (!ctxSig)
+    const ctxSig = contextSignature(combinedContextOptions);
+    if (!ctxSig) {
       return null;
+    }
 
     const launchSig = launchOptionsSignature(launchOptions);
     const key = `${slotId}:${launchSig}:${ctxSig}`;
 
-    const slot = this._slots.get(key);
-    if (slot) {
-      if (slot.releasePromise) {
-        await slot.releasePromise.catch(() => {});
-      }
-      if (slot.alive && !slot.leased && slot.context) {
-        slot.leased = true;
-        this.hits++;
-        if (slot.anchorPage && !slot.anchorPage.isClosed()) {
-          slot.context.__bwWarmPage = slot.anchorPage;
-          slot.anchorPage = null;
-        }
-        return slot;
-      }
-      if (!slot.alive) {
-        if (this._slots.get(key) !== slot) return null;
-        this._slots.delete(key);
-        this._removeDir(slot.userDataDir);
-      } else {
-        return null;
+    const existing = this._slots.get(key);
+    if (existing) {
+      const result = await this.reuse(existing);
+      if (result !== undefined) {
+        return result;
       }
     }
 
-    if (this._creating.has(key)) return null;
-    return singleFlight(this._creating, key, async () => {
-      this._ensureExitCleanup();
-      const url = process.env.MILLWRIGHT_V8_PRESEED_URL;
-      let seed;
-      if (url) {
-        const seedKey = JSON.stringify([url, launchSig, ctxSig]);
-        seed = await singleFlight(this._seeds, seedKey, () => workerStorage.exit(() =>
-          this._warmSeed(playwright, launchOptions, combinedContextOptions, url, seedKey)));
-      }
-      return this._createSlot(playwright, launchOptions, combinedContextOptions, key, slotId, seed);
-    }, false);
+    if (this._creating.has(key)) {
+      return null;
+    }
+    return singleFlight(
+      this._creating,
+      key,
+      async () => {
+        this._ensureExitCleanup();
+        const url = process.env.MILLWRIGHT_V8_PRESEED_URL;
+        let seed;
+        if (url) {
+          const seedKey = JSON.stringify([url, launchSig, ctxSig]);
+          seed = await singleFlight(this._seeds, seedKey, () =>
+            workerStorage.exit(() =>
+              this._warmSeed(playwright, launchOptions, combinedContextOptions, url, seedKey),
+            ),
+          );
+        }
+        return this._createSlot(playwright, launchOptions, combinedContextOptions, key, slotId, seed);
+      },
+      false,
+    );
   }
 
-  async _warmSeed(playwright: Playwright, launchOptions: LaunchOptions, options: Options, url: string, key: string) {
-    const slot = await this._createSlot(playwright, launchOptions, { ...options, serviceWorkers: 'block' }, key, 'seed');
+  async _warmSeed(
+    playwright: Playwright,
+    launchOptions: LaunchOptions,
+    options: Options,
+    url: string,
+    key: string,
+  ) {
+    const slot = await this._createSlot(
+      playwright,
+      launchOptions,
+      { ...options, serviceWorkers: 'block' },
+      key,
+      'seed',
+    );
     try {
       for (let i = 0; i < 2; i++) {
         const page = slot.context.__bwWarmPage || slot.anchorPage;
         slot.anchorPage = null;
         slot.leased = true;
-        if (!page) throw new Error('Missing V8 seed page');
+        if (!page) {
+          throw new Error('Missing V8 seed page');
+        }
         const response = await page.goto(url, { timeout: 15000 });
-        if (!response?.ok()) throw new Error(`V8 seed navigation failed: ${response?.status()}`);
+        if (!response?.ok()) {
+          throw new Error(`V8 seed navigation failed: ${response?.status()}`);
+        }
         await this.release(slot);
-        if (!slot.alive) throw new Error('V8 seed reset failed');
+        if (!slot.alive) {
+          throw new Error('V8 seed reset failed');
+        }
       }
     } finally {
       await slot.realClose();
@@ -256,7 +502,14 @@ class V8CodeCachePool {
   }
 
   // @provenance rule: rule_mw_slot_fetch
-  async _createSlot(playwright: Playwright, launchOptions: LaunchOptions, combinedContextOptions: Options, key: string, slotId: string|number, seed?: string) {
+  async _createSlot(
+    playwright: Playwright,
+    launchOptions: LaunchOptions,
+    combinedContextOptions: Options,
+    key: string,
+    slotId: string | number,
+    seed?: string,
+  ) {
     const baseDir = resolveTmpfsBaseDir();
     const coordTag = process.env.MILLWRIGHT_COORD_PID ? `${process.env.MILLWRIGHT_COORD_PID}-` : '';
     const userDataDir = fs.mkdtempSync(path.join(baseDir, `millwright-v8cc-${coordTag}${process.pid}-${slotId}-`));
@@ -268,26 +521,29 @@ class V8CodeCachePool {
     let proxy;
     try {
       if (seed) {
-        for (const sub of ['Default/Cache', 'Default/Code Cache/js'])
+        for (const sub of ['Default/Cache', 'Default/Code Cache/js']) {
           await fs.promises.cp(path.join(seed, sub), path.join(userDataDir, sub), { recursive: true });
+        }
       }
       proxy = new SlotProxy(process.env.MILLWRIGHT_HTTPS_CACHE_ORIGIN);
-      const args = [...(launchOptions?.args || []), '--disable-features=BackgroundResourceFetch'];
-      if (process.env.MILLWRIGHT_V8_FAST_RESET === '1' && !args.some(arg => arg.startsWith('--renderer-process-limit=')))
-        args.push('--renderer-process-limit=1');
-      if (proxy.identity)
-        args.push(`--ignore-certificate-errors-spki-list=${proxy.identity.pin}`);
-      const effectiveLaunch = await applyMillwrightChromiumLaunchOptions({
-        ...launchOptions, args, proxy: { server: await proxy.ensureStarted() },
-      });
-      const mergedOpts = { ...combinedContextOptions, ...effectiveLaunch };
-      context = (await workerStorage.exit(() => playwright.chromium.launchPersistentContext(userDataDir, mergedOpts)) as Context);
+      context = await launchContext(playwright, proxy, userDataDir, launchOptions, combinedContextOptions);
     } catch (err) {
       await proxy?.close();
       this._removeDir(userDataDir);
       throw err;
     }
 
+    return this.registerSlot(context, proxy, key, slotId, userDataDir, combinedContextOptions, origins);
+  }
+  private async registerSlot(
+    context: Context,
+    proxy: SlotProxy,
+    key: string,
+    slotId: string | number,
+    userDataDir: string,
+    combinedContextOptions: Options,
+    origins: Set<string>,
+  ) {
     const realClose = context.close.bind(context);
     const initialPages = context.pages();
     for (const p of initialPages) {
@@ -307,21 +563,21 @@ class V8CodeCachePool {
       userDataDir,
       context,
       realClose,
-      sessionFactory: context.newCDPSession,
+      sessionFactory: Reflect.get(context, 'newCDPSession'),
       proxy,
       anchorPage: null,
       origins,
-      defaultContextOptions: combinedContextOptions ? { ...combinedContextOptions } : {},
+      defaultContextOptions: { ...combinedContextOptions },
       alive: true,
       leased: true,
       retireOnRelease: false,
       releasePromise: null,
     };
 
-    for (const method of (['addInitScript', 'exposeFunction', 'exposeBinding', 'routeWebSocket'] as const)) {
-      const install = context[method];
+    for (const method of ['addInitScript', 'exposeFunction', 'exposeBinding', 'routeWebSocket'] as const) {
+      const install = context[method].bind(context);
       Object.assign(context, {
-        [method](...args: unknown[]) {
+        [method](...args: unknown[]): unknown {
           slot.retireOnRelease = true;
           return Reflect.apply(install, context, args);
         },
@@ -329,10 +585,10 @@ class V8CodeCachePool {
     }
 
     context.__bwV8Slot = slot;
-    for (const method of (['setOffline', 'setExtraHTTPHeaders', 'setGeolocation'] as const)) {
-      const apply = context[method];
+    for (const method of ['setOffline', 'setExtraHTTPHeaders', 'setGeolocation'] as const) {
+      const apply = context[method].bind(context);
       Object.assign(context, {
-        [method](...args: unknown[]) {
+        [method](...args: unknown[]): unknown {
           slot.overrides.add(method);
           return Reflect.apply(apply, context, args);
         },
@@ -350,23 +606,29 @@ class V8CodeCachePool {
       void proxy.close();
       slot.alive = false;
       slot.leased = false;
-      if (this._slots.get(key) === slot)
+      if (this._slots.get(key) === slot) {
         this._slots.delete(key);
+      }
     });
 
-    slot.listeners = new Map(context.eventNames().map(name => [name, context.rawListeners(name)]));
+    slot.listeners = new Map(context.eventNames().map((name) => [name, context.rawListeners(name)]));
     this._slots.set(key, slot);
-    if (slotId !== 'seed') this.misses++;
+    if (slotId !== 'seed') {
+      this.misses++;
+    }
     return slot;
   }
 
   _listenersChanged(slot: Slot) {
     const events = slot.context.eventNames();
-    return events.length !== slot.listeners.size || events.some(name => {
-      const before = slot.listeners.get(name);
-      const after = slot.context.rawListeners(name);
-      return !before || before.length !== after.length || before.some((fn, i) => fn !== after[i]);
-    });
+    return (
+      events.length !== slot.listeners.size ||
+      events.some((name) => {
+        const before = slot.listeners.get(name);
+        const after = slot.context.rawListeners(name);
+        return !before || before.length !== after.length || before.some((fn, i) => fn !== after[i]);
+      })
+    );
   }
 
   async _retire(slot: Slot) {
@@ -374,8 +636,9 @@ class V8CodeCachePool {
     try {
       await slot.realClose();
     } finally {
-      if (this._slots.get(slot.key) === slot)
+      if (this._slots.get(slot.key) === slot) {
         this._slots.delete(slot.key);
+      }
       this._removeDir(slot.userDataDir);
     }
   }
@@ -383,98 +646,51 @@ class V8CodeCachePool {
   // @provenance rule: rule_mw_chromium_shared_v8_cache
   // @provenance rule: rule_mw_http_cache_isolation
   async release(slot: Slot) {
-    if (!slot || !slot.leased)
+    if (!slot.leased) {
       return;
+    }
     slot.leased = false;
     slot.context.__bwOwnerTestInfo = null;
     slot.context.__bwWarmPage = null;
 
-    if (!slot.alive)
+    if (!slot.alive) {
       return;
+    }
 
     const reset = async () => {
       const ctx = slot.context;
-      const oldPages = ctx.pages();
-
-      for (const p of oldPages) {
-        recordOriginFromUrl(p.url(), slot.origins);
-        for (const f of p.frames())
-          recordOriginFromUrl(f.url(), slot.origins);
+      const defaults = slot.defaultContextOptions;
+      const { freshBlank, cdp, borrowed } = await prepareReset(slot);
+      const anchor = await clearStorage(slot, freshBlank, cdp, borrowed);
+      if (defaults.extraHTTPHeaders) {
+        await ctx.setExtraHTTPHeaders(defaults.extraHTTPHeaders);
       }
-      const defaults = slot.defaultContextOptions || {};
-      const fast = process.env.MILLWRIGHT_V8_FAST_RESET === '1';
-      const overlap = fast && ctx._routes?.length === 0 && !slot.overrides.size &&
-        !defaults.offline && !defaults.extraHTTPHeaders;
-      const closePages = () => oldPages.filter(p => !p.isClosed()).map(p => p.close());
-      const old = (oldPages[0] as InternalPage);
-      const delegate = overlap && process.env.MILLWRIGHT_V8_IN_PLACE !== '0' &&
-        oldPages.length === 1 && old._routes?.length === 0 &&
-        ctx.newCDPSession === slot.sessionFactory && slot.proxy.mutable.size && !slot.proxy.pending &&
-        slot.origins.size === 1 && old.url().startsWith(`${[...slot.origins][0]}/`) && pageDelegate(old);
-      const evictionSession = delegate && delegate._mainFrameSession?._client;
-      const closeOld = () => {
-        if (evictionSession && delegate._targetId)
-          return [slot.proxy.evictInPlace(slot.origins, evictionSession, delegate._targetId).then(() => old.close())];
-        return overlap ? closePages() : [];
-      };
-      const [freshBlank] = await Promise.all([
-        workerStorage.exit(() => ctx.newPage()),
-        ctx.unrouteAll({ behavior: 'ignoreErrors' }),
-        (defaults.offline || slot.overrides.has('setOffline')) && ctx.setOffline(false),
-        (defaults.extraHTTPHeaders || slot.overrides.has('setExtraHTTPHeaders')) && ctx.setExtraHTTPHeaders({}),
-        ctx.clearPermissions(),
-        slot.overrides.has('setGeolocation') && ctx.setGeolocation(defaults.geolocation ?? null),
-        ...closeOld(),
-      ]);
-      const borrowed = overlap && !slot.proxy.mutable.size && ctx.newCDPSession === slot.sessionFactory &&
-        pageDelegate(freshBlank)?._mainFrameSession?._client;
-      const [cdp] = await Promise.all([
-        borrowed || workerStorage.exit(() => ctx.newCDPSession(freshBlank)),
-        ...(overlap ? [] : closePages()),
-      ]);
-      let anchor = freshBlank;
-      try {
-        if ([...slot.origins].some(origin => origin.startsWith('https:') && origin !== slot.proxy.origin?.origin))
-          throw new Error('Untracked HTTPS partition');
-        await Promise.all([
-          cdp.send('Network.clearBrowserCookies'),
-          ...Array.from(slot.origins, origin => cdp.send('Storage.clearDataForOrigin', {
-            origin, storageTypes: CLEARABLE_STORAGE_TYPES,
-          })),
-          !borrowed && cdp.send('Network.setBypassServiceWorker', { bypass: true }),
-        ]);
-        if (borrowed && slot.proxy.mutable.size)
-          throw new Error('Late mutable response during cleanup');
-        if (slot.proxy.mutable.size) {
-          [anchor] = await Promise.all([
-            workerStorage.exit(() => ctx.newPage()),
-            slot.proxy.evict(freshBlank, slot.origins, cdp),
-          ]);
-        }
-      } finally {
-        if (!borrowed) await cdp.detach();
+      if (defaults.offline) {
+        await ctx.setOffline(true);
       }
-
-      if (defaults.extraHTTPHeaders) await ctx.setExtraHTTPHeaders(defaults.extraHTTPHeaders);
-      if (defaults.offline) await ctx.setOffline(true);
       slot.overrides.clear();
 
-      if (anchor !== freshBlank)
+      if (anchor !== freshBlank) {
         await freshBlank.close();
-      if (anchor.isClosed() || ctx.pages().length !== 1 || anchor.url() !== 'about:blank')
+      }
+      if (anchor.isClosed() || ctx.pages().length !== 1 || anchor.url() !== 'about:blank') {
         throw new Error('Expected one untouched blank page after cleanup');
+      }
       slot.origins.clear();
       slot.proxy.resetToken = null;
       slot.anchorPage = anchor;
     };
 
     const doRelease = async () => {
-      if (slot.retireOnRelease || this._listenersChanged(slot))
+      if (slot.retireOnRelease || this._listenersChanged(slot)) {
         return this._retire(slot);
+      }
       try {
         await reset();
       } catch (error) {
-        console.warn(`[millwright] Discarding V8 slot after cleanup failed: ${error instanceof Error ? error.message : error}`);
+        console.warn(
+          `[millwright] Discarding V8 slot after cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
         return this._retire(slot);
       }
     };
@@ -485,8 +701,6 @@ class V8CodeCachePool {
   }
 
   _removeDir(dir: string) {
-    if (!dir)
-      return;
     try {
       fs.rmSync(dir, { recursive: true, force: true });
     } catch {
@@ -504,11 +718,15 @@ class V8CodeCachePool {
     await Promise.all(
       slots.map(async (slot) => {
         try {
-          if (slot.releasePromise)
+          if (slot.releasePromise) {
             await slot.releasePromise.catch(() => {});
-          if (slot.alive && slot.realClose)
+          }
+          if (slot.alive && slot.realClose) {
             await slot.realClose().catch(() => {});
-        } catch {} finally {
+          }
+        } catch {
+          return;
+        } finally {
           slot.alive = false;
           this._removeDir(slot.userDataDir);
         }
@@ -522,8 +740,4 @@ class V8CodeCachePool {
 
 const v8CodeCachePool = new V8CodeCachePool();
 
-export {
-  V8CodeCachePool,
-  v8CodeCachePool,
-  canUsePersistentSlot,
-};
+export { V8CodeCachePool, v8CodeCachePool, canUsePersistentSlot };

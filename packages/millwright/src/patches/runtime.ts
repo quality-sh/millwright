@@ -1,4 +1,4 @@
-import path = require('node:path');
+import path from 'node:path';
 
 export const runtimeDir = path.dirname(__dirname);
 export const asyncContextPath = path.join(runtimeDir, 'asyncContext.js');

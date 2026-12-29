@@ -1,8 +1,41 @@
-type PackConfig = import('./configLoader').PackConfig;
-export type Route = ReturnType<SyntheticOriginRouter['register']>;
-type Headers = import('node:http').OutgoingHttpHeaders;
+import type { OutgoingHttpHeaders as Headers } from 'node:http';
+import { parsePackConfigFromEnv, type PackConfig } from './configLoader.js';
+import type { OriginMode } from './types/contracts.js';
 
-import { parsePackConfigFromEnv } from './configLoader.js';
+function hasOriginHeaders(headers: Headers) {
+  return headers['set-cookie'] || headers.location || headers['access-control-allow-origin'];
+}
+
+interface RoutingPolicy {
+  mode: OriginMode;
+  hostInvariantAssets: boolean;
+}
+
+export interface OriginRoute extends RoutingPolicy {
+  browserOrigin: string;
+  applicationOrigin: string;
+  upstream: { hostname: string; port: number; host: string };
+  syntheticHost: string;
+  syntheticOrigin: string;
+  realHostname: string;
+  realPort: number;
+  realHost: string;
+  realOrigin: string;
+  realOriginBuf: Buffer;
+}
+
+export type Route = OriginRoute | null;
+
+export function upstreamHostname(url: URL): string {
+  return url.hostname.startsWith('[') ? url.hostname.slice(1, -1) : url.hostname;
+}
+
+export function upstreamPort(url: URL): number {
+  if (url.port) {
+    return Number(url.port);
+  }
+  return url.protocol === 'https:' ? 443 : 80;
+}
 
 const MAX_REWRITE_BODY_BYTES = 2 * 1024 * 1024;
 
@@ -23,35 +56,34 @@ function stripCookieDomain(setCookieHeader: string): string;
 function stripCookieDomain(setCookieHeader: string[]): string[];
 function stripCookieDomain(setCookieHeader: string | string[]): string | string[];
 function stripCookieDomain(setCookieHeader: string | string[]) {
-  return Array.isArray(setCookieHeader) ? setCookieHeader.map(stripDomainAttribute) : stripDomainAttribute(setCookieHeader);
+  return Array.isArray(setCookieHeader)
+    ? setCookieHeader.map(stripDomainAttribute)
+    : stripDomainAttribute(setCookieHeader);
 }
 
-function isRewritableContentType(contentType: unknown) {
-  if (!contentType || typeof contentType !== 'string')
+function isRewritableContentType(contentType: Headers['content-type']) {
+  if (typeof contentType !== 'string') {
     return false;
+  }
   const lower = contentType.split(';')[0].trim().toLowerCase();
-  if (REWRITABLE_CONTENT_TYPES.includes(lower))
+  if (REWRITABLE_CONTENT_TYPES.includes(lower)) {
     return true;
+  }
   return lower.endsWith('+json');
 }
 
 function isStaticAssetPath(pathname: string) {
-  return /\.(?:js|mjs|cjs|css|woff2?|ttf|otf|png|jpe?g|gif|webp|avif|svg|ico|wasm|mp4|webm|map)$/i.test(pathname || '');
+  return /\.(?:js|mjs|cjs|css|woff2?|ttf|otf|png|jpe?g|gif|webp|avif|svg|ico|wasm|mp4|webm|map)$/i.test(pathname);
 }
 
 class SyntheticOriginRouter {
-  _bySyntheticHost;
-  _explicitConfig;
-  _passthroughMismatches;
+  private readonly _bySyntheticHost = new Map<string, OriginRoute>();
+  private readonly _passthroughMismatches = new Map<string, number>();
 
-  constructor(initialConfig: PackConfig | null = null) {
-    this._bySyntheticHost = new Map<string, NonNullable<Route>>();
-    this._explicitConfig = initialConfig || null;
-    this._passthroughMismatches = new Map<string, number>();
-  }
+  constructor(private _explicitConfig: PackConfig | null = null) {}
 
-  configure(packConfig: PackConfig) {
-    this._explicitConfig = packConfig || null;
+  configure(packConfig: PackConfig | null) {
+    this._explicitConfig = packConfig;
     for (const rec of this._bySyntheticHost.values()) {
       const policy = this.getOriginPolicy(rec.realOrigin);
       rec.mode = policy.mode;
@@ -59,37 +91,29 @@ class SyntheticOriginRouter {
     }
   }
 
-  _activeConfig() {
-    return this._explicitConfig || parsePackConfigFromEnv(process.env);
-  }
-
-  getOriginPolicy(applicationOrigin: string) {
-    const cfg = this._activeConfig();
-    const override = cfg.origins && cfg.origins[applicationOrigin];
-    const mode = applicationOrigin.startsWith('https:') ? 'rewrite' :
-      (override && override.mode) || cfg.originMode || 'passthrough';
-    const hostInvariantAssets = override && typeof override.hostInvariantAssets === 'boolean'
-      ? override.hostInvariantAssets
-      : Boolean(cfg.hostInvariantAssets);
-    return {
-      mode: mode === 'rewrite' ? 'rewrite' : 'passthrough',
-      hostInvariantAssets,
-    };
+  getOriginPolicy(applicationOrigin: string): RoutingPolicy {
+    const config = this._explicitConfig ?? parsePackConfigFromEnv(process.env);
+    const override = config.origins?.[applicationOrigin];
+    const rewrite = applicationOrigin.startsWith('https:') || (override?.mode ?? config.originMode) === 'rewrite';
+    const hostInvariantAssets =
+      typeof override?.hostInvariantAssets === 'boolean'
+        ? override.hostInvariantAssets
+        : Boolean(config.hostInvariantAssets);
+    return { mode: rewrite ? 'rewrite' : 'passthrough', hostInvariantAssets };
   }
 
   register(syntheticHost: string, realHost: string) {
-    const synKey = String(syntheticHost || '').toLowerCase();
-    if (!synKey || !realHost)
+    const synKey = syntheticHost.toLowerCase();
+    if (!synKey || !realHost) {
       return null;
+    }
     const u = new URL(/^https?:\/\//.test(realHost) ? realHost : `http://${realHost}`);
-    const realHostname = u.hostname.startsWith('[') && u.hostname.endsWith(']')
-      ? u.hostname.slice(1, -1)
-      : u.hostname;
-    const realPort = u.port ? Number(u.port) : u.protocol === 'https:' ? 443 : 80;
+    const realHostname = upstreamHostname(u);
+    const realPort = upstreamPort(u);
     const realOrigin = u.origin;
     const syntheticOrigin = `${u.protocol}//${synKey}`;
     const policy = this.getOriginPolicy(realOrigin);
-    const rec = {
+    const rec: OriginRoute = {
       browserOrigin: syntheticOrigin,
       applicationOrigin: realOrigin,
       upstream: { hostname: realHostname, port: realPort, host: u.host },
@@ -108,16 +132,17 @@ class SyntheticOriginRouter {
   }
 
   unregister(syntheticHost: string) {
-    this._bySyntheticHost.delete(String(syntheticHost || '').toLowerCase());
+    this._bySyntheticHost.delete(syntheticHost.toLowerCase());
   }
 
-  resolve(hostHeader: string) {
-    if (!hostHeader)
+  resolve(hostHeader: string | undefined): Route {
+    if (!hostHeader) {
       return null;
-    return this._bySyntheticHost.get(String(hostHeader).toLowerCase()) || null;
+    }
+    return this._bySyntheticHost.get(hostHeader.toLowerCase()) || null;
   }
 
-  private routePolicy(route: NonNullable<Route>) {
+  private routePolicy(route: OriginRoute) {
     return this._explicitConfig ? route : this.getOriginPolicy(route.realOrigin);
   }
 
@@ -126,8 +151,9 @@ class SyntheticOriginRouter {
   }
 
   getCacheKeyUrl(parsed: URL, syn: Route) {
-    if (!syn)
+    if (!syn) {
       return parsed.href;
+    }
     const policy = this.routePolicy(syn);
     if (policy.mode === 'rewrite' || policy.hostInvariantAssets) {
       return `${syn.realOrigin}${parsed.pathname}${parsed.search}`;
@@ -138,15 +164,17 @@ class SyntheticOriginRouter {
   // @provenance rule: rule_mw_pack_renderers_origin_routing
 
   /** @function prepareUpstreamHeaders */
-  prepareUpstreamHeaders(syn: NonNullable<Route>, cleanReqHeaders: Headers, pathname: string) {
+  prepareUpstreamHeaders(syn: OriginRoute, cleanReqHeaders: Headers, pathname: string) {
     const { mode } = this.routePolicy(syn);
     const out = { ...cleanReqHeaders };
     if (mode === 'rewrite') {
       out.host = syn.realHost;
-      if (out.origin === syn.syntheticOrigin)
+      if (out.origin === syn.syntheticOrigin) {
         out.origin = syn.realOrigin;
-      if (typeof out.referer === 'string' && out.referer.startsWith(syn.syntheticOrigin))
+      }
+      if (typeof out.referer === 'string' && out.referer.startsWith(syn.syntheticOrigin)) {
         out.referer = syn.realOrigin + out.referer.slice(syn.syntheticOrigin.length);
+      }
       if (!isStaticAssetPath(pathname)) {
         delete out['accept-encoding'];
       }
@@ -156,7 +184,7 @@ class SyntheticOriginRouter {
     return { headers: out, mode };
   }
 
-  _recordPassthroughMismatch(applicationOrigin: string) {
+  private _recordPassthroughMismatch(applicationOrigin: string) {
     this._passthroughMismatches.set(
       applicationOrigin,
       (this._passthroughMismatches.get(applicationOrigin) || 0) + 1,
@@ -170,8 +198,9 @@ class SyntheticOriginRouter {
   }
 
   rewriteResponseHeadersObj(headers: Headers, syn: Route) {
-    if (!syn || !headers || (!headers['set-cookie'] && !headers.location && !headers['access-control-allow-origin']))
+    if (!syn || !hasOriginHeaders(headers)) {
       return headers;
+    }
     const mode = this.routePolicy(syn).mode;
     const out = { ...headers };
     if (out['set-cookie']) {
@@ -181,7 +210,10 @@ class SyntheticOriginRouter {
       if (typeof out.location === 'string' && out.location.startsWith(syn.realOrigin)) {
         out.location = syn.syntheticOrigin + out.location.slice(syn.realOrigin.length);
       }
-      if (typeof out['access-control-allow-origin'] === 'string' && out['access-control-allow-origin'].trim() === syn.realOrigin) {
+      if (
+        typeof out['access-control-allow-origin'] === 'string' &&
+        out['access-control-allow-origin'].trim() === syn.realOrigin
+      ) {
         out['access-control-allow-origin'] = syn.syntheticOrigin;
       }
     } else if (typeof out.location === 'string' && out.location.startsWith(syn.realOrigin)) {
@@ -191,8 +223,9 @@ class SyntheticOriginRouter {
   }
 
   rewriteResponseRawHeaders(rawHeaders: string[], syn: Route) {
-    if (!syn || !Array.isArray(rawHeaders))
+    if (!syn) {
       return rawHeaders;
+    }
     const mode = this.routePolicy(syn).mode;
     const out = [];
     for (let i = 0; i < rawHeaders.length; i += 2) {
@@ -202,12 +235,12 @@ class SyntheticOriginRouter {
       if (lower === 'set-cookie') {
         val = stripCookieDomain(val);
       } else if (mode === 'rewrite') {
-        if (lower === 'location' && typeof val === 'string' && val.startsWith(syn.realOrigin)) {
+        if (lower === 'location' && val.startsWith(syn.realOrigin)) {
           val = syn.syntheticOrigin + val.slice(syn.realOrigin.length);
-        } else if (lower === 'access-control-allow-origin' && typeof val === 'string' && val.trim() === syn.realOrigin) {
+        } else if (lower === 'access-control-allow-origin' && val.trim() === syn.realOrigin) {
           val = syn.syntheticOrigin;
         }
-      } else if (lower === 'location' && typeof val === 'string' && val.startsWith(syn.realOrigin)) {
+      } else if (lower === 'location' && val.startsWith(syn.realOrigin)) {
         this._recordPassthroughMismatch(syn.realOrigin);
       }
       out.push(name, val);
@@ -216,34 +249,43 @@ class SyntheticOriginRouter {
   }
 
   shouldInspectBody(syn: Route, status: number, resHeaders: Headers, isCacheable: boolean, pathname: string) {
-    if (!syn || isCacheable || isStaticAssetPath(pathname))
+    if (!syn || isCacheable || isStaticAssetPath(pathname)) {
       return false;
-    if (this.routePolicy(syn).mode !== 'rewrite')
+    }
+    if (this.routePolicy(syn).mode !== 'rewrite') {
       return false;
-    if (status === 204 || status === 304)
+    }
+    if ([204, 304].includes(status)) {
       return false;
-    if (!resHeaders)
+    }
+    const ce = String(resHeaders['content-encoding'] || '')
+      .trim()
+      .toLowerCase();
+    if (ce && ce !== 'identity') {
       return false;
-    const ce = String(resHeaders['content-encoding'] || '').trim().toLowerCase();
-    if (ce && ce !== 'identity')
+    }
+    if (!isRewritableContentType(resHeaders['content-type'])) {
       return false;
-    if (!isRewritableContentType(resHeaders['content-type']))
-      return false;
+    }
     const cl = Number(resHeaders['content-length']);
-    if (Number.isFinite(cl) && cl > MAX_REWRITE_BODY_BYTES)
+    if (Number.isFinite(cl) && cl > MAX_REWRITE_BODY_BYTES) {
       return false;
+    }
     return true;
   }
 
   rewriteDynamicBody(bodyBuf: Buffer, syn: Route) {
-    if (!syn || !bodyBuf || bodyBuf.length === 0)
+    if (!syn || bodyBuf.length === 0) {
       return { body: bodyBuf, changed: false };
-    if (bodyBuf.indexOf(syn.realOriginBuf) === -1)
+    }
+    if (bodyBuf.indexOf(syn.realOriginBuf) === -1) {
       return { body: bodyBuf, changed: false };
+    }
     const text = bodyBuf.toString('utf8');
     const replaced = text.replaceAll(syn.realOrigin, () => syn.syntheticOrigin);
-    if (replaced === text)
+    if (replaced === text) {
       return { body: bodyBuf, changed: false };
+    }
     return { body: Buffer.from(replaced, 'utf8'), changed: true };
   }
 }

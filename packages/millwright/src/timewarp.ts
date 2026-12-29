@@ -1,12 +1,17 @@
+import type { CDPSession } from 'playwright';
+
 function getTimewarpFactor() {
   const raw = process.env.MILLWRIGHT_TIMEWARP;
-  if (!raw || raw === '0' || raw === 'false')
+  if (!raw || raw === '0' || raw === 'false') {
     return 0;
-  if (raw === '1' || raw === 'true')
+  }
+  if (raw === '1' || raw === 'true') {
     return 10;
+  }
   const n = Number(raw);
-  if (!Number.isFinite(n) || n <= 1)
+  if (!Number.isFinite(n) || n <= 1) {
     return 0;
+  }
   return Math.min(n, 1000);
 }
 
@@ -16,19 +21,23 @@ function getTimewarpMaxDelayMs() {
 }
 
 // @provenance rule: rule_mw_timewarp_clock_scale
-function attachTimewarpCDP(client: import('playwright').CDPSession) {
+function attachTimewarpCDP(client: CDPSession) {
   const factor = getTimewarpFactor();
-  if (!factor || !client || typeof client.send !== 'function')
+  if (!factor || !client || typeof client.send !== 'function') {
     return;
-  client.send('Animation.enable').then(() => {
-    return client.send('Animation.setPlaybackRate', { playbackRate: factor });
-  }).catch(() => {
-  });
+  }
+  client
+    .send('Animation.enable')
+    .then(() => {
+      return client.send('Animation.setPlaybackRate', { playbackRate: factor });
+    })
+    .catch(() => {});
 }
 
 function getTimewarpInitScript(factor = getTimewarpFactor(), maxDelayMs = getTimewarpMaxDelayMs()) {
-  if (!factor || factor <= 1)
+  if (!factor || factor <= 1) {
     return null;
+  }
   return `(() => {
     if (globalThis.__MILLWRIGHT_TIMEWARP_INSTALLED__) return;
     globalThis.__MILLWRIGHT_TIMEWARP_INSTALLED__ = ${factor};
@@ -97,9 +106,4 @@ function getTimewarpInitScript(factor = getTimewarpFactor(), maxDelayMs = getTim
   })();`;
 }
 
-export {
-  getTimewarpFactor,
-  getTimewarpMaxDelayMs,
-  attachTimewarpCDP,
-  getTimewarpInitScript,
-};
+export { getTimewarpFactor, getTimewarpMaxDelayMs, attachTimewarpCDP, getTimewarpInitScript };

@@ -1,3 +1,5 @@
+import type { Suite } from '@playwright/test/reporter';
+import type { TestInfo } from '@playwright/test';
 import type { BrowserContext, BrowserContextOptions, LaunchOptions, Page } from 'playwright';
 
 export type Profile = 'compat' | 'balanced' | 'spa-heavy' | 'io-dense';
@@ -28,8 +30,16 @@ export interface CoordinatorConfig {
   waitForReclaim?: boolean;
 }
 
-export type Flag = 'strictIsolation' | 'adaptive' | 'schedVerify' | 'assetCache' |
-  'warmContexts' | 'fastHeadless' | 'lazyPaint' | 'v8CodeCache' | 'packV8cc';
+export type Flag =
+  | 'strictIsolation'
+  | 'adaptive'
+  | 'schedVerify'
+  | 'assetCache'
+  | 'warmContexts'
+  | 'fastHeadless'
+  | 'lazyPaint'
+  | 'v8CodeCache'
+  | 'packV8cc';
 
 export interface NormalizedConfig extends Partial<Record<Flag, boolean>> {
   profile?: Profile;
@@ -41,14 +51,19 @@ export interface NormalizedConfig extends Partial<Record<Flag, boolean>> {
   coordinator?: CoordinatorConfig;
 }
 
-export interface FileConfig extends Omit<NormalizedConfig, 'nodeHosts' | 'browserRoots' | 'timewarp' | 'packRenderers'> {
+export interface FileConfig extends Omit<
+  NormalizedConfig,
+  'nodeHosts' | 'browserRoots' | 'timewarp' | 'packRenderers'
+> {
   nodeHosts?: number | 'auto';
   browserRoots?: number | 'auto';
   timewarp?: number | boolean;
-  packRenderers?: boolean | (Omit<PackConfig, 'rendererLimit' | 'isolateTests'> & {
-    rendererLimit?: number;
-    isolateTests?: Pattern[];
-  });
+  packRenderers?:
+    | boolean
+    | (Omit<PackConfig, 'rendererLimit' | 'isolateTests'> & {
+        rendererLimit?: number;
+        isolateTests?: Pattern[];
+      });
 }
 
 export interface RuntimeOptions extends Record<Flag, boolean> {
@@ -72,8 +87,9 @@ export interface RuntimeOptions extends Record<Flag, boolean> {
   passthrough: string[];
 }
 
-export interface CliOverrides extends Partial<Omit<RuntimeOptions,
-  'packConfig' | 'passthrough' | 'workerIsolation' | 'packOriginMode'>> {
+export interface CliOverrides extends Partial<
+  Omit<RuntimeOptions, 'packConfig' | 'passthrough' | 'workerIsolation' | 'packOriginMode'>
+> {
   configPath?: string;
   profile?: string;
   workerIsolation?: string;
@@ -88,7 +104,11 @@ export type SchedulerCommand =
   | { cmd: 'complete'; slot: number; duration_ms: number }
   | { cmd: 'sample' | 'stop' | 'stats' | 'quit' };
 
-interface TargetReply { ok: true; target_workers: number }
+interface TargetReply {
+  ok: true;
+  target_workers: number;
+}
+
 export interface SchedulerReplies {
   init: TargetReply & { mem_ratio: number };
   admit: TargetReply & { allow: boolean; active: number; mem_ratio: number };
@@ -96,14 +116,21 @@ export interface SchedulerReplies {
   complete: { ok: true };
   sample: TargetReply & { mem_ratio: number; cpu_ratio: number; latency_ratio: number };
   stats: TargetReply & {
-    active: number; dispatches: number; completions: number;
-    shed_events: number; increase_events: number; violations: number;
+    active: number;
+    dispatches: number;
+    completions: number;
+    shed_events: number;
+    increase_events: number;
+    violations: number;
   };
   stop: { ok: true };
   quit: { ok: true };
 }
-export type SchedulerReply = SchedulerReplies[keyof SchedulerReplies]
-  | { ok: false; violation: string } | { ok: false; error: string };
+
+export type SchedulerReply =
+  | SchedulerReplies[keyof SchedulerReplies]
+  | { ok: false; violation: string }
+  | { ok: false; error: string };
 
 export interface ClaimRequest {
   runner_id: string;
@@ -194,22 +221,59 @@ export interface TestGroup {
   requireFile?: string;
   __bwLease?: Lease;
 }
-export type ClaimResult = Exclude<ClaimReply, { action: 'run' }>
+
+export type ClaimResult =
+  | Exclude<ClaimReply, { action: 'run' }>
   | { action: 'run'; group: TestGroup; lease: Lease };
-export interface LeaseRequest { runner_id: string; lease_id: number; group_key: string }
-export interface CompletionRequest extends LeaseRequest { duration_ms: number; failed_count: number }
-export interface HeartbeatRequest { runner_id: string; lease_ids: number[] }
-export interface HeartbeatReply { ok: true; renewed: number; stop: boolean }
+export interface LeaseRequest {
+  runner_id: string;
+  lease_id: number;
+  group_key: string;
+}
+
+export interface CompletionRequest extends LeaseRequest {
+  duration_ms: number;
+  failed_count: number;
+}
+
+export interface HeartbeatRequest {
+  runner_id: string;
+  lease_ids: number[];
+}
+
+export interface HeartbeatReply {
+  ok: true;
+  renewed: number;
+  stop: boolean;
+}
+
 export type CompletionResult =
   | { state: 'acknowledged'; accepted: true; stop: boolean; reason?: string }
   | { state: 'rejected'; accepted: false; stop: boolean; reason?: string }
   | { state: 'indeterminate'; accepted: false; stop: false; reason: string };
 
 export type Flights<K, V> = Map<K, Promise<V>>;
-export interface BrowserPoolOptions { rootCount?: number; executablePath?: string; launchOptions?: LaunchOptions }
-export interface WarmContext extends BrowserContext { __bwTimewarpApplied?: boolean; __bwWarmPage?: Page }
-export interface WarmEntry { context: WarmContext; page: Page | null }
-export interface PackedProfile { context: BrowserContext; options: BrowserContextOptions }
+export interface BrowserPoolOptions {
+  rootCount?: number;
+  executablePath?: string;
+  launchOptions?: LaunchOptions;
+}
+
+export interface WarmContext extends BrowserContext {
+  __bwTimewarpApplied?: boolean;
+  __bwWarmPage?: Page;
+}
+
+export interface WarmEntry {
+  context: WarmContext;
+  page: Page | null;
+}
+
+export interface PackedProfile {
+  context: BrowserContext;
+  options: BrowserContextOptions;
+}
+
 export interface AssetProxy {
   ensureStarted(): Promise<string>;
   launchPin(): string | undefined;
@@ -219,15 +283,18 @@ export interface AssetProxy {
   getRouterDiagnostics(): { passthroughOriginMismatches?: Record<string, number> };
 }
 
-export interface RunnerParams { workerIndex: number; parallelIndex: number; artifactsDir?: string }
+export interface RunnerParams {
+  workerIndex: number;
+  parallelIndex: number;
+  artifactsDir?: string;
+}
+
 export type WorkerCommand =
   | { method: '__init__'; params: { processParams: { timeOrigin: number }; runnerParams: RunnerParams } }
   | { method: '__stop__' }
   | { method: '__response__'; params: DispatchResult }
   | { method: '__dispatch__'; params: { id: number; method: string; params: unknown } };
-type DispatchResult =
-  | { id: number; result: unknown }
-  | { id: number; error: { message: string; stack?: string } };
+type DispatchResult = { id: number; result: unknown } | { id: number; error: { message: string; stack?: string } };
 export type WorkerEvent =
   | { method: 'ready' }
   | { method: '__request__'; params: { id: number; method: string; params: unknown } }
@@ -244,9 +311,15 @@ export type HostCommand =
   | { __mw: 'vwSpawn'; vwId: number; entryScript: string; envDiff: Record<string, string | null> }
   | { __mw: 'vwKill'; vwId: number; signal: NodeJS.Signals }
   | { __mw: 'vwMsg'; vwId: number; msg: WorkerCommand };
-export interface PackStats { packed: number; isolated: number; reasons: Record<string, number> }
+export interface PackStats {
+  packed: number;
+  isolated: number;
+  reasons: Record<string, number>;
+}
+
 export type ExitCode = number | string | null;
-export type HostEvent = HostControl
+export type HostEvent =
+  | HostControl
   | { __mw: 'hostReady'; pid: number }
   | { __mw: 'vwMsg'; vwId: number; msg: WorkerEvent }
   | { __mw: 'vwExit'; vwId: number; code: ExitCode; signal: NodeJS.Signals | null }
@@ -256,24 +329,25 @@ export interface WorkerMain {
   unhandledError(error: unknown): void;
   [method: string]: (params: unknown) => unknown;
 }
+
 export interface WorkerStore {
   workerIndex: number;
   parallelIndex: number;
   sharedBrowserRootCount: number;
   envOverlay: NodeJS.ProcessEnv;
-  currentTestInfo: import('@playwright/test').TestInfo | null;
-  currentFileSuite?: import('@playwright/test/reporter').Suite;
+  currentTestInfo: TestInfo | null;
+  currentFileSuite?: Suite;
   isWorkerProcess: boolean;
   expectConfig: {
-    testInfo: import('@playwright/test').TestInfo | null;
+    testInfo: TestInfo | null;
     ignoreSnapshots: boolean;
     updateSnapshots: 'all' | 'changed' | 'missing' | 'none';
     filteredStackTrace(rawStack: string[]): { file: string; line: number; column: number; function?: string }[];
   } | null;
-  cachedFileSuites: Map<string, import('@playwright/test/reporter').Suite>;
+  cachedFileSuites: Map<string, Suite>;
   pwProps?: Record<string, unknown>;
   workerMain: WorkerMain | null;
   exited: boolean;
   sendToHost(message: WorkerEvent): void;
-  crashWithExit(code: NonNullable<ExitCode>): void;
+  crashWithExit(code: number | string): void;
 }

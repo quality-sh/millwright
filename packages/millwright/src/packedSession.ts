@@ -1,12 +1,18 @@
-import type { BrowserContext as Context, BrowserContextOptions as ContextOptions, Page, Frame } from 'playwright';
+import type {
+  Disposable,
+  BrowserContext as Context,
+  BrowserContextOptions as ContextOptions,
+  Page,
+  Frame,
+} from 'playwright';
 import type { TestInfo } from '@playwright/test';
 import { sharedAssetProxy } from './assetCache.js';
 import { workerStorage } from './asyncContext.js';
 import { warmNavigation } from './packedNavigation.js';
 
 type RouteArgs = Parameters<Page['route']>;
-type ExpectOptions = {expectedText?: {string?: string}[]};
-type FrameExpect = (expression: string, options: ExpectOptions) => Promise<{received?: unknown}>;
+type ExpectOptions = { expectedText?: { string?: string }[] };
+type FrameExpect = (expression: string, options: ExpectOptions) => Promise<{ received?: unknown }>;
 
 // @provenance rule: rule_mw_sharded_syn_origin_isolation
 function buildSyntheticHostName(slotId: number, originIdx: number, portSuffix: string) {
@@ -18,56 +24,49 @@ function buildSyntheticHostName(slotId: number, originIdx: number, portSuffix: s
 }
 
 export class PackedContextSession {
-  slotId;
-  sharedContext;
-  declare facade: Context | null;
-  baseURL;
-  testInfo;
-  declare ownedPages: Set<Page>;
-  _originSeq;
-  private readonly realToSyn;
-  private readonly synToReal;
-  declare routes: {url: RouteArgs[0], handler: RouteArgs[1], options?: RouteArgs[2]}[];
-  declare initScripts: {script: Parameters<Page['addInitScript']>[0], arg?: unknown}[];
-  declare bindings: Map<string, (page: Page) => Promise<import('playwright').Disposable>>;
-  declare defaultTimeout: number | undefined;
-  declare defaultNavigationTimeout: number | undefined;
-  closed;
-
-  constructor(slotId: number, sharedContext: Context & {_options?: ContextOptions}, baseURL: string | null, testInfo: TestInfo) {
-    this.slotId = slotId;
-    this.sharedContext = sharedContext;
-    this.facade = null;
-    this.baseURL = baseURL || null;
-    this.testInfo = testInfo || null;
-    this.ownedPages = new Set();
-    this._originSeq = 0;
-    this.realToSyn = new Map<string, {
-      syntheticOrigin: string; syntheticHost: string; realHost: string;
-      realOrigin: string; readyPromise: Promise<void> | null;
-    }>();
-    this.synToReal = new Map<string, string>();
-    this.routes = [];
-    this.initScripts = [];
-    this.bindings = new Map();
-    this.defaultTimeout = undefined;
-    this.defaultNavigationTimeout = undefined;
-    this.closed = false;
-  }
+  facade: Context | null = null;
+  readonly ownedPages = new Set<Page>();
+  private _originSeq = 0;
+  private readonly realToSyn = new Map<
+    string,
+    {
+      syntheticOrigin: string;
+      syntheticHost: string;
+      realHost: string;
+      realOrigin: string;
+      readyPromise: Promise<void> | null;
+    }
+  >();
+  private readonly synToReal = new Map<string, string>();
+  routes: { url: RouteArgs[0]; handler: RouteArgs[1]; options?: RouteArgs[2] }[] = [];
+  readonly initScripts: { script: Parameters<Page['addInitScript']>[0]; arg?: unknown }[] = [];
+  readonly bindings: Map<string, (page: Page) => Promise<Disposable>> = new Map();
+  defaultTimeout?: number;
+  defaultNavigationTimeout?: number;
+  closed = false;
+  constructor(
+    readonly slotId: number,
+    readonly sharedContext: Context & { _options?: ContextOptions },
+    readonly baseURL: string | null,
+    readonly testInfo: TestInfo | undefined,
+  ) {}
 
   private parseNavigation(rawUrl: string) {
-    if (typeof rawUrl !== 'string' || !rawUrl)
+    if (!rawUrl) {
       return null;
-    if (rawUrl.startsWith('about:') || rawUrl.startsWith('data:') || rawUrl.startsWith('blob:'))
+    }
+    if (rawUrl.startsWith('about:') || rawUrl.startsWith('data:') || rawUrl.startsWith('blob:')) {
       return null;
+    }
     let parsed;
     try {
       parsed = this.baseURL ? new URL(rawUrl, this.baseURL) : new URL(rawUrl);
     } catch {
       return null;
     }
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return null;
+    }
     return parsed;
   }
 
@@ -77,8 +76,9 @@ export class PackedContextSession {
   }
 
   private mapNavigation(parsed: URL) {
-    if (/^(?:h\d+g\d+-)?t\d+(?:-o\d+)?\.localhost$/i.test(parsed.hostname))
+    if (/^(?:h\d+g\d+-)?t\d+(?:-o\d+)?\.localhost$/i.test(parsed.hostname)) {
       return parsed.href;
+    }
 
     const realOrigin = parsed.origin;
     let rec = this.realToSyn.get(realOrigin);
@@ -103,7 +103,9 @@ export class PackedContextSession {
 
   async ensureSyntheticUrl(rawUrl: string) {
     const parsed = this.parseNavigation(rawUrl);
-    if (!parsed) return rawUrl;
+    if (!parsed) {
+      return rawUrl;
+    }
     const mapped = this.mapNavigation(parsed);
     const rec = this.realToSyn.get(parsed.origin);
     if (rec && rec.readyPromise) {
@@ -114,10 +116,16 @@ export class PackedContextSession {
   }
 
   toRealUrl(rawUrl: string) {
-    if (typeof rawUrl !== 'string' || !rawUrl)
+    if (!rawUrl) {
       return rawUrl;
+    }
     for (const [synOrigin, realOrigin] of this.synToReal.entries()) {
-      if (rawUrl === synOrigin || rawUrl.startsWith(`${synOrigin}/`) || rawUrl.startsWith(`${synOrigin}?`) || rawUrl.startsWith(`${synOrigin}#`)) {
+      if (
+        rawUrl === synOrigin ||
+        rawUrl.startsWith(`${synOrigin}/`) ||
+        rawUrl.startsWith(`${synOrigin}?`) ||
+        rawUrl.startsWith(`${synOrigin}#`)
+      ) {
         return realOrigin + rawUrl.slice(synOrigin.length);
       }
     }
@@ -126,24 +134,29 @@ export class PackedContextSession {
 
   private cookieUrl(url: string) {
     const mapped = this.toSyntheticUrl(url);
-    if (!this.synToReal.has(new URL(mapped).origin))
+    if (!this.synToReal.has(new URL(mapped).origin)) {
       throw new Error('[millwright] Unscoped cookies require packRenderers.isolateTests');
+    }
     return mapped;
   }
 
   async cookies(urls?: string | string[]) {
-    const scoped = urls ? (Array.isArray(urls) ? urls : [urls]).map(url => this.cookieUrl(url))
+    const scoped = urls
+      ? (Array.isArray(urls) ? urls : [urls]).map((url) => this.cookieUrl(url))
       : Array.from(this.synToReal.keys());
     return scoped.length ? this.sharedContext.cookies(scoped) : [];
   }
 
   async addCookies(cookies: Parameters<Context['addCookies']>[0]) {
-    const rewritten = cookies.map(cookie => {
-      if (cookie.url && !cookie.domain) return { ...cookie, url: this.cookieUrl(cookie.url) };
+    const rewritten = cookies.map((cookie) => {
+      if (cookie.url && !cookie.domain) {
+        return { ...cookie, url: this.cookieUrl(cookie.url) };
+      }
       if (!cookie.url && cookie.domain && this.baseURL) {
         const domain = cookie.domain.replace(/^\./, '').toLowerCase();
-        if (domain === new URL(this.baseURL).hostname.toLowerCase())
+        if (domain === new URL(this.baseURL).hostname.toLowerCase()) {
           return { ...cookie, domain: new URL(this.cookieUrl(this.baseURL)).hostname };
+        }
       }
       throw new Error('[millwright] Unscoped cookies require packRenderers.isolateTests');
     });
@@ -157,17 +170,19 @@ export class PackedContextSession {
   }
 
   _wrapUrlAccessor<T extends { url(): string; __mwUrlWrapped?: boolean } | null>(obj: T) {
-    if (!obj || typeof obj.url !== 'function' || obj.__mwUrlWrapped)
+    if (!obj || obj.__mwUrlWrapped) {
       return obj;
+    }
     obj.__mwUrlWrapped = true;
     const orig = obj.url.bind(obj);
     obj.url = () => this.toRealUrl(orig());
     return obj;
   }
 
-  _wrapFrame(frame: Frame & {__mwPackedWrapped?: boolean, _expect?: FrameExpect}) {
-    if (!frame || frame.__mwPackedWrapped)
+  _wrapFrame(frame: Frame & { __mwPackedWrapped?: boolean; _expect?: FrameExpect }) {
+    if (!frame || frame.__mwPackedWrapped) {
       return frame;
+    }
     frame.__mwPackedWrapped = true;
     const origFrameUrl = frame.url.bind(frame);
     frame.url = () => this.toRealUrl(origFrameUrl());
@@ -205,8 +220,9 @@ export class PackedContextSession {
 
   /** @function wrapPage */
   wrapPage(page: Page) {
-    if (!page || this.ownedPages.has(page))
+    if (this.ownedPages.has(page)) {
       return page;
+    }
     this.ownedPages.add(page);
     page.once('close', () => {
       this.ownedPages.delete(page);
@@ -215,7 +231,9 @@ export class PackedContextSession {
     const origGoto = page.goto.bind(page);
     page.goto = async (url, options) => {
       const target = await this.ensureSyntheticUrl(url);
-      const resp = await warmNavigation(this.sharedContext, this.toRealUrl(target), () => origGoto(target, options));
+      const resp = await warmNavigation(this.sharedContext, this.toRealUrl(target), () =>
+        origGoto(target, options),
+      );
       return this._wrapUrlAccessor(resp);
     };
 
@@ -240,13 +258,19 @@ export class PackedContextSession {
     page.on('request', (req) => this._wrapUrlAccessor(req));
     page.on('response', (res) => {
       this._wrapUrlAccessor(res);
-      try { this._wrapUrlAccessor(res.request()); } catch {}
+      try {
+        this._wrapUrlAccessor(res.request());
+      } catch {
+        return;
+      }
     });
 
-    if (this.defaultTimeout !== undefined)
+    if (this.defaultTimeout !== undefined) {
       page.setDefaultTimeout(this.defaultTimeout);
-    if (this.defaultNavigationTimeout !== undefined)
+    }
+    if (this.defaultNavigationTimeout !== undefined) {
       page.setDefaultNavigationTimeout(this.defaultNavigationTimeout);
+    }
 
     return page;
   }
@@ -254,7 +278,9 @@ export class PackedContextSession {
   async newPage() {
     const page = await workerStorage.exit(() => this.sharedContext.newPage());
     this.wrapPage(page);
-    for (const install of this.bindings.values()) await install(page);
+    for (const install of this.bindings.values()) {
+      await install(page);
+    }
     if (this.initScripts.length > 0) {
       for (const s of this.initScripts) {
         await page.addInitScript(s.script, s.arg).catch(() => {});
@@ -268,8 +294,9 @@ export class PackedContextSession {
   }
 
   async close() {
-    if (this.closed)
+    if (this.closed) {
       return;
+    }
     this.closed = true;
 
     const pages = Array.from(this.ownedPages);
@@ -281,13 +308,19 @@ export class PackedContextSession {
       try {
         cdp = await workerStorage.exit(() => this.sharedContext.newCDPSession(pages[0]));
         for (const origin of origins) {
-          await cdp.send('Storage.clearDataForOrigin', {
-            origin,
-            storageTypes: 'cookies,local_storage,websql,indexeddb,cache_storage,service_workers',
-          }).catch(() => {});
+          await cdp
+            .send('Storage.clearDataForOrigin', {
+              origin,
+              storageTypes: 'cookies,local_storage,websql,indexeddb,cache_storage,service_workers',
+            })
+            .catch(() => {});
         }
-      } catch {} finally {
-        if (cdp) await cdp.detach().catch(() => {});
+      } catch {
+        /* Storage cleanup is best effort after page teardown. */
+      } finally {
+        if (cdp) {
+          await cdp.detach().catch(() => {});
+        }
       }
     }
 
@@ -299,8 +332,11 @@ export class PackedContextSession {
 
     const bridge = globalThis.__MILLWRIGHT_HOST_BRIDGE__;
     for (const rec of this.realToSyn.values()) {
-      if (bridge) bridge.unregisterSyntheticOrigin(rec.syntheticHost);
-      else sharedAssetProxy.unregisterSyntheticOrigin(rec.syntheticHost);
+      if (bridge) {
+        bridge.unregisterSyntheticOrigin(rec.syntheticHost);
+      } else {
+        sharedAssetProxy.unregisterSyntheticOrigin(rec.syntheticHost);
+      }
     }
     this.realToSyn.clear();
     this.synToReal.clear();

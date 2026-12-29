@@ -14,23 +14,15 @@ interface PaintPage {
 const browserSchedulers = new WeakMap<object, BrowserBeginFrameScheduler>();
 
 class BrowserBeginFrameScheduler {
-  _drivers;
-  _activeIntervalMs;
-  _idleIntervalMs;
-  _running;
-  _timer: NodeJS.Timeout | null;
-  _rrIndex;
-  _idleWaiters: (() => void)[];
-
-  constructor(activeIntervalMs: number, idleIntervalMs: number) {
-    this._drivers = new Set<LazyPaintDriver>();
-    this._activeIntervalMs = activeIntervalMs;
-    this._idleIntervalMs = idleIntervalMs;
-    this._running = false;
-    this._timer = null;
-    this._rrIndex = 0;
-    this._idleWaiters = [];
-  }
+  private readonly _drivers = new Set<LazyPaintDriver>();
+  private _running = false;
+  private _timer: NodeJS.Timeout | null = null;
+  private _rrIndex = 0;
+  private _idleWaiters: (() => void)[] = [];
+  constructor(
+    private readonly _activeIntervalMs: number,
+    private readonly _idleIntervalMs: number,
+  ) {}
 
   add(driver: LazyPaintDriver) {
     this._drivers.add(driver);
@@ -47,46 +39,56 @@ class BrowserBeginFrameScheduler {
   }
 
   _ensureTimer() {
-    if (this._timer)
+    if (this._timer) {
       return;
+    }
     this._timer = setInterval(() => this.kick(), this._activeIntervalMs);
-    if (this._timer.unref)
+    if (this._timer.unref) {
       this._timer.unref();
+    }
   }
 
   _flushIdleWaiters() {
-    if (this._idleWaiters.length === 0)
+    if (this._idleWaiters.length === 0) {
       return;
+    }
     const list = this._idleWaiters;
     this._idleWaiters = [];
-    for (const r of list) r();
+    for (const r of list) {
+      r();
+    }
   }
 
   async waitIdle() {
-    if (!this._running)
+    if (!this._running) {
       return;
-    await new Promise<void>(resolve => this._idleWaiters.push(resolve));
+    }
+    await new Promise<void>((resolve) => this._idleWaiters.push(resolve));
   }
 
   kick() {
-    if (this._running || this._drivers.size === 0)
+    if (this._running || this._drivers.size === 0) {
       return;
-    this._drainRound();
+    }
+    void this._drainRound();
   }
 
   async _drainRound() {
-    if (this._running)
+    if (this._running) {
       return;
+    }
     this._running = true;
     try {
       const now = Date.now();
       const list = [];
       for (const driver of this._drivers) {
-        if (driver._enabled && !driver._closed && driver._isDue(now, this._activeIntervalMs, this._idleIntervalMs))
+        if (driver.active && driver._isDue(now, this._activeIntervalMs, this._idleIntervalMs)) {
           list.push(driver);
+        }
       }
-      if (list.length === 0)
+      if (list.length === 0) {
         return;
+      }
       const start = this._rrIndex % list.length;
       for (let i = 0; i < list.length; i++) {
         await list[(start + i) % list.length]._sendOneFrame(false);
@@ -102,8 +104,9 @@ class BrowserBeginFrameScheduler {
     while (this._running) {
       await this.waitIdle();
     }
-    if (driver._closed || !driver._enabled)
+    if (!driver.active) {
       return;
+    }
     this._running = true;
     try {
       await driver._sendOneFrame(forceDisplay);
@@ -126,42 +129,34 @@ function getBrowserScheduler(client: Session) {
   return sched;
 }
 
-const COMPOSITOR_COMMIT_INPUT_METHODS = new Set([
-  'Input.dispatchTouchEvent',
-  'Input.emulateTouchFromMouseEvent',
-]);
+const COMPOSITOR_COMMIT_INPUT_METHODS = new Set(['Input.dispatchTouchEvent', 'Input.emulateTouchFromMouseEvent']);
 
 function requiresCompositorCommit(method: string, params?: CommandParams) {
-  return COMPOSITOR_COMMIT_INPUT_METHODS.has(method) ||
-    (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseWheel');
+  return (
+    COMPOSITOR_COMMIT_INPUT_METHODS.has(method) ||
+    (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseWheel')
+  );
 }
 
 // @provenance rule: rule_mw_chromium_prepaint_cut
 class LazyPaintDriver {
-  _client;
-  _page;
-  _scheduler;
-  _enabled;
-  _closed;
-  _paintDemand;
-  _screencastHeld;
-  _idleStreak;
-  _lastFrameAt;
-  _lastActivityAt;
-  _origSend: Session['send'] | null;
-
-  constructor(client: Session, page: PaintPage) {
-    this._client = client;
-    this._page = page;
-    this._scheduler = getBrowserScheduler(client);
-    this._enabled = false;
-    this._closed = false;
-    this._paintDemand = 0;
-    this._screencastHeld = false;
-    this._idleStreak = 0;
-    this._lastFrameAt = 0;
-    this._lastActivityAt = Date.now();
-    this._origSend = null;
+  get active() {
+    return this._enabled && !this._closed;
+  }
+  private readonly _scheduler: BrowserBeginFrameScheduler;
+  private _origSend: Session['send'] | null = null;
+  private _enabled = false;
+  private _closed = false;
+  private _paintDemand = 0;
+  private _screencastHeld = false;
+  private _idleStreak = 0;
+  private _lastFrameAt = 0;
+  private _lastActivityAt = Date.now();
+  constructor(
+    private readonly _client: Session,
+    private readonly _page: PaintPage,
+  ) {
+    this._scheduler = getBrowserScheduler(_client);
   }
 
   noteActivity() {
@@ -170,16 +165,18 @@ class LazyPaintDriver {
   }
 
   _isDue(now: number, activeMs: number, idleMs: number) {
-    if (this._paintDemand > 0)
-      return (now - this._lastFrameAt) >= activeMs;
-    const recentlyActive = (now - this._lastActivityAt) < 500;
-    const interval = (recentlyActive || this._idleStreak < 5) ? activeMs : idleMs;
-    return (now - this._lastFrameAt) >= interval;
+    if (this._paintDemand > 0) {
+      return now - this._lastFrameAt >= activeMs;
+    }
+    const recentlyActive = now - this._lastActivityAt < 500;
+    const interval = recentlyActive || this._idleStreak < 5 ? activeMs : idleMs;
+    return now - this._lastFrameAt >= interval;
   }
 
   async _sendOneFrame(forceDisplay: boolean) {
-    if (this._closed || !this._enabled)
+    if (this._closed || !this._enabled) {
       return;
+    }
     this._lastFrameAt = Date.now();
     try {
       const wantDisplay = Boolean(forceDisplay || this._paintDemand > 0);
@@ -187,10 +184,11 @@ class LazyPaintDriver {
       const res = await sendFn('HeadlessExperimental.beginFrame', {
         noDisplayUpdates: !wantDisplay,
       });
-      if (res && res.hasDamage)
+      if (res && res.hasDamage) {
         this._idleStreak = 0;
-      else
+      } else {
         this._idleStreak++;
+      }
     } catch {
       this.stop();
     }
@@ -202,9 +200,14 @@ class LazyPaintDriver {
   async _flushGeometry() {
     // ResizeObserver can schedule a layout change for the following animation frame.
     const utility = await this._page.mainFrame().utilityContext();
-    await this.withPaint(() => utility.evaluate(() => new Promise(resolve => {
-      requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)));
-    })));
+    await this.withPaint(() =>
+      utility.evaluate(
+        () =>
+          new Promise((resolve) => {
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)));
+          }),
+      ),
+    );
   }
 
   wrapSession(client: Session) {
@@ -212,10 +215,12 @@ class LazyPaintDriver {
     client.send = (method, params) => {
       if (typeof method === 'string' && !method.startsWith('HeadlessExperimental.')) {
         this.noteActivity();
-        if (method === 'DOM.getBoxModel' && this._enabled && !this._closed)
+        if (method === 'DOM.getBoxModel' && this._enabled && !this._closed) {
           return this._flushGeometry().then(() => orig(method, params));
-        if (requiresCompositorCommit(method, params))
+        }
+        if (requiresCompositorCommit(method, params)) {
           return this.withPaint(() => orig(method, params));
+        }
       }
       return orig(method, params);
     };
@@ -223,13 +228,15 @@ class LazyPaintDriver {
   }
 
   start() {
-    if (this._closed || this._enabled)
+    if (this._closed || this._enabled) {
       return;
+    }
     if (this._page && typeof this._page.once === 'function') {
       this._page.once('close', () => this.stop());
     }
-    if (typeof this._client.send === 'function' && !this._origSend)
+    if (typeof this._client.send === 'function' && !this._origSend) {
       this._origSend = this.wrapSession(this._client);
+    }
     if (typeof this._client.on === 'function') {
       const wake = () => this.noteActivity();
       for (const evt of [
@@ -243,49 +250,64 @@ class LazyPaintDriver {
       }
     }
     const sendFn = this._origSend || this._client.send.bind(this._client);
-    sendFn('HeadlessExperimental.enable').then(() => {
-      if (this._closed)
-        return;
-      this._enabled = true;
-      this.noteActivity();
-      this._scheduler.add(this);
-    }).catch(() => {
-      this._closed = true;
-    });
+    sendFn('HeadlessExperimental.enable')
+      .then(() => {
+        if (this._closed) {
+          return;
+        }
+        this._enabled = true;
+        this.noteActivity();
+        this._scheduler.add(this);
+      })
+      .catch(() => {
+        this._closed = true;
+      });
   }
 
   acquireScreencast() {
-    if (this._closed || this._screencastHeld)
+    if (this._closed || this._screencastHeld) {
       return;
+    }
     this._screencastHeld = true;
     this._paintDemand++;
     this.noteActivity();
-    if (this._enabled)
+    if (this._enabled) {
       this._scheduler.kick();
+    }
   }
 
   releaseScreencast() {
-    if (!this._screencastHeld)
+    if (!this._screencastHeld) {
       return;
+    }
     this._screencastHeld = false;
     this._paintDemand = Math.max(0, this._paintDemand - 1);
   }
 
   // @provenance rule: rule_mw_render_capture
   async withPaint<T>(fn: () => Promise<T>) {
-    if (this._closed || !this._enabled)
+    if (this._closed || !this._enabled) {
       return await fn();
+    }
     this._paintDemand++;
     this.noteActivity();
     try {
       const resultPromise = fn();
       let done = false;
-      resultPromise.then(() => { done = true; }, () => { done = true; });
+      resultPromise.then(
+        () => {
+          done = true;
+        },
+        () => {
+          done = true;
+        },
+      );
       const pump = (async () => {
         while (!done && !this._closed && this._enabled) {
           await this._scheduler.runExclusiveFrame(this, true);
-          if (!done)
-            await new Promise(resolve => setTimeout(resolve, 10));
+          if (!done) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
         }
       })();
       try {
@@ -307,15 +329,13 @@ class LazyPaintDriver {
 }
 
 function attachLazyPaintDriver(client: Session, page: PaintPage) {
-  if (process.env.MILLWRIGHT_LAZY_PAINT !== '1')
+  if (process.env.MILLWRIGHT_LAZY_PAINT !== '1') {
     return null;
+  }
   const driver = new LazyPaintDriver(client, page);
   client.__mwLazyPaint = driver;
   driver.start();
   return driver;
 }
 
-export {
-  LazyPaintDriver,
-  attachLazyPaintDriver,
-};
+export { LazyPaintDriver, attachLazyPaintDriver };

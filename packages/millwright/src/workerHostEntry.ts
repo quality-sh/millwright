@@ -1,31 +1,36 @@
-import type { ExitCode, HostCommand, HostEvent, RunnerParams, WorkerMain, WorkerStore } from './types/contracts.js';
-
-type WorkerFactory = (params: RunnerParams) => WorkerMain;
-declare global {
-  var __MILLWRIGHT_CAPTURE_WORKER_CREATE__: boolean;
-  var __MILLWRIGHT_WORKER_CREATE__: WorkerFactory | undefined;
-}
-interface WorkerEntry {
-  entryScript: string;
-  startingEnv: NodeJS.ProcessEnv;
-  store: WorkerStore | null;
-  exited: boolean;
-}
-
-import fs = require('node:fs');
-
-require('./patchLoader.js');
-require('@playwright/test');
-
+import type {
+  ExitCode,
+  HostCommand,
+  HostEvent,
+  RunnerParams,
+  WorkerMain,
+  WorkerStore,
+} from './types/contracts.js';
+import './patchLoader.js';
+import '@playwright/test';
 import {
   workerStorage,
-  VirtualWorkerExitError,
+  restrictArtifacts,
+  setWorkerTimeOrigin,
   installProcessHooks,
   sharedBrowserPool,
 } from './asyncContext.js';
 import { warmContextPool } from './warmPool.js';
 import { v8CodeCachePool } from './v8CodeCachePool.js';
 import { packedRendererPool } from './packedRendererPool.js';
+
+type WorkerFactory = (params: RunnerParams) => WorkerMain;
+declare global {
+  var __MILLWRIGHT_CAPTURE_WORKER_CREATE__: boolean;
+  var __MILLWRIGHT_WORKER_CREATE__: WorkerFactory | undefined;
+}
+
+interface WorkerEntry {
+  entryScript: string;
+  startingEnv: NodeJS.ProcessEnv;
+  store: WorkerStore | null;
+  exited: boolean;
+}
 
 installProcessHooks();
 
@@ -41,7 +46,9 @@ function safeIpcSend(payload: HostEvent) {
       process.send(payload);
       return true;
     }
-  } catch {}
+  } catch {
+    return false;
+  }
   return false;
 }
 
@@ -57,8 +64,14 @@ globalThis.__MILLWRIGHT_HOST_BRIDGE__ = {
       }, 10000);
       timer.unref?.();
       pendingCtrlAcks.set(reqId, {
-        resolve: () => { clearTimeout(timer); resolve(); },
-        reject: (err) => { clearTimeout(timer); reject(err); },
+        resolve: () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
       });
       if (!safeIpcSend({ __mw: 'ctrl', op: 'synReg', reqId, syntheticHost, realHost })) {
         clearTimeout(timer);
@@ -80,11 +93,12 @@ globalThis.__MILLWRIGHT_HOST_BRIDGE__ = {
 
 let cachedWorkerFactory: WorkerFactory | undefined;
 function getWorkerFactory(entryScript: string) {
-  if (cachedWorkerFactory)
+  if (cachedWorkerFactory) {
     return cachedWorkerFactory;
+  }
   globalThis.__MILLWRIGHT_CAPTURE_WORKER_CREATE__ = true;
   try {
-    require(entryScript);
+    module.require(entryScript);
   } finally {
     globalThis.__MILLWRIGHT_CAPTURE_WORKER_CREATE__ = false;
   }
@@ -99,31 +113,36 @@ const activeWorkers = new Map<number, WorkerEntry>();
 
 function finishVirtualWorker(vwId: number, code: ExitCode, signal: NodeJS.Signals | null = null) {
   const entry = activeWorkers.get(vwId);
-  if (!entry || entry.exited)
+  if (!entry || entry.exited) {
     return;
+  }
   entry.exited = true;
-  if (entry.store)
+  if (entry.store) {
     entry.store.exited = true;
+  }
   activeWorkers.delete(vwId);
   safeIpcSend({ __mw: 'vwExit', vwId, code, signal });
 }
 
 function emitProducedEnv(vwId: number, entry: WorkerEntry) {
   const store = entry.store;
-  if (!store || entry.exited)
+  if (!store || entry.exited) {
     return;
+  }
   const producedEnv: [string, string | null][] = [];
   for (const key of Object.keys(store.envOverlay)) {
-    if (entry.startingEnv[key] !== store.envOverlay[key])
+    if (entry.startingEnv[key] !== store.envOverlay[key]) {
       producedEnv.push([key, store.envOverlay[key] ?? null]);
+    }
   }
   safeIpcSend({ __mw: 'vwMsg', vwId, msg: { method: '__env_produced__', params: producedEnv } });
 }
 
 let shuttingDown = false;
 async function teardownAndExit(code = 0, sendAck = false) {
-  if (shuttingDown)
+  if (shuttingDown) {
     return;
+  }
   shuttingDown = true;
 
   const forceTimer = setTimeout(() => {
@@ -171,17 +190,38 @@ if (expectedCoordPid > 0) {
   ppidWatch.unref?.();
 }
 
+function spawnWorker(packet: Extract<HostCommand, { __mw: 'vwSpawn' }>) {
+  const startingEnv = { ...process.env };
+  for (const [k, v] of Object.entries(packet.envDiff || {})) {
+    startingEnv[k] = v === null ? undefined : v;
+  }
+  activeWorkers.set(packet.vwId, {
+    entryScript: packet.entryScript,
+    startingEnv,
+    store: null,
+    exited: false,
+  });
+  return;
+}
+
+function acknowledge(packet: Extract<HostCommand, { __mw: 'ctrlAck' }>) {
+  const waiter = pendingCtrlAcks.get(packet.reqId);
+  if (waiter) {
+    pendingCtrlAcks.delete(packet.reqId);
+    if (packet.ok) {
+      waiter.resolve();
+    } else {
+      waiter.reject(new Error(packet.error || 'coordinator control error'));
+    }
+  }
+}
 process.on('message', (packet: HostCommand) => {
-  if (!packet || typeof packet !== 'object')
+  if (!packet || typeof packet !== 'object') {
     return;
+  }
 
   if (packet.__mw === 'ctrlAck') {
-    const waiter = pendingCtrlAcks.get(packet.reqId);
-    if (waiter) {
-      pendingCtrlAcks.delete(packet.reqId);
-      if (packet.ok) waiter.resolve();
-      else waiter.reject(new Error(packet.error || 'coordinator control error'));
-    }
+    acknowledge(packet);
     return;
   }
 
@@ -191,17 +231,7 @@ process.on('message', (packet: HostCommand) => {
   }
 
   if (packet.__mw === 'vwSpawn') {
-    const startingEnv = { ...process.env };
-    for (const [k, v] of Object.entries(packet.envDiff || {})) {
-      startingEnv[k] = v === null ? undefined : v;
-    }
-    activeWorkers.set(packet.vwId, {
-      entryScript: packet.entryScript,
-      startingEnv,
-      store: null,
-      exited: false,
-    });
-    return;
+    spawnWorker(packet);
   }
 
   if (packet.__mw === 'vwKill') {
@@ -210,101 +240,109 @@ process.on('message', (packet: HostCommand) => {
   }
 
   if (packet.__mw === 'vwMsg') {
-    const vwId = packet.vwId;
-    const message = packet.msg;
-    const entry = activeWorkers.get(vwId);
-    if (!entry || entry.exited || !message)
-      return;
-
-    if (message.method === '__init__') {
-      const { processParams, runnerParams } = message.params;
-      if (runnerParams?.artifactsDir) {
-        try { fs.chmodSync(runnerParams.artifactsDir, 0o700); } catch {}
-      }
-      const createWorker = getWorkerFactory(entry.entryScript);
-      const { setTimeOrigin } = require('playwright-core/lib/coreBundle').iso;
-      setTimeOrigin(processParams.timeOrigin);
-
-      const store: WorkerStore = {
-        workerIndex: runnerParams.workerIndex,
-        parallelIndex: runnerParams.parallelIndex,
-        sharedBrowserRootCount,
-        envOverlay: {
-          ...entry.startingEnv,
-          TEST_WORKER_INDEX: String(runnerParams.workerIndex),
-          TEST_PARALLEL_INDEX: String(runnerParams.parallelIndex),
-        },
-        currentTestInfo: null,
-        currentFileSuite: undefined,
-        isWorkerProcess: true,
-        expectConfig: null,
-        cachedFileSuites: new Map(),
-        workerMain: null,
-        exited: false,
-        sendToHost: (msg) => {
-          if (store.exited || entry.exited)
-            return;
-          safeIpcSend({ __mw: 'vwMsg', vwId, msg });
-        },
-        crashWithExit: (code) => {
-          finishVirtualWorker(vwId, code, null);
-        },
-      };
-      entry.store = store;
-
-      workerStorage.run(store, () => {
-        store.workerMain = createWorker(runnerParams);
-      });
-      return;
-    }
-
-    const store = entry.store;
-    if (!store || store.exited)
-      return;
-
-    if (message.method === '__stop__') {
-      workerStorage.run(store, async () => {
-        try {
-          await store.workerMain?.gracefullyClose().catch(() => {});
-          emitProducedEnv(vwId, entry);
-        } catch (err) {
-          if (!(err instanceof VirtualWorkerExitError)) {
-          }
-        } finally {
-          finishVirtualWorker(vwId, 0, null);
-        }
-      });
-      return;
-    }
-
-    if (message.method === '__dispatch__') {
-      const { id, method, params } = message.params;
-      workerStorage.run(store, async () => {
-        try {
-          if (!store.workerMain) throw new Error('Worker not initialized');
-          const result = await store.workerMain[method](params);
-          if (!store.exited && !entry.exited) {
-            store.sendToHost({ method: '__dispatch__', params: { id, result } });
-          }
-        } catch (err) {
-          if (err && typeof err === 'object' && 'isMillwrightVirtualExit' in err && err.isMillwrightVirtualExit)
-            return;
-          if (!store.exited && !entry.exited) {
-            store.sendToHost({
-              method: '__dispatch__',
-              params: {
-                id,
-                error: {
-                  message: err instanceof Error ? err.message : String(err),
-                  stack: err instanceof Error ? err.stack : undefined,
-                },
-              },
-            });
-          }
-        }
-      });
-    }
+    handleMessage(packet);
   }
 });
+function handleMessage(packet: Extract<HostCommand, { __mw: 'vwMsg' }>) {
+  const vwId = packet.vwId;
+  const message = packet.msg;
+  const entry = activeWorkers.get(vwId);
+  if (!entry || entry.exited || !message) {
+    return;
+  }
 
+  if (message.method === '__init__') {
+    const { processParams, runnerParams } = message.params;
+    restrictArtifacts(runnerParams.artifactsDir);
+    const createWorker = getWorkerFactory(entry.entryScript);
+    setWorkerTimeOrigin(processParams.timeOrigin);
+
+    const store: WorkerStore = {
+      workerIndex: runnerParams.workerIndex,
+      parallelIndex: runnerParams.parallelIndex,
+      sharedBrowserRootCount,
+      envOverlay: {
+        ...entry.startingEnv,
+        TEST_WORKER_INDEX: String(runnerParams.workerIndex),
+        TEST_PARALLEL_INDEX: String(runnerParams.parallelIndex),
+      },
+      currentTestInfo: null,
+      currentFileSuite: undefined,
+      isWorkerProcess: true,
+      expectConfig: null,
+      cachedFileSuites: new Map(),
+      workerMain: null,
+      exited: false,
+      sendToHost: (msg) => {
+        if (store.exited || entry.exited) {
+          return;
+        }
+        safeIpcSend({ __mw: 'vwMsg', vwId, msg });
+      },
+      crashWithExit: (code) => {
+        finishVirtualWorker(vwId, code, null);
+      },
+    };
+    entry.store = store;
+
+    workerStorage.run(store, () => {
+      store.workerMain = createWorker(runnerParams);
+    });
+    return;
+  }
+
+  const store = entry.store;
+  if (!store || store.exited) {
+    return;
+  }
+
+  if (message.method === '__stop__') {
+    void workerStorage.run(store, async () => {
+      try {
+        await store.workerMain?.gracefullyClose().catch(() => {});
+        emitProducedEnv(vwId, entry);
+      } catch {
+        return;
+      } finally {
+        finishVirtualWorker(vwId, 0, null);
+      }
+    });
+    return;
+  }
+
+  if (message.method === '__dispatch__') {
+    const { id, method, params } = message.params;
+    void workerStorage.run(store, async () => {
+      try {
+        if (!store.workerMain) {
+          throw new Error('Worker not initialized');
+        }
+        const result = await store.workerMain[method](params);
+        if (!store.exited && !entry.exited) {
+          store.sendToHost({ method: '__dispatch__', params: { id, result } });
+        }
+      } catch (err) {
+        if (isVirtualExit(err)) {
+          return;
+        }
+        if (!store.exited && !entry.exited) {
+          store.sendToHost({
+            method: '__dispatch__',
+            params: {
+              id,
+              error: {
+                message: err instanceof Error ? err.message : String(err),
+                stack: err instanceof Error ? err.stack : undefined,
+              },
+            },
+          });
+        }
+      }
+    });
+  }
+}
 safeIpcSend({ __mw: 'hostReady', pid: process.pid });
+
+function isVirtualExit(err: unknown) {
+  return err instanceof Error && 'isMillwrightVirtualExit' in err && err.isMillwrightVirtualExit;
+}

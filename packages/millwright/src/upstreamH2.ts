@@ -1,10 +1,12 @@
-import http2 = require('node:http2');
-import http = require('node:http');
-import net = require('node:net');
-import tls = require('node:tls');
+import type * as Stats from './upstreamStats.js';
+import http2 from 'node:http2';
+import http from 'node:http';
+import net from 'node:net';
+import tls from 'node:tls';
 import { PassThrough, type Readable } from 'node:stream';
 
-export type Response = Readable & Pick<http.IncomingMessage, 'statusCode' | 'statusMessage' | 'headers' | 'rawHeaders'>;
+export type Response = Readable &
+  Pick<http.IncomingMessage, 'statusCode' | 'statusMessage' | 'headers' | 'rawHeaders'>;
 interface Job {
   req: http.IncomingMessage;
   res: http.ServerResponse;
@@ -28,7 +30,7 @@ class OriginPool {
   constructor(
     private readonly host: string,
     private readonly port: number,
-    private readonly metrics: typeof import('./upstreamStats.js') | null,
+    private readonly metrics: typeof Stats | null,
   ) {}
 
   enqueue(job: Job) {
@@ -37,61 +39,85 @@ class OriginPool {
   }
 
   drain() {
-    if (this.closed || !this.pending.length) return;
-    if (!this.socket && !this.h1) return this.connect();
+    if (this.closed || !this.pending.length) {
+      return;
+    }
+    if (!this.socket && !this.h1) {
+      return this.connect();
+    }
     while (this.pending.length && (this.h1 || this.active < this.limit)) {
       const job = this.pending.shift();
-      if (!job) break;
-      if (job.req.destroyed || job.res.destroyed) {
-        job.fail(new Error('Client closed'));
-        continue;
+      if (!job) {
+        break;
       }
-      try {
-        if (this.h1) job.fallback();
-        else this.send(job);
-      } catch (err) {
-        job.fail(err);
+      this.dispatch(job);
+    }
+  }
+  private dispatch(job: Job) {
+    if (job.req.destroyed || job.res.destroyed) {
+      job.fail(new Error('Client closed'));
+      return;
+    }
+    try {
+      if (this.h1) {
+        job.fallback();
+      } else {
+        this.send(job);
       }
+    } catch (err) {
+      job.fail(err);
     }
   }
 
   connect() {
-    const socket = this.socket = tls.connect({
-      host: this.host, port: this.port,
+    const socket = (this.socket = tls.connect({
+      host: this.host,
+      port: this.port,
       servername: net.isIP(this.host) ? undefined : this.host,
       ALPNProtocols: ['h2', 'http/1.1'],
-    });
+    }));
     this.metrics?.socket(socket);
-    socket.once('error', err => {
-      if (!this.session) this.failPending(err);
+    socket.once('error', (err: Error) => {
+      if (!this.session) {
+        this.failPending(err);
+      }
     });
     socket.once('close', () => {
-      if (this.session || this.socket !== socket) return;
+      if (this.session || this.socket !== socket) {
+        return;
+      }
       this.socket = null;
-      if (!this.h1) this.failPending(new Error('ALPN connection closed'));
+      if (!this.h1) {
+        this.failPending(new Error('ALPN connection closed'));
+      }
     });
     socket.once('secureConnect', () => {
-      if (this.closed) return socket.destroy();
+      if (this.closed) {
+        return socket.destroy();
+      }
       if (socket.alpnProtocol !== 'h2') {
         this.h1 = true;
         socket.destroy();
         return this.drain();
       }
       const host = net.isIPv6(this.host) ? `[${this.host}]` : this.host;
-      const session = this.session = http2.connect(`https://${host}:${this.port}`, {
-        createConnection: () => socket, settings: { enablePush: false },
-      });
+      const session = (this.session = http2.connect(`https://${host}:${this.port}`, {
+        createConnection: () => socket,
+        settings: { enablePush: false },
+      }));
       this.used = false;
-      session.on('remoteSettings', settings => {
-        if (session.closed || session.destroyed) return;
-        this.limit = Math.min(128, settings.maxConcurrentStreams);
+      session.on('remoteSettings', (settings: http2.Settings) => {
+        if (session.closed || session.destroyed) {
+          return;
+        }
+        this.limit = Math.min(128, settings.maxConcurrentStreams ?? 128);
         this.drain();
       });
       session.on('goaway', () => {
         this.limit = 0;
         session.close();
       });
-      session.on('error', err => {
+      session.on('error', (err: Error) => {
         this.metrics?.error(err, 'session');
         this.failPending(err);
       });
@@ -107,18 +133,28 @@ class OriginPool {
 
   /** @function send */
   send({ req, headers, path, respond, fail }: Job) {
-    if (!this.session) throw new Error('No upstream session');
+    if (!this.session) {
+      throw new Error('No upstream session');
+    }
     const { host, ...fields } = headers;
-    const stream = this.session.request({
-      ':method': req.method, ':path': path, ':authority': host, ...fields,
-    }, { endStream: false });
+    const stream = this.session.request(
+      {
+        ':method': req.method,
+        ':path': path,
+        ':authority': host,
+        ...fields,
+      },
+      { endStream: false },
+    );
     this.active++;
     this.metrics?.request('h2', this.used);
     this.used = true;
     let response: PassThrough | undefined;
     let finished = false;
     const abort = (err: Error) => {
-      if (finished) return;
+      if (finished) {
+        return;
+      }
       finished = true;
       response?.destroy(err);
       fail(err);
@@ -127,10 +163,16 @@ class OriginPool {
       const statusCode = headers[':status'] || 502;
       delete headers[':status'];
       const rawHeaders = [];
-      for (let i = 0; i < raw.length; i += 2)
-        if (!raw[i].startsWith(':')) rawHeaders.push(raw[i], raw[i + 1]);
+      for (let i = 0; i < raw.length; i += 2) {
+        if (!raw[i].startsWith(':')) {
+          rawHeaders.push(raw[i], raw[i + 1]);
+        }
+      }
       const body = Object.assign(new PassThrough(), {
-        statusCode, statusMessage: http.STATUS_CODES[statusCode] || '', headers, rawHeaders,
+        statusCode,
+        statusMessage: http.STATUS_CODES[statusCode] || '',
+        headers,
+        rawHeaders,
       });
       response = body;
       body.on('error', fail);
@@ -140,7 +182,9 @@ class OriginPool {
     stream.on('error', abort);
     stream.once('aborted', () => abort(new Error('Upstream aborted')));
     stream.once('end', () => {
-      if (!response || stream.rstCode) return abort(new Error('Upstream reset'));
+      if (!response || stream.rstCode) {
+        return abort(new Error('Upstream reset'));
+      }
       finished = true;
       response.end();
     });
@@ -154,7 +198,9 @@ class OriginPool {
   }
 
   failPending(err: Error) {
-    for (const job of this.pending.splice(0)) job.fail(err);
+    for (const job of this.pending.splice(0)) {
+      job.fail(err);
+    }
   }
 
   close() {

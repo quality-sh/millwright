@@ -3,6 +3,23 @@
     "target": "ES2022",
     "module": "NodeNext",
     "strict": true,
+    "plugins": [{
+      "name": "@effect/language-service",
+      "diagnostics": true,
+      "excludeExternalLibrariesWhenSkipLibCheck": true,
+      "diagnosticSeverity": {
+        "effectInVoidSuccess": "error",
+        "effectInFailure": "error",
+        "lazyPromiseInEffectSync": "error",
+        "layerMergeAllWithDependencies": "error",
+        "scopeInLayerEffect": "error",
+        "duplicatePackage": "error",
+        "unsafeEffectTypeAssertion": "error",
+        "unknownInEffectCatch": "error",
+        "returnEffectInGen": "error",
+        "catchUnfailableEffect": "error"
+      }
+    }],
     "skipLibCheck": true,
     "declaration": true,
     "rootDir": ".",

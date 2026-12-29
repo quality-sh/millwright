@@ -1,5 +1,5 @@
 import { replaceExact } from './exact.js';
-import path = require('node:path');
+import path from 'node:path';
 import { runtimeDir } from './runtime.js';
 
 export function patchStacks(source: string, fastStacks: boolean, diagnostics: boolean, raceStacks: boolean) {
@@ -25,7 +25,9 @@ export function patchStacks(source: string, fastStacks: boolean, diagnostics: bo
     );
   }
 
-  if (!fastStacks) return source;
+  if (!fastStacks) {
+    return source;
+  }
   source = replaceExact(
     source,
     'exp-captureLibraryStackTrace-direct',

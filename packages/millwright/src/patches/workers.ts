@@ -67,7 +67,6 @@ export function patchGlobalsJs(source: string) {
 }
 
 export function patchExpectJs(source: string) {
-
   source = replaceExact(
     source,
     'virtual-expect-config-als',
@@ -118,9 +117,8 @@ export function patchExpectJs(source: string) {
   return prelude + source;
 }
 
-  // @provenance rule: rule_mw_error_locations
+// @provenance rule: rule_mw_error_locations
 export function patchCommonIndexJs(source: string) {
-
   source = replaceExact(
     source,
     'virtual-startProcessRunner-capture',
@@ -192,12 +190,16 @@ export function patchCommonIndexJs(source: string) {
   return prelude + source;
 }
 
-  // @provenance rule: rule_mw_virtual_page_closure
-  // @provenance rule: rule_mw_step_locations
+// @provenance rule: rule_mw_virtual_page_closure
+// @provenance rule: rule_mw_step_locations
 export function patchWorkerProcessEntryJs(source: string, lifecycle: boolean, stepStacks: boolean) {
   if (lifecycle) {
-    source = replaceExact(source, 'warm-test-start', 'entries.delete(tests[i].id);',
-      `entries.delete(tests[i].id);\n        require(${JSON.stringify(warmPoolPath)}).warmContextPool.testStarted();`);
+    source = replaceExact(
+      source,
+      'warm-test-start',
+      'entries.delete(tests[i].id);',
+      `entries.delete(tests[i].id);\n        require(${JSON.stringify(warmPoolPath)}).warmContextPool.testStarted();`,
+    );
   }
 
   if (stepStacks) {

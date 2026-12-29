@@ -1,145 +1,171 @@
-type Headers = import('node:http').IncomingHttpHeaders;
+import type { IncomingHttpHeaders as Headers } from 'node:http';
+
+type HeaderValue = string | string[] | undefined;
+type Directives = Map<string, string | true>;
+
+export interface CachePolicy {
+  ttlSeconds: number;
+  publicOrImmutable: boolean;
+  varyAcceptEncoding: boolean;
+}
 
 const DEFAULT_IMMUTABLE_TTL_SEC = 3600;
+const ASSET_DESTINATIONS = new Set(['script', 'style', 'font', 'image', 'audio', 'video', 'track']);
+const ASSET_PATH = /\.(?:m?js|css|woff2?|ttf|otf|png|jpe?g|webp|gif|ico|svg|avif)$/i;
+const UNSUPPORTED_DIRECTIVES = ['no-store', 'private', 'no-cache', 'must-revalidate', 'proxy-revalidate'];
 
-function parseCacheControl(headerValue: unknown) {
-  const directives = new Map<string, string | true>();
-  if (!headerValue || typeof headerValue !== 'string')
+export function parseCacheControl(header: HeaderValue): Directives {
+  const directives: Directives = new Map();
+  if (typeof header !== 'string') {
     return directives;
-  for (const rawPart of headerValue.split(',')) {
-    const part = rawPart.trim();
-    if (!part)
+  }
+  for (const raw of header.split(',')) {
+    const part = raw.trim();
+    if (!part) {
       continue;
-    const eq = part.indexOf('=');
-    if (eq === -1) {
-      directives.set(part.toLowerCase(), true);
-    } else {
-      const name = part.slice(0, eq).trim().toLowerCase();
-      let val = part.slice(eq + 1).trim();
-      if (val.startsWith('"') && val.endsWith('"') && val.length >= 2)
-        val = val.slice(1, -1);
-      directives.set(name, val);
     }
+    const separator = part.indexOf('=');
+    if (separator === -1) {
+      directives.set(part.toLowerCase(), true);
+      continue;
+    }
+    const name = part.slice(0, separator).trim().toLowerCase();
+    let value = part.slice(separator + 1).trim();
+    if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+      value = value.slice(1, -1);
+    }
+    directives.set(name, value);
   }
   return directives;
 }
 
-function parseNonNegativeInt(val: unknown) {
-  if (typeof val !== 'string' || !/^\d+$/.test(val))
+export function parseNonNegativeInt(value: string | true | undefined): number | null {
+  if (typeof value !== 'string' || !/^\d+$/.test(value)) {
     return null;
-  const n = Number(val);
-  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  }
+  const number = Number(value);
+  return Number.isSafeInteger(number) ? number : null;
 }
 
-const ASSET_DESTINATIONS = new Set(['script', 'style', 'font', 'image', 'audio', 'video', 'track']);
-const ASSET_PATH = /\.(?:m?js|css|woff2?|ttf|otf|png|jpe?g|webp|gif|ico|svg|avif)$/i;
+function isStaticAssetTarget(url: string, destination: HeaderValue): boolean {
+  if (destination !== undefined) {
+    return typeof destination === 'string' && ASSET_DESTINATIONS.has(destination);
+  }
+  const suffix = url.search(/[?#]/);
+  return ASSET_PATH.test(suffix === -1 ? url : url.slice(0, suffix));
+}
+
+function hasCacheBypassHeaders(headers: Headers): boolean {
+  if (headers.authorization || headers.range || headers['if-none-match'] || headers['if-modified-since']) {
+    return true;
+  }
+  if (headers.pragma?.toLowerCase().includes('no-cache')) {
+    return true;
+  }
+  if (!headers['cache-control']) {
+    return false;
+  }
+  const directives = parseCacheControl(headers['cache-control']);
+  return (
+    directives.has('no-store') ||
+    directives.has('no-cache') ||
+    parseNonNegativeInt(directives.get('max-age')) === 0
+  );
+}
 
 // @provenance rule: rule_mw_proxy_static_assets
-function isEligibleRequest(method: string | undefined, url: string, headers: Headers, secure = false) {
-  if (method !== 'GET')
-    return false;
-  if (!url || !url.startsWith(secure ? 'https://' : 'http://'))
-    return false;
-  if (!headers)
-    return false;
-  const destination = headers['sec-fetch-dest'];
-  if (destination !== undefined ? typeof destination !== 'string' || !ASSET_DESTINATIONS.has(destination) : !ASSET_PATH.test(url.split(/[?#]/, 1)[0]))
-    return false;
-  if (headers.authorization || headers.range || headers['if-none-match'] || headers['if-modified-since'])
-    return false;
-  if (headers['cache-control']) {
-    const directives = parseCacheControl(headers['cache-control']);
-    if (directives.has('no-store') || directives.has('no-cache') || parseNonNegativeInt(directives.get('max-age')) === 0)
-      return false;
+export function isEligibleRequest(
+  method: string | undefined,
+  url: string,
+  headers: Headers,
+  secure = false,
+): boolean {
+  const scheme = secure ? 'https://' : 'http://';
+  return (
+    method === 'GET' &&
+    url.startsWith(scheme) &&
+    isStaticAssetTarget(url, headers['sec-fetch-dest']) &&
+    !hasCacheBypassHeaders(headers)
+  );
+}
+
+function resolveSharedTtlSeconds(directives: Directives): number | null {
+  for (const name of UNSUPPORTED_DIRECTIVES) {
+    if (directives.has(name)) {
+      return null;
+    }
   }
-  return !headers.pragma || !String(headers.pragma).toLowerCase().includes('no-cache');
+  const lifetime = directives.get('s-maxage') ?? directives.get('max-age');
+  if (lifetime === undefined) {
+    return directives.has('immutable') ? DEFAULT_IMMUTABLE_TTL_SEC : null;
+  }
+  const seconds = parseNonNegativeInt(lifetime);
+  return seconds === 0 ? null : seconds;
+}
+
+function resolveVary(header: HeaderValue): 'none' | 'accept-encoding' | 'unsupported' {
+  if (!header) {
+    return 'none';
+  }
+  let varies = false;
+  for (const raw of String(header).split(',')) {
+    const name = raw.trim().toLowerCase();
+    if (!name) {
+      continue;
+    }
+    if (name !== 'accept-encoding') {
+      return 'unsupported';
+    }
+    varies = true;
+  }
+  return varies ? 'accept-encoding' : 'none';
 }
 
 // @provenance rule: rule_mw_proxy_rfc9111_cacheability
-function evaluateCacheableResponse(status: number, resHeaders: Headers, reqHeaders: Headers = {}) {
-  if (status !== 200)
-    return null;
-  if (!resHeaders)
-    return null;
-  if (resHeaders['set-cookie'])
-    return null;
-
-  const rawCc = resHeaders['cache-control'];
-  if (!rawCc || typeof rawCc !== 'string')
-    return null;
-
-  const cc = parseCacheControl(rawCc);
-  if (
-    cc.has('no-store') ||
-    cc.has('private') ||
-    cc.has('no-cache') ||
-    cc.has('must-revalidate') ||
-    cc.has('proxy-revalidate')
-  ) {
+export function evaluateCacheableResponse(
+  status: number,
+  response: Headers,
+  request: Headers = {},
+): CachePolicy | null {
+  if (status !== 200 || response['set-cookie'] || !response['cache-control']) {
     return null;
   }
-
-  const sMaxAge = cc.has('s-maxage') ? parseNonNegativeInt(cc.get('s-maxage')) : null;
-  const maxAge = cc.has('max-age') ? parseNonNegativeInt(cc.get('max-age')) : null;
-  const isImmutable = cc.has('immutable');
-  const isPublic = cc.has('public');
-
-  if (cc.has('s-maxage') && (sMaxAge === null || sMaxAge === 0))
-    return null;
-  if (sMaxAge === null && cc.has('max-age') && (maxAge === null || maxAge === 0))
-    return null;
-
-  let ttlSeconds = null;
-  if (sMaxAge !== null && sMaxAge > 0) {
-    ttlSeconds = sMaxAge;
-  } else if (maxAge !== null && maxAge > 0) {
-    ttlSeconds = maxAge;
-  } else if (isImmutable) {
-    ttlSeconds = DEFAULT_IMMUTABLE_TTL_SEC;
-  } else {
+  const allowedOrigin = response['access-control-allow-origin'];
+  if (allowedOrigin && allowedOrigin.trim() !== '*') {
     return null;
   }
-
-  const publicOrImmutable = isPublic || isImmutable;
-  if (reqHeaders.cookie && !publicOrImmutable)
+  const directives = parseCacheControl(response['cache-control']);
+  const ttlSeconds = resolveSharedTtlSeconds(directives);
+  if (ttlSeconds === null) {
     return null;
-
-  let varyAcceptEncoding = false;
-  const rawVary = resHeaders.vary;
-  if (rawVary) {
-    const varyTokens = String(rawVary)
-      .split(',')
-      .map(s => s.trim().toLowerCase())
-      .filter(Boolean);
-    for (const token of varyTokens) {
-      if (token === 'accept-encoding') {
-        varyAcceptEncoding = true;
-      } else {
-        return null;
-      }
-    }
   }
-
-  const acao = resHeaders['access-control-allow-origin'];
-  if (acao && String(acao).trim() !== '*')
+  const publicOrImmutable = directives.has('public') || directives.has('immutable');
+  if (request.cookie && !publicOrImmutable) {
     return null;
-
-  return { ttlSeconds, publicOrImmutable, varyAcceptEncoding };
+  }
+  const vary = resolveVary(response.vary);
+  if (vary === 'unsupported') {
+    return null;
+  }
+  return { ttlSeconds, publicOrImmutable, varyAcceptEncoding: vary === 'accept-encoding' };
 }
 
-function isCacheableResponse(status: number, resHeaders: Headers, reqHeaders: Headers = {}) {
-  return evaluateCacheableResponse(status, resHeaders, reqHeaders) !== null;
+export function isCacheableResponse(status: number, response: Headers, request: Headers = {}): boolean {
+  return evaluateCacheableResponse(status, response, request) !== null;
 }
 
-function buildCacheKey(url: string, acceptEncoding: unknown, varyAcceptEncoding: boolean) {
-  if (!varyAcceptEncoding)
+export function buildCacheKey(url: string, acceptEncoding: HeaderValue, varyAcceptEncoding: boolean) {
+  if (!varyAcceptEncoding) {
     return url;
-  return `${url}\0ae=${String(acceptEncoding || '').toLowerCase()}`;
+  }
+  return `${url}\0ae=${String(acceptEncoding ?? '').toLowerCase()}`;
 }
 
 // @provenance rule: rule_mw_cache_age
-function withinRequestAge(generatedAt: number, now: number, headers: Headers) {
-  if (!headers['cache-control']) return true;
+export function withinRequestAge(generatedAt: number, now: number, headers: Headers): boolean {
+  if (!headers['cache-control']) {
+    return true;
+  }
   const limit = parseNonNegativeInt(parseCacheControl(headers['cache-control']).get('max-age'));
   return limit === null || now - generatedAt <= limit * 1000;
 }
@@ -147,15 +173,11 @@ function withinRequestAge(generatedAt: number, now: number, headers: Headers) {
 export function freshness(headers: Headers, ttlSeconds: number, requestAt: number, responseAt: number) {
   const age = parseNonNegativeInt(headers.age ?? '0');
   const date = headers.date ? Date.parse(headers.date) : responseAt;
-  if (age === null || !Number.isFinite(date)) return null;
+  if (age === null || !Number.isFinite(date)) {
+    return null;
+  }
   // RFC 9111 §4.2.3: apparent age and corrected Age are alternatives, not additive.
   const generatedAt = Math.min(date, requestAt - age * 1000, responseAt);
   const expiresAt = generatedAt + ttlSeconds * 1000;
-  if (Date.now() >= expiresAt) return null;
-  return { generatedAt, expiresAt };
+  return Date.now() < expiresAt ? { generatedAt, expiresAt } : null;
 }
-
-export {
-  parseCacheControl, parseNonNegativeInt, isEligibleRequest, evaluateCacheableResponse,
-  isCacheableResponse, buildCacheKey, withinRequestAge,
-};
