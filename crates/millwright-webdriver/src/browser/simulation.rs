@@ -2,6 +2,82 @@
 use super::*;
 use std::collections::HashSet;
 
+#[tokio::test(start_paused = true)]
+async fn screenshot_recovers_when_navigation_replaces_surface() {
+    let (tx, mut requests) = mpsc::unbounded_channel::<(Value, oneshot::Sender<Result>)>();
+    let (loads, _) = broadcast::channel(8);
+    let state = Arc::new(SyncMutex::new(state::State::default()));
+    state.lock().unwrap().event(
+        "Target.targetCreated",
+        "",
+        &json!({"targetInfo":{"type":"page","targetId":"t","browserContextId":"c"}}),
+    );
+    let page = Page {
+        cdp: Cdp {
+            tx,
+            loads: loads.clone(),
+            state,
+        },
+        handle: "t".into(),
+        context: "c".into(),
+        sid: "s".into(),
+        slot: "test".into(),
+        attached: HashMap::new(),
+    };
+    let peer = tokio::spawn(async move {
+        let (first, pending) = requests.recv().await.unwrap();
+        loads.send("s".into()).unwrap();
+        let (next, reply) = requests.recv().await.unwrap();
+        assert_eq!(first["method"], "Page.captureScreenshot");
+        assert_eq!(first, next);
+        reply.send(Ok(json!({"data":"png"}))).unwrap();
+        drop(pending);
+    });
+    let shot = timeout(Duration::from_secs(10), page.screenshot(None)).await;
+    assert_eq!(shot.unwrap().unwrap(), "png");
+    peer.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn classic_navigation_accepts_beforeunload_without_notifying() {
+    let (tx, mut requests) = mpsc::unbounded_channel::<(Value, oneshot::Sender<Result>)>();
+    let (loads, _) = broadcast::channel(8);
+    let state = Arc::new(SyncMutex::new(state::State::default()));
+    {
+        let mut s = state.lock().unwrap();
+        s.event(
+            "Target.targetCreated",
+            "",
+            &json!({"targetInfo":{"type":"page","targetId":"t","browserContextId":"c"}}),
+        );
+        s.event(
+            "Page.javascriptDialogOpening",
+            "s",
+            &json!({"type":"beforeunload","message":"leave?"}),
+        );
+    }
+    let page = Page {
+        cdp: Cdp { tx, loads, state },
+        handle: "t".into(),
+        context: "c".into(),
+        sid: "s".into(),
+        slot: "test".into(),
+        attached: HashMap::new(),
+    };
+    let mut session = Session::new(page);
+    session.prompt = state::behavior(&Value::Null).unwrap();
+    let peer = tokio::spawn(async move {
+        let (msg, reply) = requests.recv().await.unwrap();
+        reply.send(Ok(json!({}))).unwrap();
+        msg
+    });
+    let result = session.command("GET", &["timeouts"], json!({})).await;
+    let msg = peer.await.unwrap();
+    assert_eq!(msg["method"], "Page.handleJavaScriptDialog");
+    assert_eq!(msg["params"]["accept"], true);
+    result.unwrap();
+}
+
 // @provenance verification: property
 // @provenance rule: rule_mw_webdriver_context
 #[tokio::test(start_paused = true)]

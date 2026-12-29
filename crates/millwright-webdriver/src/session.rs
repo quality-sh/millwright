@@ -385,13 +385,21 @@ impl Session {
             };
         }
         if let Some(d) = dialog {
-            let action = self
-                .prompt
-                .as_str()
-                .or_else(|| self.prompt[d["type"].as_str()?].as_str())
-                .or_else(|| self.prompt["default"].as_str())
-                .unwrap_or("dismiss and notify")
-                .to_owned();
+            // CDP spells beforeUnload in lowercase. Classic's string fallback
+            // applies only to other prompt types, not navigation confirmations.
+            let action = if d["type"] == "beforeunload" {
+                self.prompt["beforeUnload"]
+                    .as_str()
+                    .or_else(|| self.prompt["default"].as_str())
+                    .unwrap_or("accept")
+            } else {
+                self.prompt
+                    .as_str()
+                    .or_else(|| self.prompt[d["type"].as_str()?].as_str())
+                    .or_else(|| self.prompt["default"].as_str())
+                    .unwrap_or("dismiss and notify")
+            }
+            .to_owned();
             if action != "ignore" {
                 self.handle_prompt(action.starts_with("accept")).await?;
             }

@@ -47,8 +47,15 @@ impl IntoResponse for Fault {
         if self.0 == "unexpected alert open" {
             value["data"] = json!({"text":self.1});
         }
-        (status, Json(json!({"value":value}))).into_response()
+        (status, wire(value)).into_response()
     }
+}
+fn wire(value: Value) -> Response {
+    let headers = [
+        ("cache-control", "no-cache"),
+        ("content-type", "application/json; charset=utf-8"),
+    ];
+    (headers, Json(json!({"value":value}))).into_response()
 }
 fn invalid() -> Fault {
     Fault::new("invalid argument")
@@ -67,7 +74,7 @@ async fn route(
     method: Method,
     uri: Uri,
     body: Bytes,
-) -> Result<Json<Value>> {
+) -> Result<Response> {
     let b: Value = if body.is_empty() {
         json!({})
     } else {
@@ -145,7 +152,7 @@ async fn route(
         }
         _ => return Err(Fault::new("unknown command")),
     };
-    Ok(Json(json!({"value":value})))
+    Ok(wire(value))
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -214,7 +221,13 @@ mod tests {
             ("element not interactable", 400),
             ("javascript error", 500),
         ] {
-            assert_eq!(Fault::new(name).into_response().status(), status);
+            let response = Fault::new(name).into_response();
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers()["cache-control"], "no-cache");
+            assert_eq!(
+                response.headers()["content-type"],
+                "application/json; charset=utf-8"
+            );
         }
     }
 }
