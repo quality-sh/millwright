@@ -4,6 +4,17 @@ import { EffectBridge, MillwrightPage } from "../src/index.js"
 import { expectApiError, testEffect } from "../src/test.js"
 import { TestServer } from "./server.js"
 
+testEffect("settlement deadline survives a stalled browser read", Effect.gen(function* () {
+  const page = yield* MillwrightPage
+  const bridge = yield* EffectBridge
+  yield* page.use("stall", raw => raw.addScriptTag({
+    content: "window.__millwright = { effect: { getSnapshot: () => new Promise(() => {}) } }"
+  }))
+  const error = yield* bridge.waitForSettled(50).pipe(Effect.timeout(750), Effect.flip)
+  assert.equal(error._tag, "PlaywrightTimeoutError")
+  assert.equal(error.snapshot, undefined)
+}))
+
 // @provenance verification: examples
 // @provenance rule: rule_mw_effect_failure
 // @provenance rule: rule_mw_effect_snapshot
@@ -19,6 +30,8 @@ testEffect("real AtomHttpApi diagnostics, isolation and fail-fast", Effect.gen(f
   const pending = yield* bridge.getSnapshot()
   assert(pending.waiting.includes("save user"))
   assert.equal(pending.inFlight[0]?.endpoint, "save")
+  const reset = yield* Effect.flip(bridge.resetRegistry())
+  assert.match(reset.message, /Cannot reset during an API call/)
   const hung = yield* Effect.flip(bridge.waitForSettled(50))
   assert.equal(hung._tag, "PlaywrightTimeoutError")
   assert.deepEqual(hung.snapshot?.inFlight, pending.inFlight)

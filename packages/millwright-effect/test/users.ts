@@ -11,9 +11,9 @@ const make = Effect.gen(function* () {
     save: Effect.fn("UsersPage.save")(function* (email: string) {
       yield* page.fill("#email", email)
       yield* page.click("#save")
-      yield* page.expectVisible("#saved", 5000)
+      yield* page.expectVisible("#saved")
     }, saving),
-    expectErrorBanner: (message: string) => page.expectText("output", message)
+    expectErrorBanner: Effect.fn("UsersPage.expectErrorBanner")((message: string) => page.expectText("output", message))
   }
 })
 

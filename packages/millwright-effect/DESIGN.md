@@ -87,8 +87,9 @@ class Users extends AtomHttpApi.Service<Users>()("Users", {
   api, httpClient: FetchHttpClient.layer,
   ...instrumentAtomHttpApi(attachment, request => routes(request.method, request.url))
 }) {}
-// On app teardown: attachment.detach()
 ```
+
+Call `attachment.detach()` when the app unmounts.
 
 `routes` is an application-supplied total function returning `{group, endpoint}`.
 The transforms do not receive the schema identifiers. Use an explicit route
@@ -106,14 +107,14 @@ interface Bridge {
 }
 ```
 
-Attachment seeds from `getNodes()`, chains `onNodeAdded`/`onNodeRemoved` and
-restores both on detach. Membership changes do not signal value changes.
-Every read samples each node's `valueOption()` and checks
+Every snapshot walks `registry.getNodes().values()` without replacing registry
+callbacks. It samples each node's `valueOption()` and checks
 `AsyncResult.isAsyncResult` and `AsyncResult.isWaiting`. This neither runs
 lazy atoms nor pins them with subscriptions. Label important atoms with
 `Atom.withLabel`. `waitForSettled` reads immediately and repeats on a 10 ms
 Effect schedule only while either waiting list is nonempty. The condition is
-exact at the sample, with no idle window. It says nothing about future timers,
+exact at the sample, with no idle window. A timeout includes the last completed
+sample, if any, without starting another browser read. It says nothing about future timers,
 untracked fetches, or a framework's next paint. Trigger work before waiting;
 use a locator assertion for the rendered result.
 
@@ -140,9 +141,8 @@ Other `Schema.TaggedError` cases are `NavigationError` for navigation rejection,
 actions, acquisition and protocol errors.
 
 **Opt in:** `page.expectVisible("#saved", 5000).pipe(page.failFast)` competes
-with `bridge.failOnUnexpectedApiError()`. `Effect.race` chooses the first
-**success**, so both contenders return `Effect.exit` and the winner's cause
-is restored. Interruption aborts the losing Playwright operation via its
+with `bridge.failOnUnexpectedApiError()`. `Effect.raceFirst` returns the first
+success or failure. Interruption aborts the losing Playwright operation via its
 `AbortSignal`. It cannot undo an already dispatched click. Use this policy
 after navigation, once the bridge exists.
 
@@ -151,7 +151,11 @@ yield* page.expectVisible("#saved").pipe(
   page.failFast,
   Effect.catchTag("EffectApiFailureError", e => Effect.fail(e.failure))
 )
-// For an intentional rejection in a separate scenario:
+```
+
+To assert an intentional rejection in a separate scenario:
+
+```ts
 yield* page.expectText("output", "Invalid email").pipe(
   page.failFast, allowEffectErrors(["ValidationError"])
 )
@@ -173,7 +177,7 @@ globals, preloaded serialization or backend state. Fresh contexts are the
 default isolation boundary.
 
 From this directory run `npm ci`, `npm run typecheck`, then
-`PLAYWRIGHT_BROWSERS_PATH=/path/to/browsers taskset -c 4,5 npm test`.
+`PLAYWRIGHT_BROWSERS_PATH=/path/to/browsers taskset -c 2,3 npm test`.
 The suite gates a request to verify pending diagnostics, then uses 80 ms
 responses. It measures both request-to-error and full action latency against
 a 5 s locator timeout (250 ms full-action ceiling). The fixture explicitly
