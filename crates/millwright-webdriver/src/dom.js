@@ -176,7 +176,7 @@
           return {file:true,multiple:el.multiple};
         }
         if (op === 'click' && el.matches('input[type=file]')) fail('invalid argument');
-        if (op === 'clear' && (el.readOnly || el.matches(':disabled'))) fail('invalid element state');
+        if (op === 'clear' && (el.readOnly || el.matches(':disabled,input[type=hidden],input[type=image],input[type=reset]'))) fail('invalid element state');
         if (!visible() && el !== document.body) fail('element not interactable');
         if (el === document.body && op === 'value') return null;
         if (op === 'click' && el.matches('option')) {
@@ -193,13 +193,19 @@
           return null;
         }
         const box = el.getBoundingClientRect();
-        if (op !== 'click' || box.right <= 0 || box.bottom <= 0 || box.left >= innerWidth || box.top >= innerHeight)
+        if ((op !== 'click' && op !== 'move') || box.right <= 0 || box.bottom <= 0 || box.left >= innerWidth || box.top >= innerHeight)
           el.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
+        const rect = el.getBoundingClientRect();
+        if ((op === 'click' || op === 'clear') &&
+            (rect.right <= 0 || rect.bottom <= 0 || rect.left >= innerWidth || rect.top >= innerHeight))
+          fail('element not interactable');
+        if (op === 'clear' && el.matches('input,textarea') && el.value === '' && !el.validity.badInput) return null;
         if (op === 'click' || op === 'move') {
-          const rect = el.getBoundingClientRect();
           let x = (Math.max(0,rect.left)+Math.min(innerWidth,rect.right))/2;
           let y = (Math.max(0,rect.top)+Math.min(innerHeight,rect.bottom))/2;
           if (op === 'click') {
+            x = Math.floor(x);
+            y = Math.floor(y);
             for (let node = el; node; node = node.getRootNode().host) {
               if (!node.contains(node.getRootNode().elementFromPoint(x,y))) fail('element click intercepted');
             }
@@ -222,7 +228,7 @@
           if (el.isContentEditable) el.textContent = '';
           else if (el.matches('input:not([type=checkbox],[type=radio],[type=submit],[type=button]),textarea')) el.value = '';
           else fail('invalid element state');
-          for (const type of ['input','change']) el.dispatchEvent(new Event(type,{bubbles:true}));
+          if (!el.isContentEditable) for (const type of ['input','change']) el.dispatchEvent(new Event(type,{bubbles:true}));
           el.blur();
         }
         return null;

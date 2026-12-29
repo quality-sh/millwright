@@ -14,7 +14,7 @@ pub enum Pointer {
 pub struct Input {
     device: Pointer,
     properties: Value,
-    touching: bool,
+    touch_target: Option<String>,
     pub position: (f64, f64),
     buttons: u8,
     modifiers: u8,
@@ -65,6 +65,7 @@ fn key(c: char) -> (String, u32, u8) {
             return (
                 c.to_string(),
                 match c {
+                    '@' => 50,
                     ';' | ':' => 186,
                     '=' | '+' => 187,
                     ',' | '<' => 188,
@@ -108,6 +109,8 @@ fn physical(c: char, name: &str, vk: u32) -> (String, u8) {
                     32 => "Space".into(),
                     186 => "Semicolon".into(),
                     187 => "Equal".into(),
+                    188 => "Comma".into(),
+                    222 => "Quote".into(),
                     0 | 244 => String::new(),
                     _ => name.into(),
                 },
@@ -122,6 +125,9 @@ impl Input {
     pub async fn key(&mut self, p: &Page, c: char, down: bool) -> Result {
         let (mut name, vk, m) = key(c);
         let repeat = self.held.contains(&c);
+        if !down && !repeat {
+            return Ok(Value::Null);
+        }
         if down {
             self.modifiers |= m;
             if !repeat {
@@ -212,11 +218,12 @@ impl Input {
         self.properties = properties;
     }
     async fn touch(&mut self, p: &Page, kind: &str) -> Result {
+        let touching = self.touch_target.as_deref() == Some(&p.handle);
         let event = match kind {
-            "mousePressed" if !self.touching => "touchStart",
-            "mouseMoved" if self.touching => "touchMove",
-            "mouseReleased" if self.touching => "touchEnd",
-            "pointerCancel" if self.touching => "touchCancel",
+            "mousePressed" if !touching => "touchStart",
+            "mouseMoved" if touching => "touchMove",
+            "mouseReleased" if touching => "touchEnd",
+            "pointerCancel" if touching => "touchCancel",
             _ => return Ok(Value::Null),
         };
         let active = matches!(event, "touchStart" | "touchMove");
@@ -232,7 +239,7 @@ impl Input {
             json!({"type":event,"touchPoints":points,"modifiers":self.modifiers}),
         )
         .await?;
-        self.touching = active;
+        self.touch_target = active.then(|| p.handle.clone());
         Ok(Value::Null)
     }
     pub async fn mouse(
@@ -289,7 +296,7 @@ impl Input {
         Ok(Value::Null)
     }
     pub async fn release(&mut self, p: &Page) -> Result {
-        if self.touching {
+        if self.touch_target.is_some() {
             self.touch(p, "pointerCancel").await?;
         }
         for (button, mask) in [1, 4, 2, 8, 16].into_iter().enumerate() {

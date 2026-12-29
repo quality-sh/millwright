@@ -321,6 +321,7 @@ impl Session {
     async fn actions(&mut self, b: &Value) -> Result {
         let sources = b["actions"].as_array().ok_or_else(invalid)?;
         actions::validate(sources, &mut self.sources)?;
+        let mut released = false;
         let mut tick = 0usize;
         loop {
             let mut any = false;
@@ -379,6 +380,7 @@ impl Session {
                         }
                     }
                     "pointerDown" | "pointerUp" => {
+                        released |= a["type"] == "pointerUp";
                         let button = actions::integer(&a["button"], 0, 4)? as u8;
                         self.input
                             .mouse(
@@ -403,6 +405,10 @@ impl Session {
                 sleep(Duration::from_millis(pause).saturating_sub(start.elapsed())).await
             }
             tick += 1usize;
+        }
+        if released && self.page.handles().contains(&self.page.handle) {
+            self.page.settle(self.limit("pageLoad")).await?;
+            self.finish_navigation().await?;
         }
         Ok(Value::Null)
     }
@@ -505,6 +511,9 @@ impl Session {
             }
             ("GET", ["element", "active"]) => self.dom("active", &b, "", "").await,
             ("POST", ["window", "new"]) => {
+                if !b["type"].is_null() && !b["type"].is_string() {
+                    return Err(invalid());
+                }
                 let window = b["type"] == "window";
                 Ok(json!({"handle":p.create(window).await?,"type":if window{"window"}else{"tab"}}))
             }

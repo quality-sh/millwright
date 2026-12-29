@@ -38,6 +38,7 @@ impl FaultResponse for Fault {
             | "detached shadow root" => StatusCode::NOT_FOUND,
             s if s.starts_with("no such ") => StatusCode::NOT_FOUND,
             "invalid argument"
+            | "invalid cookie domain"
             | "invalid selector"
             | "element not interactable"
             | "invalid element state"
@@ -70,7 +71,7 @@ async fn route(
     uri: Uri,
     body: Bytes,
 ) -> Result<Response> {
-    let b: Value = if body.is_empty() {
+    let b: Value = if body.is_empty() && method != Method::POST {
         json!({})
     } else {
         serde_json::from_slice(&body).map_err(|_| invalid())?
@@ -141,6 +142,9 @@ async fn route(
                 server.sessions.0.lock().await.remove(*id);
                 guard.take();
                 return Err(missing());
+            }
+            if let ["webauthn", "authenticator", authenticator, ..] = path {
+                Uuid::parse_str(authenticator).map_err(|_| invalid())?;
             }
             let result = if verb == "DELETE" && path.is_empty() {
                 Value::Null
