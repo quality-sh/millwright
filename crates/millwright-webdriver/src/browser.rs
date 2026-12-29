@@ -12,6 +12,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 #[derive(Clone)]
 struct Cdp {
+    anchor: Option<String>,
     state: Arc<SyncMutex<state::State>>,
     tx: mpsc::UnboundedSender<(Value, oneshot::Sender<Result>)>,
     loads: broadcast::Sender<String>,
@@ -47,6 +48,8 @@ impl Cdp {
                             if trace{eprintln!("<< {} {}",v["id"],v["error"]);}
                             let _=channel.send(if v["error"].is_null(){Ok(v["result"].take())}else{Err(Fault::internal(&v["error"]))});
                         }else if let Some(method)=v["method"].as_str(){
+                            #[cfg(test)]
+                            simulation::trace(method,&v["params"],&events);
                             let sid=v["sessionId"].as_str().unwrap_or_default();
                             if trace{eprintln!("event {sid} {method} {} {} {}",v["params"]["frameId"],v["params"]["reason"],v["params"]["disposition"]);}
                             registry.lock().unwrap().event(method,sid,&v["params"]);
@@ -61,7 +64,20 @@ impl Cdp {
                 }
             }
         });
-        Ok(Self { tx, loads, state })
+        Ok(Self {
+            tx,
+            loads,
+            state,
+            anchor: None,
+        })
+    }
+    async fn clear_origin(&self, origin: &str) -> Result {
+        self.send(
+            "Storage.clearDataForOrigin",
+            json!({"origin":origin,"storageTypes":"all"}),
+            self.anchor.as_deref(),
+        )
+        .await
     }
     async fn send(&self, method: &str, params: Value, sid: Option<&str>) -> Result {
         let mut msg = json!({"method":method,"params":params});
@@ -79,6 +95,8 @@ impl Cdp {
     }
 }
 pub struct Page {
+    pub session_end: Option<oneshot::Sender<()>>,
+    pub site: Option<proxy::Site>,
     attached: HashMap<String, String>,
     cdp: Cdp,
     context: String,
@@ -88,6 +106,20 @@ pub struct Page {
 }
 impl Drop for Page {
     fn drop(&mut self) {
+        if self.packed() {
+            let cdp = self.cdp.clone();
+            let handles = self.handles();
+            let origin = self.site.as_ref().unwrap().local_origin().to_owned();
+            tokio::spawn(async move {
+                for h in handles {
+                    let _ = cdp
+                        .send("Target.closeTarget", json!({"targetId":h}), None)
+                        .await;
+                }
+                let _ = cdp.clear_origin(&origin).await;
+            });
+            return;
+        }
         if !self.context.is_empty() {
             let context = std::mem::take(&mut self.context);
             let cdp = self.cdp.clone();
@@ -104,37 +136,56 @@ impl Drop for Page {
     }
 }
 impl Page {
+    fn packed(&self) -> bool {
+        self.site.as_ref().is_some_and(|s| s.packed)
+    }
+    pub fn disconnected(&self) -> bool {
+        self.cdp.tx.is_closed()
+    }
+    pub fn on_disconnect(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let tx = self.cdp.tx.clone();
+        async move { tx.closed().await }
+    }
     // @provenance rule: rule_mw_webdriver_context
-    async fn open(cdp: Cdp) -> Result<Self> {
-        let context = cdp
-            .send(
-                "Target.createBrowserContext",
-                json!({"disposeOnDetach":true}),
-                None,
-            )
-            .await?;
+    async fn open(cdp: Cdp, site: Option<proxy::Site>) -> Result<Self> {
+        let slot = Uuid::new_v4().to_string();
+        let context = if site.as_ref().is_some_and(|s| s.packed) {
+            slot.clone()
+        } else {
+            let reply = cdp
+                .send(
+                    "Target.createBrowserContext",
+                    json!({"disposeOnDetach":true}),
+                    None,
+                )
+                .await?;
+            text(&reply["browserContextId"])?.to_owned()
+        };
         let mut page = Self {
+            session_end: None,
+            site,
             attached: HashMap::new(),
-            context: text(&context["browserContextId"])?.into(),
+            context,
             handle: String::new(),
             sid: String::new(),
             cdp,
-            slot: Uuid::new_v4().to_string(),
+            slot,
         };
         let handle = page.create(false).await?;
         page.switch(&handle).await?;
         Ok(page)
     }
     pub async fn create(&self, window: bool) -> Result<String> {
-        let target = self
-            .cdp
-            .send(
-                "Target.createTarget",
-                json!({"browserContextId":self.context,"url":"about:blank","newWindow":window}),
-                None,
-            )
-            .await?;
-        Ok(text(&target["targetId"])?.into())
+        let mut params = json!({"url":"about:blank","newWindow":window});
+        if !self.packed() {
+            params["browserContextId"] = json!(self.context);
+        }
+        let target = self.cdp.send("Target.createTarget", params, None).await?;
+        let id = text(&target["targetId"])?;
+        if self.packed() {
+            self.cdp.state.lock().unwrap().claim(id, &self.slot);
+        }
+        Ok(id.into())
     }
     pub fn handles(&self) -> Vec<String> {
         self.cdp.state.lock().unwrap().handles(&self.context)
@@ -167,6 +218,18 @@ impl Page {
                 .await?;
             let sid = text(&attach["sessionId"])?;
             self.cdp.send("Page.enable", json!({}), Some(sid)).await?;
+            if let Some(site) = self.site.as_ref().filter(|s| s.packed) {
+                self.cdp
+                    .send(
+                        "Network.enable",
+                        json!({"maxTotalBufferSize":0,"maxResourceBufferSize":0}),
+                        Some(sid),
+                    )
+                    .await?;
+                self.cdp
+                    .send("Network.setBlockedURLs", site.network_rules(), Some(sid))
+                    .await?;
+            }
             let source = format!("{}('{}')", include_str!("dom.js"), self.slot);
             self.cdp
                 .send(
@@ -238,9 +301,10 @@ impl Page {
             }
             Value::Null
         };
-        timeout(limit, wait)
-            .await
-            .map_err(|_| Fault::new("timeout"))
+        tokio::select! {
+            _=self.cdp.tx.closed()=>Err(Fault::new("invalid session id")),
+            result=timeout(limit,wait)=>result.map_err(|_|Fault::new("timeout"))
+        }
     }
     fn loading(&self) -> bool {
         self.cdp
@@ -310,6 +374,19 @@ impl Page {
         Ok(json!({"x":v["left"],"y":v["top"],"width":v["width"],"height":v["height"]}))
     }
     pub async fn close(mut self) -> Result {
+        if self.packed() {
+            for h in self.handles() {
+                self.cdp
+                    .send("Target.closeTarget", json!({"targetId":h}), None)
+                    .await?;
+            }
+            self.cdp
+                .clear_origin(self.site.as_ref().unwrap().local_origin())
+                .await?;
+            self.context.clear();
+            self.site.take();
+            return Ok(Value::Null);
+        }
         self.cdp
             .send(
                 "Target.disposeBrowserContext",
@@ -351,7 +428,11 @@ impl Page {
             while loads.recv().await.map_err(Fault::internal)? != self.sid {}
             Ok(Value::Null)
         };
-        match timeout(limit, nav).await {
+        let result = tokio::select! {
+            _=self.cdp.tx.closed()=>return Err(Fault::new("invalid session id")),
+            result=timeout(limit,nav)=>result
+        };
+        match result {
             Ok(result) => result,
             Err(_) => {
                 let _ = self.call("Page.stopLoading", json!({})).await;
@@ -360,22 +441,44 @@ impl Page {
         }
     }
 }
-pub struct Pool {
+struct Root {
     _root: Child,
     _profile: tempfile::TempDir,
     cdp: Cdp,
-    warm: Mutex<mpsc::Receiver<Page>>,
+    warm: mpsc::Receiver<Page>,
     pub version: String,
 }
-impl Pool {
-    pub async fn start() -> Result<Self> {
+impl Root {
+    async fn start(proxy: Option<proxy::Proxy>) -> Result<Self> {
         let profile = tempfile::tempdir().map_err(Fault::internal)?;
         let mut cmd =
             Command::new(std::env::var("CHROME_BIN").unwrap_or("chrome-headless-shell".into()));
-        cmd.args(["--remote-debugging-port=0","--disable-dev-shm-usage","--disable-background-networking","--disable-background-timer-throttling","--disable-renderer-backgrounding","--disable-backgrounding-occluded-windows","--no-first-run","--mute-audio","--disable-smooth-scrolling","--disable-domain-reliability",
-            "--disable-features=BackForwardCache,AcceptCHFrame,AutofillServerCommunication,InterestFeedContentSuggestions,CalculateNativeWinOcclusion,DeclarativePerformanceObserver,DIPS,AudioServiceOutOfProcess,SpeculationRules",
-            "--js-flags=--single-threaded --battery-saver-mode"])
-            .arg(format!("--user-data-dir={}",profile.path().display()));
+        cmd.args([
+            "--remote-debugging-port=0",
+            "--disable-dev-shm-usage",
+            "--disable-background-networking",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--disable-backgrounding-occluded-windows",
+            "--no-first-run",
+            "--mute-audio",
+            "--disable-smooth-scrolling",
+            "--disable-domain-reliability",
+            "--js-flags=--single-threaded --battery-saver-mode",
+        ])
+        .arg(format!("--user-data-dir={}", profile.path().display()));
+        let mut disabled="BackForwardCache,AcceptCHFrame,AutofillServerCommunication,InterestFeedContentSuggestions,CalculateNativeWinOcclusion,DeclarativePerformanceObserver,DIPS,AudioServiceOutOfProcess,SpeculationRules".to_owned();
+        if let Some(p) = &proxy {
+            disabled.push_str(",SplitCodeCacheByNetworkIsolationKey,BackgroundResourceFetch");
+            if let Some(k) = p.limit {
+                cmd.arg(format!("--renderer-process-limit={k}"));
+                cmd.arg("--disable-site-isolation-trials");
+            }
+            if let Some(pin) = &p.pin {
+                cmd.arg(format!("--ignore-certificate-errors-spki-list={pin}"));
+            }
+        }
+        cmd.arg(format!("--disable-features={disabled}"));
         if std::env::var("MW_NO_SANDBOX").as_deref() == Ok("1") {
             cmd.arg("--no-sandbox");
         }
@@ -405,16 +508,38 @@ impl Pool {
         .await
         .map_err(|_| Fault::new("timeout"))??;
         tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-        let cdp = Cdp::connect(&url).await?;
+        let mut cdp = Cdp::connect(&url).await?;
         cdp.send("Target.setDiscoverTargets", json!({"discover":true}), None)
             .await?;
         let info = cdp.send("Browser.getVersion", json!({}), None).await?;
         let version = text(&info["product"])?.rsplit('/').next().unwrap().into();
+        if let Some(k) = proxy.as_ref().and_then(|p| p.limit) {
+            for _ in 0..k {
+                let anchor = cdp
+                    .send(
+                        "Target.createTarget",
+                        json!({"url":"about:blank","background":true}),
+                        None,
+                    )
+                    .await?;
+                // Storage commands need a live page after the final session tab closes.
+                if cdp.anchor.is_none() {
+                    let attached = cdp
+                        .send(
+                            "Target.attachToTarget",
+                            json!({"targetId":anchor["targetId"],"flatten":true}),
+                            None,
+                        )
+                        .await?;
+                    cdp.anchor = Some(text(&attached["sessionId"])?.into());
+                }
+            }
+        }
         let (tx, rx) = mpsc::channel(2);
         let warmer = cdp.clone();
         tokio::spawn(async move {
             while let Ok(permit) = tx.reserve().await {
-                match Page::open(warmer.clone()).await {
+                match Page::open(warmer.clone(), proxy.as_ref().map(proxy::Proxy::site)).await {
                     Ok(page) => permit.send(page),
                     Err(e) => {
                         eprintln!("warm pool stopped: {e:?}");
@@ -427,19 +552,67 @@ impl Pool {
             _root: root,
             _profile: profile,
             cdp,
-            warm: Mutex::new(rx),
+            warm: rx,
+            version,
+        })
+    }
+}
+
+pub struct Pool {
+    roots: Vec<Mutex<Root>>,
+    next: std::sync::atomic::AtomicUsize,
+    proxy: Option<proxy::Proxy>,
+    pub version: String,
+}
+
+// Serialize replacement per root, never across roots.
+async fn healthy<T>(
+    slot: &Mutex<T>,
+    live: impl Fn(&T) -> bool,
+    launch: impl AsyncFnOnce() -> Result<T>,
+) -> Result<tokio::sync::MutexGuard<'_, T>> {
+    let mut root = slot.lock().await;
+    if !live(&root) {
+        *root = launch().await?;
+    }
+    Ok(root)
+}
+
+impl Pool {
+    pub async fn start() -> Result<Self> {
+        let (count, proxy) = proxy::configure().await?;
+        let mut roots = Vec::new();
+        let mut version = String::new();
+        for _ in 0..count {
+            let root = Root::start(proxy.clone()).await?;
+            version = root.version.clone();
+            roots.push(Mutex::new(root));
+        }
+        Ok(Self {
+            roots,
+            next: 0.into(),
+            proxy,
             version,
         })
     }
     pub async fn take(&self) -> Result<Page> {
-        if let Ok(page) = self.warm.lock().await.try_recv() {
+        let index = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % self.roots.len();
+        let mut root = healthy(
+            &self.roots[index],
+            |root| !root.cdp.tx.is_closed(),
+            || Root::start(self.proxy.clone()),
+        )
+        .await?;
+        if let Ok(page) = root.warm.try_recv() {
             if page.handles().contains(&page.handle) {
                 return Ok(page);
             }
         }
         // A cancelled HTTP request must not orphan an in-flight creation.
         // The detached task drops its Page (and disposes the context).
-        tokio::spawn(Page::open(self.cdp.clone()))
+        let cdp = root.cdp.clone();
+        drop(root);
+        tokio::spawn(Page::open(cdp, self.proxy.as_ref().map(proxy::Proxy::site)))
             .await
             .map_err(Fault::internal)?
     }

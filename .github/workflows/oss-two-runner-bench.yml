@@ -47,6 +47,7 @@ on:
           - miniflux
           - spa-wait
           - grafana
+          - galaxy
           - super-productivity
       tunnel_mode:
         description: "Ephemeral tunnel from Job 1 (app-host) to Job 2 (bench-runner)"
@@ -97,6 +98,9 @@ env:
   MINIFLUX_VERSION: 2.2.12
 
 jobs:
+  galaxy:
+    if: inputs.target_app == 'galaxy'
+    uses: ./.github/workflows/galaxy.yml
   driver-tests:
     if: inputs.target_app == 'xyflow' && inputs.protocol_sweep && !inputs.two_cpu
     runs-on: ubuntu-latest
@@ -115,6 +119,7 @@ jobs:
       - run: taskset -c 2-3 node --test bench/oss-concurrency-bench.test.js
 
   app-host:
+    if: inputs.target_app != 'galaxy'
     name: App Host (${{ inputs.target_app }} / ${{ inputs.tunnel_mode }})
     runs-on: ubuntu-latest
     timeout-minutes: 55
@@ -411,6 +416,7 @@ jobs:
           done
 
   bench-runner:
+    if: inputs.target_app != 'galaxy'
     name: Bench Runner (${{ inputs.target_app }} / ${{ inputs.millwright_mode }})
     runs-on: ubuntu-latest
     timeout-minutes: 48

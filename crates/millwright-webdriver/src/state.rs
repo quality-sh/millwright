@@ -8,6 +8,11 @@ pub struct State {
 }
 
 impl State {
+    pub fn claim(&mut self, id: &str, slot: &str) {
+        if let Some((owner, _)) = self.targets.iter_mut().find(|(_, h)| h == id) {
+            *owner = slot.to_owned();
+        }
+    }
     pub fn event(&mut self, method: &str, sid: &str, p: &Value) {
         match method {
             "Target.targetCreated" => {
@@ -16,7 +21,12 @@ impl State {
                     if let (Some(c), Some(h)) =
                         (t["browserContextId"].as_str(), t["targetId"].as_str())
                     {
-                        self.targets.push((c.into(), h.into()));
+                        let owner = self
+                            .targets
+                            .iter()
+                            .find(|(_, id)| t["openerId"] == *id)
+                            .map_or(c, |(owner, _)| owner);
+                        self.targets.push((owner.into(), h.into()));
                     }
                 }
             }

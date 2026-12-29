@@ -1,0 +1,173 @@
+name: Galaxy WebDriver
+on: workflow_call
+permissions:
+  contents: read
+  actions: read
+env:
+  REV: b59251e26df84d728717c3df6be63ececbd5f8c2
+  VERSION: 151.0.7922.34
+jobs:
+  client:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: galaxyproject/galaxy
+          ref: ${{ env.REV }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: client/.node_version
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: client/package.json
+      - uses: actions/cache@v4
+        id: static
+        with:
+          path: static
+          key: galaxy-static-${{ env.REV }}
+      - if: steps.static.outputs.cache-hit != 'true'
+        run: make client
+        env:
+          GALAXY_PLUGIN_BUILD_FAIL_ON_ERROR: '1'
+      - run: tar cf client.tar static
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client
+          path: client.tar
+  driver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          cargo test --locked -p millwright-webdriver
+          cargo clippy --locked -p millwright-webdriver --all-targets -- -D warnings
+          cargo build --locked --release -p millwright-webdriver
+      - uses: actions/upload-artifact@v4
+        with:
+          name: driver
+          path: target/release/millwright-webdriver
+  pair:
+    needs: [client, driver]
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      ROLE: ${{ matrix.role }}
+      CELL: ${{ matrix.arm }}-${{ matrix.width }}-${{ github.run_attempt }}
+      HARNESS: ${{ github.workspace }}/crates/millwright-webdriver/bench/galaxy
+      OPENBLAS_NUM_THREADS: '1'
+      MALLOC_ARENA_MAX: '2'
+      GALAXY_TEST_DRIVER_BACKEND: selenium
+      GALAXY_TEST_TIMEOUT_MULTIPLIER: '4'
+    strategy:
+      fail-fast: false
+      matrix:
+        width: [16, 32, 64]
+        arm: [chromedriver, rust]
+        role: [sut, bench]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: galaxyproject/galaxy
+          ref: ${{ env.REV }}
+          path: upstream
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        if: matrix.role == 'bench'
+        with:
+          name: driver
+      - uses: actions/download-artifact@v4
+        if: matrix.role == 'sut'
+        with:
+          name: client
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: '3.11'
+      - run: |
+          test "$(nproc)" = 4
+          sudo swapoff -a
+          mkdir results handoff
+          cat /proc/sys/kernel/random/boot_id > results/boot
+          cat /proc/meminfo > results/meminfo
+          test "$(git -C upstream rev-parse HEAD)" = "$REV"
+          curl -fsSL --retry 4 https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64 -o /tmp/cloudflared
+          echo '758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2  /tmp/cloudflared' | sha256sum -c -
+          chmod +x /tmp/cloudflared
+          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/id"
+          cp "$RUNNER_TEMP/id.pub" handoff/
+          cp results/boot handoff/
+      - uses: actions/upload-artifact@v4
+        if: matrix.role == 'bench'
+        with:
+          name: key-${{ env.CELL }}
+          path: handoff/
+      - run: |
+          cd upstream
+          uv sync --frozen --group test --python 3.11
+          uv pip install 'psycopg[binary]'
+          uv pip freeze > ../results/dependencies.txt
+      - name: Start isolated PostgreSQL, Galaxy and authenticated tunnel
+        if: matrix.role == 'sut'
+        run: |
+          tar xf client.tar -C upstream
+          bash "$HARNESS/peer.sh" key
+          export PATH="$(pg_config --bindir):$PATH"
+          bash "$HARNESS/host.sh"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GALAXY_TEST_HOST: 127.0.0.1
+          GALAXY_TEST_PORT: '8088'
+          GALAXY_TEST_DBURI: postgresql+psycopg://runner@127.0.0.1:5433/galaxy?client_encoding=utf8
+          GALAXY_CONFIG_OVERRIDE_CONDA_AUTO_INIT: 'false'
+          GALAXY_CONFIG_OVERRIDE_METADATA_STRATEGY: extended
+          GALAXY_CONFIG_OVERRIDE_OUTPUTS_TO_WORKING_DIRECTORY: 'true'
+      - uses: actions/upload-artifact@v4
+        if: matrix.role == 'sut'
+        with:
+          name: tunnel-${{ env.CELL }}
+          path: handoff/
+      - name: Serve until the remote benchmark closes its tunnel
+        if: matrix.role == 'sut'
+        run: |
+          timeout 600 bash -ec 'until test -s results/meter.jsonl; do kill -0 "$(cat results/tunnel.pid)"; sleep 5; done'
+          timeout 2400 bash -ec 'until test -f results/done; do kill -0 "$(cat results/tunnel.pid)" "$(cat results/server.pid)"; sleep 5; done'
+          sudo sh -c 'echo 1 > /sys/fs/cgroup/app/cgroup.kill'
+      - name: Install matched browser and connect to dedicated SUT
+        if: matrix.role == 'bench'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          chmod +x millwright-webdriver
+          for tool in chrome-headless-shell chromedriver; do
+            curl -fsSL --retry 4 "https://storage.googleapis.com/chrome-for-testing-public/$VERSION/linux64/$tool-linux64.zip" -o "$tool.zip"
+            unzip -q "$tool.zip"
+          done
+          test "$(chrome-headless-shell-linux64/chrome-headless-shell --version | awk '{print $NF}')" = "$VERSION"
+          test "$(chromedriver-linux64/chromedriver --version | awk '{print $2}')" = "$VERSION"
+          sudo apt-get update -qq
+          sudo apt-get install -y nginx
+          bash "$HARNESS/peer.sh" tunnel
+      - name: Preflight and measure only against the other VM
+        if: matrix.role == 'bench'
+        run: |
+          ulimit -n 65536
+          upstream/.venv/bin/python "$HARNESS/run.py" ${{ matrix.arm }} ${{ matrix.width }}
+      - if: always()
+        run: git -C upstream diff --exit-code HEAD -- lib
+      - if: always()
+        name: Reject any HTTP 429
+        run: |
+          if grep -En '(^429 |HTTP/[^"]+" 429 |status( code)?[=: ]+429|429 Too Many Requests)' results/{http,app,tunnel,ssh}.log 2>/dev/null | head -20 | grep .; then
+            echo "::error::HTTP 429 at the origin or tunnel"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: galaxy-${{ matrix.role }}-${{ matrix.arm }}-${{ matrix.width }}
+          path: results
