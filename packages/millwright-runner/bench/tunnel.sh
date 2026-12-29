@@ -8,7 +8,7 @@ tar xzf /tmp/bore.tar.gz -C /tmp
 nohup /tmp/bore local 3443 --to bore.pub </dev/null >/tmp/tunnel.log 2>&1 &
 relay=$!
 for n in {1..45}; do
-  if grep -Eo 'bore\.pub:[0-9]+' /tmp/tunnel.log | head -1 | cut -d: -f2 > /tmp/tunnel-handoff/port; then exit 0; fi
+  if grep 'listening at' /tmp/tunnel.log | grep -Eo 'bore\.pub:[0-9]+' | cut -d: -f2 | grep -vx 7835 > /tmp/tunnel-handoff/port; then exit 0; fi
   if ! kill -0 "$relay"; then break; fi
   sleep 1
 done

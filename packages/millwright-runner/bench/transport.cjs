@@ -5,7 +5,10 @@ const { once } = require('node:events');
 const { join } = require('node:path');
 function splice(a, b) {
   a.on('error', () => b.destroy());
-  b.on('error', () => a.destroy());
+  b.on('error', (error) => {
+    console.error(error.message);
+    a.destroy();
+  });
   a.on('close', () => b.destroy());
   b.on('close', () => a.destroy());
   a.pipe(b).pipe(a);
@@ -26,7 +29,7 @@ if (require.main === module) {
 }
 module.exports = async function bridge() {
   const port = Number(read(files + '/port', 'utf8'));
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || port === 7835) {
     throw Error('Invalid relay port');
   }
   const context = tls.createSecureContext({
