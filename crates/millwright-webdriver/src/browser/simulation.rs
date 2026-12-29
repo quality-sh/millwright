@@ -2,6 +2,174 @@
 use super::*;
 use std::collections::HashSet;
 
+pub(super) fn trace(method: &str, params: &Value, events: &broadcast::Sender<String>) {
+    if method == "Tracing.tracingComplete" {
+        let _ = events.send("trace-end".into());
+    }
+    if method == "Tracing.dataCollected" {
+        for item in params["value"].as_array().unwrap() {
+            let data = &item["args"]["data"];
+            if item["name"] == "v8.compile"
+                && data["url"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("https://assets.localhost:"))
+                && data["cacheRejected"] == false
+                && data["consumedCacheSize"].as_u64().unwrap_or(0) > 0
+            {
+                eprintln!("V8 cache consumed: {data}");
+                let _ = events.send("cache-hit".into());
+            }
+        }
+    }
+}
+
+// @provenance verification: property
+// @provenance rule: rule_mw_pool_crash_respawn
+#[tokio::test(start_paused = true)]
+async fn simultaneous_replacement_after_disconnect() {
+    let slot = Arc::new(Mutex::new(0usize));
+    let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut tasks = vec![];
+    for _ in 0..64 {
+        let slot = slot.clone();
+        let launches = launches.clone();
+        tasks.push(tokio::spawn(async move {
+            *healthy(
+                &slot,
+                |n| *n != 0,
+                || async {
+                    launches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tokio::task::yield_now().await;
+                    Ok(1)
+                },
+            )
+            .await
+            .unwrap()
+        }));
+    }
+    for task in tasks {
+        assert_eq!(task.await.unwrap(), 1);
+    }
+    assert!(slot.try_lock().is_ok());
+    assert_eq!(launches.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires CHROME_BIN pointing to Chrome for Testing 151.0.7922.34"]
+async fn packed_browser_smoke() {
+    let proxy = proxy::Proxy::start("https://fixture.invalid/".parse().unwrap(), Some(2), true)
+        .await
+        .unwrap();
+    let root = Root::start(Some(proxy.clone())).await.unwrap();
+    root.cdp
+        .send(
+            "Tracing.start",
+            json!({"categories":"v8,devtools.timeline,disabled-by-default-v8.compile"}),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(root.version, "151.0.7922.34");
+    let mut pool = Pool {
+        roots: vec![Mutex::new(root)],
+        next: 0.into(),
+        version: String::new(),
+        proxy: Some(proxy),
+    };
+    let (a, b) = tokio::join!(pool.take(), pool.take());
+    let mut a = Session::new(a.unwrap());
+    let mut b = Session::new(b.unwrap());
+    assert_eq!(a.page.handles(), [a.page.handle.as_str()]);
+    assert_eq!(b.page.handles(), [b.page.handle.as_str()]);
+    async fn visit(session: &mut Session) {
+        let url = "https://fixture.invalid/test?x=1#hash";
+        session
+            .command("POST", &["url"], json!({"url":url}))
+            .await
+            .unwrap();
+        assert_eq!(
+            session.command("GET", &["url"], json!({})).await.unwrap(),
+            url
+        );
+    }
+    async fn eval(session: &mut Session, js: &str) -> Value {
+        session
+            .command("POST", &["execute", "sync"], json!({"script":js,"args":[]}))
+            .await
+            .unwrap()
+    }
+    tokio::join!(visit(&mut a), visit(&mut b));
+    assert_eq!(eval(&mut a, "return window.loaded").await, json!(true));
+    let other = eval(&mut b, "return location.href").await;
+    let script = format!("return fetch({other},{{mode:'no-cors'}}).then(()=>false,()=>true)");
+    assert_eq!(
+        eval(&mut a, &script).await,
+        json!(true),
+        "cross-session fetch escaped"
+    );
+    eval(&mut a,"return new Promise(resolve=>{indexedDB.open('one').onsuccess=e=>{e.target.result.close();resolve(true)}})").await;
+    assert_eq!(
+        eval(&mut b, "return indexedDB.databases().then(d=>d.length)").await,
+        json!(0)
+    );
+    for _ in 0..4 {
+        let mut c = Session::new(pool.take().await.unwrap());
+        visit(&mut c).await;
+        assert_eq!(eval(&mut c, "return window.loaded").await, json!(true));
+        c.page.close().await.unwrap();
+    }
+    let mut events = a.page.cdp.loads.subscribe();
+    a.page
+        .cdp
+        .send("Tracing.end", json!({}), None)
+        .await
+        .unwrap();
+    let mut hit = false;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match events.recv().await.unwrap().as_str() {
+                "trace-end" => break,
+                "cache-hit" => hit = true,
+                _ => (),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(hit, "Chrome did not deserialize the shared script");
+    eval(&mut a, "document.cookie='key=one';localStorage.key='one';").await;
+    assert_eq!(
+        eval(
+            &mut b,
+            "return [document.cookie,localStorage.getItem('key')]"
+        )
+        .await,
+        json!(["", null])
+    );
+    eval(&mut b, "document.cookie='key=two';localStorage.key='two';").await;
+    assert_eq!(
+        eval(&mut a, "return [document.cookie,localStorage.key]").await,
+        json!(["key=one", "one"])
+    );
+    pool.roots
+        .push(Mutex::new(Root::start(pool.proxy.clone()).await.unwrap()));
+    pool.next.store(1, std::sync::atomic::Ordering::Relaxed);
+    let mut survivor = Session::new(pool.take().await.unwrap());
+    visit(&mut survivor).await;
+    pool.roots[0].lock().await._root.kill().await.unwrap();
+    timeout(Duration::from_secs(5), a.page.cdp.tx.closed())
+        .await
+        .unwrap();
+    let mut next = Session::new(pool.take().await.unwrap());
+    visit(&mut next).await;
+    assert_eq!(
+        eval(&mut survivor, "return window.loaded").await,
+        json!(true)
+    );
+    survivor.page.close().await.unwrap();
+    next.page.close().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn screenshot_recovers_when_navigation_replaces_surface() {
     let (tx, mut requests) = mpsc::unbounded_channel::<(Value, oneshot::Sender<Result>)>();
@@ -13,7 +181,10 @@ async fn screenshot_recovers_when_navigation_replaces_surface() {
         &json!({"targetInfo":{"type":"page","targetId":"t","browserContextId":"c"}}),
     );
     let page = Page {
+        session_end: None,
+        site: None,
         cdp: Cdp {
+            anchor: None,
             tx,
             loads: loads.clone(),
             state,
@@ -57,7 +228,14 @@ async fn classic_navigation_accepts_beforeunload_without_notifying() {
         );
     }
     let page = Page {
-        cdp: Cdp { tx, loads, state },
+        session_end: None,
+        site: None,
+        cdp: Cdp {
+            tx,
+            loads,
+            state,
+            anchor: None,
+        },
         handle: "t".into(),
         context: "c".into(),
         sid: "s".into(),
@@ -86,6 +264,7 @@ async fn burst_close_crash_and_timeout() {
     let (loads, _) = broadcast::channel(32);
     let state = Arc::new(SyncMutex::new(state::State::default()));
     let cdp = Cdp {
+        anchor: None,
         tx,
         loads,
         state: state.clone(),
@@ -144,7 +323,7 @@ async fn burst_close_crash_and_timeout() {
     for i in 0..64 {
         let client = cdp.clone();
         jobs.spawn(async move {
-            let mut page = Page::open(client).await.unwrap();
+            let mut page = Page::open(client, None).await.unwrap();
             let original = page.handle.clone();
             let popup = page.create(false).await.unwrap();
             page.switch(&popup).await.unwrap();

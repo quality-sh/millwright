@@ -1,5 +1,6 @@
 mod browser;
 mod input;
+mod proxy;
 mod session;
 mod state;
 use axum::{
@@ -108,12 +109,27 @@ async fn route(
             }
             s.prompt = state::behavior(&caps["unhandledPromptBehavior"])?;
             let result = json!({"sessionId":id,"capabilities":{"browserName":"chrome","browserVersion":server.pool.version,"platformName":std::env::consts::OS,"setWindowRect":true,"timeouts":s.timeouts,"pageLoadStrategy":"normal","unhandledPromptBehavior":s.prompt}});
+            let disconnected = s.page.on_disconnect();
+            let (done, closed) = tokio::sync::oneshot::channel();
+            s.page.session_end = Some(done);
+            let weak = Arc::downgrade(&server);
+            let session_id = id.clone();
             server
                 .sessions
                 .0
                 .lock()
                 .await
                 .insert(id, Arc::new(Mutex::new(Some(s))));
+            tokio::spawn(async move {
+                tokio::select! {
+                    _=closed=>(),
+                    _=disconnected=>{
+                        if let Some(server)=weak.upgrade(){
+                            server.sessions.0.lock().await.remove(&session_id);
+                        }
+                    }
+                }
+            });
             result
         }
         (verb, ["session", id, path @ ..]) => {
@@ -127,6 +143,11 @@ async fn route(
                 .cloned()
                 .ok_or_else(missing)?;
             let mut guard = handle.lock().await;
+            if guard.as_ref().is_some_and(|s| s.page.disconnected()) {
+                server.sessions.0.lock().await.remove(*id);
+                guard.take();
+                return Err(missing());
+            }
             let result = if verb == "DELETE" && path.is_empty() {
                 Value::Null
             } else {

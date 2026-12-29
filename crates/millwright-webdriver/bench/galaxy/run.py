@@ -17,7 +17,7 @@ arm, width = sys.argv[1], int(sys.argv[2])
 base = Path("/sys/fs/cgroup")
 bench = base / "BENCH_CGROUP"
 driver, browser = bench / "driver", bench / "browser"
-client = base / "pytest"
+client = bench / "pytest"
 url = tunnel.URL
 python = sys.executable
 
@@ -122,7 +122,8 @@ def run(remote):
                       GALAXY_TEST_SELENIUM_REMOTE_PORT="9515", GALAXY_TEST_SELENIUM_BROWSER="CHROME")
     workers = launch(client, "workers.log", python, "-u", here / "workers.py", "serve")
     ready(workers, Path(os.environ["WORKER_SOCKET"]))
-    cmd = ([root / "millwright-webdriver"] if arm == "rust" else
+    cmd = ([root / "millwright-webdriver", "--pack-renderers", "--renderer-limit=8",
+            "--asset-cache", f"--sut-origin={url}"] if arm == "rust" else
            [root / "chromedriver-linux64/chromedriver", "--port=9515", "--url-base=/wd/hub"])
     wd = launch(driver, "driver.log", *cmd)
     ready(wd, "http://127.0.0.1:9515/wd/hub/status")
@@ -149,7 +150,9 @@ def run(remote):
     summarize(start, end, cpu, rc, nodes, app_after["oom_kill"])
     for group in (client, bench, driver, browser):
         with (out / "memory.txt").open("a") as f:
-            print(group, (group / "memory.peak").read_text(),
+            print(group, "memory.max", (group / "memory.max").read_text(),
+                  "memory.swap.max", (group / "memory.swap.max").read_text(),
+                  "memory.peak", (group / "memory.peak").read_text(),
                   (group / "memory.events").read_text(), file=f)
     if arm == "chromedriver" and width == 16 and rc != 124:
         write(bench / "cgroup.kill", 1)
@@ -170,6 +173,8 @@ if __name__ == "__main__":
         write(parent / "cgroup.subtree_control", "+cpu +memory")
     write(bench / "memory.max", 8 * 2**30)
     write(bench / "memory.swap.max", 0)
+    if (int((bench / "memory.max").read_text()), int((bench / "memory.swap.max").read_text())) != (8589934592, 0):
+        raise RuntimeError("Invalid BENCH_CGROUP limits")
     sp.run(["sudo", "mkdir", driver, browser, client], check=True)
     # Moving between siblings requires write permission on the common parent.
     for group in (bench, driver, browser, client):

@@ -52,7 +52,11 @@ impl Session {
                 })).await;
                 match reply {
                     Ok(r) if r["result"]["value"].is_string() => {
-                        return Ok(r["result"]["value"].clone())
+                        let url = text(&r["result"]["value"])?;
+                        return Ok(json!(match &self.page.site {
+                            Some(site) => site.unwrap_url(url)?,
+                            None => url.to_owned(),
+                        }));
                     }
                     Ok(_) => (),
                     Err(e)
@@ -116,7 +120,14 @@ impl Session {
     async fn navigation(&mut self, op: &str, b: &Value) -> Result {
         self.frames.clear();
         let (method, params) = match op {
-            "url" => ("Page.navigate", json!({"url":text(&b["url"])?})),
+            "url" => {
+                let url = text(&b["url"])?;
+                let url = match &self.page.site {
+                    Some(site) => site.wrap(url)?,
+                    None => url.to_owned(),
+                };
+                ("Page.navigate", json!({"url":url}))
+            }
             "refresh" => ("Page.reload", json!({})),
             _ => {
                 let history = self
@@ -138,8 +149,20 @@ impl Session {
     }
     async fn cookie(&self, verb: &str, name: Option<&str>, b: &Value) -> Result {
         let url = self.dom("url", &Value::Null, "", "").await?;
+        if let Some(site) = &self.page.site {
+            site.unwrap_url(text(&url)?)?;
+        }
         if verb == "POST" && name.is_none() {
             let mut c = b["cookie"].clone();
+            if let Some(site) = &self.page.site {
+                if c["domain"]
+                    .as_str()
+                    .is_some_and(|v| v.trim_start_matches('.') != site.host())
+                {
+                    return Err(Fault::new("invalid cookie domain"));
+                }
+                c.as_object_mut().ok_or_else(invalid)?.remove("domain");
+            }
             text(&c["name"])?;
             text(&c["value"])?;
             c["url"] = url;
@@ -182,6 +205,9 @@ impl Session {
                 }
                 if c["session"] == false {
                     cookie["expiry"] = json!(c["expires"].as_f64().unwrap_or_default() as u64);
+                }
+                if let Some(site) = &self.page.site {
+                    cookie["domain"] = json!(site.host());
                 }
                 if name.is_some() {
                     return Ok(cookie);

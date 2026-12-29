@@ -1,0 +1,727 @@
+//! Loopback reverse proxy, restricted to one explicitly configured SUT.
+use super::*;
+use axum::{
+    body::Body,
+    http::{HeaderMap, HeaderValue, Request},
+};
+use base64::Engine;
+use http_cache_semantics::{BeforeRequest, CachePolicy};
+use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+use reqwest::Url;
+use sha2::{Digest, Sha256};
+use std::{collections::HashSet, sync::Mutex as Lock, time::SystemTime};
+use tokio_rustls::{rustls, TlsAcceptor};
+
+pub async fn configure() -> Result<(usize, Option<Proxy>)> {
+    let mut roots = 1;
+    let mut packed = false;
+    let mut cache = false;
+    let mut limit = None;
+    let mut origin = None;
+    for arg in std::env::args().skip(1) {
+        let (key, value) = arg.split_once('=').unwrap_or((&arg, ""));
+        let number = || {
+            value
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=64).contains(n))
+                .ok_or_else(invalid)
+        };
+        match key {
+            "--roots" => roots = number()?,
+            "--pack-renderers" => packed = true,
+            "--renderer-limit" => limit = Some(number()?),
+            "--asset-cache" => cache = true,
+            "--sut-origin" => origin = Some(Url::parse(value).map_err(Fault::internal)?),
+            _ => return Err(Fault::internal(format!("unknown option {arg}"))),
+        }
+    }
+    if !packed && limit.is_some() {
+        return Err(Fault::internal(
+            "--renderer-limit requires --pack-renderers",
+        ));
+    }
+    if !packed && !cache {
+        return Ok((roots, None));
+    }
+    let origin =
+        origin.ok_or_else(|| Fault::internal("specify --sut-origin=http[s]://host[:port]"))?;
+    if !matches!(origin.scheme(), "http" | "https")
+        || origin.as_str() != format!("{}/", origin.origin().ascii_serialization())
+    {
+        return Err(invalid());
+    }
+    let k = packed.then(|| limit.unwrap_or(8));
+    Ok((roots, Some(Proxy::start(origin, k, cache).await?)))
+}
+
+#[derive(Clone)]
+pub struct Proxy {
+    state: Arc<Shared>,
+    pub limit: Option<usize>,
+    pub pin: Option<String>,
+}
+struct Shared {
+    #[cfg(test)]
+    requests: std::sync::atomic::AtomicUsize,
+    origin: Url,
+    port: u16,
+    hosts: Lock<HashSet<String>>,
+    client: reqwest::Client,
+    cache: bool,
+    entries: Lock<HashMap<String, Arc<Mutex<Option<Entry>>>>>,
+}
+struct Entry {
+    policy: CachePolicy,
+    body: Bytes,
+    script: bool,
+}
+pub struct Site {
+    pub packed: bool,
+    state: Arc<Shared>,
+    local: String,
+}
+impl Drop for Site {
+    fn drop(&mut self) {
+        self.state.hosts.lock().unwrap().remove(&self.local);
+    }
+}
+impl Site {
+    pub fn local_origin(&self) -> &str {
+        &self.local
+    }
+    pub fn network_rules(&self) -> Value {
+        let assets = format!(
+            "{}://assets.localhost:{}/*",
+            self.state.origin.scheme(),
+            self.state.port
+        );
+        json!({"urlPatterns":[
+            {"urlPattern":format!("{}/*",self.local),"block":false},
+            {"urlPattern":assets,"block":false},
+            {"urlPattern":"*://*:*/*","block":true}
+        ]})
+    }
+    pub fn host(&self) -> &str {
+        self.state.origin.host_str().unwrap()
+    }
+    pub fn wrap(&self, url: &str) -> Result<String> {
+        translate(
+            url,
+            &self.state.origin.origin().ascii_serialization(),
+            &self.local,
+        )
+        .ok_or_else(invalid)
+    }
+    pub fn unwrap_url(&self, url: &str) -> Result<String> {
+        translate(
+            url,
+            &self.local,
+            &self.state.origin.origin().ascii_serialization(),
+        )
+        .ok_or_else(invalid)
+    }
+}
+fn translate(value: &str, from: &str, to: &str) -> Option<String> {
+    if value == "about:blank" {
+        return Some(value.to_owned());
+    }
+    let url = Url::parse(value).ok()?;
+    (url.origin().ascii_serialization() == from)
+        .then(|| format!("{to}{}", &url[url::Position::BeforePath..]))
+}
+
+impl Proxy {
+    // @provenance rule: rule_mw_webdriver_hosts
+    pub fn site(&self) -> Site {
+        let state = self.state.clone();
+        let local = format!(
+            "{}://{}.localhost:{}",
+            state.origin.scheme(),
+            Uuid::new_v4(),
+            state.port
+        );
+        state.hosts.lock().unwrap().insert(local.clone());
+        Site {
+            packed: self.limit.is_some(),
+            local,
+            state,
+        }
+    }
+    pub(super) async fn start(origin: Url, limit: Option<usize>, cache: bool) -> Result<Self> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(Fault::internal)?;
+        let port = listener.local_addr().map_err(Fault::internal)?.port();
+        let (tls, pin) = if origin.scheme() == "https" {
+            let rcgen::CertifiedKey { cert, key_pair } =
+                rcgen::generate_simple_self_signed(vec!["*.localhost".into()])
+                    .map_err(Fault::internal)?;
+            let pin = base64::engine::general_purpose::STANDARD
+                .encode(Sha256::digest(key_pair.public_key_der()));
+            let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der());
+            #[allow(
+                deprecated,
+                reason = "Use the same ring provider as reqwest for the loopback TLS listener"
+            )]
+            let provider = rustls::crypto::ring::default_provider();
+            let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .map_err(Fault::internal)?
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.der().clone()], key.into())
+                .map_err(Fault::internal)?;
+            (Some(TlsAcceptor::from(Arc::new(config))), Some(pin))
+        } else {
+            (None, None)
+        };
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(120))
+            .build()
+            .map_err(Fault::internal)?;
+        let state = Arc::new(Shared {
+            origin,
+            port,
+            hosts: Lock::default(),
+            client,
+            cache,
+            entries: Lock::default(),
+            #[cfg(test)]
+            requests: 0.into(),
+        });
+        let app = Router::new().fallback(forward).with_state(state.clone());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let service = TowerToHyperService::new(app.clone());
+                let tls = tls.clone();
+                tokio::spawn(async move {
+                    let http = hyper::server::conn::http1::Builder::new();
+                    if let Some(acceptor) = tls {
+                        if let Ok(stream) = acceptor.accept(stream).await {
+                            let _ = http.serve_connection(TokioIo::new(stream), service).await;
+                        }
+                    } else {
+                        let _ = http.serve_connection(TokioIo::new(stream), service).await;
+                    }
+                });
+            }
+        });
+        Ok(Self { state, limit, pin })
+    }
+}
+
+fn candidate(method: &Method, h: &HeaderMap, path: &str) -> bool {
+    matches!(*method, Method::GET | Method::HEAD)
+        && matches!(
+            path.rsplit('.').next(),
+            Some("js" | "mjs" | "css" | "woff2" | "png" | "svg" | "jpg" | "webp")
+        )
+        && ![
+            "authorization",
+            "cookie",
+            "cache-control",
+            "pragma",
+            "range",
+            "proxy-authorization",
+            "transfer-encoding",
+            "content-length",
+        ]
+        .iter()
+        .any(|k| h.contains_key(*k))
+        && !h.keys().any(|k| k.as_str().starts_with("if-"))
+}
+// @provenance rule: rule_mw_webdriver_cache
+fn safe_response(status: StatusCode, h: &HeaderMap) -> bool {
+    if status != StatusCode::OK
+        || [
+            "set-cookie",
+            "authorization",
+            "content-range",
+            "www-authenticate",
+        ]
+        .iter()
+        .any(|k| h.contains_key(*k))
+    {
+        return false;
+    }
+    if h.get_all("vary")
+        .iter()
+        .any(|v| !v.as_bytes().eq_ignore_ascii_case(b"accept-encoding"))
+    {
+        return false;
+    }
+    let mut public = false;
+    for value in h.get_all("cache-control") {
+        let Ok(value) = value.to_str() else {
+            return false;
+        };
+        for directive in value.split(',') {
+            match directive
+                .split('=')
+                .next()
+                .unwrap()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "private" | "no-store" | "no-cache" => return false,
+                "public" | "immutable" => public = true,
+                _ => (),
+            }
+        }
+    }
+    public
+}
+fn strip(h: &mut HeaderMap) {
+    let names: Vec<_> = h
+        .get_all("connection")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|s| s.trim().to_owned())
+        .collect();
+    for name in names {
+        h.remove(name);
+    }
+    for name in [
+        "connection",
+        "proxy-connection",
+        "proxy-authorization",
+        "proxy-authenticate",
+        "keep-alive",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "host",
+    ] {
+        h.remove(name);
+    }
+}
+fn rewrite(h: &mut HeaderMap, names: &[&str], from: &str, to: &str) {
+    for name in names {
+        if let Some(value) = h.get_mut(*name) {
+            if let Ok(s) = value.to_str() {
+                if s == from {
+                    *value = HeaderValue::from_str(to).unwrap();
+                } else if let Some(v) = translate(s, from, to) {
+                    *value = HeaderValue::from_str(&v).unwrap();
+                }
+            }
+        }
+    }
+}
+fn downstream(mut response: Response, real: &str, local: &str) -> Response {
+    let h = response.headers_mut();
+    rewrite(
+        h,
+        &[
+            "location",
+            "access-control-allow-origin",
+            "content-location",
+        ],
+        real,
+        local,
+    );
+    let cookies: Vec<_> = h.get_all("set-cookie").iter().cloned().collect();
+    h.remove("set-cookie");
+    for cookie in cookies {
+        let Ok(s) = cookie.to_str() else { continue };
+        let mut parts = s.split(';');
+        let mut value = parts.next().unwrap().to_owned();
+        for part in parts {
+            if !part
+                .split('=')
+                .next()
+                .unwrap()
+                .trim()
+                .eq_ignore_ascii_case("domain")
+            {
+                value.push(';');
+                value.push_str(part);
+            }
+        }
+        if let Ok(v) = HeaderValue::from_str(&value) {
+            h.append("set-cookie", v);
+        }
+    }
+    response
+}
+
+async fn forward(
+    State(s): State<Arc<Shared>>,
+    req: Request<Body>,
+) -> std::result::Result<Response, StatusCode> {
+    let (parts, body) = req.into_parts();
+    let mut h = parts.headers;
+    let host = h
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let local = format!("{}://{host}", s.origin.scheme());
+    let shared = format!("{}://assets.localhost:{}", s.origin.scheme(), s.port);
+    let asset = local == shared;
+    if !asset && !s.hosts.lock().unwrap().contains(&local) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let real = s.origin.origin().ascii_serialization();
+    let path = parts
+        .uri
+        .path_and_query()
+        .ok_or(StatusCode::BAD_REQUEST)?
+        .as_str();
+    let url = format!("{real}{path}");
+    let method = parts.method;
+    let eligible = s.cache && candidate(&method, &h, parts.uri.path());
+    if asset && !eligible {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let script = h.get("sec-fetch-dest").is_some_and(|v| v == "script")
+        && h.get("sec-fetch-mode").is_some_and(|v| v == "no-cors");
+    strip(&mut h);
+    rewrite(&mut h, &["origin", "referer"], &local, &real);
+    h.insert("accept-encoding", HeaderValue::from_static("identity"));
+    let key = format!("{method} {url}");
+    let slot = if eligible {
+        let mut entries = s.entries.lock().unwrap();
+        if asset {
+            Some(entries.get(&key).ok_or(StatusCode::NOT_FOUND)?.clone())
+        } else {
+            if entries.len() >= 256 && !entries.contains_key(&key) {
+                let victim = entries
+                    .iter()
+                    .find(|(_, v)| Arc::strong_count(v) == 1)
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = victim {
+                    entries.remove(&k);
+                }
+            }
+            if entries.len() < 256 || entries.contains_key(&key) {
+                Some(entries.entry(key.clone()).or_default().clone())
+            } else {
+                None
+            }
+        }
+    } else {
+        if !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) {
+            let mut entries = s.entries.lock().unwrap();
+            for m in ["GET", "HEAD"] {
+                entries.remove(&format!("{m} {url}"));
+            }
+        }
+        None
+    };
+    let mut guard = match &slot {
+        Some(v) => Some(v.lock().await),
+        None => None,
+    };
+    let mut query = Request::builder()
+        .method(method.clone())
+        .uri(&url)
+        .body(())
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    *query.headers_mut() = h.clone();
+    if let Some(entry) = guard.as_deref().and_then(Option::as_ref) {
+        if let BeforeRequest::Fresh(mut parts) =
+            entry.policy.before_request(&query, SystemTime::now())
+        {
+            if asset {
+                if !script || !entry.script {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                parts.headers.insert(
+                    "cross-origin-resource-policy",
+                    HeaderValue::from_static("cross-origin"),
+                );
+            }
+            return Ok(downstream(
+                Response::from_parts(parts, Body::from(entry.body.clone())),
+                &real,
+                &local,
+            ));
+        }
+    }
+    if asset {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let rewrite_html = method == Method::GET && !h.contains_key("authorization");
+    let mut builder = s.client.request(method.clone(), &url).headers(h);
+    if !matches!(method, Method::GET | Method::HEAD) {
+        builder = builder.body(reqwest::Body::wrap_stream(body.into_data_stream()));
+    }
+    #[cfg(test)]
+    let upstream = if s.origin.host_str() == Some("fixture.invalid") {
+        s.requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tokio::task::yield_now().await;
+        let mut fixture =
+            axum::http::Response::builder().header("cache-control", "public,max-age=600,immutable");
+        fixture = match path {
+            "/cookie.js" => {
+                fixture.header("set-cookie", "id=one; Domain=fixture.invalid; HttpOnly")
+            }
+            "/private.js" => fixture.header("cache-control", "private"),
+            "/nostore.js" => fixture.header("cache-control", "no-store"),
+            "/failed.js" => fixture.status(404),
+            _ => fixture,
+        };
+        let content = if path.ends_with(".js") {
+            fixture = fixture.header("content-type", "application/javascript");
+            "window.loaded=true;".repeat(2048)
+        } else {
+            fixture = fixture.header("content-type", "text/html");
+            "<script src='/bundle.js'></script>".to_owned()
+        };
+        reqwest::Response::from(
+            fixture
+                .header("content-length", content.len())
+                .body(content)
+                .unwrap(),
+        )
+    } else {
+        builder.send().await.map_err(|_| StatusCode::BAD_GATEWAY)?
+    };
+    #[cfg(not(test))]
+    let upstream = builder.send().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = upstream.status();
+    *response.headers_mut() = upstream.headers().clone();
+    let safe = safe_response(response.status(), response.headers());
+    strip(response.headers_mut());
+    if !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS)
+        && response.status().as_u16() < 400
+    {
+        let mut entries = s.entries.lock().unwrap();
+        for m in ["GET", "HEAD"] {
+            entries.remove(&format!("{m} {url}"));
+        }
+    }
+    if let Some(entry) = guard.as_deref_mut() {
+        if safe
+            && upstream
+                .content_length()
+                .is_some_and(|n| n <= 2 * 1024 * 1024)
+        {
+            let policy = CachePolicy::new(&query, &response);
+            if policy.is_storable() && !policy.time_to_live(SystemTime::now()).is_zero() {
+                let bytes = upstream
+                    .bytes()
+                    .await
+                    .map_err(|_| StatusCode::BAD_GATEWAY)?;
+                let script = script
+                    && !response
+                        .headers()
+                        .contains_key("access-control-allow-origin")
+                    && response
+                        .headers()
+                        .get("content-type")
+                        .is_some_and(|v| v.to_str().unwrap_or("").contains("javascript"));
+                *entry = Some(Entry {
+                    policy,
+                    body: bytes.clone(),
+                    script,
+                });
+                *response.body_mut() = Body::from(bytes);
+                return Ok(downstream(response, &real, &local));
+            }
+        }
+    }
+    if rewrite_html
+        && response.status() == StatusCode::OK
+        && !response.headers().contains_key("content-encoding")
+        && response
+            .headers()
+            .get("content-type")
+            .is_some_and(|v| v.as_bytes().starts_with(b"text/html"))
+        && upstream
+            .content_length()
+            .is_some_and(|n| n < 4 * 1024 * 1024)
+    {
+        let bytes = upstream
+            .bytes()
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        if let Some(html) = document(&s, &url, &local, &shared, &bytes) {
+            for k in ["content-length", "etag", "content-md5", "digest"] {
+                response.headers_mut().remove(k);
+            }
+            *response.body_mut() = Body::from(html);
+        } else {
+            *response.body_mut() = Body::from(bytes);
+        }
+    } else {
+        *response.body_mut() = Body::from_stream(upstream.bytes_stream());
+    }
+    Ok(downstream(response, &real, &local))
+}
+
+// A redirect keeps the original URL as V8's compilation key. Only name a
+// shared source after an anonymous request established that it is reusable.
+fn document(s: &Shared, url: &str, local: &str, shared: &str, bytes: &[u8]) -> Option<String> {
+    use lol_html::{element, rewrite_str, RewriteStrSettings};
+    let html = std::str::from_utf8(bytes).ok()?;
+    let base = Url::parse(url).ok()?;
+    let real = base.origin().ascii_serialization();
+    let rewritten = rewrite_str(
+        html,
+        RewriteStrSettings {
+            element_content_handlers: vec![element!("[src], [href], [action]", |el| {
+                for attr in ["src", "href", "action"] {
+                    let Some(v) = el.get_attribute(attr) else {
+                        continue;
+                    };
+                    let Ok(target) = base.join(&v) else { continue };
+                    if target.origin() != base.origin() {
+                        continue;
+                    }
+                    if attr == "src"
+                        && el.tag_name() == "script"
+                        && !el.has_attribute("crossorigin")
+                        && !el.has_attribute("integrity")
+                        && !el.has_attribute("type")
+                        && !html.contains("<base")
+                    {
+                        let key = format!("GET {target}");
+                        let entries = s.entries.lock().unwrap();
+                        if let Some(entry) = entries.get(&key).and_then(|x| x.try_lock().ok()) {
+                            if entry.as_ref().is_some_and(|e| {
+                                e.script
+                                    && e.policy.time_to_live(SystemTime::now())
+                                        > Duration::from_secs(5)
+                            }) {
+                                el.set_attribute(
+                                    attr,
+                                    &format!("{shared}{}", &target[url::Position::BeforePath..]),
+                                )?;
+                                continue;
+                            }
+                        };
+                    }
+                    if v.starts_with(&real) {
+                        el.set_attribute(
+                            attr,
+                            &format!("{local}{}", &target[url::Position::BeforePath..]),
+                        )?;
+                    }
+                }
+                Ok(())
+            })],
+            ..RewriteStrSettings::default()
+        },
+    );
+    rewritten.ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn unsafe_responses_are_never_replayed() {
+        let p = Proxy::start("http://fixture.invalid/".parse().unwrap(), Some(2), true)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let site = p.site();
+            for path in [
+                "/cookie.js",
+                "/private.js",
+                "/nostore.js",
+                "/failed.js",
+                "/auth.js",
+                "/post.js",
+            ] {
+                let mut req = Request::builder()
+                    .uri(path)
+                    .header("host", site.local.strip_prefix("http://").unwrap());
+                if path == "/auth.js" {
+                    req = req.header("authorization", "Bearer test");
+                }
+                if path == "/post.js" {
+                    req = req.method("POST");
+                }
+                let response = forward(State(p.state.clone()), req.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                if path == "/cookie.js" {
+                    assert_eq!(response.headers()["set-cookie"], "id=one; HttpOnly");
+                }
+            }
+        }
+        assert_eq!(
+            p.state.requests.load(std::sync::atomic::Ordering::Relaxed),
+            12
+        );
+        assert!(p
+            .state
+            .entries
+            .lock()
+            .unwrap()
+            .values()
+            .all(|slot| slot.try_lock().unwrap().is_none()));
+    }
+    // @provenance verification: property
+    // @provenance rule: rule_mw_webdriver_hosts
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_sites() {
+        let p = Proxy::start("http://fixture.invalid/".parse().unwrap(), Some(8), true)
+            .await
+            .unwrap();
+        let sites: Vec<_> = (0..64).map(|_| p.site()).collect();
+        let responses = futures_util::future::join_all(sites.iter().map(|s| {
+            let req = Request::builder()
+                .uri("/bundle.js")
+                .header("host", s.local.strip_prefix("http://").unwrap())
+                .body(Body::empty())
+                .unwrap();
+            forward(State(p.state.clone()), req)
+        }))
+        .await;
+        for r in responses {
+            assert_eq!(r.unwrap().status(), StatusCode::OK);
+        }
+        assert_eq!(
+            p.state.requests.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        let url = "http://fixture.invalid/a.js?q=1#x";
+        for (i, s) in sites.iter().enumerate() {
+            let local = s.wrap(url).unwrap();
+            assert_eq!(s.unwrap_url(&local).unwrap(), url);
+            assert!(sites[(i + 1) % 64].unwrap_url(&local).is_err());
+            assert!(s.wrap("http://fixture.invalid.evil/").is_err());
+        }
+        drop(sites);
+        assert!(p.state.hosts.lock().unwrap().is_empty());
+    }
+    // @provenance verification: examples
+    // @provenance rule: rule_mw_webdriver_cache
+    #[test]
+    fn safety() {
+        let mut h = HeaderMap::new();
+        h.insert("cache-control", "public, max-age=300".parse().unwrap());
+        assert!(safe_response(StatusCode::OK, &h));
+        for name in ["set-cookie", "authorization", "vary"] {
+            let mut bad = h.clone();
+            bad.insert(name, "*".parse().unwrap());
+            assert!(!safe_response(StatusCode::OK, &bad));
+        }
+        for directive in ["private", "No-Store", "no-cache"] {
+            let mut bad = h.clone();
+            bad.append("cache-control", directive.parse().unwrap());
+            assert!(!safe_response(StatusCode::OK, &bad));
+        }
+        assert!(!safe_response(StatusCode::FOUND, &h));
+        let empty = HeaderMap::new();
+        assert!(candidate(&Method::GET, &empty, "/a.js"));
+        for method in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
+            assert!(!candidate(&method, &empty, "/a.js"));
+        }
+        for name in ["authorization", "cache-control", "range"] {
+            let mut bad = empty.clone();
+            bad.insert(name, "no-store".parse().unwrap());
+            assert!(!candidate(&Method::GET, &bad, "/a.js"));
+        }
+    }
+}
