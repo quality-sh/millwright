@@ -2,25 +2,25 @@
 
 ## Sprint 3 evidence
 
-[20-shard run](https://github.com/quality-sh/millwright/actions/runs/52738730899) · Runner `67d902a7f0dca32693b5d3619e15f3398fb94e3a` · 5,470 lines across all files under `packages/millwright-runner/src/` (`wc -l`).
+[20-shard run #52750979242](https://github.com/quality-sh/millwright/actions/runs/52750979242) measured `17c797990cc8df10112254c9050660c3a5f37519` (5,495 lines). The subsequent P1-A/P1-B hardening commit restores terminal output for non-printing reporters and validates trace ZIP entries. It passed local checks at 5,498 lines (`wc -l packages/millwright-runner/src/*`); the matrix scores below are for `17c7979`.
 
 | Scope | [Sprint 2](https://github.com/quality-sh/millwright/actions/runs/52698132003) | Sprint 3 | Change in shared passes |
 |---|---:|---:|---:|
-| Core E2E | 575/1239 (46.41%) | 715/1240 (57.66%) | +140 |
-| Full upstream | 579/1658 (34.92%) | 719/1659 (43.34%) | +140 |
+| Core E2E | 575/1239 (46.41%) | 721/1240 (58.15%) | +146 |
+| Full upstream | 579/1658 (34.92%) | 725/1659 (43.70%) | +146 |
 | Local 10-file pilot | 190/293 (64.85%) | 212/293 (72.35%) | +22 |
 
-All 78 eligible files completed in the official matrix without outer runner incidents. The candidate had no candidate-only passes. Core gained 11.25 percentage points and has 525 gaps, including 13 candidate timeouts. At the measured denominator, 65% requires 91 more shared passes.
+All 78 eligible files completed without outer runner incidents. Both sides recorded zero crashes and zero not-run cases. One candidate-only pass in Config and projects does not count toward parity. Core gained 11.74 percentage points and has 519 gaps, including 13 candidate timeouts. At the measured denominator, 65% requires 85 more shared passes.
 
 The comparison uses the same [scorer](score.mjs), [manifest](manifest.json) and upstream revision as Sprint 2. Each fraction counts shared passes over exercised oracle passes. The pilot measures ten files separately. The category totals include the full inventory, including cases outside Core E2E.
 
-The runner now collects screenshots before page closure and decides retention after hooks. It combines context traces with test steps using Python 3's standard `zipfile` module. Server readiness can capture environment values from stdout and stderr. Suite hooks get separate deadlines, and step reporters receive locations and skip annotations.
+The runner now collects screenshots before page closure and decides retention after hooks. The pure-Node ZIP merger in [src/zip.ts](../../packages/millwright-runner/src/zip.ts) uses `node:zlib` to combine context traces with test steps. Server readiness can capture environment values from stdout and stderr. Suite hooks get separate deadlines, and step reporters receive locations and skip annotations.
 
 | Full upstream category | Sprint 2 | Sprint 3 | Change in shared passes |
 |---|---:|---:|---:|
-| Browser integration | 39/168 (23.21%) | 87/168 (51.79%) | +48 |
+| Browser integration | 39/168 (23.21%) | 88/168 (52.38%) | +49 |
 | CLI and discovery | 70/136 (51.47%) | 73/136 (53.68%) | +3 |
-| Config and projects | 41/83 (49.40%) | 53/83 (63.86%) | +12 |
+| Config and projects | 41/83 (49.40%) | 52/83 (62.65%) | +11 |
 | Core execution | 27/61 (44.26%) | 28/61 (45.90%) | +1 |
 | Expect | 66/74 (89.19%) | 66/74 (89.19%) | 0 |
 | Fixtures | 37/81 (45.68%) | 49/82 (59.76%) | +12 |
@@ -29,15 +29,15 @@ The runner now collects screenshots before page closure and decides retention af
 | Retries and serial | 27/36 (75.00%) | 27/36 (75.00%) | 0 |
 | Sharding and workers | 24/36 (66.67%) | 24/36 (66.67%) | 0 |
 | Snapshots | 36/157 (22.93%) | 38/157 (24.20%) | +2 |
-| Test API | 11/70 (15.71%) | 35/70 (50.00%) | +24 |
+| Test API | 11/70 (15.71%) | 41/70 (58.57%) | +30 |
 | Timeouts and teardown | 13/32 (40.63%) | 18/32 (56.25%) | +5 |
 | TS, ESM and CJS | 87/129 (67.44%) | 88/129 (68.22%) | +1 |
 
 `playwright.artifacts` rose from 0/13 to 13/13, `playwright.trace` from 7/52 to 39/52, and `web-server` from 18/39 to 37/39. Both remaining server cases import the upstream runner's web server plugin. Trace gaps include source selection, interrupted tests and errors in `beforeAll`.
 
-The largest remaining Core gaps by file are `to-have-screenshot` (45), `golden` (40), `test-step` (26), `runner` (25), `aria-snapshot-file` (19), `loader` (18) and `reporter-list` (18).
+The largest remaining Core gaps by file are `to-have-screenshot` (45), `golden` (40), `runner` (25), `test-step` (20), `aria-snapshot-file` (19), `loader` (18) and `reporter-list` (18).
 
-Local checks on CPUs 2 and 3: 76/76 runner tests, 3/3 Python harness tests, 4/4 scorer tests, 15/15 Playwright obligations with rejected mutants, 4/4 virtual-isolation cases, 2/2 security cases and 11/11 Effect tests. The final trace ordering adjustment passed six focused runner tests, the upstream API trace test and the conformance suite. The build, TypeScript, ESLint and zero-patch checks passed. The pilot replaces the interrupted `expect` oracle and its paired candidate with a rerun of that file. The official matrix required no replacement.
+Local checks on CPUs 2 and 3: 107/107 runner tests with no skips, 3/3 Python harness tests, 4/4 scorer tests, 15/15 Playwright obligations with rejected mutants, 4/4 virtual-isolation cases, 2/2 security cases and 11/11 Effect tests. The build, strict TypeScript, ESLint, zero-patch and Provenance checks passed. The earlier pilot replaces the interrupted `expect` oracle and its paired candidate with a rerun of that file. The official matrix required no replacement.
 
 ## History through Sprint 2
 

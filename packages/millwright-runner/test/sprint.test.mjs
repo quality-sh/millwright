@@ -78,6 +78,32 @@ function entries(path) {
   return files;
 }
 // @provenance verifies: rule_mw_virtual_artifact_scoping
+test('Zip.merge deduplicates resources and rejects malformed trace archives', (t) => {
+  const p = project(t), merged = new Zip([]);
+  merged.merge(new Zip([]).finish(), 0);
+  const archive = (name = 'resources/data') => {
+    const zip = new Zip([]);
+    zip.text(name, 'payload');
+    return zip.finish();
+  };
+  const bytes = archive();
+  merged.merge(bytes, 1);
+  merged.merge(bytes, 2);
+  p.write('merged.zip', merged.finish());
+  assert.deepEqual(entries(p.path('merged.zip')), new Map([['resources/data', Buffer.from('payload')]]));
+  const reject = (buffer) => assert.throws(() => new Zip([]).merge(buffer, 0), {
+    name: 'Error', message: /^Invalid trace (ZIP|entry|directory)$/,
+  });
+  reject(bytes.subarray(-22, -18));
+  const central = bytes.readUInt32LE(bytes.length - 6);
+  for (const [offset, value] of [[20, bytes.length], [42, 1], [10, 99], [30, bytes.length], [28, bytes.length]]) {
+    const bad = Buffer.from(bytes);
+    bad.writeUInt16LE(value, central + offset);
+    reject(bad);
+  }
+  for (const name of ['resources/../../etc/passwd', '/absolute', 'resources\\file']) reject(archive(name));
+});
+// @provenance verifies: rule_mw_virtual_artifact_scoping
 test('trace contains two contexts, linked locator and concurrent file/body attachments', (t) => {
   const p = project(
     t,
@@ -424,6 +450,13 @@ test('end-of-run suite reporters can inspect nested result steps without step ca
 test('separator keeps custom flags in argv without turning them into file filters', (t) => {
   const p = project(t, `test('argv',({},info)=>expect(info.config.argv).toContain('--env=staging'))`);
   assert.equal(p.run('--', '--env=staging').code, 0);
+});
+test('a non-printing custom reporter without stream callbacks gets default terminal output', (t) => {
+  const p = project(t, '', `{reporter:'./r.ts'}`);
+  p.write('r.ts', `export default class { printsToStdio() { return false; } }`);
+  const result = spawnSync(process.execPath, [p.args[0]], { cwd: p.dir, encoding: 'utf8', timeout: 15000 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /1 passed/);
 });
 test('custom reporter without stream callbacks preserves global setup output and argv', (t) => {
   const p = project(t, '', `{reporter:'./r.ts',globalSetup:'./setup.ts'}`);

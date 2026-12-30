@@ -263,11 +263,9 @@ export async function report(plan: Plan) {
   const reporters = await Promise.all(plan.reporter.map(([name, options]) => create(run, name, options)));
   const reportSteps = reporters.some((r, i) => plan.reporter[i][0].startsWith('/') &&
     ('onStepBegin' in r || 'onStepEnd' in r || 'onTestEnd' in r || ('onBegin' in r && 'onEnd' in r)));
+  if (!reporters.some((r) => r.printsToStdio?.() ?? true)) reporters.unshift(terminal(defaultTerminal, run));
   if (!plan.quiet && plan.reporter.every(([name]) => name.startsWith('/')) && !reporters.some(r => 'onStdOut' in r))
     reporters.push({ onStdOut: (chunk, test) => { if (!test) process.stdout.write(chunk); } });
-  if (!reporters.some((r) => r.printsToStdio?.() ?? true)) {
-    reporters.unshift(terminal(defaultTerminal, run));
-  }
   reporters.forEach((r) => r.onBegin?.(plan, suite));
   const slots = new Map<number, Current>();
   function end(id: Identity, outcome: Outcome) {

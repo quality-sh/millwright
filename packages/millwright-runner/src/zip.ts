@@ -52,20 +52,25 @@ export class Zip {
   }
   merge(zip: Buffer, index: number) {
     const end = zip.lastIndexOf(Buffer.from([80, 75, 5, 6]));
-    if (end < 0 || end + 22 + zip.readUInt16LE(end + 20) !== zip.length) throw Error('Invalid trace ZIP');
+    if (end < 0 || end + 22 > zip.length || end + 22 + zip.readUInt16LE(end + 20) !== zip.length) throw Error('Invalid trace ZIP');
     let i = zip.readUInt32LE(end + 16);
     for (let n = zip.readUInt16LE(end + 10); n > 0; n--) {
-      if (zip.readUInt32LE(i) !== 0x02014b50) throw Error('Invalid trace directory');
-      const next = i + 46 + zip.readUInt16LE(i + 28), name = zip.toString('utf8', i + 46, next);
-      const key = name.startsWith('resources/') ? name : `${index}-${name}`;
-      const local = zip.readUInt32LE(i + 42), start = local + 30 + zip.readUInt16LE(local + 26) + zip.readUInt16LE(local + 28);
-      const data = zip.subarray(start, start + zip.readUInt32LE(i + 20)), method = zip.readUInt16LE(i + 10);
-      if (key.endsWith('.trace') && !key.startsWith('resources/')) {
-        const text = (method === 8 ? inflateRawSync(data) : data).toString();
-        this.text(key, text.split('\n').map(this.link).join('\n'));
-      } else this.add(key, data, method, zip.readUInt32LE(i + 24), zip.readUInt32LE(i + 16));
-      i = next + zip.readUInt16LE(i + 30) + zip.readUInt16LE(i + 32);
+      if (i + 46 > end || zip.readUInt32LE(i) !== 0x02014b50) throw Error('Invalid trace directory');
+      const nameEnd = i + 46 + zip.readUInt16LE(i + 28), next = nameEnd + zip.readUInt16LE(i + 30) + zip.readUInt16LE(i + 32);
+      if (next > end) throw Error('Invalid trace directory');
+      this.entry(zip, i, end, zip.toString('utf8', i + 46, nameEnd), index);
+      i = next;
     }
+  }
+  private entry(zip: Buffer, i: number, end: number, name: string, index: number) {
+    const local = zip.readUInt32LE(i + 42), method = zip.readUInt16LE(i + 10), size = zip.readUInt32LE(i + 20);
+    if (/^\/|(^|\/)\.\.(\/|$)|\\/.test(name) || local + 30 > end || zip.readUInt32LE(local) !== 0x04034b50) throw Error('Invalid trace entry');
+    const start = local + 30 + zip.readUInt16LE(local + 26) + zip.readUInt16LE(local + 28);
+    if (start + size > end || (method !== 0 && method !== 8)) throw Error('Invalid trace entry');
+    const data = zip.subarray(start, start + size), key = name.startsWith('resources/') ? name : `${index}-${name}`;
+    if (key.endsWith('.trace') && !key.startsWith('resources/'))
+      this.text(key, (method === 8 ? inflateRawSync(data) : data).toString().split('\n').map(this.link).join('\n'));
+    else this.add(key, data, method, zip.readUInt32LE(i + 24), zip.readUInt32LE(i + 16));
   }
   finish() {
     const end = Buffer.alloc(22), directory = Buffer.concat(this.directory);
