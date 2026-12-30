@@ -1,0 +1,210 @@
+{
+  "2": {
+    "fifo": {
+      "elapsed_ms": 417.9201489999996,
+      "including_context_ms": 600.7827285000003,
+      "mean_body_ms": 127.01059780555559,
+      "median_dispatch_ms": 0.014869499997985258,
+      "faster_than_plan": 0,
+      "elapsed_ms_vs_fifo": {
+        "wins": 0,
+        "saved": 0.0,
+        "median_saved": 0.0
+      },
+      "including_context_ms_vs_fifo": {
+        "wins": 0,
+        "saved": 0.0,
+        "median_saved": 0.0
+      }
+    },
+    "shuffle": {
+      "elapsed_ms": 365.26502899999923,
+      "including_context_ms": 526.4090360000009,
+      "mean_body_ms": 113.79589413888841,
+      "median_dispatch_ms": 0.01799599999685597,
+      "faster_than_plan": 0,
+      "elapsed_ms_vs_fifo": {
+        "wins": 5,
+        "saved": 251.10946899999863,
+        "median_saved": 51.95039999999972
+      },
+      "including_context_ms_vs_fifo": {
+        "wins": 5,
+        "saved": 357.02923399999713,
+        "median_saved": 62.205871000000116
+      }
+    },
+    "source": {
+      "elapsed_ms": 342.6441984999983,
+      "including_context_ms": 538.3125960000013,
+      "mean_body_ms": 95.57629502777738,
+      "median_dispatch_ms": 0.030030000001715962,
+      "faster_than_plan": 0,
+      "elapsed_ms_vs_fifo": {
+        "wins": 6,
+        "saved": 448.8056290000022,
+        "median_saved": 75.7343490000012
+      },
+      "including_context_ms_vs_fifo": {
+        "wins": 6,
+        "saved": 392.52794300000255,
+        "median_saved": 65.2610805000013
+      }
+    },
+    "longest": {
+      "elapsed_ms": 383.2852119999998,
+      "including_context_ms": 536.2672459999994,
+      "mean_body_ms": 126.30400761111092,
+      "median_dispatch_ms": 0.022128000000520842,
+      "faster_than_plan": 0,
+      "elapsed_ms_vs_fifo": {
+        "wins": 6,
+        "saved": 228.26374899999882,
+        "median_saved": 34.75192799999968
+      },
+      "including_context_ms_vs_fifo": {
+        "wins": 6,
+        "saved": 387.1054639999977,
+        "median_saved": 65.92596150000008
+      }
+    },
+    "greedy": {
+      "elapsed_ms": 300.0509659999998,
+      "including_context_ms": 463.8240429999994,
+      "mean_body_ms": 94.94332958333382,
+      "median_dispatch_ms": 0.03372700000090845,
+      "faster_than_plan": 2,
+      "elapsed_ms_vs_fifo": {
+        "wins": 6,
+        "saved": 697.1517280000025,
+        "median_saved": 118.4828349999998
+      },
+      "including_context_ms_vs_fifo": {
+        "wins": 6,
+        "saved": 791.7613280000039,
+        "median_saved": 132.08057000000008
+      }
+    },
+    "planned": {
+      "elapsed_ms": 293.68042500000047,
+      "including_context_ms": 451.2524999999996,
+      "mean_body_ms": 97.40560138888878,
+      "median_dispatch_ms": 0.014130499999737367,
+      "faster_than_plan": 0,
+      "elapsed_ms_vs_fifo": {
+        "wins": 6,
+        "saved": 701.9556509999916,
+        "median_saved": 123.53500399999848
+      },
+      "including_context_ms_vs_fifo": {
+        "wins": 6,
+        "saved": 852.3064690000003,
+        "median_saved": 139.84248549999995
+      }
+    }
+  },
+  "3": {
+    "fifo": {
+      "elapsed_ms": 385.1566319999997,
+      "including_context_ms": 578.0507799999996,
+      "mean_body_ms": 158.62117402777764,
+      "median_dispatch_ms": 0.012958000002981862,
+      "faster_than_plan": 0,
+      "elapsed_ms_vs_fifo": {
+        "wins": 0,
+        "saved": 0.0,
+        "median_saved": 0.0
+      },
+      "including_context_ms_vs_fifo": {
+        "wins": 0,
+        "saved": 0.0,
+        "median_saved": 0.0
+      }
+    },
+    "shuffle": {
+      "elapsed_ms": 316.49220500000047,
+      "including_context_ms": 470.0534459999999,
+      "mean_body_ms": 130.15985058333308,
+      "median_dispatch_ms": 0.012389500004246656,
+      "faster_than_plan": 0,
+      "elapsed_ms_vs_fifo": {
+        "wins": 6,
+        "saved": 492.47358999999597,
+        "median_saved": 71.19737599999826
+      },
+      "including_context_ms_vs_fifo": {
+        "wins": 6,
+        "saved": 661.7417409999989,
+        "median_saved": 109.12851500000033
+      }
+    },
+    "source": {
+      "elapsed_ms": 228.90318300000217,
+      "including_context_ms": 381.69339500000024,
+      "mean_body_ms": 106.897370138889,
+      "median_dispatch_ms": 0.023660499999550666,
+      "faster_than_plan": 2,
+      "elapsed_ms_vs_fifo": {
+        "wins": 6,
+        "saved": 942.3091309999973,
+        "median_saved": 155.19867499999782
+      },
+      "including_context_ms_vs_fifo": {
+        "wins": 6,
+        "saved": 1152.1167739999892,
+        "median_saved": 194.22745949999808
+      }
+    },
+    "longest": {
+      "elapsed_ms": 229.1192564999983,
+      "including_context_ms": 382.5914320000011,
+      "mean_body_ms": 100.82483197222236,
+      "median_dispatch_ms": 0.01217450000149256,
+      "faster_than_plan": 2,
+      "elapsed_ms_vs_fifo": {
+        "wins": 6,
+        "saved": 942.1608410000008,
+        "median_saved": 156.83842099999856
+      },
+      "including_context_ms_vs_fifo": {
+        "wins": 6,
+        "saved": 1147.5320039999924,
+        "median_saved": 194.03371650000008
+      }
+    },
+    "greedy": {
+      "elapsed_ms": 228.55560699999842,
+      "including_context_ms": 383.8406500000001,
+      "mean_body_ms": 100.76956852777728,
+      "median_dispatch_ms": 0.027891000001545763,
+      "faster_than_plan": 4,
+      "elapsed_ms_vs_fifo": {
+        "wins": 6,
+        "saved": 947.9012100000036,
+        "median_saved": 156.80096850000064
+      },
+      "including_context_ms_vs_fifo": {
+        "wins": 6,
+        "saved": 1147.0433630000007,
+        "median_saved": 195.4979340000009
+      }
+    },
+    "planned": {
+      "elapsed_ms": 229.10208049999937,
+      "including_context_ms": 388.38977949999935,
+      "mean_body_ms": 95.51423549999974,
+      "median_dispatch_ms": 0.011974500000178523,
+      "faster_than_plan": 0,
+      "elapsed_ms_vs_fifo": {
+        "wins": 6,
+        "saved": 941.6459070000019,
+        "median_saved": 156.8144799999991
+      },
+      "including_context_ms_vs_fifo": {
+        "wins": 6,
+        "saved": 1100.8060559999985,
+        "median_saved": 183.99147249999987
+      }
+    }
+  }
+}

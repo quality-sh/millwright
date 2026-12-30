@@ -1,0 +1,62 @@
+{
+  "stock": [
+    {
+      "label": "defaults",
+      "test": 90000,
+      "action": 0,
+      "navigation": 0
+    },
+    {
+      "label": "actionOnly",
+      "test": 90000,
+      "action": 7000,
+      "navigation": 0
+    },
+    {
+      "label": "explicit",
+      "test": 90000,
+      "action": 7000,
+      "navigation": 11000
+    }
+  ],
+  "millwright": [
+    {
+      "label": "defaults",
+      "test": 90000,
+      "action": 30000,
+      "navigation": 30000
+    },
+    {
+      "label": "actionOnly",
+      "test": 90000,
+      "action": 7000,
+      "navigation": 7000
+    },
+    {
+      "label": "explicit",
+      "test": 90000,
+      "action": 7000,
+      "navigation": 11000
+    }
+  ],
+  "millwrightExplicitZeros": [
+    {
+      "label": "defaults",
+      "test": 90000,
+      "action": 0,
+      "navigation": 0
+    },
+    {
+      "label": "actionOnly",
+      "test": 90000,
+      "action": 7000,
+      "navigation": 0
+    },
+    {
+      "label": "explicit",
+      "test": 90000,
+      "action": 7000,
+      "navigation": 11000
+    }
+  ]
+}

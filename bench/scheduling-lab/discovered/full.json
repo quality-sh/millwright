@@ -1,0 +1,3563 @@
+[
+  {
+    "program": {
+      "rules": [],
+      "default": "hold",
+      "cooldown": 1
+    },
+    "train": 1.6154529036177734,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "cpu",
+          true,
+          0.92,
+          "hold"
+        ]
+      ],
+      "default": "grow",
+      "cooldown": 3
+    },
+    "train": 1.6740183540364162,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.7756401802141861,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "request_age",
+          true,
+          0.2,
+          "cut"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ]
+      ],
+      "default": "double",
+      "cooldown": 5
+    },
+    "train": 1.6136207419658015,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "width",
+          true,
+          2.0,
+          "hold"
+        ]
+      ],
+      "default": "grow",
+      "cooldown": 1
+    },
+    "train": 1.6581794059292359,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "cpu",
+          true,
+          0.92,
+          "hold"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ]
+      ],
+      "default": "double",
+      "cooldown": 8
+    },
+    "train": 1.5850671944261026,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "request_age",
+          true,
+          0.05,
+          "add"
+        ]
+      ],
+      "default": "double",
+      "cooldown": 1
+    },
+    "train": 1.1112014739354779,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "stall",
+          false,
+          0.8,
+          "grow"
+        ],
+        [
+          "progress",
+          false,
+          0.05,
+          "double"
+        ],
+        [
+          "stall",
+          true,
+          0.6,
+          "cut"
+        ],
+        [
+          "progress",
+          false,
+          0.75,
+          "double"
+        ],
+        [
+          "stall",
+          false,
+          0.8,
+          "grow"
+        ]
+      ],
+      "default": "hold",
+      "cooldown": 3
+    },
+    "train": 1.2530291700042915,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "waves",
+          false,
+          2.0,
+          "halve"
+        ],
+        [
+          "memory",
+          false,
+          0.5,
+          "halve"
+        ],
+        [
+          "width",
+          true,
+          2.0,
+          "hold"
+        ]
+      ],
+      "default": "hold",
+      "cooldown": 3
+    },
+    "train": 1.2470213975035642,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          false,
+          0.7,
+          "hold"
+        ],
+        [
+          "marginal",
+          true,
+          0.0,
+          "add"
+        ],
+        [
+          "marginal",
+          false,
+          -0.02,
+          "hold"
+        ]
+      ],
+      "default": "grow",
+      "cooldown": 2
+    },
+    "train": 1.4814435903432288,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "waves",
+          false,
+          4.0,
+          "cut"
+        ],
+        [
+          "remote",
+          false,
+          0.7,
+          "halve"
+        ]
+      ],
+      "default": "double",
+      "cooldown": 3
+    },
+    "train": 1.3139278311582177,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "request_age",
+          false,
+          0.2,
+          "double"
+        ],
+        [
+          "cpu",
+          false,
+          0.98,
+          "add"
+        ],
+        [
+          "age",
+          false,
+          0.15,
+          "hold"
+        ],
+        [
+          "request_age",
+          false,
+          0.6,
+          "add"
+        ],
+        [
+          "marginal",
+          false,
+          -0.1,
+          "double"
+        ]
+      ],
+      "default": "hold",
+      "cooldown": 8
+    },
+    "train": 1.1559877847188542,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "progress",
+          false,
+          0.05,
+          "add"
+        ],
+        [
+          "remote",
+          true,
+          0.25,
+          "double"
+        ],
+        [
+          "marginal",
+          true,
+          -0.02,
+          "add"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.231497996150024,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "memory",
+          false,
+          0.5,
+          "cut"
+        ],
+        [
+          "remote",
+          false,
+          0.7,
+          "grow"
+        ]
+      ],
+      "default": "hold",
+      "cooldown": 8
+    },
+    "train": 1.3345396288749851,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "marginal",
+          true,
+          0.1,
+          "hold"
+        ],
+        [
+          "width",
+          false,
+          1.0,
+          "hold"
+        ],
+        [
+          "request_age",
+          true,
+          0.1,
+          "halve"
+        ]
+      ],
+      "default": "double",
+      "cooldown": 5
+    },
+    "train": 1.3956011689557926,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "progress",
+          true,
+          0.05,
+          "halve"
+        ],
+        [
+          "progress",
+          true,
+          0.05,
+          "hold"
+        ],
+        [
+          "memory",
+          true,
+          0.6,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.1021833359402173,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "cpu",
+          true,
+          0.92,
+          "hold"
+        ]
+      ],
+      "default": "grow",
+      "cooldown": 5
+    },
+    "train": 1.641515670665176,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "progress",
+          true,
+          0.9,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "width",
+          true,
+          2.0,
+          "hold"
+        ]
+      ],
+      "default": "grow",
+      "cooldown": 1
+    },
+    "train": 1.3364830742294194,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "stall",
+          true,
+          0.6,
+          "halve"
+        ],
+        [
+          "cpu",
+          true,
+          0.92,
+          "hold"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ]
+      ],
+      "default": "double",
+      "cooldown": 8
+    },
+    "train": 1.3402106829807343,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.756591361555044,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "memory",
+          true,
+          0.5,
+          "grow"
+        ]
+      ],
+      "default": "hold",
+      "cooldown": 1
+    },
+    "train": 1.5739698697743658,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "cpu",
+          true,
+          0.92,
+          "hold"
+        ]
+      ],
+      "default": "double",
+      "cooldown": 8
+    },
+    "train": 1.5734430048091435,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "cpu",
+          true,
+          0.92,
+          "hold"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ]
+      ],
+      "default": "grow",
+      "cooldown": 3
+    },
+    "train": 1.6740183540364162,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ],
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "request_age",
+          true,
+          0.2,
+          "cut"
+        ]
+      ],
+      "default": "double",
+      "cooldown": 5
+    },
+    "train": 1.521604373646159,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "request_age",
+          true,
+          0.05,
+          "double"
+        ]
+      ],
+      "default": "hold",
+      "cooldown": 1
+    },
+    "train": 1.1888019372341354,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ]
+      ],
+      "default": "grow",
+      "cooldown": 1
+    },
+    "train": 1.3547742841491737,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.25,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.7401260254354505,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "grow"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.4928072121666178,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "cpu",
+          true,
+          0.92,
+          "hold"
+        ],
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ]
+      ],
+      "default": "double",
+      "cooldown": 8
+    },
+    "train": 1.4625953038906632,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "marginal",
+          false,
+          0.0,
+          "grow"
+        ],
+        [
+          "marginal",
+          true,
+          0.02,
+          "add"
+        ],
+        [
+          "stall",
+          true,
+          0.8,
+          "add"
+        ],
+        [
+          "width",
+          false,
+          2.0,
+          "grow"
+        ]
+      ],
+      "default": "double",
+      "cooldown": 2
+    },
+    "train": 1.2666966834895177,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "cpu",
+          false,
+          0.98,
+          "double"
+        ]
+      ],
+      "default": "hold",
+      "cooldown": 1
+    },
+    "train": 1.3693288263947831,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "width",
+          true,
+          2.0,
+          "hold"
+        ]
+      ],
+      "default": "hold",
+      "cooldown": 1
+    },
+    "train": 1.6144529036177735,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "width",
+          true,
+          2.0,
+          "hold"
+        ]
+      ],
+      "default": "double",
+      "cooldown": 1
+    },
+    "train": 1.6515099189021643,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.25,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ],
+        [
+          "marginal",
+          true,
+          0.0,
+          "halve"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.537686487993043,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ]
+      ],
+      "default": "grow",
+      "cooldown": 2
+    },
+    "train": 1.52952120666767,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.6665653646727832,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.3545486561200413,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "width",
+          true,
+          1.0,
+          "double"
+        ],
+        [
+          "cpu",
+          false,
+          0.6,
+          "cut"
+        ],
+        [
+          "request_age",
+          false,
+          0.2,
+          "hold"
+        ],
+        [
+          "marginal",
+          true,
+          -0.1,
+          "add"
+        ],
+        [
+          "request_age",
+          true,
+          0.05,
+          "halve"
+        ]
+      ],
+      "default": "hold",
+      "cooldown": 1
+    },
+    "train": 0.9930465672770691,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          false,
+          0.4,
+          "halve"
+        ],
+        [
+          "cpu",
+          true,
+          0.92,
+          "hold"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ]
+      ],
+      "default": "grow",
+      "cooldown": 3
+    },
+    "train": 1.1871614018087229,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "memory",
+          false,
+          0.6,
+          "hold"
+        ],
+        [
+          "waves",
+          true,
+          2.0,
+          "add"
+        ],
+        [
+          "marginal",
+          true,
+          -0.1,
+          "double"
+        ],
+        [
+          "stall",
+          true,
+          0.05,
+          "add"
+        ],
+        [
+          "age",
+          true,
+          0.08,
+          "cut"
+        ]
+      ],
+      "default": "grow",
+      "cooldown": 8
+    },
+    "train": 1.6093021953014912,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "width",
+          true,
+          2.0,
+          "hold"
+        ]
+      ],
+      "default": "grow",
+      "cooldown": 2
+    },
+    "train": 1.6883641062357173,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "waves",
+          false,
+          8.0,
+          "cut"
+        ],
+        [
+          "memory",
+          false,
+          0.75,
+          "hold"
+        ]
+      ],
+      "default": "double",
+      "cooldown": 2
+    },
+    "train": 1.3440122965445847,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 1
+    },
+    "train": 1.7294536154193603,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.25,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ]
+      ],
+      "default": "halve",
+      "cooldown": 2
+    },
+    "train": 1.3104938734136933,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "cpu",
+          true,
+          0.92,
+          "hold"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.7751766376070697,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "cpu",
+          false,
+          0.4,
+          "grow"
+        ],
+        [
+          "request_age",
+          true,
+          0.2,
+          "cut"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 3
+    },
+    "train": 1.2763704470241448,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "progress",
+          false,
+          0.9,
+          "add"
+        ]
+      ],
+      "default": "hold",
+      "cooldown": 8
+    },
+    "train": 1.3209714644781059,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.78804798112575,
+    "validation": 1.7091783267566576
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ]
+      ],
+      "default": "halve",
+      "cooldown": 2
+    },
+    "train": 1.3262748879241613,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "add"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "cpu",
+          true,
+          0.92,
+          "hold"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.3272086776150358,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "width",
+          false,
+          0.75,
+          "cut"
+        ],
+        [
+          "remote",
+          false,
+          0.5,
+          "hold"
+        ],
+        [
+          "stall",
+          true,
+          0.05,
+          "hold"
+        ]
+      ],
+      "default": "hold",
+      "cooldown": 5
+    },
+    "train": 1.6044586280229085,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "width",
+          true,
+          0.75,
+          "halve"
+        ],
+        [
+          "memory",
+          false,
+          0.75,
+          "cut"
+        ],
+        [
+          "request_age",
+          false,
+          0.1,
+          "add"
+        ]
+      ],
+      "default": "grow",
+      "cooldown": 2
+    },
+    "train": 1.2272533019903322,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ],
+        [
+          "remote",
+          true,
+          0.9,
+          "add"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.78704798112575,
+    "validation": 1.7081783267566577
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ],
+        [
+          "marginal",
+          true,
+          -0.1,
+          "add"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 1
+    },
+    "train": 1.7284536154193602,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 3
+    },
+    "train": 1.7786281198680185,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "request_age",
+          false,
+          0.4,
+          "cut"
+        ],
+        [
+          "waves",
+          true,
+          8.0,
+          "halve"
+        ],
+        [
+          "remote",
+          false,
+          0.1,
+          "add"
+        ],
+        [
+          "age",
+          true,
+          0.7,
+          "hold"
+        ]
+      ],
+      "default": "hold",
+      "cooldown": 5
+    },
+    "train": 1.300650229500975,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.2334657343044677,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          false,
+          0.4,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.1968825926771047,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "stall",
+          true,
+          0.95,
+          "halve"
+        ],
+        [
+          "width",
+          true,
+          3.0,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.05,
+          "halve"
+        ],
+        [
+          "width",
+          false,
+          0.5,
+          "add"
+        ]
+      ],
+      "default": "grow",
+      "cooldown": 5
+    },
+    "train": 1.408383733905135,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.25,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "add"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.7448213085544562,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ]
+      ],
+      "default": "grow",
+      "cooldown": 2
+    },
+    "train": 1.586185096686824,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "age",
+          true,
+          0.4,
+          "hold"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 1
+    },
+    "train": 1.4212125597634246,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "waves",
+          true,
+          0.5,
+          "halve"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 5
+    },
+    "train": 1.2472424617117106,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "memory",
+          false,
+          0.25,
+          "cut"
+        ],
+        [
+          "stall",
+          false,
+          0.05,
+          "grow"
+        ],
+        [
+          "progress",
+          true,
+          0.05,
+          "cut"
+        ]
+      ],
+      "default": "grow",
+      "cooldown": 8
+    },
+    "train": 1.2723709445841171,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          false,
+          0.4,
+          "hold"
+        ],
+        [
+          "remote",
+          true,
+          0.9,
+          "add"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.6039573590804235,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ],
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.6655066198929338,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "age",
+          true,
+          0.35,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.748874163384328,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ]
+      ],
+      "default": "hold",
+      "cooldown": 2
+    },
+    "train": 1.628669596103391,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 5
+    },
+    "train": 1.7492116279802215,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "cpu",
+          true,
+          0.98,
+          "double"
+        ],
+        [
+          "width",
+          false,
+          1.5,
+          "grow"
+        ],
+        [
+          "width",
+          true,
+          2.0,
+          "cut"
+        ],
+        [
+          "memory",
+          true,
+          0.4,
+          "add"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 5
+    },
+    "train": 1.1770584121671428,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "cpu",
+          true,
+          0.98,
+          "hold"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.7749131319924456,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "add"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 3
+    },
+    "train": 1.7158002130304428,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "waves",
+          false,
+          2.0,
+          "cut"
+        ]
+      ],
+      "default": "hold",
+      "cooldown": 8
+    },
+    "train": 1.5902727051772692,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "remote",
+          true,
+          0.9,
+          "add"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.6940816612680452,
+    "validation": 1.6642828086606287
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "cpu",
+          true,
+          0.92,
+          "hold"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.7761766376070696,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "request_age",
+          true,
+          0.4,
+          "grow"
+        ],
+        [
+          "width",
+          false,
+          1.5,
+          "double"
+        ],
+        [
+          "marginal",
+          true,
+          0.1,
+          "cut"
+        ]
+      ],
+      "default": "hold",
+      "cooldown": 2
+    },
+    "train": 1.4685453592236917,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.6,
+          "hold"
+        ],
+        [
+          "remote",
+          true,
+          0.9,
+          "add"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.7887880657705806,
+    "validation": 1.720300465812603
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "request_age",
+          true,
+          0.4,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.6940816612680452,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ],
+        [
+          "remote",
+          true,
+          0.9,
+          "add"
+        ]
+      ],
+      "default": "double",
+      "cooldown": 2
+    },
+    "train": 1.5778660973092955,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ],
+        [
+          "waves",
+          true,
+          8.0,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.6697427527154796,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.6,
+          "hold"
+        ],
+        [
+          "remote",
+          false,
+          0.9,
+          "add"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.7887880657705806,
+    "validation": 1.720300465812603
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "cpu",
+          true,
+          0.92,
+          "hold"
+        ],
+        [
+          "memory",
+          false,
+          0.5,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.607195590916435,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "halve"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.7089409211914157,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.6,
+          "hold"
+        ],
+        [
+          "remote",
+          true,
+          0.9,
+          "add"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 3
+    },
+    "train": 1.7799648331001816,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "cpu",
+          true,
+          0.92,
+          "grow"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.5512048855046576,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.3346394340101222,
+    "validation": 1.4604447776355722
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "cpu",
+          true,
+          0.92,
+          "hold"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ]
+      ],
+      "default": "halve",
+      "cooldown": 2
+    },
+    "train": 1.3106581530748187,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.6,
+          "hold"
+        ],
+        [
+          "remote",
+          true,
+          0.9,
+          "add"
+        ]
+      ],
+      "default": "halve",
+      "cooldown": 2
+    },
+    "train": 1.4540524711964073,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "remote",
+          true,
+          0.25,
+          "cut"
+        ],
+        [
+          "stall",
+          true,
+          0.6,
+          "hold"
+        ],
+        [
+          "remote",
+          true,
+          0.9,
+          "add"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.3857170009415132,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 3
+    },
+    "train": 1.716800213030443,
+    "validation": 1.6931895285052643
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "stall",
+          true,
+          0.8,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.7788967779651639,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "width",
+          true,
+          1.5,
+          "grow"
+        ],
+        [
+          "request_age",
+          true,
+          0.2,
+          "grow"
+        ],
+        [
+          "memory",
+          false,
+          0.5,
+          "double"
+        ]
+      ],
+      "default": "hold",
+      "cooldown": 5
+    },
+    "train": 1.2667466555885378,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "width",
+          false,
+          4.0,
+          "halve"
+        ],
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.214740813553492,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 1
+    },
+    "train": 1.760234741289532,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "stall",
+          true,
+          0.6,
+          "hold"
+        ],
+        [
+          "remote",
+          true,
+          0.9,
+          "add"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.3677879607677876,
+    "validation": 1.4410921921602708
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.6,
+          "hold"
+        ],
+        [
+          "remote",
+          true,
+          0.9,
+          "cut"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.6705986351556488,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "marginal",
+          true,
+          0.0,
+          "halve"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 1
+    },
+    "train": 1.3744453280271147,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "memory",
+          true,
+          0.7,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.7,
+          "double"
+        ],
+        [
+          "age",
+          false,
+          0.7,
+          "cut"
+        ],
+        [
+          "stall",
+          false,
+          0.6,
+          "double"
+        ]
+      ],
+      "default": "hold",
+      "cooldown": 8
+    },
+    "train": 1.3330055907463265,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.6,
+          "hold"
+        ],
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.6,
+          "hold"
+        ],
+        [
+          "remote",
+          true,
+          0.9,
+          "add"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 3
+    },
+    "train": 1.7779648331001816,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.6,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 3
+    },
+    "train": 1.7809648331001815,
+    "validation": 1.7047461207063417
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "stall",
+          true,
+          0.8,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 8
+    },
+    "train": 1.7005292180684628,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          false,
+          0.6,
+          "hold"
+        ],
+        [
+          "remote",
+          true,
+          0.9,
+          "add"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 3
+    },
+    "train": 1.6100435257888002,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.6,
+          "hold"
+        ],
+        [
+          "remote",
+          true,
+          0.9,
+          "add"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 8
+    },
+    "train": 1.7415565434903555,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          false,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.1978825926771046,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.08,
+          "halve"
+        ],
+        [
+          "request_age",
+          true,
+          0.2,
+          "halve"
+        ]
+      ],
+      "default": "grow",
+      "cooldown": 3
+    },
+    "train": 1.6273595322477836,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "progress",
+          true,
+          0.5,
+          "double"
+        ],
+        [
+          "progress",
+          true,
+          0.25,
+          "grow"
+        ]
+      ],
+      "default": "double",
+      "cooldown": 2
+    },
+    "train": 1.1116669832268062,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "waves",
+          false,
+          2.0,
+          "halve"
+        ],
+        [
+          "marginal",
+          true,
+          -0.02,
+          "double"
+        ],
+        [
+          "stall",
+          false,
+          0.95,
+          "add"
+        ],
+        [
+          "progress",
+          true,
+          0.25,
+          "grow"
+        ],
+        [
+          "width",
+          false,
+          1.5,
+          "grow"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.1321246791727686,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "waves",
+          false,
+          0.5,
+          "cut"
+        ],
+        [
+          "waves",
+          true,
+          2.0,
+          "grow"
+        ],
+        [
+          "memory",
+          false,
+          0.4,
+          "add"
+        ]
+      ],
+      "default": "hold",
+      "cooldown": 1
+    },
+    "train": 1.1494123644776812,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.8,
+          "hold"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.7788967779651639,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "request_age",
+          true,
+          0.2,
+          "grow"
+        ],
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.4494733871063468,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "cpu",
+          false,
+          0.98,
+          "hold"
+        ],
+        [
+          "age",
+          false,
+          0.15,
+          "double"
+        ],
+        [
+          "progress",
+          true,
+          0.05,
+          "cut"
+        ],
+        [
+          "waves",
+          true,
+          2.0,
+          "add"
+        ]
+      ],
+      "default": "grow",
+      "cooldown": 3
+    },
+    "train": 1.4599956809860277,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "add"
+        ],
+        [
+          "memory",
+          true,
+          0.5,
+          "hold"
+        ],
+        [
+          "stall",
+          true,
+          0.8,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.3300647136724448,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "request_age",
+          false,
+          0.05,
+          "add"
+        ],
+        [
+          "stall",
+          true,
+          0.95,
+          "halve"
+        ],
+        [
+          "progress",
+          false,
+          0.9,
+          "halve"
+        ],
+        [
+          "remote",
+          true,
+          0.25,
+          "double"
+        ],
+        [
+          "remote",
+          false,
+          0.1,
+          "grow"
+        ]
+      ],
+      "default": "double",
+      "cooldown": 2
+    },
+    "train": 1.4515388768062867,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.5,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.6,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 3
+    },
+    "train": 1.6975198398602411,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.6,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.7897880657705805,
+    "validation": 1.721300465812603
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "stall",
+          true,
+          0.2,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.6,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 3
+    },
+    "train": 1.5287902473283066,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "marginal",
+          true,
+          -0.02,
+          "add"
+        ]
+      ],
+      "default": "hold",
+      "cooldown": 1
+    },
+    "train": 1.6365139310042354,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "waves",
+          true,
+          1.0,
+          "hold"
+        ],
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.6055499718451556,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.6,
+          "hold"
+        ],
+        [
+          "stall",
+          true,
+          0.2,
+          "add"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 3
+    },
+    "train": 1.7799648331001816,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.35,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.6,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 3
+    },
+    "train": 1.7769137206871846,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "memory",
+          false,
+          0.7,
+          "halve"
+        ],
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.6,
+          "hold"
+        ],
+        [
+          "remote",
+          false,
+          0.9,
+          "add"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.2263816636707014,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.25,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ],
+        [
+          "remote",
+          true,
+          0.9,
+          "add"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.7466885737675568,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ],
+        [
+          "remote",
+          true,
+          0.9,
+          "add"
+        ]
+      ],
+      "default": "hold",
+      "cooldown": 2
+    },
+    "train": 1.7470686844683618,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "stall",
+          true,
+          0.6,
+          "hold"
+        ],
+        [
+          "remote",
+          false,
+          0.7,
+          "cut"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 3
+    },
+    "train": 1.5715759124507147,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "request_age",
+          true,
+          0.1,
+          "cut"
+        ],
+        [
+          "width",
+          false,
+          2.0,
+          "halve"
+        ],
+        [
+          "waves",
+          false,
+          8.0,
+          "cut"
+        ],
+        [
+          "remote",
+          true,
+          0.9,
+          "halve"
+        ],
+        [
+          "request_age",
+          true,
+          0.05,
+          "add"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": 1.2142070229872315,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "remote",
+          true,
+          0.5,
+          "cut"
+        ]
+      ],
+      "default": "hold",
+      "cooldown": 3
+    },
+    "train": 1.3077996206061724,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "stall",
+          true,
+          0.6,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 3
+    },
+    "train": 1.3965708531220606,
+    "validation": 1.4686846815998886
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "remote",
+          false,
+          0.9,
+          "add"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 3
+    },
+    "train": 1.7158002130304428,
+    "validation": null
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "stall",
+          true,
+          0.6,
+          "hold"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": null,
+    "validation": 1.442092192160271
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": null,
+    "validation": 1.6652828086606288
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "stall",
+          true,
+          0.6,
+          "hold"
+        ],
+        [
+          "remote",
+          false,
+          0.9,
+          "add"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": null,
+    "validation": 1.4410921921602708
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "age",
+          true,
+          0.4,
+          "halve"
+        ],
+        [
+          "remote",
+          false,
+          0.9,
+          "add"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": null,
+    "validation": 1.6642828086606287
+  },
+  {
+    "program": {
+      "rules": [
+        [
+          "stall",
+          true,
+          0.4,
+          "hold"
+        ],
+        [
+          "remote",
+          true,
+          0.9,
+          "add"
+        ]
+      ],
+      "default": "add",
+      "cooldown": 2
+    },
+    "train": null,
+    "validation": 1.4594447776355721
+  }
+]

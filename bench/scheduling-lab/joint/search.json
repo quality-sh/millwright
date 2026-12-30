@@ -1,0 +1,1794 @@
+[
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 0,
+      "window": 1,
+      "duration": 0
+    },
+    "train": 1.7994823203673507,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 1
+    },
+    "train": 1.8288486347625694,
+    "validation": 1.7062983422352218
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 0,
+      "window": 1,
+      "duration": -1
+    },
+    "train": 1.7994823203673507,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 3,
+      "age": 0.25,
+      "stall": 0.95,
+      "cooldown": 5,
+      "grow": "add",
+      "mix": 2,
+      "window": 32,
+      "duration": 1
+    },
+    "train": 1.6742322746992773,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "age": 0.25,
+      "stall": 0.95,
+      "cooldown": 3,
+      "grow": "hold",
+      "mix": 1.5,
+      "window": 12,
+      "duration": 0
+    },
+    "train": 1.5491799246563371,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.8,
+      "cooldown": 3,
+      "grow": "add",
+      "mix": 0.5,
+      "window": 12,
+      "duration": 0
+    },
+    "train": 1.7956483469239144,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1,
+      "window": 1,
+      "duration": 0
+    },
+    "train": 1.7994823203673507,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "hold",
+      "mix": 0,
+      "window": 1,
+      "duration": 0
+    },
+    "train": 1.655697928131417,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 0,
+      "window": 128,
+      "duration": 1
+    },
+    "train": 1.7865704785996812,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.25,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 0,
+      "window": 1,
+      "duration": 0
+    },
+    "train": 1.7505583896755794,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 3,
+      "window": 1,
+      "duration": 0
+    },
+    "train": 1.7994823203673507,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.65,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 0,
+      "window": 1,
+      "duration": 0
+    },
+    "train": 1.737138082476472,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 2,
+      "window": 12,
+      "duration": 0
+    },
+    "train": 1.7895149350941244,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 5,
+      "grow": "add",
+      "mix": 1.5,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.7983097140885336,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 0,
+      "window": 4,
+      "duration": 0
+    },
+    "train": 1.7994823203673507,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 3,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 1,
+      "grow": "add",
+      "mix": 1.5,
+      "window": 12,
+      "duration": 0
+    },
+    "train": 1.7185057211862687,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.65,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 0,
+      "window": 1,
+      "duration": 1
+    },
+    "train": 1.737138082476472,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1.5,
+      "window": 1,
+      "duration": 0
+    },
+    "train": 1.8267336843985742,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 5,
+      "grow": "add",
+      "mix": 0.5,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.826436438709738,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.8222518919869806,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1.5,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.7915935452561145,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.5,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1,
+      "window": 12,
+      "duration": 0
+    },
+    "train": 1.7832253147746595,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "age": 0.5,
+      "stall": 0.95,
+      "cooldown": 1,
+      "grow": "grow",
+      "mix": 1.5,
+      "window": 4,
+      "duration": 1
+    },
+    "train": 1.6944028446747705,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "hold",
+      "mix": 3,
+      "window": 1,
+      "duration": 0
+    },
+    "train": 1.655697928131417,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "hold",
+      "mix": 0,
+      "window": 4,
+      "duration": 0
+    },
+    "train": 1.655697928131417,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 0.5,
+      "window": 12,
+      "duration": 0
+    },
+    "train": 1.8064914937279635,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 3,
+      "age": 0.5,
+      "stall": 0.8,
+      "cooldown": 2,
+      "grow": "grow",
+      "mix": 1.5,
+      "window": 32,
+      "duration": 1
+    },
+    "train": 1.6859999417669254,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.4,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 3,
+      "window": 128,
+      "duration": -1
+    },
+    "train": 1.7255067458640114,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 2,
+      "window": 32,
+      "duration": 0
+    },
+    "train": 1.7819610669240422,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.95,
+      "cooldown": 5,
+      "grow": "add",
+      "mix": 1.5,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.7955536420923188,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 3,
+      "age": 0.8,
+      "stall": 0.8,
+      "cooldown": 5,
+      "grow": "grow",
+      "mix": 3,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.621186082088878,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.8,
+      "cooldown": 3,
+      "grow": "add",
+      "mix": 0,
+      "window": 12,
+      "duration": 0
+    },
+    "train": 1.7937540037210855,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "hold",
+      "mix": 3,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.6357758176804769,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 3,
+      "age": 0.5,
+      "stall": 0.4,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1,
+      "window": 4,
+      "duration": 0
+    },
+    "train": 1.7407633379559924,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.35,
+      "stall": 0.4,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 0,
+      "window": 1,
+      "duration": -1
+    },
+    "train": 1.8114640725576308,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 5,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 1
+    },
+    "train": 1.8288336631033761,
+    "validation": 1.688559047384725
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.8,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 0.5,
+      "window": 12,
+      "duration": 0
+    },
+    "train": 1.806413768245249,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "grow",
+      "mix": 0.5,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.7749734951522245,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "age": 0.5,
+      "stall": 0.4,
+      "cooldown": 1,
+      "grow": "add",
+      "mix": 0.5,
+      "window": 128,
+      "duration": -1
+    },
+    "train": 1.7552044715737374,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 3,
+      "age": 0.65,
+      "stall": 0.4,
+      "cooldown": 1,
+      "grow": "add",
+      "mix": 1,
+      "window": 12,
+      "duration": -1
+    },
+    "train": 1.6693487462446146,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 0.5,
+      "window": 12,
+      "duration": 1
+    },
+    "train": 1.8010488271254719,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 3,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.8334217184863888,
+    "validation": 1.7085557311800301
+  },
+  {
+    "rule": {
+      "start": 3,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 5,
+      "grow": "add",
+      "mix": 1.5,
+      "window": 1,
+      "duration": 0
+    },
+    "train": 1.7069934206234059,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.35,
+      "stall": 0.8,
+      "cooldown": 2,
+      "grow": "hold",
+      "mix": 1.5,
+      "window": 128,
+      "duration": 1
+    },
+    "train": 1.6648014981843182,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 4,
+      "age": 0.4,
+      "stall": 0.95,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 0.5,
+      "window": 32,
+      "duration": -1
+    },
+    "train": 1.6811920468008374,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 4,
+      "age": 0.25,
+      "stall": 0.25,
+      "cooldown": 5,
+      "grow": "add",
+      "mix": 1,
+      "window": 32,
+      "duration": 1
+    },
+    "train": 1.691207920447308,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.5,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 0,
+      "window": 1,
+      "duration": 0
+    },
+    "train": 1.7757346943754435,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 3,
+      "grow": "add",
+      "mix": 0,
+      "window": 1,
+      "duration": -1
+    },
+    "train": 1.7957200716122073,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.25,
+      "stall": 0.6,
+      "cooldown": 3,
+      "grow": "add",
+      "mix": 0.5,
+      "window": 12,
+      "duration": 0
+    },
+    "train": 1.7994627098475562,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 4,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1.5,
+      "window": 1,
+      "duration": 0
+    },
+    "train": 1.721713843117496,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 0,
+      "window": 1,
+      "duration": -1
+    },
+    "train": 1.8111429953646114,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 3,
+      "age": 0.65,
+      "stall": 0.8,
+      "cooldown": 3,
+      "grow": "hold",
+      "mix": 1,
+      "window": 1,
+      "duration": -1
+    },
+    "train": 1.6462425659443696,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.25,
+      "stall": 0.95,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1.5,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.7573389388041616,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 5,
+      "grow": "add",
+      "mix": 1,
+      "window": 4,
+      "duration": 1
+    },
+    "train": 1.7828696140141742,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.35,
+      "stall": 0.4,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.8228589844769163,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 0.5,
+      "window": 12,
+      "duration": 0
+    },
+    "train": 1.8179176438414215,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.65,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1.5,
+      "window": 1,
+      "duration": 0
+    },
+    "train": 1.71477055015328,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 3,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 1
+    },
+    "train": 1.751180114875124,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.35,
+      "stall": 0.4,
+      "cooldown": 2,
+      "grow": "hold",
+      "mix": 1.5,
+      "window": 1,
+      "duration": -1
+    },
+    "train": 1.568012913311583,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.5,
+      "stall": 0.8,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 2,
+      "window": 128,
+      "duration": -1
+    },
+    "train": 1.7878930337394767,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.5,
+      "stall": 0.6,
+      "cooldown": 3,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.816542495841791,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 3,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 3,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.7539602554309994,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.8,
+      "stall": 0.6,
+      "cooldown": 3,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.683666560482438,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 1
+    },
+    "train": 1.8105385975967858,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.25,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.8048771460481021,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.8,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 0.5,
+      "window": 12,
+      "duration": 1
+    },
+    "train": 1.617053306878266,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 4,
+      "age": 0.5,
+      "stall": 0.95,
+      "cooldown": 1,
+      "grow": "hold",
+      "mix": 0,
+      "window": 4,
+      "duration": 0
+    },
+    "train": 1.607106095862522,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.25,
+      "stall": 0.25,
+      "cooldown": 3,
+      "grow": "add",
+      "mix": 1,
+      "window": 12,
+      "duration": 1
+    },
+    "train": 1.758898435771427,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 3,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 1
+    },
+    "train": 1.817474797197044,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "hold",
+      "mix": 1.5,
+      "window": 1,
+      "duration": 0
+    },
+    "train": 1.5705105041605485,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1,
+      "window": 4,
+      "duration": 0
+    },
+    "train": 1.8167811805883973,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.65,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 1
+    },
+    "train": 1.7468091715100191,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.5,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 0.5,
+      "window": 12,
+      "duration": -1
+    },
+    "train": 1.7488187564525444,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 5,
+      "grow": "hold",
+      "mix": 0.5,
+      "window": 1,
+      "duration": 0
+    },
+    "train": 1.6576591811819636,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 0,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.8111429953646114,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.25,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 1
+    },
+    "train": 1.8294121746905698,
+    "validation": 1.7062130974438345
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.8,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1.5,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.7237718694574153,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.8,
+      "stall": 0.6,
+      "cooldown": 5,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.6779100408084149,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.4,
+      "stall": 0.95,
+      "cooldown": 3,
+      "grow": "add",
+      "mix": 3,
+      "window": 12,
+      "duration": -1
+    },
+    "train": 1.778154234393124,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.25,
+      "stall": 0.25,
+      "cooldown": 1,
+      "grow": "add",
+      "mix": 1.5,
+      "window": 128,
+      "duration": -1
+    },
+    "train": 1.7454091299899341,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 4,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 1
+    },
+    "train": 1.7163115921522933,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.65,
+      "stall": 0.6,
+      "cooldown": 3,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.7732667230954775,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 5,
+      "grow": "grow",
+      "mix": 0.5,
+      "window": 32,
+      "duration": 0
+    },
+    "train": 1.815490427551363,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.5,
+      "stall": 0.25,
+      "cooldown": 5,
+      "grow": "add",
+      "mix": 1.5,
+      "window": 1,
+      "duration": -1
+    },
+    "train": 1.813188149734235,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 3,
+      "age": 0.35,
+      "stall": 0.4,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 1
+    },
+    "train": 1.7447823734073065,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "grow",
+      "mix": 1,
+      "window": 1,
+      "duration": 1
+    },
+    "train": 1.7888370511633422,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 5,
+      "grow": "add",
+      "mix": 1,
+      "window": 12,
+      "duration": 1
+    },
+    "train": 1.7879551551336048,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.4,
+      "cooldown": 5,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 1
+    },
+    "train": 1.8268617690767888,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.5,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "hold",
+      "mix": 3,
+      "window": 4,
+      "duration": 1
+    },
+    "train": 1.578468524174248,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 5,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.8380893204458228,
+    "validation": 1.6951426866809414
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 3,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.78673040189659,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.65,
+      "stall": 0.25,
+      "cooldown": 5,
+      "grow": "grow",
+      "mix": 1,
+      "window": 128,
+      "duration": 1
+    },
+    "train": 1.6068628680652004,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1.5,
+      "window": 1,
+      "duration": 0
+    },
+    "train": 1.7994823203673507,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.35,
+      "stall": 0.8,
+      "cooldown": 2,
+      "grow": "grow",
+      "mix": 1,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.7052307551468253,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.35,
+      "stall": 0.4,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 3,
+      "window": 128,
+      "duration": -1
+    },
+    "train": 1.746778454950409,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 4,
+      "age": 0.25,
+      "stall": 0.4,
+      "cooldown": 3,
+      "grow": "grow",
+      "mix": 3,
+      "window": 12,
+      "duration": 0
+    },
+    "train": 1.6859133256830015,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "age": 0.25,
+      "stall": 0.4,
+      "cooldown": 3,
+      "grow": "hold",
+      "mix": 1.5,
+      "window": 4,
+      "duration": 1
+    },
+    "train": 1.5590399379126678,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 3,
+      "grow": "add",
+      "mix": 1.5,
+      "window": 1,
+      "duration": 0
+    },
+    "train": 1.8080114010170256,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.8367529376351435,
+    "validation": 1.712877970693554
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 5,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 1
+    },
+    "train": 1.8207724315880254,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 3,
+      "grow": "hold",
+      "mix": 3,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.615067516105648,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "age": 0.8,
+      "stall": 0.8,
+      "cooldown": 3,
+      "grow": "grow",
+      "mix": 1.5,
+      "window": 32,
+      "duration": 0
+    },
+    "train": 1.596610461097485,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.5,
+      "stall": 0.95,
+      "cooldown": 3,
+      "grow": "add",
+      "mix": 3,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.7391504905730857,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 3,
+      "age": 0.65,
+      "stall": 0.25,
+      "cooldown": 1,
+      "grow": "hold",
+      "mix": 0.5,
+      "window": 128,
+      "duration": 1
+    },
+    "train": 1.7039540639213655,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 3,
+      "grow": "add",
+      "mix": 1,
+      "window": 32,
+      "duration": 0
+    },
+    "train": 1.834876922283825,
+    "validation": 1.712775842290675
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.95,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 1
+    },
+    "train": 1.827141480297338,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.8,
+      "cooldown": 5,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 1
+    },
+    "train": 1.8270883913071658,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 1,
+      "grow": "grow",
+      "mix": 0.5,
+      "window": 1,
+      "duration": 0
+    },
+    "train": 1.7086602424987498,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": -1
+    },
+    "train": 1.796495619384361,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.25,
+      "stall": 0.6,
+      "cooldown": 3,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.796624753219807,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 3,
+      "grow": "grow",
+      "mix": 1,
+      "window": 128,
+      "duration": 1
+    },
+    "train": 1.8060800184578605,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "hold",
+      "mix": 1,
+      "window": 128,
+      "duration": 1
+    },
+    "train": 1.6767728289981914,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.25,
+      "stall": 0.95,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1,
+      "window": 4,
+      "duration": 1
+    },
+    "train": 1.761350221410801,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 1,
+      "grow": "grow",
+      "mix": 1,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.7591657791070876,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 3,
+      "age": 0.35,
+      "stall": 0.25,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 0,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.7079424009839883,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.25,
+      "stall": 0.8,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 2,
+      "window": 1,
+      "duration": 1
+    },
+    "train": 1.7481899847607536,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 5,
+      "grow": "add",
+      "mix": 0,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.782776222826268,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 4,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "hold",
+      "mix": 0,
+      "window": 1,
+      "duration": 0
+    },
+    "train": 1.580112529187301,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 3,
+      "age": 0.65,
+      "stall": 0.6,
+      "cooldown": 5,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.6375073751913083,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.4,
+      "cooldown": 1,
+      "grow": "hold",
+      "mix": 3,
+      "window": 1,
+      "duration": -1
+    },
+    "train": 1.6549659348692174,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.4,
+      "stall": 0.95,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": 1
+    },
+    "train": 1.8096410067005502,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "age": 0.25,
+      "stall": 0.25,
+      "cooldown": 5,
+      "grow": "grow",
+      "mix": 1.5,
+      "window": 12,
+      "duration": 1
+    },
+    "train": 1.7962996797418145,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "age": 0.5,
+      "stall": 0.25,
+      "cooldown": 1,
+      "grow": "hold",
+      "mix": 1,
+      "window": 128,
+      "duration": 0
+    },
+    "train": 1.684253824132175,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.35,
+      "stall": 0.25,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 3,
+      "window": 4,
+      "duration": 1
+    },
+    "train": 1.7806862492076743,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 5,
+      "grow": "add",
+      "mix": 1,
+      "window": 128,
+      "duration": -1
+    },
+    "train": 1.7827927878594456,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.4,
+      "stall": 0.95,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1,
+      "window": 12,
+      "duration": 1
+    },
+    "train": 1.8101368293149873,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "age": 0.4,
+      "stall": 0.6,
+      "cooldown": 5,
+      "grow": "grow",
+      "mix": 1,
+      "window": 128,
+      "duration": 1
+    },
+    "train": 1.8098123937646395,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "age": 0.35,
+      "stall": 0.6,
+      "cooldown": 2,
+      "grow": "add",
+      "mix": 1,
+      "window": 32,
+      "duration": 0
+    },
+    "train": 1.8387876071718106,
+    "validation": 1.7354764433656962
+  }
+]

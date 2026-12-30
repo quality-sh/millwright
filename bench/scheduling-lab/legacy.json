@@ -1,0 +1,359 @@
+[
+  {
+    "app": "grafana",
+    "run": 52183879126,
+    "W": 8,
+    "memory_peak": 1742974976,
+    "oom_kill": 0,
+    "peakOverlap": 8,
+    "scores": {
+      "failures": 0,
+      "correctable_starts": 48,
+      "starts_with_sample": 0,
+      "median_memory_at_start": null,
+      "cold": {
+        "count": 8,
+        "mae_ms": {
+          "median": 8090.125,
+          "slot": 8090.125,
+          "ema": 8090.125,
+          "bias": 8090.125,
+          "ridge": 8090.125
+        },
+        "wape": {
+          "median": 0.9417936293127283,
+          "slot": 0.9417936293127283,
+          "ema": 0.9417936293127283,
+          "bias": 0.9417936293127283,
+          "ridge": 0.9417936293127283
+        }
+      },
+      "warm": {
+        "count": 56,
+        "mae_ms": {
+          "median": 400.07142857142856,
+          "slot": 438.39285714285717,
+          "ema": 418.11717280603307,
+          "bias": 328.2093878812366,
+          "ridge": 349.6857102780925
+        },
+        "wape": {
+          "median": 0.05379150390038824,
+          "slot": 0.058944001997613425,
+          "ema": 0.05621783992955016,
+          "bias": 0.044129311186753443,
+          "ridge": 0.04701690474498779
+        }
+      }
+    },
+    "prototype": {
+      "state_bytes": 859,
+      "loop_us": 703.477,
+      "persist_us": 1358.154
+    }
+  },
+  {
+    "app": "grafana",
+    "run": 52183879126,
+    "W": 16,
+    "memory_peak": 2852663296,
+    "oom_kill": 0,
+    "peakOverlap": 16,
+    "scores": {
+      "failures": 0,
+      "correctable_starts": 32,
+      "starts_with_sample": 0,
+      "median_memory_at_start": null,
+      "cold": {
+        "count": 16,
+        "mae_ms": {
+          "median": 14489.3125,
+          "slot": 14489.3125,
+          "ema": 14489.3125,
+          "bias": 14489.3125,
+          "ridge": 14489.3125
+        },
+        "wape": {
+          "median": 0.9666428997327262,
+          "slot": 0.9666428997327262,
+          "ema": 0.9666428997327262,
+          "bias": 0.9666428997327262,
+          "ridge": 0.9666428997327262
+        }
+      },
+      "warm": {
+        "count": 48,
+        "mae_ms": {
+          "median": 561.0104166666666,
+          "slot": 641.2291666666666,
+          "ema": 604.2537624589526,
+          "bias": 597.0250524786328,
+          "ridge": 467.4945351496017
+        },
+        "wape": {
+          "median": 0.03871551639858069,
+          "slot": 0.04425143915301316,
+          "ema": 0.04169975414785136,
+          "bias": 0.04120089845556939,
+          "ridge": 0.03226195415295692
+        }
+      }
+    },
+    "prototype": {
+      "state_bytes": 1006,
+      "loop_us": 642.644,
+      "persist_us": 469.98
+    }
+  },
+  {
+    "app": "grafana",
+    "run": 52183879126,
+    "W": 32,
+    "memory_peak": 5399523328,
+    "oom_kill": 0,
+    "peakOverlap": 32,
+    "scores": {
+      "failures": 0,
+      "correctable_starts": 0,
+      "starts_with_sample": 0,
+      "median_memory_at_start": null,
+      "cold": {
+        "count": 32,
+        "mae_ms": {
+          "median": 31961.0,
+          "slot": 31961.0,
+          "ema": 31961.0,
+          "bias": 31961.0,
+          "ridge": 31961.0
+        },
+        "wape": {
+          "median": 0.9845969008964603,
+          "slot": 0.9845969008964603,
+          "ema": 0.9845969008964603,
+          "bias": 0.9845969008964603,
+          "ridge": 0.9845969008964603
+        }
+      },
+      "warm": {
+        "count": 32,
+        "mae_ms": {
+          "median": 1363.8125,
+          "slot": 2118.15625,
+          "ema": 1888.3098049512996,
+          "bias": 1363.8125,
+          "ridge": 1363.8125
+        },
+        "wape": {
+          "median": 0.04464823732458415,
+          "slot": 0.06934380124874293,
+          "ema": 0.06181913152563482,
+          "bias": 0.04464823732458415,
+          "ridge": 0.04464823732458415
+        }
+      }
+    },
+    "prototype": {
+      "state_bytes": 1277,
+      "loop_us": 553.268,
+      "persist_us": 468.725
+    }
+  },
+  {
+    "app": "miniflux",
+    "run": 52102576965,
+    "W": 8,
+    "memory_peak": 734969856,
+    "oom_kill": 0,
+    "peakOverlap": 8,
+    "scores": {
+      "failures": 0,
+      "correctable_starts": 48,
+      "starts_with_sample": 0,
+      "median_memory_at_start": null,
+      "cold": {
+        "count": 8,
+        "mae_ms": {
+          "median": 2168.25,
+          "slot": 2168.25,
+          "ema": 2168.25,
+          "bias": 2168.25,
+          "ridge": 2168.25
+        },
+        "wape": {
+          "median": 0.81261126206315,
+          "slot": 0.81261126206315,
+          "ema": 0.81261126206315,
+          "bias": 0.81261126206315,
+          "ridge": 0.81261126206315
+        }
+      },
+      "warm": {
+        "count": 56,
+        "mae_ms": {
+          "median": 234.07142857142858,
+          "slot": 274.2142857142857,
+          "ema": 235.49425980216006,
+          "bias": 211.97806293942125,
+          "ridge": 214.9824315495766
+        },
+        "wape": {
+          "median": 0.1079638582994951,
+          "slot": 0.12647947879516683,
+          "ema": 0.10862012955103709,
+          "bias": 0.09777344330091664,
+          "ridge": 0.09915918793829463
+        }
+      }
+    },
+    "prototype": {
+      "state_bytes": 854,
+      "loop_us": 696.71,
+      "persist_us": 469.053
+    }
+  },
+  {
+    "app": "miniflux",
+    "run": 52102576965,
+    "W": 16,
+    "memory_peak": 1009422336,
+    "oom_kill": 0,
+    "peakOverlap": 16,
+    "scores": {
+      "failures": 0,
+      "correctable_starts": 32,
+      "starts_with_sample": 0,
+      "median_memory_at_start": null,
+      "cold": {
+        "count": 16,
+        "mae_ms": {
+          "median": 4384.875,
+          "slot": 4384.875,
+          "ema": 4384.875,
+          "bias": 4384.875,
+          "ridge": 4384.875
+        },
+        "wape": {
+          "median": 0.8976432354973259,
+          "slot": 0.8976432354973259,
+          "ema": 0.8976432354973259,
+          "bias": 0.8976432354973259,
+          "ridge": 0.8976432354973259
+        }
+      },
+      "warm": {
+        "count": 48,
+        "mae_ms": {
+          "median": 547.8541666666666,
+          "slot": 532.7291666666666,
+          "ema": 510.86626554781077,
+          "bias": 344.2157042844053,
+          "ridge": 322.0024529358217
+        },
+        "wape": {
+          "median": 0.13839797905373402,
+          "slot": 0.13457712751960424,
+          "ema": 0.1290541589721326,
+          "bias": 0.0869551802834138,
+          "ridge": 0.08134370686237272
+        }
+      }
+    },
+    "prototype": {
+      "state_bytes": 958,
+      "loop_us": 673.503,
+      "persist_us": 472.61
+    }
+  },
+  {
+    "app": "miniflux",
+    "run": 52102576965,
+    "W": 32,
+    "memory_peak": 1523191808,
+    "oom_kill": 0,
+    "peakOverlap": 32,
+    "scores": {
+      "failures": 0,
+      "correctable_starts": 0,
+      "starts_with_sample": 0,
+      "median_memory_at_start": null,
+      "cold": {
+        "count": 32,
+        "mae_ms": {
+          "median": 8784.3125,
+          "slot": 8784.3125,
+          "ema": 8784.3125,
+          "bias": 8784.3125,
+          "ridge": 8784.3125
+        },
+        "wape": {
+          "median": 0.9461457162283152,
+          "slot": 0.9461457162283152,
+          "ema": 0.9461457162283152,
+          "bias": 0.9461457162283152,
+          "ridge": 0.9461457162283152
+        }
+      },
+      "warm": {
+        "count": 32,
+        "mae_ms": {
+          "median": 1135.625,
+          "slot": 1445.96875,
+          "ema": 1393.9691007056033,
+          "bias": 1135.625,
+          "ridge": 1135.625
+        },
+        "wape": {
+          "median": 0.1338573686013489,
+          "slot": 0.1704379279733906,
+          "ema": 0.16430867208104855,
+          "bias": 0.1338573686013489,
+          "ridge": 0.1338573686013489
+        }
+      }
+    },
+    "prototype": {
+      "state_bytes": 1218,
+      "loop_us": 558.864,
+      "persist_us": 446.147
+    }
+  },
+  {
+    "app": "miniflux",
+    "run": 52102576965,
+    "W": 64,
+    "memory_peak": 2506469376,
+    "oom_kill": 0,
+    "peakOverlap": 64,
+    "scores": {
+      "failures": 0,
+      "correctable_starts": 0,
+      "starts_with_sample": 0,
+      "median_memory_at_start": null,
+      "cold": {
+        "count": 64,
+        "mae_ms": {
+          "median": 16894.453125,
+          "slot": 16894.453125,
+          "ema": 16894.453125,
+          "bias": 16894.453125,
+          "ridge": 16894.453125
+        },
+        "wape": {
+          "median": 0.9712552043799882,
+          "slot": 0.9712552043799882,
+          "ema": 0.9712552043799882,
+          "bias": 0.9712552043799882,
+          "ridge": 0.9712552043799882
+        }
+      },
+      "warm": {
+        "count": 0
+      }
+    },
+    "prototype": {
+      "state_bytes": 1304,
+      "loop_us": 323.326,
+      "persist_us": 386.409
+    }
+  }
+]

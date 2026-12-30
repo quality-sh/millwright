@@ -1,0 +1,344 @@
+{
+  "cold": {
+    "fifo": {
+      "total_ms": 3378.2599659998596,
+      "queue_ms": 2858.870495,
+      "scan_ms": 0.0,
+      "persist_ms": 0.0,
+      "planning_ms": 0.0,
+      "decision_ms": 0.5798405000019784,
+      "vs_fifo": {
+        "wins": 0,
+        "saved_ms": 0.0,
+        "fraction_saved": 0.0
+      },
+      "vs_greedy": {
+        "wins": 1,
+        "saved_ms": -1010.3127049987961,
+        "fraction_saved": -0.08087415087562118
+      },
+      "vs_planned": {
+        "wins": 2,
+        "saved_ms": -669.708241999615,
+        "fraction_saved": -0.0521863718994627
+      },
+      "vs_hybrid": {
+        "wins": 2,
+        "saved_ms": -776.4845589999823,
+        "fraction_saved": -0.061014481359997194
+      }
+    },
+    "greedy": {
+      "total_ms": 3112.3044040000423,
+      "queue_ms": 2437.228763,
+      "scan_ms": 236.60869899999997,
+      "persist_ms": 0.16899050000006355,
+      "planning_ms": 0.0,
+      "decision_ms": 0.8808799999989105,
+      "vs_fifo": {
+        "wins": 3,
+        "saved_ms": 1010.3127049987961,
+        "fraction_saved": 0.07482291144635539
+      },
+      "vs_greedy": {
+        "wins": 0,
+        "saved_ms": 0.0,
+        "fraction_saved": 0.0
+      },
+      "vs_planned": {
+        "wins": 4,
+        "saved_ms": 340.6044629991811,
+        "fraction_saved": 0.026541275830232754
+      },
+      "vs_hybrid": {
+        "wins": 4,
+        "saved_ms": 233.82814599881385,
+        "fraction_saved": 0.01837371122210256
+      }
+    },
+    "planned": {
+      "total_ms": 3226.78021549973,
+      "queue_ms": 2510.2713505,
+      "scan_ms": 238.82259849999997,
+      "persist_ms": 0.15396750000013526,
+      "planning_ms": 22.37206199999997,
+      "decision_ms": 2.061489499999823,
+      "vs_fifo": {
+        "wins": 2,
+        "saved_ms": 669.708241999615,
+        "fraction_saved": 0.04959803062764735
+      },
+      "vs_greedy": {
+        "wins": 0,
+        "saved_ms": -340.6044629991811,
+        "fraction_saved": -0.02726492163585979
+      },
+      "vs_planned": {
+        "wins": 0,
+        "saved_ms": 0.0,
+        "fraction_saved": 0.0
+      },
+      "vs_hybrid": {
+        "wins": 2,
+        "saved_ms": -106.77631700036727,
+        "fraction_saved": -0.008390252617126684
+      }
+    },
+    "hybrid": {
+      "total_ms": 3190.086885499568,
+      "queue_ms": 2472.8535885,
+      "scan_ms": 239.44899299999997,
+      "persist_ms": 0.15914950000001227,
+      "planning_ms": 22.330630999999983,
+      "decision_ms": 0.7743709999994053,
+      "vs_fifo": {
+        "wins": 2,
+        "saved_ms": 776.4845589999823,
+        "fraction_saved": 0.057505795096961805
+      },
+      "vs_greedy": {
+        "wins": 0,
+        "saved_ms": -233.82814599881385,
+        "fraction_saved": -0.018717623429765125
+      },
+      "vs_planned": {
+        "wins": 2,
+        "saved_ms": 106.77631700036727,
+        "fraction_saved": 0.008320442006803451
+      },
+      "vs_hybrid": {
+        "wins": 0,
+        "saved_ms": 0.0,
+        "fraction_saved": 0.0
+      }
+    }
+  },
+  "shock": {
+    "fifo": {
+      "total_ms": 4522.301360999791,
+      "queue_ms": 4025.8699964999996,
+      "scan_ms": 0.0,
+      "persist_ms": 0.0,
+      "planning_ms": 0.0,
+      "decision_ms": 0.6249734999993279,
+      "vs_fifo": {
+        "wins": 0,
+        "saved_ms": 0.0,
+        "fraction_saved": 0.0
+      },
+      "vs_greedy": {
+        "wins": 0,
+        "saved_ms": -6197.906796999632,
+        "fraction_saved": -0.5260042557646138
+      },
+      "vs_planned": {
+        "wins": 1,
+        "saved_ms": -1857.3524300009012,
+        "fraction_saved": -0.1151949925608476
+      },
+      "vs_hybrid": {
+        "wins": 1,
+        "saved_ms": -3915.7279930004734,
+        "fraction_saved": -0.2783987862067952
+      }
+    },
+    "greedy": {
+      "total_ms": 2967.1831525001835,
+      "queue_ms": 2463.205701,
+      "scan_ms": 0.6838140000000124,
+      "persist_ms": 0.2087779999999384,
+      "planning_ms": 0.0,
+      "decision_ms": 0.7196655000000476,
+      "vs_fifo": {
+        "wins": 4,
+        "saved_ms": 6197.906796999632,
+        "fraction_saved": 0.3446938327842711
+      },
+      "vs_greedy": {
+        "wins": 0,
+        "saved_ms": 0.0,
+        "fraction_saved": 0.0
+      },
+      "vs_planned": {
+        "wins": 4,
+        "saved_ms": 4340.554366998731,
+        "fraction_saved": 0.26920584372677764
+      },
+      "vs_hybrid": {
+        "wins": 2,
+        "saved_ms": 2282.178803999159,
+        "fraction_saved": 0.162257391237585
+      }
+    },
+    "planned": {
+      "total_ms": 4018.6559574995044,
+      "queue_ms": 3531.8389145,
+      "scan_ms": 0.6813590000000147,
+      "persist_ms": 0.19052949999991142,
+      "planning_ms": 30.632168500000006,
+      "decision_ms": 0.6095535000014536,
+      "vs_fifo": {
+        "wins": 3,
+        "saved_ms": 1857.3524300009012,
+        "fraction_saved": 0.1032958301725537
+      },
+      "vs_greedy": {
+        "wins": 0,
+        "saved_ms": -4340.554366998731,
+        "fraction_saved": -0.36837437931855815
+      },
+      "vs_planned": {
+        "wins": 0,
+        "saved_ms": 0.0,
+        "fraction_saved": 0.0
+      },
+      "vs_hybrid": {
+        "wins": 2,
+        "saved_ms": -2058.375562999572,
+        "fraction_saved": -0.1463455222939793
+      }
+    },
+    "hybrid": {
+      "total_ms": 3499.486499500108,
+      "queue_ms": 2981.4133485,
+      "scan_ms": 0.6796204999999986,
+      "persist_ms": 0.2874980000001415,
+      "planning_ms": 38.34269250000003,
+      "decision_ms": 0.8924880000003839,
+      "vs_fifo": {
+        "wins": 3,
+        "saved_ms": 3915.7279930004734,
+        "fraction_saved": 0.21777147257222215
+      },
+      "vs_greedy": {
+        "wins": 2,
+        "saved_ms": -2282.178803999159,
+        "fraction_saved": -0.193684061835276
+      },
+      "vs_planned": {
+        "wins": 2,
+        "saved_ms": 2058.375562999572,
+        "fraction_saved": 0.1276626631742965
+      },
+      "vs_hybrid": {
+        "wins": 0,
+        "saved_ms": 0.0,
+        "fraction_saved": 0.0
+      }
+    }
+  },
+  "warm": {
+    "fifo": {
+      "total_ms": 3310.9288639993792,
+      "queue_ms": 2798.702349,
+      "scan_ms": 0.0,
+      "persist_ms": 0.0,
+      "planning_ms": 0.0,
+      "decision_ms": 0.7778515000003665,
+      "vs_fifo": {
+        "wins": 0,
+        "saved_ms": 0.0,
+        "fraction_saved": 0.0
+      },
+      "vs_greedy": {
+        "wins": 0,
+        "saved_ms": -1340.4542059979576,
+        "fraction_saved": -0.11332112989791843
+      },
+      "vs_planned": {
+        "wins": 1,
+        "saved_ms": -1211.6520899971874,
+        "fraction_saved": -0.10132892725324265
+      },
+      "vs_hybrid": {
+        "wins": 0,
+        "saved_ms": -1503.311200997814,
+        "fraction_saved": -0.1288631195720514
+      }
+    },
+    "greedy": {
+      "total_ms": 2954.5966294999744,
+      "queue_ms": 2462.8361325,
+      "scan_ms": 0.6797995000000014,
+      "persist_ms": 0.1888899999999012,
+      "planning_ms": 0.0,
+      "decision_ms": 0.722085500000361,
+      "vs_fifo": {
+        "wins": 4,
+        "saved_ms": 1340.4542059979576,
+        "fraction_saved": 0.10178656171585368
+      },
+      "vs_greedy": {
+        "wins": 0,
+        "saved_ms": 0.0,
+        "fraction_saved": 0.0
+      },
+      "vs_planned": {
+        "wins": 2,
+        "saved_ms": 128.80211600077018,
+        "fraction_saved": 0.010771557570074475
+      },
+      "vs_hybrid": {
+        "wins": 0,
+        "saved_ms": -162.8569949998564,
+        "fraction_saved": -0.013960023982979682
+      }
+    },
+    "planned": {
+      "total_ms": 2936.837824500344,
+      "queue_ms": 2438.599185,
+      "scan_ms": 0.6796849999999779,
+      "persist_ms": 0.18536600000015824,
+      "planning_ms": 35.32789700000001,
+      "decision_ms": 0.4983034999989968,
+      "vs_fifo": {
+        "wins": 3,
+        "saved_ms": 1211.6520899971874,
+        "fraction_saved": 0.09200605263857088
+      },
+      "vs_greedy": {
+        "wins": 2,
+        "saved_ms": -128.80211600077018,
+        "fraction_saved": -0.01088884741689734
+      },
+      "vs_planned": {
+        "wins": 0,
+        "saved_ms": 0.0,
+        "fraction_saved": 0.0
+      },
+      "vs_hybrid": {
+        "wins": 1,
+        "saved_ms": -291.6591110006266,
+        "fraction_saved": -0.025000879970963917
+      }
+    },
+    "hybrid": {
+      "total_ms": 2916.133542499665,
+      "queue_ms": 2419.041994,
+      "scan_ms": 0.6759490000000028,
+      "persist_ms": 0.1940385000000333,
+      "planning_ms": 34.48379650000001,
+      "decision_ms": 0.7272734999985744,
+      "vs_fifo": {
+        "wins": 4,
+        "saved_ms": 1503.311200997814,
+        "fraction_saved": 0.11415300698361289
+      },
+      "vs_greedy": {
+        "wins": 4,
+        "saved_ms": 162.8569949998564,
+        "fraction_saved": 0.013767824818322439
+      },
+      "vs_planned": {
+        "wins": 3,
+        "saved_ms": 291.6591110006266,
+        "fraction_saved": 0.02439108147075165
+      },
+      "vs_hybrid": {
+        "wins": 0,
+        "saved_ms": 0.0,
+        "fraction_saved": 0.0
+      }
+    }
+  }
+}

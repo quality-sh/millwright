@@ -1,0 +1,3 @@
+# Original Actions downloads. Only derived static call counts are tracked.
+data/[0-9]*/*
+!data/52730930378/static.json

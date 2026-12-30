@@ -1,0 +1,38 @@
+{
+  "full": {
+    "rules": [
+      [
+        "age",
+        true,
+        0.4,
+        "halve"
+      ],
+      [
+        "stall",
+        true,
+        0.6,
+        "hold"
+      ]
+    ],
+    "default": "add",
+    "cooldown": 2
+  },
+  "reduced": {
+    "rules": [
+      [
+        "age",
+        true,
+        0.4,
+        "halve"
+      ],
+      [
+        "cpu",
+        true,
+        0.85,
+        "hold"
+      ]
+    ],
+    "default": "add",
+    "cooldown": 1
+  }
+}

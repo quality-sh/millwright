@@ -1,0 +1,50 @@
+{
+  "fixed": {
+    "total_ms": 17581.023317000472,
+    "median_ms": 4257.5308145001145,
+    "body_ms": 177.6526610138889,
+    "queue_ms": 15719.155065,
+    "median_scan_ms": 0.0,
+    "median_dispatch_ms": 0.6449715000008212
+  },
+  "width": {
+    "total_ms": 16027.193499999157,
+    "median_ms": 3942.532545999711,
+    "body_ms": 183.54211427083334,
+    "queue_ms": 14123.97865,
+    "median_scan_ms": 0.0,
+    "median_dispatch_ms": 1.049744999998893
+  },
+  "rank": {
+    "total_ms": 13776.816068000699,
+    "median_ms": 3435.882155500167,
+    "body_ms": 128.034957125,
+    "queue_ms": 11149.416256,
+    "median_scan_ms": 226.4315465,
+    "median_dispatch_ms": 0.6181630000005498
+  },
+  "hand": {
+    "total_ms": 12687.264144999972,
+    "median_ms": 3167.731180499686,
+    "body_ms": 140.0268796875,
+    "queue_ms": 10046.866061,
+    "median_scan_ms": 225.67885100000004,
+    "median_dispatch_ms": 1.4336219999999003
+  },
+  "joint": {
+    "total_ms": 12799.448472000222,
+    "median_ms": 3191.56839749985,
+    "body_ms": 142.82233800000003,
+    "queue_ms": 10123.777415999999,
+    "median_scan_ms": 226.3688675,
+    "median_dispatch_ms": 0.8673569999991741
+  },
+  "maxGreedy": {
+    "total_ms": 12527.416698999332,
+    "median_ms": 2987.642959999903,
+    "body_ms": 149.446074,
+    "queue_ms": 9514.554267,
+    "median_scan_ms": 224.6446895,
+    "median_dispatch_ms": 0.9637675000003583
+  }
+}

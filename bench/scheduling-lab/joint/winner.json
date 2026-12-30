@@ -1,0 +1,10 @@
+{
+  "start": 2,
+  "age": 0.35,
+  "stall": 0.6,
+  "cooldown": 2,
+  "grow": "add",
+  "mix": 1,
+  "window": 32,
+  "duration": 0
+}

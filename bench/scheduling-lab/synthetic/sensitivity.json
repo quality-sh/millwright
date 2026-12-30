@@ -1,0 +1,1200 @@
+{
+  "original": {
+    "same": {
+      "count": 80,
+      "recoverable": 70,
+      "policies": {
+        "keep": {
+          "failures": 11,
+          "mean_share": 0.8554969164724627
+        },
+        "constant": {
+          "failures": 17,
+          "mean_share": 0.8782284755801637
+        },
+        "pressure": {
+          "failures": 21,
+          "mean_share": 0.7942765849487442
+        },
+        "learned": {
+          "failures": 11,
+          "mean_share": 0.9530391642140685
+        },
+        "aimd": {
+          "failures": 20,
+          "mean_share": 0.7552365791092301
+        },
+        "best_of_five": {
+          "failures": 10,
+          "mean_share": 1.0
+        }
+      },
+      "learned_choices": {
+        "2": 30,
+        "no_pilot": 3,
+        "8": 9,
+        "1": 30,
+        "4": 6,
+        "0.5": 2
+      },
+      "wins": 13,
+      "ties": 52,
+      "losses": 15,
+      "learned_outcomes": {
+        "ok": 69,
+        "timeout": 11
+      },
+      "vs_keep": {
+        "both_pass": 69,
+        "both_fail": 11,
+        "learned_only": 0,
+        "baseline_only": 0,
+        "throughput_ratio": 1.1321711804401409
+      },
+      "vs_constant": {
+        "both_pass": 63,
+        "both_fail": 11,
+        "learned_only": 6,
+        "baseline_only": 0,
+        "throughput_ratio": 0.9852013100653794
+      }
+    },
+    "quota": {
+      "count": 80,
+      "recoverable": 70,
+      "policies": {
+        "keep": {
+          "failures": 10,
+          "mean_share": 0.8488334182613115
+        },
+        "constant": {
+          "failures": 15,
+          "mean_share": 0.8725478736710987
+        },
+        "pressure": {
+          "failures": 14,
+          "mean_share": 0.8821697183114321
+        },
+        "learned": {
+          "failures": 11,
+          "mean_share": 0.9320346556037856
+        },
+        "aimd": {
+          "failures": 13,
+          "mean_share": 0.8081710842196342
+        },
+        "best_of_five": {
+          "failures": 10,
+          "mean_share": 1.0
+        }
+      },
+      "learned_choices": {
+        "4": 10,
+        "0.5": 4,
+        "1": 25,
+        "8": 16,
+        "2": 18,
+        "no_pilot": 7
+      },
+      "wins": 14,
+      "ties": 47,
+      "losses": 19,
+      "learned_outcomes": {
+        "ok": 69,
+        "timeout": 11
+      },
+      "vs_keep": {
+        "both_pass": 69,
+        "both_fail": 10,
+        "learned_only": 0,
+        "baseline_only": 1,
+        "throughput_ratio": 1.1597762572672627
+      },
+      "vs_constant": {
+        "both_pass": 65,
+        "both_fail": 11,
+        "learned_only": 4,
+        "baseline_only": 0,
+        "throughput_ratio": 1.0027283843886505
+      }
+    },
+    "shock": {
+      "count": 80,
+      "recoverable": 70,
+      "policies": {
+        "keep": {
+          "failures": 16,
+          "mean_share": 0.7524721243190969
+        },
+        "constant": {
+          "failures": 21,
+          "mean_share": 0.7898117532925876
+        },
+        "pressure": {
+          "failures": 18,
+          "mean_share": 0.7983683861343698
+        },
+        "learned": {
+          "failures": 17,
+          "mean_share": 0.8197891871268006
+        },
+        "aimd": {
+          "failures": 20,
+          "mean_share": 0.6782744024765174
+        },
+        "best_of_five": {
+          "failures": 10,
+          "mean_share": 1.0
+        }
+      },
+      "learned_choices": {
+        "2": 25,
+        "8": 8,
+        "0.5": 3,
+        "1": 32,
+        "no_pilot": 4,
+        "4": 8
+      },
+      "wins": 12,
+      "ties": 52,
+      "losses": 16,
+      "learned_outcomes": {
+        "ok": 63,
+        "timeout": 17
+      },
+      "vs_keep": {
+        "both_pass": 63,
+        "both_fail": 16,
+        "learned_only": 0,
+        "baseline_only": 1,
+        "throughput_ratio": 1.126101316890311
+      },
+      "vs_constant": {
+        "both_pass": 59,
+        "both_fail": 17,
+        "learned_only": 4,
+        "baseline_only": 0,
+        "throughput_ratio": 0.9534048145799647
+      }
+    },
+    "tails": {
+      "count": 80,
+      "recoverable": 54,
+      "policies": {
+        "keep": {
+          "failures": 31,
+          "mean_share": 0.8327640428370489
+        },
+        "constant": {
+          "failures": 39,
+          "mean_share": 0.7502436164561899
+        },
+        "pressure": {
+          "failures": 34,
+          "mean_share": 0.7793601403839877
+        },
+        "learned": {
+          "failures": 36,
+          "mean_share": 0.7987301661433904
+        },
+        "aimd": {
+          "failures": 29,
+          "mean_share": 0.43551671280266935
+        },
+        "best_of_five": {
+          "failures": 26,
+          "mean_share": 1.0
+        }
+      },
+      "learned_choices": {
+        "1": 27,
+        "4": 5,
+        "8": 9,
+        "2": 30,
+        "no_pilot": 5,
+        "0.5": 4
+      },
+      "wins": 7,
+      "ties": 66,
+      "losses": 7,
+      "learned_outcomes": {
+        "timeout": 36,
+        "ok": 44
+      },
+      "vs_keep": {
+        "both_pass": 43,
+        "both_fail": 30,
+        "learned_only": 1,
+        "baseline_only": 6,
+        "throughput_ratio": 1.0882957781424938
+      },
+      "vs_constant": {
+        "both_pass": 41,
+        "both_fail": 36,
+        "learned_only": 3,
+        "baseline_only": 0,
+        "throughput_ratio": 0.9898860023078525
+      }
+    },
+    "paired_all": {
+      "count": 320,
+      "recoverable": 264,
+      "policies": {
+        "keep": {
+          "failures": 68,
+          "mean_share": 0.8217629941170517
+        },
+        "constant": {
+          "failures": 92,
+          "mean_share": 0.8270997063132717
+        },
+        "pressure": {
+          "failures": 87,
+          "mean_share": 0.8156154387816422
+        },
+        "learned": {
+          "failures": 75,
+          "mean_share": 0.8805751494616246
+        },
+        "aimd": {
+          "failures": 82,
+          "mean_share": 0.6834683602186397
+        },
+        "best_of_five": {
+          "failures": 56,
+          "mean_share": 1.0
+        }
+      },
+      "learned_choices": {
+        "2": 103,
+        "no_pilot": 19,
+        "8": 42,
+        "1": 114,
+        "4": 29,
+        "0.5": 13
+      },
+      "wins": 46,
+      "ties": 217,
+      "losses": 57,
+      "learned_outcomes": {
+        "ok": 245,
+        "timeout": 75
+      },
+      "vs_keep": {
+        "both_pass": 244,
+        "both_fail": 67,
+        "learned_only": 1,
+        "baseline_only": 8,
+        "throughput_ratio": 1.1304278424219483
+      },
+      "vs_constant": {
+        "both_pass": 228,
+        "both_fail": 75,
+        "learned_only": 17,
+        "baseline_only": 0,
+        "throughput_ratio": 0.9826341688740858
+      }
+    }
+  },
+  "contention": {
+    "same": {
+      "count": 80,
+      "recoverable": 70,
+      "policies": {
+        "keep": {
+          "failures": 11,
+          "mean_share": 0.8640787380387626
+        },
+        "constant": {
+          "failures": 19,
+          "mean_share": 0.851193574023336
+        },
+        "pressure": {
+          "failures": 20,
+          "mean_share": 0.808779320978356
+        },
+        "learned": {
+          "failures": 11,
+          "mean_share": 0.9540067084474787
+        },
+        "aimd": {
+          "failures": 21,
+          "mean_share": 0.7445371922476082
+        },
+        "best_of_five": {
+          "failures": 10,
+          "mean_share": 1.0
+        }
+      },
+      "learned_choices": {
+        "2": 31,
+        "no_pilot": 3,
+        "8": 7,
+        "1": 31,
+        "4": 6,
+        "0.5": 2
+      },
+      "wins": 18,
+      "ties": 50,
+      "losses": 12,
+      "learned_outcomes": {
+        "ok": 69,
+        "timeout": 11
+      },
+      "vs_keep": {
+        "both_pass": 69,
+        "both_fail": 11,
+        "learned_only": 0,
+        "baseline_only": 0,
+        "throughput_ratio": 1.1208648536216845
+      },
+      "vs_constant": {
+        "both_pass": 61,
+        "both_fail": 11,
+        "learned_only": 8,
+        "baseline_only": 0,
+        "throughput_ratio": 0.9838650035938643
+      }
+    },
+    "quota": {
+      "count": 80,
+      "recoverable": 69,
+      "policies": {
+        "keep": {
+          "failures": 11,
+          "mean_share": 0.8528208364448276
+        },
+        "constant": {
+          "failures": 15,
+          "mean_share": 0.8869058836763004
+        },
+        "pressure": {
+          "failures": 15,
+          "mean_share": 0.8868223521863254
+        },
+        "learned": {
+          "failures": 12,
+          "mean_share": 0.9348398535070996
+        },
+        "aimd": {
+          "failures": 13,
+          "mean_share": 0.8163605196041117
+        },
+        "best_of_five": {
+          "failures": 11,
+          "mean_share": 1.0
+        }
+      },
+      "learned_choices": {
+        "4": 11,
+        "0.5": 4,
+        "1": 25,
+        "8": 15,
+        "2": 18,
+        "no_pilot": 7
+      },
+      "wins": 18,
+      "ties": 48,
+      "losses": 14,
+      "learned_outcomes": {
+        "ok": 68,
+        "timeout": 12
+      },
+      "vs_keep": {
+        "both_pass": 68,
+        "both_fail": 11,
+        "learned_only": 0,
+        "baseline_only": 1,
+        "throughput_ratio": 1.1572448887201503
+      },
+      "vs_constant": {
+        "both_pass": 65,
+        "both_fail": 12,
+        "learned_only": 3,
+        "baseline_only": 0,
+        "throughput_ratio": 1.0047888661131437
+      }
+    },
+    "shock": {
+      "count": 80,
+      "recoverable": 70,
+      "policies": {
+        "keep": {
+          "failures": 16,
+          "mean_share": 0.7642535247890229
+        },
+        "constant": {
+          "failures": 23,
+          "mean_share": 0.7646075032733384
+        },
+        "pressure": {
+          "failures": 19,
+          "mean_share": 0.7902603406738683
+        },
+        "learned": {
+          "failures": 17,
+          "mean_share": 0.8266242851112786
+        },
+        "aimd": {
+          "failures": 19,
+          "mean_share": 0.6895545365449629
+        },
+        "best_of_five": {
+          "failures": 10,
+          "mean_share": 1.0
+        }
+      },
+      "learned_choices": {
+        "2": 25,
+        "8": 8,
+        "0.5": 3,
+        "1": 32,
+        "no_pilot": 4,
+        "4": 8
+      },
+      "wins": 16,
+      "ties": 52,
+      "losses": 12,
+      "learned_outcomes": {
+        "ok": 63,
+        "timeout": 17
+      },
+      "vs_keep": {
+        "both_pass": 63,
+        "both_fail": 16,
+        "learned_only": 0,
+        "baseline_only": 1,
+        "throughput_ratio": 1.117268957621489
+      },
+      "vs_constant": {
+        "both_pass": 57,
+        "both_fail": 17,
+        "learned_only": 6,
+        "baseline_only": 0,
+        "throughput_ratio": 0.9559468546120982
+      }
+    },
+    "tails": {
+      "count": 80,
+      "recoverable": 54,
+      "policies": {
+        "keep": {
+          "failures": 31,
+          "mean_share": 0.8396090082187568
+        },
+        "constant": {
+          "failures": 38,
+          "mean_share": 0.7711978131851593
+        },
+        "pressure": {
+          "failures": 33,
+          "mean_share": 0.8013007899790814
+        },
+        "learned": {
+          "failures": 35,
+          "mean_share": 0.8201347282878808
+        },
+        "aimd": {
+          "failures": 29,
+          "mean_share": 0.4194791620259392
+        },
+        "best_of_five": {
+          "failures": 26,
+          "mean_share": 1.0
+        }
+      },
+      "learned_choices": {
+        "1": 28,
+        "4": 4,
+        "8": 8,
+        "2": 31,
+        "no_pilot": 5,
+        "0.5": 4
+      },
+      "wins": 7,
+      "ties": 65,
+      "losses": 8,
+      "learned_outcomes": {
+        "timeout": 35,
+        "ok": 45
+      },
+      "vs_keep": {
+        "both_pass": 44,
+        "both_fail": 30,
+        "learned_only": 1,
+        "baseline_only": 5,
+        "throughput_ratio": 1.0793356148548428
+      },
+      "vs_constant": {
+        "both_pass": 42,
+        "both_fail": 35,
+        "learned_only": 3,
+        "baseline_only": 0,
+        "throughput_ratio": 0.9908839844510456
+      }
+    },
+    "paired_all": {
+      "count": 320,
+      "recoverable": 263,
+      "policies": {
+        "keep": {
+          "failures": 69,
+          "mean_share": 0.8295314926100796
+        },
+        "constant": {
+          "failures": 95,
+          "mean_share": 0.821092255879964
+        },
+        "pressure": {
+          "failures": 87,
+          "mean_share": 0.8227899668265497
+        },
+        "learned": {
+          "failures": 75,
+          "mean_share": 0.8875870523522755
+        },
+        "aimd": {
+          "failures": 82,
+          "mean_share": 0.6820044548196365
+        },
+        "best_of_five": {
+          "failures": 57,
+          "mean_share": 1.0
+        }
+      },
+      "learned_choices": {
+        "2": 105,
+        "no_pilot": 19,
+        "8": 38,
+        "1": 116,
+        "4": 29,
+        "0.5": 13
+      },
+      "wins": 59,
+      "ties": 215,
+      "losses": 46,
+      "learned_outcomes": {
+        "ok": 245,
+        "timeout": 75
+      },
+      "vs_keep": {
+        "both_pass": 244,
+        "both_fail": 68,
+        "learned_only": 1,
+        "baseline_only": 7,
+        "throughput_ratio": 1.1222823061236065
+      },
+      "vs_constant": {
+        "both_pass": 225,
+        "both_fail": 75,
+        "learned_only": 20,
+        "baseline_only": 0,
+        "throughput_ratio": 0.9839769772755372
+      }
+    }
+  },
+  "memory": {
+    "same": {
+      "count": 80,
+      "recoverable": 69,
+      "policies": {
+        "keep": {
+          "failures": 12,
+          "mean_share": 0.8534308418058408
+        },
+        "constant": {
+          "failures": 19,
+          "mean_share": 0.8620070446229897
+        },
+        "pressure": {
+          "failures": 23,
+          "mean_share": 0.7815248256937075
+        },
+        "learned": {
+          "failures": 14,
+          "mean_share": 0.923548148973537
+        },
+        "aimd": {
+          "failures": 21,
+          "mean_share": 0.7340482070006467
+        },
+        "best_of_five": {
+          "failures": 11,
+          "mean_share": 1.0
+        }
+      },
+      "learned_choices": {
+        "2": 30,
+        "no_pilot": 4,
+        "8": 9,
+        "1": 30,
+        "4": 5,
+        "0.5": 2
+      },
+      "wins": 13,
+      "ties": 52,
+      "losses": 15,
+      "learned_outcomes": {
+        "ok": 66,
+        "timeout": 11,
+        "memory": 3
+      },
+      "vs_keep": {
+        "both_pass": 66,
+        "both_fail": 12,
+        "learned_only": 0,
+        "baseline_only": 2,
+        "throughput_ratio": 1.1363443032714386
+      },
+      "vs_constant": {
+        "both_pass": 60,
+        "both_fail": 13,
+        "learned_only": 6,
+        "baseline_only": 1,
+        "throughput_ratio": 0.9846252409979421
+      }
+    },
+    "quota": {
+      "count": 80,
+      "recoverable": 61,
+      "policies": {
+        "keep": {
+          "failures": 19,
+          "mean_share": 0.8276553332121003
+        },
+        "constant": {
+          "failures": 26,
+          "mean_share": 0.8218576451876134
+        },
+        "pressure": {
+          "failures": 23,
+          "mean_share": 0.885398887154938
+        },
+        "learned": {
+          "failures": 20,
+          "mean_share": 0.9230392766130971
+        },
+        "aimd": {
+          "failures": 20,
+          "mean_share": 0.8467192529475356
+        },
+        "best_of_five": {
+          "failures": 19,
+          "mean_share": 1.0
+        }
+      },
+      "learned_choices": {
+        "4": 9,
+        "0.5": 4,
+        "1": 22,
+        "no_pilot": 16,
+        "2": 19,
+        "8": 10
+      },
+      "wins": 16,
+      "ties": 48,
+      "losses": 16,
+      "learned_outcomes": {
+        "ok": 60,
+        "timeout": 10,
+        "memory": 10
+      },
+      "vs_keep": {
+        "both_pass": 60,
+        "both_fail": 19,
+        "learned_only": 0,
+        "baseline_only": 1,
+        "throughput_ratio": 1.1857370018944529
+      },
+      "vs_constant": {
+        "both_pass": 54,
+        "both_fail": 20,
+        "learned_only": 6,
+        "baseline_only": 0,
+        "throughput_ratio": 1.0034306223766272
+      }
+    },
+    "shock": {
+      "count": 80,
+      "recoverable": 67,
+      "policies": {
+        "keep": {
+          "failures": 18,
+          "mean_share": 0.7650673446212279
+        },
+        "constant": {
+          "failures": 27,
+          "mean_share": 0.7375278354410519
+        },
+        "pressure": {
+          "failures": 23,
+          "mean_share": 0.7601603130305133
+        },
+        "learned": {
+          "failures": 24,
+          "mean_share": 0.7539149170119419
+        },
+        "aimd": {
+          "failures": 22,
+          "mean_share": 0.655248430117205
+        },
+        "best_of_five": {
+          "failures": 13,
+          "mean_share": 1.0
+        }
+      },
+      "learned_choices": {
+        "2": 24,
+        "8": 8,
+        "0.5": 3,
+        "1": 29,
+        "no_pilot": 7,
+        "4": 9
+      },
+      "wins": 12,
+      "ties": 52,
+      "losses": 16,
+      "learned_outcomes": {
+        "ok": 56,
+        "memory": 10,
+        "timeout": 14
+      },
+      "vs_keep": {
+        "both_pass": 56,
+        "both_fail": 18,
+        "learned_only": 0,
+        "baseline_only": 6,
+        "throughput_ratio": 1.110799053635243
+      },
+      "vs_constant": {
+        "both_pass": 51,
+        "both_fail": 22,
+        "learned_only": 5,
+        "baseline_only": 2,
+        "throughput_ratio": 0.9399346012972548
+      }
+    },
+    "tails": {
+      "count": 80,
+      "recoverable": 51,
+      "policies": {
+        "keep": {
+          "failures": 34,
+          "mean_share": 0.8300275063298856
+        },
+        "constant": {
+          "failures": 46,
+          "mean_share": 0.6571206919340049
+        },
+        "pressure": {
+          "failures": 42,
+          "mean_share": 0.6788112722372125
+        },
+        "learned": {
+          "failures": 42,
+          "mean_share": 0.7316480387802976
+        },
+        "aimd": {
+          "failures": 32,
+          "mean_share": 0.4701113980350579
+        },
+        "best_of_five": {
+          "failures": 29,
+          "mean_share": 1.0
+        }
+      },
+      "learned_choices": {
+        "1": 27,
+        "4": 5,
+        "8": 6,
+        "2": 30,
+        "no_pilot": 8,
+        "0.5": 4
+      },
+      "wins": 9,
+      "ties": 67,
+      "losses": 4,
+      "learned_outcomes": {
+        "timeout": 36,
+        "ok": 38,
+        "memory": 6
+      },
+      "vs_keep": {
+        "both_pass": 37,
+        "both_fail": 33,
+        "learned_only": 1,
+        "baseline_only": 9,
+        "throughput_ratio": 1.097534686633516
+      },
+      "vs_constant": {
+        "both_pass": 33,
+        "both_fail": 41,
+        "learned_only": 5,
+        "baseline_only": 1,
+        "throughput_ratio": 0.9916376621187691
+      }
+    },
+    "paired_all": {
+      "count": 320,
+      "recoverable": 248,
+      "policies": {
+        "keep": {
+          "failures": 83,
+          "mean_share": 0.8184057190443047
+        },
+        "constant": {
+          "failures": 118,
+          "mean_share": 0.7763682366879655
+        },
+        "pressure": {
+          "failures": 111,
+          "mean_share": 0.7801800844615293
+        },
+        "learned": {
+          "failures": 100,
+          "mean_share": 0.8381313208474527
+        },
+        "aimd": {
+          "failures": 95,
+          "mean_share": 0.6861956727035685
+        },
+        "best_of_five": {
+          "failures": 72,
+          "mean_share": 1.0
+        }
+      },
+      "learned_choices": {
+        "2": 103,
+        "no_pilot": 35,
+        "8": 33,
+        "1": 108,
+        "4": 28,
+        "0.5": 13
+      },
+      "wins": 50,
+      "ties": 219,
+      "losses": 51,
+      "learned_outcomes": {
+        "ok": 220,
+        "timeout": 71,
+        "memory": 29
+      },
+      "vs_keep": {
+        "both_pass": 219,
+        "both_fail": 82,
+        "learned_only": 1,
+        "baseline_only": 18,
+        "throughput_ratio": 1.1363125846566222
+      },
+      "vs_constant": {
+        "both_pass": 198,
+        "both_fail": 96,
+        "learned_only": 22,
+        "baseline_only": 4,
+        "throughput_ratio": 0.9791050979487402
+      }
+    }
+  },
+  "combined": {
+    "same": {
+      "count": 80,
+      "recoverable": 69,
+      "policies": {
+        "keep": {
+          "failures": 12,
+          "mean_share": 0.8621679998667106
+        },
+        "constant": {
+          "failures": 21,
+          "mean_share": 0.8346323230871465
+        },
+        "pressure": {
+          "failures": 22,
+          "mean_share": 0.7959988834558953
+        },
+        "learned": {
+          "failures": 14,
+          "mean_share": 0.9265571797821426
+        },
+        "aimd": {
+          "failures": 22,
+          "mean_share": 0.7229787303161765
+        },
+        "best_of_five": {
+          "failures": 11,
+          "mean_share": 1.0
+        }
+      },
+      "learned_choices": {
+        "2": 31,
+        "no_pilot": 4,
+        "8": 7,
+        "1": 30,
+        "4": 6,
+        "0.5": 2
+      },
+      "wins": 17,
+      "ties": 51,
+      "losses": 12,
+      "learned_outcomes": {
+        "ok": 66,
+        "timeout": 11,
+        "memory": 3
+      },
+      "vs_keep": {
+        "both_pass": 66,
+        "both_fail": 12,
+        "learned_only": 0,
+        "baseline_only": 2,
+        "throughput_ratio": 1.127986676689827
+      },
+      "vs_constant": {
+        "both_pass": 58,
+        "both_fail": 13,
+        "learned_only": 8,
+        "baseline_only": 1,
+        "throughput_ratio": 0.9857270186956224
+      }
+    },
+    "quota": {
+      "count": 80,
+      "recoverable": 60,
+      "policies": {
+        "keep": {
+          "failures": 20,
+          "mean_share": 0.8313094700569224
+        },
+        "constant": {
+          "failures": 26,
+          "mean_share": 0.8372898735345997
+        },
+        "pressure": {
+          "failures": 24,
+          "mean_share": 0.8909469120260368
+        },
+        "learned": {
+          "failures": 21,
+          "mean_share": 0.9254177942728901
+        },
+        "aimd": {
+          "failures": 20,
+          "mean_share": 0.856596335920284
+        },
+        "best_of_five": {
+          "failures": 20,
+          "mean_share": 1.0
+        }
+      },
+      "learned_choices": {
+        "4": 9,
+        "0.5": 4,
+        "1": 22,
+        "no_pilot": 16,
+        "2": 19,
+        "8": 10
+      },
+      "wins": 18,
+      "ties": 49,
+      "losses": 13,
+      "learned_outcomes": {
+        "ok": 59,
+        "timeout": 11,
+        "memory": 10
+      },
+      "vs_keep": {
+        "both_pass": 59,
+        "both_fail": 20,
+        "learned_only": 0,
+        "baseline_only": 1,
+        "throughput_ratio": 1.1830562378232419
+      },
+      "vs_constant": {
+        "both_pass": 54,
+        "both_fail": 21,
+        "learned_only": 5,
+        "baseline_only": 0,
+        "throughput_ratio": 1.0053968873510633
+      }
+    },
+    "shock": {
+      "count": 80,
+      "recoverable": 67,
+      "policies": {
+        "keep": {
+          "failures": 18,
+          "mean_share": 0.7760247077313163
+        },
+        "constant": {
+          "failures": 28,
+          "mean_share": 0.725351479384425
+        },
+        "pressure": {
+          "failures": 24,
+          "mean_share": 0.7502634814944472
+        },
+        "learned": {
+          "failures": 24,
+          "mean_share": 0.7599794266185289
+        },
+        "aimd": {
+          "failures": 21,
+          "mean_share": 0.6782970521261434
+        },
+        "best_of_five": {
+          "failures": 13,
+          "mean_share": 1.0
+        }
+      },
+      "learned_choices": {
+        "2": 24,
+        "8": 8,
+        "0.5": 3,
+        "1": 29,
+        "no_pilot": 7,
+        "4": 9
+      },
+      "wins": 15,
+      "ties": 52,
+      "losses": 13,
+      "learned_outcomes": {
+        "ok": 56,
+        "memory": 10,
+        "timeout": 14
+      },
+      "vs_keep": {
+        "both_pass": 56,
+        "both_fail": 18,
+        "learned_only": 0,
+        "baseline_only": 6,
+        "throughput_ratio": 1.102036731714439
+      },
+      "vs_constant": {
+        "both_pass": 50,
+        "both_fail": 22,
+        "learned_only": 6,
+        "baseline_only": 2,
+        "throughput_ratio": 0.9434182061881059
+      }
+    },
+    "tails": {
+      "count": 80,
+      "recoverable": 51,
+      "policies": {
+        "keep": {
+          "failures": 34,
+          "mean_share": 0.8353597142002388
+        },
+        "constant": {
+          "failures": 45,
+          "mean_share": 0.6793074884705609
+        },
+        "pressure": {
+          "failures": 41,
+          "mean_share": 0.7016847333027544
+        },
+        "learned": {
+          "failures": 41,
+          "mean_share": 0.7539115396474738
+        },
+        "aimd": {
+          "failures": 32,
+          "mean_share": 0.4309480887011804
+        },
+        "best_of_five": {
+          "failures": 29,
+          "mean_share": 1.0
+        }
+      },
+      "learned_choices": {
+        "1": 27,
+        "4": 5,
+        "8": 6,
+        "2": 30,
+        "no_pilot": 8,
+        "0.5": 4
+      },
+      "wins": 9,
+      "ties": 66,
+      "losses": 5,
+      "learned_outcomes": {
+        "timeout": 35,
+        "ok": 39,
+        "memory": 6
+      },
+      "vs_keep": {
+        "both_pass": 38,
+        "both_fail": 33,
+        "learned_only": 1,
+        "baseline_only": 8,
+        "throughput_ratio": 1.0893067344376413
+      },
+      "vs_constant": {
+        "both_pass": 34,
+        "both_fail": 40,
+        "learned_only": 5,
+        "baseline_only": 1,
+        "throughput_ratio": 0.9915014697211216
+      }
+    },
+    "paired_all": {
+      "count": 320,
+      "recoverable": 247,
+      "policies": {
+        "keep": {
+          "failures": 84,
+          "mean_share": 0.825769882738578
+        },
+        "constant": {
+          "failures": 120,
+          "mean_share": 0.7735637803070614
+        },
+        "pressure": {
+          "failures": 111,
+          "mean_share": 0.7871834507635118
+        },
+        "learned": {
+          "failures": 100,
+          "mean_share": 0.8454478670720803
+        },
+        "aimd": {
+          "failures": 95,
+          "mean_share": 0.6830184921588868
+        },
+        "best_of_five": {
+          "failures": 73,
+          "mean_share": 1.0
+        }
+      },
+      "learned_choices": {
+        "2": 104,
+        "no_pilot": 35,
+        "8": 31,
+        "1": 108,
+        "4": 29,
+        "0.5": 13
+      },
+      "wins": 59,
+      "ties": 218,
+      "losses": 43,
+      "learned_outcomes": {
+        "ok": 220,
+        "timeout": 71,
+        "memory": 29
+      },
+      "vs_keep": {
+        "both_pass": 219,
+        "both_fail": 83,
+        "learned_only": 1,
+        "baseline_only": 17,
+        "throughput_ratio": 1.1289298934977392
+      },
+      "vs_constant": {
+        "both_pass": 196,
+        "both_fail": 96,
+        "learned_only": 24,
+        "baseline_only": 4,
+        "throughput_ratio": 0.9810711652187728
+      }
+    }
+  }
+}

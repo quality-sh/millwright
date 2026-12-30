@@ -1,0 +1,243 @@
+{
+  "seed": 731,
+  "training_count": 320,
+  "calibration": [
+    {
+      "profile": "grafana",
+      "width": 8,
+      "measured_s": 61.312,
+      "simulated_s": 61.72246317775742,
+      "observed_mib": 1662.23046875,
+      "predicted_mib": 1662.23046875,
+      "span_error": 0.006694662998392165,
+      "reason": "ok"
+    },
+    {
+      "profile": "grafana",
+      "width": 16,
+      "measured_s": 59.308,
+      "simulated_s": 58.13564311606235,
+      "observed_mib": 2720.51171875,
+      "predicted_mib": 2720.51171875,
+      "span_error": -0.019767263841937943,
+      "reason": "ok"
+    },
+    {
+      "profile": "grafana",
+      "width": 32,
+      "measured_s": 64.342,
+      "simulated_s": 56.65882431475087,
+      "observed_mib": 5149.38671875,
+      "predicted_mib": 4837.07421875,
+      "span_error": -0.11941151479980616,
+      "reason": "ok"
+    },
+    {
+      "profile": "miniflux",
+      "width": 8,
+      "measured_s": 18.425,
+      "simulated_s": 18.166967528978113,
+      "observed_mib": 700.921875,
+      "predicted_mib": 700.921875,
+      "span_error": -0.01400447603917987,
+      "reason": "ok"
+    },
+    {
+      "profile": "miniflux",
+      "width": 16,
+      "measured_s": 17.774,
+      "simulated_s": 17.504018395655816,
+      "observed_mib": 962.66015625,
+      "predicted_mib": 962.66015625,
+      "span_error": -0.015189693054134423,
+      "reason": "ok"
+    },
+    {
+      "profile": "miniflux",
+      "width": 32,
+      "measured_s": 18.881,
+      "simulated_s": 17.471902493568592,
+      "observed_mib": 1452.62890625,
+      "predicted_mib": 1486.13671875,
+      "span_error": -0.07463044893974935,
+      "reason": "ok"
+    },
+    {
+      "profile": "miniflux",
+      "width": 64,
+      "measured_s": 18.909,
+      "simulated_s": 17.478884463206224,
+      "observed_mib": 2390.35546875,
+      "predicted_mib": 2533.08984375,
+      "span_error": -0.07563147373175605,
+      "reason": "ok"
+    }
+  ],
+  "groups": {
+    "same": {
+      "count": 80,
+      "recoverable": 70,
+      "policies": {
+        "keep": {
+          "failures": 11,
+          "mean_share": 0.8554969164724627
+        },
+        "constant": {
+          "failures": 17,
+          "mean_share": 0.8782284755801637
+        },
+        "pressure": {
+          "failures": 21,
+          "mean_share": 0.7942765849487442
+        },
+        "learned": {
+          "failures": 11,
+          "mean_share": 0.9530391642140685
+        },
+        "aimd": {
+          "failures": 20,
+          "mean_share": 0.7552365791092301
+        },
+        "best_of_five": {
+          "failures": 10,
+          "mean_share": 1.0
+        }
+      },
+      "learned_choices": {
+        "2": 30,
+        "no_pilot": 3,
+        "8": 9,
+        "1": 30,
+        "4": 6,
+        "0.5": 2
+      },
+      "wins": 13,
+      "ties": 52,
+      "losses": 15
+    },
+    "quota": {
+      "count": 80,
+      "recoverable": 70,
+      "policies": {
+        "keep": {
+          "failures": 10,
+          "mean_share": 0.8488334182613115
+        },
+        "constant": {
+          "failures": 15,
+          "mean_share": 0.8725478736710987
+        },
+        "pressure": {
+          "failures": 14,
+          "mean_share": 0.8821697183114321
+        },
+        "learned": {
+          "failures": 11,
+          "mean_share": 0.9320346556037856
+        },
+        "aimd": {
+          "failures": 13,
+          "mean_share": 0.8081710842196342
+        },
+        "best_of_five": {
+          "failures": 10,
+          "mean_share": 1.0
+        }
+      },
+      "learned_choices": {
+        "4": 10,
+        "0.5": 4,
+        "1": 25,
+        "8": 16,
+        "2": 18,
+        "no_pilot": 7
+      },
+      "wins": 14,
+      "ties": 47,
+      "losses": 19
+    },
+    "shock": {
+      "count": 80,
+      "recoverable": 70,
+      "policies": {
+        "keep": {
+          "failures": 16,
+          "mean_share": 0.7524721243190969
+        },
+        "constant": {
+          "failures": 21,
+          "mean_share": 0.7898117532925876
+        },
+        "pressure": {
+          "failures": 18,
+          "mean_share": 0.7983683861343698
+        },
+        "learned": {
+          "failures": 17,
+          "mean_share": 0.8197891871268006
+        },
+        "aimd": {
+          "failures": 20,
+          "mean_share": 0.6782744024765174
+        },
+        "best_of_five": {
+          "failures": 10,
+          "mean_share": 1.0
+        }
+      },
+      "learned_choices": {
+        "2": 25,
+        "8": 8,
+        "0.5": 3,
+        "1": 32,
+        "no_pilot": 4,
+        "4": 8
+      },
+      "wins": 12,
+      "ties": 52,
+      "losses": 16
+    },
+    "tails": {
+      "count": 80,
+      "recoverable": 54,
+      "policies": {
+        "keep": {
+          "failures": 31,
+          "mean_share": 0.8327640428370489
+        },
+        "constant": {
+          "failures": 39,
+          "mean_share": 0.7502436164561899
+        },
+        "pressure": {
+          "failures": 34,
+          "mean_share": 0.7793601403839877
+        },
+        "learned": {
+          "failures": 36,
+          "mean_share": 0.7987301661433904
+        },
+        "aimd": {
+          "failures": 29,
+          "mean_share": 0.43551671280266935
+        },
+        "best_of_five": {
+          "failures": 26,
+          "mean_share": 1.0
+        }
+      },
+      "learned_choices": {
+        "1": 27,
+        "4": 5,
+        "8": 9,
+        "2": 30,
+        "no_pilot": 5,
+        "0.5": 4
+      },
+      "wins": 7,
+      "ties": 66,
+      "losses": 7
+    }
+  },
+  "training_usable": 298
+}
