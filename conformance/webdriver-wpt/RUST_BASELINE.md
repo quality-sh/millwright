@@ -29,27 +29,54 @@ python3 conformance/webdriver-wpt/score.py /tmp/mw-rust-wpt-enterprise-v3 10
 
 The scorer writes the unmatched ID to `gaps.txt` and exits with status 1.
 
+### Packed input after session teardown
+
+At `548d3475`, seed 151 timed out in packed sequence 53 on the second
+`Input.dispatchTouchEvent`. The trigger was in the preceding session. With
+`--renderer-limit=1`, the following two-session reproducer failed on the
+first pair for each input. Each session starts with the fixture navigation.
+
+1. Switch to frame 0 (`same`), open an `alert`, then delete the session
+   with the alert still open.
+2. In a fresh session, run `button, click:0` or `touch`. The click returned
+   HTTP 200 but left the title empty instead of `clicked`. The touch request
+   exceeded the 15-second HTTP deadline.
+
+Chromium [blocks input for the renderer process](https://github.com/chromium/chromium/blob/151.0.7922.34/content/browser/renderer_host/render_frame_host_impl.cc#L7341-L7350)
+while a JavaScript dialog is open. Its unblock callback holds a weak reference
+to the frame. Destroying the iframe first can leave the shared renderer
+blocked. Packed teardown now awaits `Page.handleJavaScriptDialog` on the
+owning CDP session before `Target.closeTarget`, including fallback cleanup.
+The deterministic Rust test covers a child dialog in a non-current window
+and checks that another session's dialog is left alone. Both reduced cases
+passed with one renderer after the fix.
+
 ### Local checks
 
-The release built and all 91 Rust tests passed, including ignored browser
+The release built and all 92 Rust tests passed, including ignored browser
 tests and the simulated early frame context. Formatting and Clippy with
 warnings denied passed. Selenium 4.36.0 passed 7/7 JavaScript and 5/5 Python
 tests. All 22 enterprise tests passed, including local HTTP proxy routing,
 CDP ping/pong, and Classic navigation across 15 prompt policies.
 
 The differential check uses ChromeDriver and Chrome Headless Shell
-`151.0.7922.34`, seed 151 and CPUs 4 and 5. Both drivers return `{}` for
+`151.0.7922.34` and CPUs 4 and 5. Both drivers return `{}` for
 `new Date(0)`. There is no exception for Date in the comparison.
-Standard mode completed 60 sequences (1,820 steps) with zero divergences.
+Each cell below is a separate `diff_pbt.py --count 60` run. Packed mode
+uses `--pack-renderers "$DRIVER"` with the default renderer limit.
 
-Packed mode did not pass. With `--count 60`, sequence index 56 returned
-success for a click on both drivers, but only ChromeDriver updated the title
-to `clicked`. The default 50-sequence run also found a title mismatch at
-index 38, reduced to `get, shadow, detach, shadowFind, window, button, click:1`
-after the initial navigation. Other attempts hit the 15-second HTTP timeout
-on pointer actions. A Rust CDP trace ended at the second consecutive
-`Input.dispatchTouchEvent`. Restarting the packed process after 30 sequences
-did not prevent a timeout in the second batch.
+| Seed | Standard steps | Packed steps |
+|---|---:|---:|
+| 151 | 1,820 | 1,789 |
+| 152 | 1,820 | 1,798 |
+| 153 | 1,783 | 1,793 |
+| Total | 5,423 | 5,380 |
+
+All six completed runs (360 sequences, 10,803 steps) had zero timeouts and
+zero divergences. In a separate concurrent run sharing the same two CPUs,
+standard seed 152 and packed seed 153 differed on `back`. ChromeDriver
+returned the fixture instead of the initial document. A ChromeDriver-only
+concurrency probe also observed this result. Both seeds passed individually.
 
 ## Historical enterprise isolation run: 3,649 of 3,653 oracle passes retained (99.89%)
 

@@ -366,6 +366,64 @@ async fn early_frame_world_waits_for_injection() {
     assert_eq!(call.await.unwrap().unwrap(), json!(42));
 }
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_packed_facade
+#[tokio::test(start_paused = true)]
+async fn packed_teardown_releases_renderer_input_before_destroying_dialog_owner() {
+    let (mut page, mut requests, state, _) = closing_page();
+    let proxy = proxy::Proxy::simulated(
+        "http://fixture.invalid/".parse().unwrap(),
+        Some(1),
+        proxy::CacheMode::Bypass,
+    )
+    .await
+    .unwrap();
+    page.site = Some(proxy.site());
+    {
+        let mut state = state.lock().unwrap();
+        state.top.insert("other".into(), "outside".into());
+        state.top.insert("second".into(), "b".into());
+        state.event(
+            "Target.attachedToTarget",
+            "second",
+            &json!({"sessionId":"child","targetInfo":{"targetId":"iframe","type":"iframe"}}),
+        );
+        for sid in ["child", "other"] {
+            state.event(
+                "Page.javascriptDialogOpening",
+                sid,
+                &json!({"type":"alert"}),
+            );
+        }
+    }
+    let close = tokio::spawn(page.close());
+    let mut released = false;
+    loop {
+        let (msg, reply) = requests.recv().await.unwrap();
+        match msg["method"].as_str().unwrap() {
+            "Page.handleJavaScriptDialog" => {
+                assert_eq!(msg["sessionId"], "child");
+                assert_eq!(msg["params"]["accept"], false);
+                state
+                    .lock()
+                    .unwrap()
+                    .event("Page.javascriptDialogClosed", "child", &json!({}));
+                released = true;
+            }
+            "Target.closeTarget" if msg["params"]["targetId"] == "b" => assert!(released),
+            "Target.closeTarget" => assert_eq!(msg["params"]["targetId"], "a"),
+            "Storage.clearDataForOrigin" => {
+                reply.send(Ok(json!({}))).unwrap();
+                break;
+            }
+            _ => panic!("{msg}"),
+        }
+        reply.send(Ok(json!({}))).unwrap();
+    }
+    close.await.unwrap().unwrap();
+    assert!(released);
+}
+
 #[tokio::test(start_paused = true)]
 async fn packed_frame_is_configured_before_resume() {
     let (page, mut requests, state, _) = closing_page();

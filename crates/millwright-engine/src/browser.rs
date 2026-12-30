@@ -250,6 +250,31 @@ impl Cdp {
         self.send("Runtime.runIfWaitingForDebugger", json!({}), Some(sid))
             .await
     }
+    async fn close_packed_target(&self, handle: &str) -> Result {
+        let dialog = {
+            let state = self.state.lock().unwrap();
+            state
+                .dialogs
+                .keys()
+                .find(|sid| {
+                    state
+                        .top
+                        .get(state.root(sid))
+                        .is_some_and(|id| id == handle)
+                })
+                .cloned()
+        };
+        if let Some(sid) = dialog {
+            self.send(
+                "Page.handleJavaScriptDialog",
+                json!({"accept":false}),
+                Some(&sid),
+            )
+            .await?;
+        }
+        self.send("Target.closeTarget", json!({"targetId":handle}), None)
+            .await
+    }
     async fn clear_origin(&self, origin: &str) -> Result {
         self.send(
             "Storage.clearDataForOrigin",
@@ -313,9 +338,7 @@ impl Drop for Page {
             let origin = self.site.as_ref().unwrap().local_origin().to_owned();
             runtime.spawn(async move {
                 for h in handles {
-                    let _ = cdp
-                        .send("Target.closeTarget", json!({"targetId":h}), None)
-                        .await;
+                    let _ = cdp.close_packed_target(&h).await;
                 }
                 let _ = cdp.clear_origin(&origin).await;
             });
@@ -618,9 +641,7 @@ impl Page {
     pub async fn close(mut self) -> Result {
         if self.packed() {
             for h in self.handles() {
-                self.cdp
-                    .send("Target.closeTarget", json!({"targetId":h}), None)
-                    .await?;
+                self.cdp.close_packed_target(&h).await?;
             }
             self.cdp
                 .clear_origin(self.site.as_ref().unwrap().local_origin())
