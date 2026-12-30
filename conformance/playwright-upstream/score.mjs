@@ -45,6 +45,11 @@ export function summarize(oracle, candidate) {
   };
 }
 
+export function coreCase(file,title) {
+  return !/^(?:reporter-html|reporter-blob|watch|pause-at-end|babel|decorators|playwright\.ct-.*)$/.test(file)
+    && !(file.startsWith('reporter') && title.startsWith('merged › '));
+}
+
 function category(file) {
   const groups = [
     [/snapshot|golden|screenshot/, 'Snapshots'],
@@ -93,7 +98,7 @@ function report(dir,link) {
   assert.equal(new Set(selected).size,selected.length);
   if (link || shards > 1) assert.deepEqual(selected,files);
   const byFile = new Map(), byGroup = new Map(), gaps = new Map();
-  const total = [{},{}];
+  const total = [{},{}], core = [{},{}];
   const incidents = [];
   for (const file of selected) {
     const group = category(file);
@@ -108,7 +113,10 @@ function report(dir,link) {
       if (index) for (const [type,id,,error,output] of rows)
         if (type === 'end') evidence.set(id,[error,output]);
       const cases = decode(rows,side,expired || rows.some(r => r[0] === 'deadline') ? 'timedOut' : 'crashed');
+      const titles = rows.find(row => row[0] === 'suite')[2];
       for (const [id,status] of Object.entries(cases)) {
+        assert.equal(typeof titles[id], 'string');
+        if (coreCase(file,titles[id])) core[index][`${file}:${id}`] = status;
         total[index][`${file}:${id}`] = status;
         byGroup.get(group)[index][`${file}:${id}`] = status;
       }
@@ -130,6 +138,9 @@ function report(dir,link) {
     }
   };
   console.log(`# Playwright upstream ${link ? 'baseline' : 'comparison'}\n\n${link ? `[Actions run](${link}) · ` : ''}Playwright 1.62.1 (\`${manifest.sha}\`) · Chromium 151.0.7922.34 · Node 22\n\n${selected.length} of ${files.length} eligible files measured; ${Object.keys(manifest.excluded).length} excluded by [manifest](manifest.json). Paired counts are oracle/candidate. Parity = shared passes / oracle passes. See [method](README.md) for status definitions.`);
+  assert.deepEqual(Object.keys(core[0]).sort(),Object.keys(core[1]).sort());
+  table('Parity scorecard', [['Full upstream',summarize(...total)],['Core E2E',summarize(...core)]]);
+  console.log('\nCore excludes reporter-html, reporter-blob, watch, playwright.ct-*, pause-at-end, babel, decorators and the merged › reporter variants (useIntermediateMergeReport). All remain in Full upstream. Delegated launches earn no candidate credit.');
   table('By category',[['Total',summarize(...total)],...[...byGroup].sort(([a],[b]) => a.localeCompare(b,'en')).map(([key,value]) => [key,summarize(...value)])]);
   console.log('\n## Ranked gap clusters\n\nFirst matching diagnostic or feature family; hypotheses, not confirmed independent defects.\n');
   [...gaps].sort(([a,x],[b,y]) => y-x || a.localeCompare(b,'en')).forEach(([key,n],i) => console.log(`${i+1}. ${key}: ${n}`));

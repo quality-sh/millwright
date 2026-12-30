@@ -1,3 +1,4 @@
+import {read} from './read.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
@@ -25,7 +26,7 @@ function project(t, files) {
         timeout: 20000,
       });
       assert.ok(p.stdout, p.stderr + String(p.error));
-      return { ...JSON.parse(p.stdout), code: p.status };
+      return { ...read(p.stdout), code: p.status };
     },
   };
 }

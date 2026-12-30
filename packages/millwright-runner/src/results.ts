@@ -1,5 +1,4 @@
-import { relative } from 'node:path';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import type { Identity, Status } from './dsl.ts';
@@ -7,12 +6,25 @@ import type { Case, Group, Plan } from './plan.ts';
 import type { Outcome } from './host.ts';
 
 export type Diagnostic = Outcome['errors'][number];
+const sources = new Map<string, string[]>();
 function snippet({ file, line, column }: Location) {
   try {
-    const lines = readFileSync(file, 'utf8').split('\n');
+    let lines = sources.get(file);
+    if (!lines) {
+      if (statSync(file).size > 256 * 1024) {
+        return;
+      }
+      if (sources.size >= 8) {
+        sources.clear();
+      }
+      lines = readFileSync(file, 'utf8').split('\n');
+      sources.set(file, lines);
+    }
+    column = Math.min(300, column);
     const start = Math.max(0, line - 3);
     const width = String(Math.min(lines.length, line + 2)).length;
     const frame = lines.slice(start, line + 2).map((text, i) => {
+      text = text.slice(0, 300);
       const n = start + i + 1;
       const prefix = `${String(n).padStart(width)} | `;
       if (n !== line) {
@@ -33,9 +45,7 @@ export function diagnostic(error: Diagnostic): Diagnostic {
   const frames = lines.filter(
     (line) =>
       !line.startsWith('    at ') ||
-      (!line.includes('node:') &&
-        !line.includes('/node_modules/') &&
-        !line.includes(import.meta.dirname + '/')),
+      (!line.includes('node:') && !line.includes('/node_modules/') && !line.includes(import.meta.dirname + '/')),
   );
   const match = frames
     .find((line) => line.startsWith('    at '))
@@ -57,17 +67,14 @@ export function formatted(error: Diagnostic) {
 }
 export type Chunk = string | Buffer;
 export type Event =
-  | { kind: 'output'; stream: 'stdout' | 'stderr'; chunk: string | Uint8Array; slot?: number }
-  | {
+  | { kind: 'output'; stream: 'stdout' | 'stderr'; chunk: string | Uint8Array; attemptId?: number }
+  | (Pick<Step, 'title' | 'category' | 'error'> & {
       kind: 'begin' | 'end';
-      slot: number;
+      attemptId: number;
       id: number;
       parent?: number;
-      title: string;
-      category: string;
       time: number;
-      error?: Diagnostic;
-    };
+    });
 export type Step = {
   title: string;
   category: string;
@@ -95,6 +102,7 @@ export class Suite {
   location?: Location;
   tests: Test[] = [];
   suites: Suite[] = [];
+  #children = new Map<string, Suite>();
   entries: (Suite | Test)[] = [];
   constructor(title = '', type = 'root', parent?: Suite, location?: Location) {
     this.title = title;
@@ -109,41 +117,39 @@ export class Suite {
     return this.entries.flatMap((e) => (e instanceof Suite ? e.allTests() : [e]));
   }
   child(title: string, type: string, location?: Location) {
-    let child = this.suites.find((s) => s.title === title && s.location?.line === location?.line);
+    const key = JSON.stringify([title, location?.line, location?.column]);
+    let child = this.#children.get(key);
     if (!child) {
       child = new Suite(title, type, this, location);
+      this.#children.set(key, child);
       this.suites.push(child);
       this.entries.push(child);
     }
     return child;
   }
 }
+export interface Test extends Pick<Case, 'title' | 'retries' | 'timeout' | 'tags' | 'annotations'> {}
+export function testId(g: Group, t: Case) {
+  return createHash('sha1')
+    .update(JSON.stringify([t.titlePath, g.repeat, t.index]))
+    .digest('hex');
+}
 export class Test {
   id: string;
   parent: Suite;
-  title: string;
   location: Location;
   results: Result[] = [];
   expectedStatus: Status = 'passed';
   repeatEachIndex: number;
-  retries: number;
-  timeout: number;
-  tags: string[];
-  annotations: Identity['annotations'];
   projectName: string;
   constructor(parent: Suite, g: Group, t: Case) {
     this.parent = parent;
     this.location = { file: g.file, line: t.line, column: t.column };
-    this.id = createHash('sha1')
-      .update(JSON.stringify([t.titlePath, g.repeat, t.index]))
-      .digest('hex');
+    this.id = testId(g, t);
     this.projectName = g.project;
     this.repeatEachIndex = g.repeat;
-    this.title = t.title;
-    this.retries = t.retries;
-    this.timeout = t.timeout;
-    this.tags = t.tags;
-    this.annotations = t.annotations;
+    const { title, retries, timeout, tags, annotations } = t;
+    Object.assign(this, { title, retries, timeout, tags, annotations });
     if (t.skip) {
       this.expectedStatus = 'skipped';
     } else if (t.fail) {
@@ -156,6 +162,9 @@ export class Test {
     return [...this.parent.titlePath(), this.title];
   }
   outcome() {
+    if (!this.results.length || this.results.at(-1)?.status === 'interrupted') {
+      return 'unexpected';
+    }
     const attempts = this.results.filter((r) => r.status !== 'skipped' && r.status !== 'interrupted');
     if (!attempts.length) {
       return 'skipped';
@@ -175,7 +184,7 @@ export function catalog(plan: Plan) {
   const tests = new Map<Case, Test>();
   for (const g of plan.groups) {
     const project = suite.child(g.project, 'project');
-    const file = project.child(relative(plan.rootDir, g.file), 'file', { file: g.file, line: 0, column: 0 });
+    const file = project.child(g.tests[0].titlePath[1], 'file', { file: g.file, line: 0, column: 0 });
     for (const t of g.tests) {
       const parent = t.parents.reduce(
         (s, p) => s.child(p.title, 'describe', { file: g.file, line: p.line, column: p.column }),
@@ -187,7 +196,7 @@ export function catalog(plan: Plan) {
   return { suite, tests };
 }
 export function label(test: Test) {
-  const { file, line, column } = test.location;
+  const { line, column } = test.location;
   const project = test.projectName ? `[${test.projectName}] › ` : '';
-  return `${project}${relative(process.cwd(), file)}:${line}:${column} › ${test.titlePath().slice(3).join(' › ')}`;
+  return `${project}${test.titlePath()[2]}:${line}:${column} › ${test.titlePath().slice(3).join(' › ')}`;
 }

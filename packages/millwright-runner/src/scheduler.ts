@@ -193,7 +193,9 @@ class Queue {
   }
 }
 let scheduler: Admission | undefined;
+let stopping = false;
 export function stopScheduler() {
+  stopping = true;
   scheduler?.child.kill('SIGKILL');
 }
 export async function schedule(
@@ -212,7 +214,7 @@ export async function schedule(
     change = Promise.withResolvers<void>();
   }
   async function loop(slot: number) {
-    while (!queue.stopped && !drained) {
+    while (!stopping && !queue.stopped && !drained) {
       if (adaptive && gate && slot >= gate.target) {
         await change.promise;
         continue;
@@ -228,7 +230,7 @@ export async function schedule(
         const start = performance.now();
         await gate?.send('dispatch', { slot, job: group.key });
         try {
-          return await run(group, slot, () => !!queue.url && queue.stopped);
+          return await run(group, slot, () => stopping || (!!queue.url && queue.stopped));
         } finally {
           await gate?.send('complete', { slot, duration_ms: performance.now() - start });
           wake();
@@ -261,6 +263,6 @@ export async function schedule(
     wake();
     clearInterval(timer);
     gate?.child.stdin.end();
-    stopScheduler();
+    gate?.child.kill('SIGKILL');
   }
 }

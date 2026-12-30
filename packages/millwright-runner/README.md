@@ -29,7 +29,14 @@ reporters and retries; one shared execution thread hosts the async slots.
 - `--update-snapshots` writes named baselines next to the spec. Snapshot
   comparisons are byte-exact for text and buffers. Screenshots compare stable
   frames with pixel tolerances. ARIA supports ordered subsets and regex names.
-- `--ui` and `--debug` delegate to stock `npx playwright test`.
+- `--ui`, `--debug`, `--watch` and `--pause` delegate to `npx playwright test`.
+  `merge-reports` and `show-report` delegate to the corresponding stock command.
+  Use stock Playwright for the HTML, blob and GitHub reporters.
+- JSON exposes attempts once under `suites[].specs[].tests[].results`, including
+  nested suites. `attemptId` orders attempts across projects. Output capture keeps
+  complete chunks up to 1 MiB per attempt; live callbacks still receive all chunks.
+- `webServer` accepts a command with `port` or `url`, or an array of such entries.
+  Reused services are left running. The runner owns the process groups it starts.
 
 ## Checks
 

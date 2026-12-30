@@ -1,9 +1,11 @@
+import type { Plan } from './plan.ts';
+import { pathToFileURL } from 'node:url';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { parentPort } from 'node:worker_threads';
 import { mkdirSync, lstatSync } from 'node:fs';
-import { copyFile, writeFile } from 'node:fs/promises';
+import { copyFile } from 'node:fs/promises';
 import { expect } from './expect.ts';
-import { dirname, resolve, sep } from 'node:path';
+import { dirname, resolve, sep, parse, relative, join } from 'node:path';
 import type { BrowserContextOptions, LaunchOptions } from 'playwright-core';
 
 export type Values = Record<string, unknown>;
@@ -23,15 +25,20 @@ export interface Use extends BrowserContextOptions, Values {
   headless?: boolean;
   configDir?: string;
   exposeClock?: boolean;
-  screenshot?: string;
+  screenshot?: string | { mode: string; fullPage?: boolean };
+  video?: string | { mode: string; size?: { width: number; height: number } };
 }
 export type Status = 'passed' | 'failed' | 'timedOut' | 'skipped' | 'interrupted';
 export type Attachment = { name: string; path?: string; body?: Uint8Array; contentType: string };
 export type Identity = {
+  attemptId: number;
+  testId: string;
   titlePath: string[];
   tags: string[];
   annotations: Values[];
-  project: { name: string; outputDir: string };
+  project: Plan['projects'][number] & { use?: Use };
+  line: number;
+  column: number;
   repeatEachIndex: number;
   expectTimeout: number;
   file: string;
@@ -63,21 +70,56 @@ export function checkPath(path: string) {
     }
   }
 }
+export interface ActiveTest extends Identity {}
 export class ActiveTest {
-  declare titlePath: string[];
-  declare tags: string[];
-  declare annotations: Values[];
-  declare project: Identity['project'] & { use?: Use };
-  declare expectTimeout: number;
-  env = { ...process.env };
+  createdOutput = false;
+  env: NodeJS.ProcessEnv;
+  scratch: string;
   get duration() {
     return Date.now() - this.started;
   }
   get error() {
     return this.errors[0];
   }
+  snapshotSuffix: string = process.platform;
+  get snapshotDir() {
+    return resolve(this.project.snapshotDir, relative(this.project.testDir, this.file) + '-snapshots');
+  }
   snapshotPath(...parts: string[]) {
-    return inside(`${this.file}-snapshots`, ...parts);
+    const { snapshotPathTemplate: template, snapshotDir, testDir, name } = this.project;
+    if (!template) {
+      return inside(this.snapshotDir, ...parts);
+    }
+    if (parts.some((p) => typeof p !== 'string' || p.split(/[\\/]/).includes('..'))) {
+      throw Error('Invalid snapshot path');
+    }
+    const testFilePath = relative(testDir, this.file),
+      file = parse(testFilePath),
+      arg = parse(join(...parts));
+    const tokens: Record<string, string> = {
+      snapshotDir,
+      testDir,
+      testFilePath,
+      testFileDir: file.dir,
+      testFileName: file.base,
+      testFileBaseName: file.name,
+      arg: join(arg.dir, arg.name),
+      ext: arg.ext,
+      projectName: name.replace(/[^\w-]+/g, '-'),
+      platform: process.platform,
+      snapshotSuffix: this.snapshotSuffix,
+      testName: this.titlePath
+        .slice(2)
+        .join('-')
+        .replace(/[^\w-]+/g, '-'),
+    };
+    const path = template.replace(/\{([^a-zA-Z]?)(\w+)\}/g, (_, prefix: string, key: string) =>
+      tokens[key] ? prefix + tokens[key] : '',
+    );
+    const target = resolve(this.config.configDir, path);
+    checkPath(target);
+    mkdirSync(dirname(target), { recursive: true });
+    return target;
   }
   skip(condition = true, reason = 'Skipped') {
     if (condition) {
@@ -85,8 +127,10 @@ export class ActiveTest {
     }
   }
   fixme = this.skip;
+  slowed = false;
   slow(condition = true) {
-    if (condition) {
+    if (condition && !this.slowed) {
+      this.slowed = true;
       this.setTimeout(this.timeout * 3);
     }
   }
@@ -95,12 +139,6 @@ export class ActiveTest {
       this.expectedStatus = 'failed';
     }
   }
-  declare file: string;
-  declare title: string;
-  declare outputDir: string;
-  declare parallelIndex: number;
-  declare workerIndex: number;
-  declare retry: number;
   status: Status = 'passed';
   expectedStatus: Status = 'passed';
   errors: Error[] = [];
@@ -108,14 +146,17 @@ export class ActiveTest {
   timeout = 0;
   started = Date.now();
   timer?: NodeJS.Timeout;
+  teardownEnd?: number;
+  teardownBudget() {
+    return this.teardownEnd ? Math.max(1, this.teardownEnd - Date.now()) : this.timeout || 30000;
+  }
   deadline = Promise.withResolvers<never>();
-  config: { projects: { outputDir: string }[] };
-  constructor(id: Identity) {
+  config: Omit<Plan, 'groups'>;
+  constructor(id: Identity, plan: Plan, env: NodeJS.ProcessEnv, scratch: string) {
+    this.env = { ...env };
+    this.scratch = scratch;
     Object.assign(this, id);
-    this.env.TEST_WORKER_INDEX = String(id.workerIndex);
-    this.env.TEST_PARALLEL_INDEX = String(id.parallelIndex);
-    const outputDir = dirname(dirname(id.outputDir));
-    this.config = { projects: [{ outputDir }] };
+    this.config = plan;
   }
   setTimeout(ms: number) {
     clearTimeout(this.timer);
@@ -139,22 +180,24 @@ export class ActiveTest {
     }
   }
   outputPath(...parts: string[]) {
-    return parts.length ? inside(this.outputDir, ...parts) : this.outputDir;
+    return parts.join('') ? inside(this.outputDir, ...parts) : this.outputDir;
   }
   async attach(name: string, data: { path?: string; body?: string | Buffer; contentType?: string }) {
-    const path = this.outputPath('attachments', `${this.attachments.length}-${name.replace(/\W/g, '-')}`);
+    const { body, contentType } = data;
     if (data.path) {
+      const path = this.outputPath('attachments', `${this.attachments.length}-${name.replace(/\W/g, '-')}`);
       await copyFile(data.path, path);
-    } else if (data.body !== undefined) {
-      await writeFile(path, data.body);
-      const contentType =
-        data.contentType ?? (typeof data.body === 'string' ? 'text/plain' : 'application/octet-stream');
-      this.attachments.push({ name, body: Buffer.from(data.body), contentType });
-      return;
+      this.attachments.push({ name, path, contentType: contentType ?? 'application/octet-stream' });
+    } else if (body !== undefined) {
+      const type = typeof body === 'string' ? 'text/plain' : 'application/octet-stream';
+      this.attachments.push({
+        name,
+        body: typeof body === 'string' ? Buffer.from(body) : body,
+        contentType: contentType ?? type,
+      });
     } else {
       throw Error('Attachment requires path or body');
     }
-    this.attachments.push({ name, path, contentType: data.contentType ?? 'application/octet-stream' });
   }
 }
 export const active = new AsyncLocalStorage<ActiveTest>();
@@ -162,8 +205,8 @@ const stepContext = new AsyncLocalStorage<number>();
 let sequence = 0;
 export async function step<T>(title: string, category: string, fn: () => Promise<T>) {
   const id = ++sequence;
-  const slot = info().parallelIndex;
-  const data = { id, slot, title, category, parent: stepContext.getStore() };
+  const { attemptId } = info();
+  const data = { id, attemptId, title, category, parent: stepContext.getStore() };
   parentPort?.postMessage({ event: { ...data, kind: 'begin', time: Date.now() } });
   let error;
   try {
@@ -180,7 +223,7 @@ export async function step<T>(title: string, category: string, fn: () => Promise
 export function info() {
   const value = active.getStore();
   if (!value) {
-    throw Error('No active test');
+    throw Error('test.info() can only be called while test is running');
   }
   return value;
 }
@@ -230,11 +273,11 @@ function layers(base: Definitions, extra: Definitions) {
 function location() {
   const match = new Error().stack
     ?.split('\n')
-    .find((l) => l.includes('.spec.') || l.includes('.test.'))
+    .find((l) => l.includes(catalog().file) || l.includes(pathToFileURL(catalog().file).href))
     ?.match(/:(\d+):(\d+)\)?$/);
   return { line: Number(match?.[1] ?? 1), column: Number(match?.[2] ?? 1) };
 }
-export const collection = new AsyncLocalStorage<{ suites: Suite[]; specs: Spec[] }>();
+export const collection = new AsyncLocalStorage<{ file: string; suites: Suite[]; specs: Spec[] }>();
 function catalog() {
   const state = collection.getStore();
   if (!state) {
@@ -365,7 +408,12 @@ function define(definitions: Definitions) {
     extend: (extra: Values) =>
       define(layers(definitions, new Map(Object.entries(extra).map(([k, v]) => [k, [v]])))),
     step: Object.assign(
-      async <T>(title: string, fn: (step: Pick<ActiveTest, 'skip' | 'attach'>) => Promise<T>) => {
+      async <T>(
+        title: string,
+        fn: (step: Pick<ActiveTest, 'skip' | 'attach'>) => Promise<T>,
+        options?: { box?: boolean },
+      ) => {
+        const box = options?.box ? new Error().stack : undefined;
         try {
           return await step(title, 'test.step', () =>
             fn({
@@ -381,10 +429,10 @@ function define(definitions: Definitions) {
           if (e instanceof StepSkip) {
             return;
           }
-          if (e instanceof Skip || e instanceof Deadline) {
-            throw e;
+          if (box && e instanceof Error) {
+            e.stack = [`${e.name}: ${e.message}`, ...box.split('\n').slice(2)].join('\n');
           }
-          throw Error(`${title}: ${errorOf(e).message}`, { cause: e });
+          throw e;
         }
       },
       { skip: async () => {} },

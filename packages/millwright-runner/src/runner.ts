@@ -1,9 +1,10 @@
 #!/usr/bin/env node
+import { startServers, stopServers } from './server.ts';
 import { spawnSync } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
 import { join } from 'node:path';
 import { report } from './report.ts';
-import { label, catalog, type Event } from './results.ts';
+import { label, catalog, testId, type Event } from './results.ts';
 import { Supervisor, type Launch } from './engine.ts';
 import { schedule, stopScheduler } from './scheduler.ts';
 import type { Request, Outcome, Attempt, Reply } from './host.ts';
@@ -13,27 +14,45 @@ import type { Identity } from './dsl.ts';
 const supervisor = new Supervisor();
 let hostErrors = 0;
 let reporter: Awaited<ReturnType<typeof report>> | undefined;
-const pendingEvents: Event[] = [];
+const pendingEvents: (Event | Error)[] = [];
+function deliver(event: Event | Error) {
+  try {
+    if (event instanceof Error) {
+      if (reporter) {
+        reporter.error({ message: event.message, stack: event.stack });
+      } else {
+        console.error(event);
+      }
+    } else if (reporter) {
+      reporter.event(event);
+    } else if (event.kind === 'output') {
+      process[event.stream].write(event.chunk);
+    }
+  } catch (e) {
+    console.error(e);
+  }
+}
+function receive(event: Event | Error) {
+  if (reporter) {
+    deliver(event);
+  } else {
+    pendingEvents.push(event);
+  }
+}
+function flush() {
+  pendingEvents.splice(0).forEach(deliver);
+}
 type HostMessage =
   { seq: number; result: Reply; error?: Error } | { launch: Launch } | { unowned: Error } | { event: Event };
 class Host {
-  thread = new Worker(new URL('./host.ts', import.meta.url), { stdout: true, argv: process.argv.slice(2) });
+  thread = new Worker(new URL('./host.ts', import.meta.url), { argv: process.argv.slice(2) });
   seq = 0;
   pending = new Map<number, PromiseWithResolvers<Reply>>();
   exited = false;
   constructor() {
-    if (process.argv.includes('--quiet')) {
-      this.thread.stdout.resume();
-    } else {
-      this.thread.stdout.pipe(process.stderr, { end: false });
-    }
     this.thread.on('message', (message: HostMessage) => {
       if ('event' in message) {
-        if (reporter) {
-          reporter.event(message.event);
-        } else {
-          pendingEvents.push(message.event);
-        }
+        receive(message.event);
         return;
       }
       if ('launch' in message) {
@@ -42,7 +61,7 @@ class Host {
       }
       if ('unowned' in message) {
         hostErrors++;
-        reporter?.error({ message: message.unowned.message, stack: message.unowned.stack });
+        receive(message.unowned);
         return;
       }
       const { seq, result, error } = message;
@@ -120,7 +139,8 @@ async function execute(attempt: Attempt): Promise<Outcome> {
     };
   }
 }
-let worker = 0;
+let worker = 0,
+  attemptId = 0;
 async function attemptResult(blocked: boolean, attempt: Attempt): Promise<Outcome> {
   if (blocked) {
     return { status: 'skipped', expectedStatus: 'passed', errors: [], attachments: [], peakOverlap: 0 };
@@ -130,29 +150,53 @@ async function attemptResult(blocked: boolean, attempt: Attempt): Promise<Outcom
 function unexpected(result: Outcome) {
   return result.status !== 'skipped' && result.status !== result.expectedStatus;
 }
-function reached(limit: number, count: number) {
-  return limit > 0 && count >= limit;
+function flaky(retry: number, plan: Plan) {
+  return retry && plan.failOnFlakyTests;
+}
+function halt(job: Group, stop: () => boolean, limit: number, count: number) {
+  return stopping || stop() || (!job.cleanup && limit > 0 && count >= limit);
 }
 function nextIndex(group: Group, i: number) {
   return group.tests[i + 1]?.index ?? -1;
 }
+const projects = new Map<string, Plan['projects'][number]>();
+const outputs = new Map<string, number>();
 const indices = new Map<number, number>();
-function identity(plan: Plan, job: Group, i: number, parallelIndex: number, retry: number): Identity {
+function identity(job: Group, i: number, parallelIndex: number, retry: number): Identity {
   const workerIndex = indices.get(parallelIndex) ?? worker++;
   indices.set(parallelIndex, workerIndex);
-  const { title, titlePath, tags, annotations, expectTimeout, index } = job.tests[i];
-  const outputDir = join(
-    plan.outputDir,
-    `.playwright-artifacts-${workerIndex}`,
-    `test-${plan.groups.indexOf(job)}-${index}-retry-${retry}`,
-  );
+  const { title, titlePath, tags, annotations, expectTimeout, line, column } = job.tests[i];
+  const project = projects.get(job.project)!;
+  const file = titlePath[1].replace(/(\.(spec|test))?\.[^.]+$/, '');
+  const name = [
+    file,
+    ...titlePath.slice(2),
+    job.project,
+    retry ? `retry${retry}` : '',
+    job.repeat ? `repeat${job.repeat}` : '',
+  ]
+    .filter(Boolean)
+    .join('-')
+    .replace(/[^\w-]+/g, '-');
+  const base = join(project.outputDir, name.slice(0, 180) || 'test');
+  let outputDir = base;
+  while (outputs.has(outputDir)) {
+    const count = (outputs.get(base) ?? 0) + 1;
+    outputs.set(base, count);
+    outputDir = `${base}-${count}`;
+  }
+  outputs.set(outputDir, 0);
   return {
+    testId: testId(job, job.tests[i]),
+    attemptId: ++attemptId,
     title,
     titlePath,
     tags,
     annotations,
     expectTimeout,
-    project: { name: job.project, outputDir: plan.outputDir },
+    project,
+    line,
+    column,
     repeatEachIndex: job.repeat,
     file: job.file,
     retry,
@@ -174,19 +218,29 @@ function segment(job: Group, i: number) {
 async function run() {
   const plan = await start();
   if (plan.list && !plan.error) {
-    const tests = catalog(plan).suite.allTests();
-    console.log('Listing tests:');
-    for (const test of tests) {
-      console.log(`  ${label(test)}`);
-    }
-    const files = new Set(tests.map((t) => t.location.file)).size;
-    console.log(
-      `Total: ${tests.length} test${tests.length === 1 ? '' : 's'} in ${files} file${files === 1 ? '' : 's'}`,
-    );
-    return 0;
+    return list(plan);
+  }
+  return runPlan(plan);
+}
+function list(plan: Plan) {
+  flush();
+  const tests = catalog(plan).suite.allTests();
+  console.log('Listing tests:');
+  for (const test of tests) {
+    console.log(`  ${label(test)}`);
+  }
+  const files = new Set(tests.map((t) => t.location.file)).size;
+  console.log(
+    `Total: ${tests.length} test${tests.length === 1 ? '' : 's'} in ${files} file${files === 1 ? '' : 's'}`,
+  );
+  return hostErrors ? 1 : 0;
+}
+async function runPlan(plan: Plan) {
+  for (const project of plan.projects) {
+    projects.set(project.name, project);
   }
   const output = (reporter = await report(plan));
-  pendingEvents.splice(0).forEach(output.event);
+  flush();
   if (plan.error) {
     output.error({
       message: plan.error.message,
@@ -197,28 +251,45 @@ async function run() {
   if (plan.globalTimeout) {
     setTimeout(() => terminate(1), plan.globalTimeout).unref();
   }
+  try {
+    await startServers(plan);
+    await host.call({ kind: 'setup' });
+  } catch (e) {
+    output.error({
+      message: e instanceof Error ? e.message : String(e),
+      stack: e instanceof Error ? e.stack : undefined,
+    });
+    return output.finish(1);
+  }
   let failures = 0;
   async function group(job: Group, slot: number, stop: () => boolean) {
     let count = 0;
+    const blocked = new Set<number>();
     for (let start = 0; start < job.tests.length;) {
+      if (blocked.has(job.tests[start].index)) {
+        start++;
+        continue;
+      }
       const end = segment(job, start);
       for (let retry = 0; ; retry++) {
         let limit: number | undefined;
+        let affected: number[] = [];
         for (let i = start; i <= end; i++) {
-          if (stop() || reached(plan.maxFailures, failures)) {
+          if (halt(job, stop, plan.maxFailures, failures)) {
             return count;
           }
           const test = job.tests[i];
-          const id = identity(plan, job, i, slot, retry);
+          const id = identity(job, i, slot, retry);
           output.begin(id, test);
           const outcome = await attemptResult(limit !== undefined, { id, test, next: nextIndex(job, i) });
           output.end(id, outcome);
           if (unexpected(outcome)) {
             limit = test.retries;
+            affected = outcome.blocked ?? [];
           }
         }
         if (limit === undefined) {
-          if (retry && plan.failOnFlakyTests) {
+          if (flaky(retry, plan)) {
             failures++;
             count++;
           }
@@ -226,6 +297,7 @@ async function run() {
         }
         indices.delete(slot);
         if (retry >= limit) {
+          affected.forEach((i) => blocked.add(i));
           failures++;
           count++;
           break;
@@ -235,8 +307,20 @@ async function run() {
     }
     return count;
   }
+  await phases(plan, group);
+  if (stopping) {
+    return 1;
+  }
+  await host.close();
+  return output.finish(failures + hostErrors);
+}
+async function phases(plan: Plan, group: Parameters<typeof schedule>[1]) {
   const failed = new Set<string>();
   for (const groups of Map.groupBy(plan.groups, (g) => g.phase).values()) {
+    if (stopping) {
+      return 1;
+    }
+    indices.clear();
     const job = groups[0];
     if (job.dependencies.some((d) => failed.has(d))) {
       failed.add(job.project);
@@ -246,31 +330,40 @@ async function run() {
       failed.add(job.project);
     }
   }
-  await host.close();
-  failures += hostErrors;
-  return output.finish(failures);
 }
 async function shutdown() {
   stopScheduler();
+  if (stopping) {
+    return;
+  }
   try {
     await host?.close();
   } finally {
+    flush();
+    stopServers();
     await supervisor.close();
   }
 }
 function terminate(code: number) {
+  if (stopping) {
+    return;
+  }
   stopping = true;
+  stopServers();
+  flush();
   stopScheduler();
-  void Promise.allSettled([host?.thread.terminate(), supervisor.close(), reporter?.finish(1, true)]).then(
-    () => process.exit(code),
+  void Promise.allSettled([host?.thread.terminate(), supervisor.close(), reporter?.finish(1, true)]).then(() =>
+    process.exit(code),
   );
 }
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, () => terminate(signal === 'SIGINT' ? 130 : 143));
 }
 const args = process.argv.slice(2);
-if (args.includes('--debug') || args.includes('--ui')) {
-  process.exitCode = spawnSync('npx', ['playwright', 'test', ...args], { stdio: 'inherit' }).status ?? 1;
+const command = ['merge-reports', 'show-report'].includes(args[0]);
+if (command || args.some((a) => ['--watch', '--pause', '--debug', '--ui'].includes(a))) {
+  process.exitCode =
+    spawnSync('npx', ['playwright', ...(command ? args : ['test', ...args])], { stdio: 'inherit' }).status ?? 1;
 } else {
   process.exitCode = await run()
     .finally(shutdown)

@@ -1,3 +1,6 @@
+import ignore from 'ignore';
+import type { Server } from './server.ts';
+import { defaultTerminal, defaultMatch } from './defaults.ts';
 import { existsSync, statSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -7,15 +10,13 @@ import { availableParallelism } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { minimatch } from 'minimatch';
-import type { Spec, Use, Settings, Identity } from './dsl.ts';
+import type { Spec, Use, Settings } from './dsl.ts';
 import { collect, source, configurePaths, affected } from './loader.ts';
-export type Case = Pick<Identity, 'title' | 'tags' | 'annotations' | 'titlePath' | 'expectTimeout'> & {
-  line: number;
-  column: number;
-  parents: { title: string; line: number; column: number }[];
+export type Case = ReturnType<typeof metadata> & {
   index: number;
   retries: number;
   timeout: number;
+  slowed: boolean;
   skip: boolean;
   fail: boolean;
   serial: number;
@@ -27,12 +28,15 @@ export type Group = {
   project: string;
   repeat: number;
   phase: number;
+  cleanup: boolean;
   dependencies: string[];
 };
 export type Plan = {
   rootDir: string;
   configDir: string;
-  projects: object[];
+  projects: ReturnType<typeof projectInfo>[];
+  webServer?: Server | Server[];
+  preserveOutput?: string;
   quiet: boolean;
   error?: Error;
   groups: Group[];
@@ -46,6 +50,16 @@ export type Plan = {
 };
 type Pattern = string | RegExp;
 type Project = Partial<Settings> & {
+  dependency?: boolean;
+  cleanup?: boolean;
+  rootDir?: string;
+  grep?: RegExp | RegExp[];
+  grepInvert?: RegExp | RegExp[];
+  ignoreSnapshots?: boolean;
+  snapshotDir?: string;
+  snapshotPathTemplate?: string;
+  respectGitIgnore?: boolean;
+  outputDir?: string;
   metadata?: object;
   name?: string;
   testDir?: string;
@@ -55,25 +69,30 @@ type Project = Partial<Settings> & {
   testIgnore?: Pattern | Pattern[];
   dependencies?: string[];
   teardown?: string;
-  expect?: { timeout?: number };
+  expect?: { timeout?: number; toPass?: { timeout?: number; intervals?: number[] } };
 };
-type Config = Project & {
-  workers?: string | number;
-  reporter?: string | Plan['reporter'];
-  projects?: Project[];
-  globalSetup?: string | string[];
-  globalTeardown?: string | string[];
-  maxFailures?: number;
-  globalTimeout?: number;
-  failOnFlakyTests?: boolean;
-  outputDir?: string;
-  repeatEach?: number;
-  forbidOnly?: boolean;
-};
+type Config = Project &
+  Pick<Plan, 'webServer' | 'preserveOutput'> & {
+    shard?: { current: number; total: number };
+    workers?: string | number;
+    reporter?: string | Plan['reporter'];
+    projects?: Project[];
+    globalSetup?: string | string[];
+    globalTeardown?: string | string[];
+    maxFailures?: number;
+    globalTimeout?: number;
+    failOnFlakyTests?: boolean;
+    repeatEach?: number;
+    forbidOnly?: boolean;
+  };
 const str = { type: 'string' } as const;
 const bool = { type: 'boolean' } as const;
 const { values: v, positionals } = parseArgs({
-  args: process.argv.slice(2).map((arg) => (arg === '--only-changed' ? '--only-changed=HEAD' : arg)),
+  args: process.argv
+    .slice(2)
+    .map((arg, i) =>
+      arg === '--only-changed' && !process.argv[i + 3]?.match(/^[^-]/) ? '--only-changed=HEAD' : arg,
+    ),
   options: {
     grep: { ...str, short: 'g' },
     config: { ...str, short: 'c' },
@@ -114,7 +133,6 @@ const { values: v, positionals } = parseArgs({
   },
   allowPositionals: true,
 });
-export const initial = new Map<string, Spec[]>();
 export const defaults = new Map<string, Use>();
 const cleanups: (() => Promise<void>)[] = [];
 export async function finish() {
@@ -164,13 +182,35 @@ function includes(input: ReturnType<typeof paths>[number], file: string) {
   }
   return file.includes(input.pattern) || new RegExp(input.pattern, 'i').test(file);
 }
+function ignored(cwd: string, project: Project) {
+  const cache = new Map<string, ReturnType<typeof ignore>>();
+  return (path: string) => {
+    if (!(project.respectGitIgnore ?? !project.testDir)) {
+      return false;
+    }
+    let dir = cwd,
+      skip = false;
+    for (const part of path.split('/')) {
+      const file = resolve(dir, '.gitignore');
+      if (!cache.has(file)) {
+        cache.set(file, ignore().add(existsSync(file) ? readFileSync(file, 'utf8') : ''));
+      }
+      const match = cache.get(file)?.test(relative(dir, resolve(cwd, path)));
+      if (match?.ignored || match?.unignored) {
+        skip = match.ignored;
+      }
+      dir = resolve(dir, part);
+    }
+    return skip;
+  };
+}
 async function filesFor(project: Project, cwd: string) {
   const files = new Set<string>();
-  const inputs = paths(cwd);
+  const inputs = prerequisite(project) ? [] : paths(cwd);
   const selected = (file: string) => !inputs.length || inputs.some((p) => includes(p, file));
+  const skip = ignored(cwd, project);
   const accepted = (file: string) =>
-    !matches(file, project.testIgnore) &&
-    matches(file, project.testMatch ?? '**/*.{spec,test}.{ts,tsx,js,jsx,mjs,cjs,mts,cts}');
+    !matches(file, project.testIgnore) && matches(file, project.testMatch ?? defaultMatch) && !skip(file);
   const direct = inputs.filter((p) => statSync(p.file, { throwIfNoEntry: false })?.isFile());
   if (inputs.length && direct.length === inputs.length) {
     return direct
@@ -190,13 +230,13 @@ async function filesFor(project: Project, cwd: string) {
 }
 function metadata(spec: Spec, file: string, project: Project) {
   const tags = [
-    ...spec.suites.flatMap((s) => s.title.match(/@\S+/g) ?? []),
-    ...(spec.title.match(/@\S+/g) ?? []),
+    ...spec.suites.flatMap((s) => s.title.match(/(?<!\S)@\S+/g) ?? []),
+    ...(spec.title.match(/(?<!\S)@\S+/g) ?? []),
     ...spec.suites.flatMap((s) => s.tags),
   ];
   const titlePath = [
     project.name ?? '',
-    relative(process.cwd(), file),
+    relative(project.rootDir ?? process.cwd(), file),
     ...spec.suites.map((s) => s.title).filter(Boolean),
     spec.title,
   ];
@@ -226,8 +266,7 @@ function readList(file?: string) {
       return { project, path, parts };
     });
 }
-const include = readList(v['test-list']);
-const exclude = readList(v['test-list-invert']);
+let include: ReturnType<typeof readList>, exclude: ReturnType<typeof readList>;
 function listed(list: ReturnType<typeof readList>, [name, file, ...titles]: string[]) {
   return list?.some(
     ({ project, path, parts }) =>
@@ -236,10 +275,12 @@ function listed(list: ReturnType<typeof readList>, [name, file, ...titles]: stri
       parts.every((part, i) => part === titles[i]),
   );
 }
-function selected(spec: Spec, data: ReturnType<typeof metadata>, focused: boolean) {
+function selected(spec: Spec, data: ReturnType<typeof metadata>, focused: boolean, project: Project) {
   const full = [...data.titlePath, ...data.tags].join(' ');
   const match = (pat: string) => [full, spec.title].some((x) => new RegExp(pat).test(x));
   return (
+    (!project.grep || matches(full, project.grep)) &&
+    !matches(full, project.grepInvert) &&
     listed(include, data.titlePath) !== false &&
     !listed(exclude, data.titlePath) &&
     (!focused || spec.suites.some((s) => s.only)) &&
@@ -255,28 +296,24 @@ function settings(spec: Spec, p: Project) {
   };
   return spec.suites.reduce((acc, s) => ({ ...acc, ...s.settings }), base);
 }
-function testCase(
-  index: number,
-  spec: Spec,
-  data: ReturnType<typeof metadata>,
-  config: Settings,
-  serial: number,
-) {
+function testCase(index: number, spec: Spec, data: ReturnType<typeof metadata>, config: Settings, serial: number) {
   return {
     ...data,
     index,
     serial,
     retries: count(v.retries ?? config.retries),
     timeout: count(v.timeout ?? config.timeout) * (spec.suites.some((s) => s.slow) ? 3 : 1),
+    slowed: spec.suites.some((s) => s.slow),
     skip: spec.suites.some((s) => s.skip),
     fail: spec.suites.some((s) => s.fail),
   };
 }
 type Job = { file: string; project: Project; phase: number; repeat: number; lines: number[] };
 function parallelized(project: Project, spec: Spec) {
-  return (
-    project.fullyParallel || v['fully-parallel'] || spec.suites.some((s) => s.settings.mode === 'parallel')
-  );
+  return project.fullyParallel || v['fully-parallel'] || spec.suites.some((s) => s.settings.mode === 'parallel');
+}
+function prerequisite(project: Project) {
+  return project.cleanup || project.dependency;
 }
 function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], focused: boolean) {
   const groups: Group[] = [];
@@ -286,10 +323,11 @@ function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], 
   function group(index: number) {
     const g: Group = {
       file,
-      key: `${name}:${relative(process.cwd(), file)}#${repeat}:${index}`,
+      key: `${name}:${relative(project.rootDir ?? process.cwd(), file)}#${repeat}:${index}`,
       tests: [],
       project: name,
       phase,
+      cleanup: !!project.cleanup,
       repeat,
       dependencies: project.dependencies ?? [],
     };
@@ -298,7 +336,10 @@ function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], 
   }
   for (const [index, spec] of specs.entries()) {
     const data = metadata(spec, file, project);
-    if (!selected(spec, data, focused) || (lines.length && !lines.includes(spec.line))) {
+    if (
+      (!prerequisite(project) && !selected(spec, data, focused, project)) ||
+      (lines.length && !lines.includes(spec.line))
+    ) {
       continue;
     }
     const config = settings(spec, project);
@@ -343,14 +384,24 @@ function order(config: Config) {
       teardown.add(p.teardown);
     }
   }
-  for (const name of v.project ?? projects.map((p) => p.name ?? '')) {
-    add(name, []);
+  const names = projects.map((p) => p.name ?? '');
+  for (const pattern of v.project ?? names) {
+    const matched = names.filter((name) => name === pattern || minimatch(name, pattern, { nocase: true }));
+    if (!matched.length) {
+      throw Error(`Project(s) "${pattern}" not found. Available projects: ${names.join(', ')}`);
+    }
+    matched.forEach((name) => add(name, []));
   }
   for (const name of teardown) {
     sorted.delete(name);
     add(name, []);
   }
-  return [...sorted.values()];
+  const deps = new Set([...sorted.values()].flatMap((p) => p.dependencies ?? []));
+  return [...sorted.values()].map((p) => ({
+    ...p,
+    dependency: deps.has(p.name ?? ''),
+    cleanup: teardown.has(p.name ?? ''),
+  }));
 }
 async function hook(root: string, path: string) {
   const module = await import(source(resolve(root, path)) ?? path);
@@ -361,11 +412,7 @@ async function setup(config: Config, root: string) {
     return;
   }
   for (const path of [config.globalTeardown ?? []].flat()) {
-    cleanups.push(async () => {
-      await (
-        await hook(root, path)
-      )(config);
-    });
+    cleanups.push(async () => (await hook(root, path))(config));
   }
   for (const path of [config.globalSetup ?? []].flat()) {
     const cleanup = await (await hook(root, path))(config);
@@ -374,7 +421,8 @@ async function setup(config: Config, root: string) {
     }
   }
 }
-async function configure(resume: boolean) {
+export let initialize: () => Promise<void>;
+async function configure() {
   configurePaths(v.tsconfig);
   const file =
     v.config ??
@@ -385,9 +433,7 @@ async function configure(resume: boolean) {
   if (v['fast-headless']) {
     process.env.MILLWRIGHT_FAST_HEADLESS = '1';
   }
-  if (!resume) {
-    await setup(config, root);
-  }
+  initialize = () => setup(config, root);
   return { root, config: browserConfig(config) };
 }
 function browserConfig(config: Config): Config {
@@ -413,15 +459,18 @@ function browserConfig(config: Config): Config {
   return config;
 }
 function reporters(root: string, config: Config): Plan['reporter'] {
-  const value = v.reporter || config.reporter || (process.env.CI ? 'dot' : 'list');
-  const entries: Plan['reporter'] = typeof value === 'string' ? value.split(',').map((n) => [n]) : value;
+  const value = v.reporter || config.reporter || defaultTerminal;
+  const entries: Plan['reporter'] = typeof value === 'string' ? value.split(',').map((n) => [n]) : [...value];
   if (process.env.PW_TEST_REPORTER) {
     entries.push([process.env.PW_TEST_REPORTER]);
   }
   const require = createRequire(resolve(root, 'package.json'));
   return entries.map(([n, o]) => {
-    if (['json', 'junit', 'html', 'dot', 'list', 'line', 'null', 'blob', 'github'].includes(n)) {
+    if (['json', 'junit', 'dot', 'list', 'line', 'null'].includes(n)) {
       return [n, o];
+    }
+    if (['html', 'blob', 'github'].includes(n)) {
+      throw Error(`Unsupported reporter: ${n}. Use npx playwright test`);
     }
     return [source(resolve(root, n)) ?? require.resolve(n), o];
   });
@@ -439,10 +488,17 @@ function projectUse(project: Project, root: string) {
   }
   return use;
 }
-async function jobsFor(config: Config, root: string) {
+function baseURL(config: Config) {
+  if (config.webServer && !Array.isArray(config.webServer) && config.webServer.port) {
+    config.use = { baseURL: `http://localhost:${config.webServer.port}`, ...config.use };
+  }
+}
+async function jobsFor(config: Config, root: string, initial: Map<string, Spec[]>) {
   const jobs: Job[] = [];
+  baseURL(config);
   const repeats = count(v['repeat-each'] ?? config.repeatEach ?? 1);
   for (const [phase, project] of order(config).entries()) {
+    project.rootDir = projectPaths(config, root).testDir;
     const cwd = resolve(root, project.testDir ?? '.');
     defaults.set(project.name ?? '', projectUse(project, root));
     for (const file of await filesFor(project, cwd)) {
@@ -452,7 +508,7 @@ async function jobsFor(config: Config, root: string) {
       const lines = paths(cwd)
         .filter((p) => includes(p, file) && p.line)
         .map((p) => p.line);
-      for (let repeat = 0; repeat < repeats; repeat++) {
+      for (let repeat = 0; repeat < (prerequisite(project) ? 1 : repeats); repeat++) {
         jobs.push({ file, phase, project, repeat, lines });
       }
     }
@@ -462,12 +518,16 @@ async function jobsFor(config: Config, root: string) {
 function changedJobs(jobs: Job[], changed: Set<string>) {
   const selected = jobs.filter((job) => affected(job.file, changed));
   const dependencies = new Set(selected.flatMap((job) => job.project.dependencies ?? []));
+  const active = new Set(selected);
   for (const job of jobs.toReversed()) {
-    if (dependencies.has(job.project.name ?? '')) {
+    if (active.has(job) || dependencies.has(job.project.name ?? '')) {
+      if (job.project.teardown) {
+        dependencies.add(job.project.teardown);
+      }
       job.project.dependencies?.forEach((name) => dependencies.add(name));
     }
   }
-  return jobs.filter((job) => selected.includes(job) || dependencies.has(job.project.name ?? ''));
+  return jobs.filter((job) => active.has(job) || dependencies.has(job.project.name ?? ''));
 }
 function changes(cwd: string, ref: string) {
   const git = (...args: string[]) =>
@@ -483,38 +543,59 @@ function changes(cwd: string, ref: string) {
       .map((path) => resolve(root, path)),
   );
 }
-function shard(groups: Group[]) {
-  if (!v.shard) {
+function shard(groups: Group[], config: Config) {
+  const dependencies = new Set(groups.flatMap((g) => g.dependencies));
+  const roots = groups.filter((g) => !dependencies.has(g.project) && !g.cleanup);
+  const selected = new Set(partition(roots, config));
+  const required = new Set([...selected].flatMap((g) => g.dependencies));
+  for (const g of groups.toReversed()) {
+    if (required.has(g.project)) {
+      g.dependencies.forEach((d) => required.add(d));
+    }
+  }
+  return groups.filter((g) => selected.has(g) || required.has(g.project) || (selected.size && g.cleanup));
+}
+function partition(groups: Group[], config: Config) {
+  if (!v.shard && !config.shard) {
     return groups;
   }
-  const [i, n] = v.shard.split('/').map(count);
+  const [i, n] = v.shard?.split('/').map(count) ?? [config.shard?.current, config.shard?.total];
   if (!i || !n || i > n) {
     throw Error('Invalid shard');
   }
-  return groups.filter((_, j) => j % n === i - 1);
+  const size = groups.reduce((n, g) => n + g.tests.length, 0);
+  const boundary = (k: number) => Math.floor(size / n) * k + Math.min(size % n, k);
+  let offset = 0;
+  return groups.filter((g) => {
+    const start = offset;
+    offset += g.tests.length;
+    return start >= boundary(i - 1) && start < boundary(i);
+  });
 }
-export async function discover(resume = false): Promise<Plan> {
-  const { config, root } = await configure(resume);
+export async function discover(): Promise<Plan> {
+  let config: Config = {},
+    root = process.cwd();
   try {
+    ({ config, root } = await configure());
+    include = readList(v['test-list']);
+    exclude = readList(v['test-list-invert']);
     return await collectPlan(config, root);
   } catch (error) {
     return { ...buildPlan([], root, config), error: error instanceof Error ? error : Error(String(error)) };
   }
 }
 async function collectPlan(config: Config, root: string) {
-  const jobs = await jobsFor(config, root);
+  const initial = new Map<string, Spec[]>();
+  const jobs = await jobsFor(config, root, initial);
   const focused = [...initial.values()].some((specs) => specs.some((s) => s.suites.some((x) => x.only)));
   if (focused && (config.forbidOnly || v['forbid-only'])) {
     throw Error('Focused tests forbidden');
   }
-  const groups = shard(jobs.flatMap((job) => groupsFor(job, initial.get(job.file) ?? [], focused)));
-  const used = new Set(groups.map((g) => g.file));
-  for (const file of initial.keys()) {
-    if (!used.has(file)) {
-      initial.delete(file);
-    }
-  }
-  if (!groups.length && !v['pass-with-no-tests'] && !v['only-changed'] && !v.shard) {
+  const groups = shard(
+    jobs.flatMap((job) => groupsFor(job, initial.get(job.file) ?? [], focused)),
+    config,
+  );
+  if (!groups.length && !v['pass-with-no-tests'] && !v['only-changed'] && !v.shard && !config.shard) {
     throw Error(
       'No tests found' +
         (positionals.length
@@ -527,7 +608,15 @@ async function collectPlan(config: Config, root: string) {
 function projectPaths(project: Config, root: string) {
   return {
     testDir: resolve(root, project.testDir ?? '.'),
-    outputDir: resolve(root, project.outputDir ?? 'test-results'),
+    outputDir: resolve(root, v.output ?? project.outputDir ?? 'test-results'),
+  };
+}
+function snapshotSettings(project: Project, root: string) {
+  return {
+    ignoreSnapshots: !!(project.ignoreSnapshots || v['ignore-snapshots']),
+    snapshotPathTemplate: project.snapshotPathTemplate,
+    snapshotDir: resolve(root, project.snapshotDir ?? project.testDir ?? '.'),
+    toPass: project.expect?.toPass,
   };
 }
 function projectInfo(root: string, config: Config, p: Project) {
@@ -536,13 +625,14 @@ function projectInfo(root: string, config: Config, p: Project) {
   return {
     name,
     id: name,
+    ...snapshotSettings(project, root),
     metadata: project.metadata ?? {},
     ...projectPaths(project, root),
     retries: count(v.retries ?? project.retries ?? 0),
     timeout: count(v.timeout ?? project.timeout ?? 30000),
     repeatEach: count(v['repeat-each'] ?? project.repeatEach ?? 1),
     dependencies: project.dependencies ?? [],
-    testMatch: [project.testMatch ?? '**/*.@(spec|test).?(c|m)[jt]s?(x)'].flat().map(String),
+    testMatch: [project.testMatch ?? defaultMatch].flat().map(String),
     testIgnore: [project.testIgnore ?? []].flat().map(String),
   };
 }
@@ -550,6 +640,8 @@ function buildPlan(groups: Group[], root: string, config: Config): Plan {
   return {
     rootDir: projectPaths(config, root).testDir,
     configDir: root,
+    webServer: config.webServer,
+    preserveOutput: config.preserveOutput,
     quiet: !!v.quiet,
     projects: (config.projects ?? [{}]).map((p) => projectInfo(root, config, p)),
     groups,

@@ -1,9 +1,12 @@
+import { stripVTControlCharacters } from 'node:util';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { resolve, dirname, relative } from 'node:path';
+import { resolve, dirname } from 'node:path';
+import { createRequire } from 'node:module';
 import type { Plan } from './plan.ts';
 import {
   label,
   formatted,
+  type Suite,
   type Test,
   type Step,
   type Chunk,
@@ -13,6 +16,7 @@ import {
 
 export type Run = {
   plan: Plan;
+  suite: Suite;
   tests: Test[];
   results: Result[];
   errors: Diagnostic[];
@@ -41,6 +45,7 @@ function result(r: Result) {
     : undefined;
   const errors = r.errors.map((e) => ({ message: formatted(e), location: e.location }));
   return {
+    attemptId: r.attemptId,
     workerIndex: r.workerIndex,
     parallelIndex: r.parallelIndex,
     status: r.status,
@@ -54,7 +59,9 @@ function result(r: Result) {
     startTime: r.startTime,
     attachments: r.attachments.map((a) => ({
       ...a,
-      body: a.body ? Buffer.from(a.body).toString('base64') : undefined,
+      body: a.body
+        ? Buffer.from(a.body.buffer, a.body.byteOffset, a.body.byteLength).toString('base64')
+        : undefined,
     })),
     annotations: r.annotations,
     steps: nested.length ? nested : undefined,
@@ -71,56 +78,29 @@ function testRow(t: Test) {
     status: t.outcome(),
   };
 }
-type Spec = {
-  title: string;
-  ok: boolean;
-  tags: string[];
-  id: string;
-  file: string;
-  line: number;
-  column: number;
-  tests: ReturnType<typeof testRow>[];
-};
-type Group = { title: string; file: string; line: number; column: number; specs: Spec[]; suites?: Group[] };
-function child(groups: Group[], title: string, file: string, line: number, column: number) {
-  let group = groups.find((s) => s.file === file && s.title === title && s.line === line);
-  if (!group) {
-    group = { title, file, line, column, specs: [] };
-    groups.push(group);
-  }
-  return group;
-}
-function suites(run: Run) {
-  const roots: Group[] = [];
-  for (const t of run.tests) {
-    const { line, column } = t.location;
-    const file = relative(run.plan.rootDir, t.location.file);
-    let group = child(roots, file, file, 0, 0);
-    const parents = [];
-    for (let p = t.parent; p.type === 'describe' && p.parent; p = p.parent) {
-      parents.unshift(p);
-    }
-    for (const p of parents) {
-      group = child((group.suites ??= []), p.title, file, p.location?.line ?? 0, p.location?.column ?? 0);
-    }
-    let spec = group.specs.find((s) => s.title === t.title && s.line === line);
-    if (!spec) {
-      spec = {
-        title: t.title,
-        ok: true,
-        tags: t.tags.map((tag) => tag.replace(/^@/, '')),
-        id: t.id,
+function project(nodes: Suite[]): object[] {
+  return Array.from(Map.groupBy(nodes, (s) => JSON.stringify([s.title, s.location])).values(), (group) => {
+    const { title, location } = group[0];
+    const file = group[0].titlePath()[2];
+    const suites = project(group.flatMap((s) => s.suites));
+    const cases = Map.groupBy(
+      group.flatMap((s) => s.tests),
+      (t) => JSON.stringify([t.title, t.location]),
+    );
+    const specs = Array.from(cases.values(), (tests) => {
+      const { title, id, tags, location } = tests[0];
+      return {
+        ...location,
         file,
-        line,
-        column,
-        tests: [],
+        title,
+        id,
+        tags: tags.map((tag) => tag.replace(/^@/, '')),
+        ok: tests.every((t) => t.ok()),
+        tests: tests.map(testRow),
       };
-      group.specs.push(spec);
-    }
-    spec.ok &&= t.ok();
-    spec.tests.push(testRow(t));
-  }
-  return roots;
+    });
+    return { ...location, title, file, specs, suites: suites.length ? suites : undefined };
+  });
 }
 function json(run: Run) {
   const { startTime, duration, status, results, errors } = run;
@@ -129,24 +109,18 @@ function json(run: Run) {
     stats[test.outcome()]++;
   }
   const peakOverlap = results.reduce((n, r) => Math.max(n, r.peakOverlap), 0);
-  const config = { ...run.plan, groups: undefined, error: undefined, version: '1.62.1' };
-  const flat = results.map((r) => ({
-    ...r,
-    errors: r.errors.map(({ message }) => ({ message })),
-    steps: steps(r.steps),
-  }));
-  return JSON.stringify(
-    { config, suites: suites(run), errors, stats, status, peakOverlap, results: flat },
-    null,
-    2,
-  );
+  const config = {
+    ...run.plan,
+    groups: undefined,
+    webServer: undefined,
+    error: undefined,
+    version: createRequire(import.meta.url)('playwright-core/package.json').version,
+  };
+  const suites = project(run.suite.suites.flatMap((s) => s.suites));
+  return JSON.stringify({ config, suites, errors, stats, status, peakOverlap }, null, 2);
 }
 function escape(value: string) {
-  return value
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll('>', '&gt;');
+  return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;').replaceAll('>', '&gt;');
 }
 function cdata(text: string) {
   return `<![CDATA[${text.replaceAll(']]>', ']]]]><![CDATA[>')}]]>`;
@@ -156,7 +130,7 @@ function details(test: Test) {
 }
 function problem(test: Test) {
   const error = test.results.at(-1)?.error;
-  const message = error?.message ?? label(test);
+  const message = stripVTControlCharacters(error?.message ?? label(test));
   const matcher = message.match(/expect\([^\n]*?\)\.(?:not\.)?(\w+)/);
   const tag = matcher ? 'failure' : 'error';
   const type = matcher ? 'expect.' + matcher[1] : (error?.stack?.split(':')[0] ?? 'Error');
@@ -189,10 +163,9 @@ function counts(tests: Test[]) {
 }
 function junit(run: Run) {
   const rows = [];
-  for (const tests of Map.groupBy(run.tests, (t) =>
-    JSON.stringify([t.projectName, t.location.file]),
-  ).values()) {
-    const file = relative(run.plan.rootDir, tests[0].location.file);
+  for (const node of run.suite.suites.flatMap((p) => p.suites)) {
+    const tests = node.allTests();
+    const file = node.title;
     const time = tests.flatMap((t) => t.results).reduce((n, r) => n + r.duration, 0) / 1000;
     rows.push(
       `<testsuite name="${escape(file)}" timestamp="${run.startTime.toISOString()}" hostname="${escape(tests[0].projectName)}" ${counts(tests)} time="${time}">`,
@@ -200,16 +173,10 @@ function junit(run: Run) {
       '</testsuite>',
     );
   }
-  return `<testsuites ${counts(run.tests)} time="${run.duration / 1000}">\n${rows.join('\n')}\n</testsuites>`;
+  const xml = `<testsuites ${counts(run.tests)} time="${run.duration / 1000}">\n${rows.join('\n')}\n</testsuites>`;
+  return stripVTControlCharacters(xml).replace(/[^\t\n\r\u0020-\ud7ff\ue000-\ufffd\u{10000}-\u{10ffff}]/gu, '');
 }
 export function destination(plan: Plan, name: string, options?: object) {
-  if (name === 'html') {
-    const folder =
-      options && 'outputFolder' in options && typeof options.outputFolder === 'string'
-        ? options.outputFolder
-        : 'playwright-report';
-    return resolve(plan.configDir, folder, 'index.html');
-  }
   const prefix = `PLAYWRIGHT_${name.toUpperCase()}_OUTPUT_`;
   const file = process.env[prefix + 'FILE'];
   if (file) {
@@ -224,16 +191,10 @@ export function destination(plan: Plan, name: string, options?: object) {
   }
 }
 export async function publish(run: Run, name: string, file?: string) {
-  let text;
-  if (name === 'json') {
-    text = json(run);
-  } else if (name === 'junit') {
-    text = junit(run);
-  } else if (name === 'html') {
-    text = `<!doctype html><meta charset="utf-8"><title>Millwright results</title><ol>${run.tests.map((t) => `<li>${escape(label(t))}: ${t.outcome()}<pre>${escape(details(t))}</pre></li>`).join('')}</ol>`;
-  } else {
+  if (name === 'null') {
     return;
   }
+  const text = name === 'json' ? json(run) : junit(run);
   if (!file) {
     console.log(text);
     return;

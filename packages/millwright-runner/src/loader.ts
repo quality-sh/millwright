@@ -1,4 +1,4 @@
-import { Module, registerHooks, createRequire, findPackageJSON } from 'node:module';
+import { Module, stripTypeScriptTypes, registerHooks, createRequire, findPackageJSON } from 'node:module';
 import { compileFunction, constants } from 'node:vm';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { dirname, resolve, isAbsolute } from 'node:path';
@@ -16,7 +16,17 @@ export function configurePaths(path?: string) {
   tsconfig = path ? resolve(path) : undefined;
   matchers.clear();
 }
-const imports = new Map<string, Set<string>>();
+const imports = process.argv.some((arg) => arg.split('=')[0] === '--only-changed')
+  ? new Map<string, Set<string>>()
+  : undefined;
+const files = new Map<string, boolean>();
+function track(from: string, path: string) {
+  if (imports) {
+    const deps = imports.get(from) ?? new Set<string>();
+    deps.add(path);
+    imports.set(from, deps);
+  }
+}
 export function affected(file: string, changed: Set<string>, seen = new Set<string>()): boolean {
   if (changed.has(file)) {
     return true;
@@ -25,7 +35,7 @@ export function affected(file: string, changed: Set<string>, seen = new Set<stri
     return false;
   }
   seen.add(file);
-  return [...(imports.get(file) ?? [])].some((item) => affected(item, changed, seen));
+  return [...(imports?.get(file) ?? [])].some((item) => affected(item, changed, seen));
 }
 function candidates(name: string, dir: string) {
   if (name.startsWith('.') || isAbsolute(name)) {
@@ -43,7 +53,12 @@ export function source(base: string) {
   if (base.endsWith('.js')) {
     paths.splice(1, 0, base.slice(0, -3) + '.ts', base.slice(0, -3) + '.tsx');
   }
-  return paths.find((path) => statSync(path, { throwIfNoEntry: false })?.isFile());
+  return paths.find((path) => {
+    if (!files.has(path)) {
+      files.set(path, !!statSync(path, { throwIfNoEntry: false })?.isFile());
+    }
+    return files.get(path);
+  });
 }
 function project(name: string, parent: string | undefined) {
   if (!parent?.startsWith('file:') || parent.includes('/node_modules/') || name.includes(':')) {
@@ -52,51 +67,42 @@ function project(name: string, parent: string | undefined) {
   for (const base of candidates(name, dirname(fileURLToPath(parent)))) {
     const path = source(base);
     if (path) {
-      const from = fileURLToPath(parent);
-      const deps = imports.get(from) ?? new Set<string>();
-      deps.add(path);
-      imports.set(from, deps);
+      track(fileURLToPath(parent), path);
       return path;
     }
   }
 }
-function transpile(file: string, text: string) {
-  const ts: typeof import('typescript') = createRequire(import.meta.url)('typescript');
-  const cjs = /\bmodule\.exports\b|\bexport\s*=/.test(text);
-  const { outputText } = ts.transpileModule(text, {
-    fileName: file,
-    compilerOptions: {
-      module: cjs ? ts.ModuleKind.CommonJS : ts.ModuleKind.ESNext,
-      target: ts.ScriptTarget.ES2022,
-      jsx: ts.JsxEmit.React,
-      jsxFactory: 'mwElement',
-      jsxFragmentFactory: 'mwFragment',
-      esModuleInterop: true,
-      inlineSourceMap: true,
-      inlineSources: true,
-    },
-  });
-  const jsx = /\.[jt]sx$/.test(file)
-    ? `const mwFragment=Symbol.for('fragment');function mwElement(type,props,...children){return {type,props:{...props,children}}}`
-    : '';
-  return { format: cjs ? 'commonjs' : 'module', source: jsx + outputText, shortCircuit: true };
-}
-function transform(file: string, text: string) {
-  if (/\.[jt]sx$/.test(file) || /\bexport\s*=/.test(text)) {
-    return transpile(file, text);
-  }
-  if (!moduleSyntax(text)) {
+function syntax(text: string) {
+  try {
+    const tokens: string[] = [];
+    const tree = parse(text, {
+      ecmaVersion: 'latest',
+      sourceType: 'module',
+      onToken: (t) => tokens.push(t.type.label === 'name' ? text.slice(t.start, t.end) : t.type.label),
+    });
+    const esm = tree.body.some((n) => n.type === 'ImportDeclaration' || n.type.startsWith('Export'));
+    const require =
+      tokens.some((t, i) => t === 'require' && tokens[i + 1] === '(' && tokens[i - 1] !== '.') &&
+      !tokens.some((t, i) => t === 'require' && ['const', 'let', 'var', 'import', 'as'].includes(tokens[i - 1]));
+    return { esm, require };
+  } catch {
     return;
   }
-  if (/\bmodule\.exports\b/.test(text)) {
-    return transpile(file, text);
+}
+function transform(file: string, text: string) {
+  let source = text,
+    parsed = syntax(text);
+  if (!parsed && /\.tsx?$/.test(file)) {
+    source = stripTypeScriptTypes(text);
+    parsed = syntax(source);
   }
-  const format = file.endsWith('.ts') ? 'module-typescript' : 'module';
-  const prelude =
-    /\brequire\s*\(/.test(text) && !/\b(?:const|let|var|import)\s+require\b/.test(text)
-      ? `import {createRequire as mwCreateRequire} from 'node:module';const require=mwCreateRequire(import.meta.url);`
-      : '';
-  return { format, source: prelude + text, shortCircuit: true };
+  if (!parsed?.esm && !file.endsWith('x')) {
+    return;
+  }
+  const prelude = parsed?.require
+    ? `import {createRequire as mwCreateRequire} from 'node:module';const require=mwCreateRequire(import.meta.url);`
+    : '';
+  return { format: 'module', source: prelude + source, shortCircuit: true };
 }
 export function install() {
   return registerHooks({
@@ -134,20 +140,18 @@ export function install() {
     },
   });
 }
-function moduleSyntax(text: string) {
-  return /(?:^|[;\n])\s*(?:import\s*['"{*\w]|export\s+)/m.test(text);
-}
 function commonJS(file: string) {
   if (!file.endsWith('.js')) {
     return file.endsWith('.cjs');
   }
   const pkg = findPackageJSON(pathToFileURL(file));
   const text = readFileSync(file, 'utf8');
-  if (moduleSyntax(text)) {
-    const program = parse(text, { ecmaVersion: 'latest', sourceType: 'module' });
-    if (program.body.some((n) => n.type === 'ImportDeclaration' || n.type.startsWith('Export'))) {
-      return false;
-    }
+  const parsed = syntax(text);
+  if (parsed?.require && !parsed.esm) {
+    return true;
+  }
+  if (parsed?.esm) {
+    return false;
   }
   return !pkg || JSON.parse(readFileSync(pkg, 'utf8')).type !== 'module';
 }
@@ -166,9 +170,10 @@ export class CommonJS {
         if (!name.startsWith('.')) {
           return local(name);
         }
-        const path = local.resolve(name);
+        const path = source(resolve(dirname(file), name)) ?? local.resolve(name);
+        track(file, path);
         if (path.includes('/node_modules/') || !commonJS(path)) {
-          return local(name);
+          return local(path);
         }
         return this.load(path, mod);
       },
@@ -197,7 +202,7 @@ export async function collect(file: string, worker: number, modules = discoveryM
   const specs: Spec[] = [];
   const url = pathToFileURL(file);
   url.searchParams.set('mw_slot', String(worker));
-  await collection.run({ suites: [new Suite()], specs }, async () => {
+  await collection.run({ file, suites: [new Suite()], specs }, async () => {
     if (commonJS(file)) {
       modules.load(file);
     } else {

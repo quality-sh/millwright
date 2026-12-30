@@ -1,3 +1,4 @@
+import {read} from './read.mjs';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
@@ -24,7 +25,7 @@ function checkAdditional(name, run) {
   if (!run.stdout) {
     return false;
   }
-  const { results } = JSON.parse(run.stdout);
+  const { results } = read(run.stdout);
   if (name === 'artifacts-isolation') {
     return run.status === 1 && artifactWitness(results);
   }

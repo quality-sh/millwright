@@ -86,10 +86,7 @@ function output(method: string, event: unknown, result: unknown): unknown {
   if ((method === 'browser' || method === 'context') && result instanceof Object) {
     return wrap(result);
   }
-  if (
-    ['newContext', 'newPage', 'opener'].includes(method) ||
-    (method === 'waitForEvent' && pageEvent(event))
-  ) {
+  if (['newContext', 'newPage', 'opener'].includes(method) || (method === 'waitForEvent' && pageEvent(event))) {
     return Promise.resolve(result).then((v) => (v instanceof Object ? wrap(v) : v));
   }
   if ((method === 'pages' || method === 'contexts') && Array.isArray(result)) {
@@ -97,6 +94,7 @@ function output(method: string, event: unknown, result: unknown): unknown {
   }
   return result instanceof Object ? (facades.get(result) ?? result) : result;
 }
+export const beforeClose = new WeakMap<object, () => Promise<void>>();
 function wrap<T extends object>(target: T): T;
 function wrap(target: object): object {
   const existing = facades.get(target);
@@ -110,8 +108,17 @@ function wrap(target: object): object {
       return table.get(event) ?? fn;
     }
     const resume = AsyncLocalStorage.snapshot();
+    const owner = active.getStore();
     const bound = (...args: unknown[]) =>
-      resume(() => Reflect.apply(fn, proxy, eventArgs(method, event, args)));
+      resume(() => {
+        const invoke = () => Reflect.apply(fn, proxy, eventArgs(method, event, args));
+        if (method !== 'route' || !owner) {
+          return invoke();
+        }
+        return Promise.resolve()
+          .then(invoke)
+          .catch((e) => owner.deadline.reject(e));
+      });
     if (register.has(method)) {
       listeners.set(fn, table);
       table.set(event, bound);
@@ -148,6 +155,9 @@ function wrap(target: object): object {
       return (...args: unknown[]) => {
         if (key === 'newContext' || key === 'newPage') {
           checkOptions(args[0]);
+        }
+        if (key === 'close' && beforeClose.has(proxy)) {
+          return beforeClose.get(proxy)!().finally(() => Reflect.apply(value, obj, args));
         }
         bind(String(key), args);
         const result = Reflect.apply(value, obj, args);

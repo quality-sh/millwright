@@ -1,3 +1,4 @@
+import {read} from './read.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -8,7 +9,7 @@ import { resolve } from 'node:path';
 
 function run(t, source, args = [], env = {}, extension = 'ts') {
   mkdirSync('evidence', { recursive: true });
-  const dir = mkdtempSync(resolve('evidence/run-'));
+  const dir = mkdtempSync(resolve('run-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = resolve(dir, 'case.spec.' + extension);
   writeFileSync(path, source);
@@ -18,7 +19,7 @@ function run(t, source, args = [], env = {}, extension = 'ts') {
     timeout: 20000,
   });
   assert.ok(result.stdout, result.stderr || String(result.error));
-  return { ...JSON.parse(result.stdout), code: result.status };
+  return { ...read(result.stdout), code: result.status };
 }
 test('TS modules have independent slot state and step info survives await', (t) => {
   const { results, code, peakOverlap } = run(
@@ -334,7 +335,7 @@ test('project dependencies, config hooks, path aliases and reporter arrays', (t)
   const write = (name, text) => writeFileSync(resolve(dir, name), text);
   write(
     'playwright.config.mts',
-    `import {defineConfig} from 'playwright/test';export default defineConfig({workers:'10%',reporter:[['html',{outputFolder:'site'}],['json']],globalSetup:'./start.ts',globalTeardown:'./end.ts',projects:[{name:'seed',testMatch:'**/seed.spec.ts',teardown:'clean'},{name:'clean',testMatch:'**/clean.spec.ts'},{name:'main',dependencies:['seed'],use:{baseURL:'https://example.com'},testMatch:'**/main.spec.ts'}]})`,
+    `import {defineConfig} from 'playwright/test';export default defineConfig({workers:'10%',reporter:[['junit',{outputFile:'site/results.xml'}],['json']],globalSetup:'./start.ts',globalTeardown:'./end.ts',projects:[{name:'seed',testMatch:'**/seed.spec.ts',teardown:'clean'},{name:'clean',testMatch:'**/clean.spec.ts'},{name:'main',dependencies:['seed'],use:{baseURL:'https://example.com'},testMatch:'**/main.spec.ts'}]})`,
   );
   write('start.ts', `export default ()=>{process.env.INIT='yes'}`);
   write('end.ts', `import {writeFileSync} from 'node:fs';export default ()=>writeFileSync('done','ok')`);
@@ -353,11 +354,11 @@ test('project dependencies, config hooks, path aliases and reporter arrays', (t)
     encoding: 'utf8',
   });
   assert.equal(result.status, 0, result.stderr + result.stdout);
-  const { results } = JSON.parse(result.stdout);
+  const { results } = read(result.stdout);
   assert.deepEqual(
     results.map((r) => r.project.name),
     ['seed', 'main', 'main', 'clean'],
   );
   assert.ok(existsSync(resolve(dir, 'done')));
-  assert.ok(existsSync(resolve(dir, 'site/index.html')));
+  assert.ok(existsSync(resolve(dir, 'site/results.xml')));
 });

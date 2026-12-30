@@ -8,17 +8,19 @@ import {
   errorOf,
   Skip,
   type Suite,
+  type Use,
   type Spec,
   type Identity,
   type Status,
   type Attachment,
 } from './dsl.ts';
 import { install, collect, CommonJS } from './loader.ts';
-import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { isolateEnv, loadingEnv } from './isolation.ts';
 import { pool } from './client.ts';
 import { Fixtures, Scope } from './fixtures.ts';
-import { discover, finish, defaults, type Case, type Plan } from './plan.ts';
+import { discover, initialize, finish, defaults, type Case, type Plan } from './plan.ts';
 
 export type Attempt = { id: Identity; test: Case; next: number };
 export type Outcome = {
@@ -31,19 +33,20 @@ export type Outcome = {
     snippet?: string;
   }[];
   attachments: Attachment[];
+  blocked?: number[];
   peakOverlap: number;
   startTime?: Date;
   duration?: number;
   bodyStart?: number;
   bodyEnd?: number;
 };
-export type Request = { kind: 'discover' | 'close' | 'resume' } | { kind: 'attempt'; attempt: Attempt };
+export type Request = { kind: 'discover' | 'setup' | 'close' | 'resume' } | { kind: 'attempt'; attempt: Attempt };
 export type Reply = { kind: 'plan'; plan: Plan } | { kind: 'result'; outcome: Outcome } | { kind: 'closed' };
 const bodies = new Set<ActiveTest>();
 let peakOverlap = 0;
 async function bounded(info: ActiveTest, task: () => Promise<void>) {
   const timeout = Promise.withResolvers<never>();
-  const timer = setTimeout(() => timeout.reject(new Deadline('Teardown timeout')), info.timeout || 30000);
+  const timer = setTimeout(() => timeout.reject(new Deadline('Teardown timeout')), info.teardownBudget());
   try {
     await Promise.race([task(), timeout.promise]);
   } catch (e) {
@@ -53,6 +56,14 @@ async function bounded(info: ActiveTest, task: () => Promise<void>) {
   }
 }
 class Slot {
+  env = { ...process.env };
+  scratch?: string;
+  async workspace(id: Identity) {
+    const root = id.project.outputDir;
+    checkPath(root);
+    await mkdir(root, { recursive: true, mode: 0o700 });
+    return (this.scratch ??= await mkdtemp(join(root, `.playwright-artifacts-${id.workerIndex}-`)));
+  }
   last?: ActiveTest;
   file = '';
   profile = '';
@@ -70,11 +81,19 @@ class Slot {
     }
   }
 
+  async dispose() {
+    await this.close();
+    if (this.scratch) {
+      await rm(this.scratch, { recursive: true, force: true });
+    }
+  }
   specs: Spec[] = [];
   catalog = new Map<string, Spec[]>();
   modules = new CommonJS();
   scope = new Scope();
   opened = new Set<Suite>();
+  skipped = new Set<Suite>();
+  blocked?: number[];
   async before(spec: Spec, fixtures: Fixtures, entered: Suite[]) {
     for (const suite of spec.suites) {
       for (const { predicate, apply } of suite.conditions) {
@@ -83,19 +102,34 @@ class Slot {
         }
       }
     }
+    await this.open(spec, fixtures);
     await fixtures.auto();
-    for (const suite of spec.suites) {
-      if (!this.opened.has(suite)) {
-        this.opened.add(suite);
-        for (const fn of suite.beforeAll) {
-          await fixtures.invoke(fn, true);
-        }
-      }
-    }
     for (const suite of spec.suites) {
       entered.unshift(suite);
       for (const fn of suite.beforeEach) {
         await fixtures.invoke(fn);
+      }
+    }
+  }
+  async open(spec: Spec, fixtures: Fixtures) {
+    for (const suite of spec.suites) {
+      if (this.skipped.has(suite)) {
+        throw new Skip();
+      }
+      if (!this.opened.has(suite)) {
+        this.opened.add(suite);
+        try {
+          for (const fn of suite.beforeAll) {
+            await fixtures.invoke(fn, true);
+          }
+        } catch (e) {
+          if (e instanceof Skip) {
+            this.skipped.add(suite);
+          } else {
+            this.blocked = this.specs.flatMap((spec, i) => (spec.suites.includes(suite) ? [i] : []));
+          }
+          throw e;
+        }
       }
     }
   }
@@ -109,10 +143,8 @@ class Slot {
     }
   }
   async fixtures(info: ActiveTest, spec: Spec) {
-    const options = spec.suites.reduce(
-      (use, s) => ({ ...use, ...s.use }),
-      defaults.get(info.project.name) ?? {},
-    );
+    const overrides = spec.suites.reduce<Use>((use, s) => ({ ...use, ...s.use }), {});
+    const options = { ...defaults.get(info.project.name), ...overrides };
     info.project = { ...info.project, use: options };
     const profile = JSON.stringify([
       info.project.name,
@@ -126,23 +158,26 @@ class Slot {
       this.scope = new Scope();
     }
     this.profile = profile;
-    return (this.previous = new Fixtures(this.scope, info, spec.definitions, options));
+    return (this.previous = new Fixtures(this.scope, info, spec.definitions, options, overrides));
   }
   async execute(info: ActiveTest, { test, next }: Attempt) {
     this.last = info;
     const entered: Suite[] = [];
     const spec = this.specs[test.index];
     checkPath(info.outputDir);
-    await mkdir(info.outputDir, { recursive: true, mode: 0o700 });
+    info.createdOutput = !!(await mkdir(info.outputDir, { recursive: true, mode: 0o700 }));
     const fixtures = await this.fixtures(info, spec);
     info.expectedStatus = test.fail ? 'failed' : 'passed';
+    info.slowed = test.slowed;
     info.setTimeout(test.timeout);
     let bodyStart: number | undefined;
     let bodyEnd: number | undefined;
     const run = async () => {
       const args = await step('Before Hooks', 'hook', async () => {
-        await this.before(spec, fixtures, entered);
-        return fixtures.args(spec.body, [], false);
+        return Promise.race([
+          this.before(spec, fixtures, entered).then(() => fixtures.args(spec.body, [], false)),
+          info.deadline.promise,
+        ]);
       });
       if (info.status === 'timedOut') {
         return;
@@ -165,15 +200,14 @@ class Slot {
       bodyEnd = Date.now();
       bodies.delete(info);
       clearTimeout(info.timer);
-      await step('After Hooks', 'hook', () =>
-        bounded(info, () => this.after(fixtures, entered, 'afterEach')),
-      );
+      info.teardownEnd = Date.now() + (info.timeout || 30000);
+      await step('After Hooks', 'hook', () => bounded(info, () => this.after(fixtures, entered, 'afterEach')));
     }
     clearTimeout(info.timer);
     await bounded(info, () => fixtures.local.close(info));
-    const following =
-      info.status === info.expectedStatus || info.status === 'skipped' ? this.specs[next] : null;
+    const following = info.status === info.expectedStatus || info.status === 'skipped' ? this.specs[next] : null;
     const closing = [...this.opened].reverse().filter((s) => !following?.suites.includes(s));
+    info.teardownEnd = undefined;
     await bounded(info, () => this.after(fixtures, closing, 'afterAll'));
     for (const s of closing) {
       this.opened.delete(s);
@@ -182,10 +216,11 @@ class Slot {
       info.errors.push(Error('Expected to fail, but passed.'));
     }
     if (info.status !== 'skipped' && info.status !== info.expectedStatus) {
-      await this.close();
+      await this.dispose();
       slots.delete(info.parallelIndex);
     }
     return {
+      blocked: this.blocked,
       status: info.status,
       startTime: new Date(info.started),
       duration: info.duration,
@@ -199,40 +234,56 @@ class Slot {
     };
   }
 }
+let plan: Plan;
 const slots = new Map<number, Slot>();
 async function handle(request: Request): Promise<Reply> {
   if (request.kind === 'discover' || request.kind === 'resume') {
-    return { kind: 'plan', plan: await discover(request.kind === 'resume') };
+    plan = await discover();
+    return { kind: 'plan', plan };
+  }
+  if (request.kind === 'setup') {
+    await initialize();
+    return { kind: 'closed' };
   }
   if (request.kind !== 'attempt') {
-    await Promise.all([...slots.values()].map((s) => s.close()));
+    await Promise.all([...slots.values()].map((s) => s.dispose()));
     await pool.close();
     await finish();
     return { kind: 'closed' };
   }
-  const { id } = request.attempt;
+  return attempt(request.attempt);
+}
+async function attempt(task: Attempt): Promise<Reply> {
+  const { id } = task;
   let slot = slots.get(id.parallelIndex);
   if (slot?.last?.workerIndex !== id.workerIndex) {
-    await slot?.close();
+    await slot?.dispose();
     slot = new Slot();
     slots.set(id.parallelIndex, slot);
   }
-  if (slot.file !== id.file || slot.last?.project.name !== id.project.name) {
-    slot.specs = slot.catalog.get(id.file) ?? (await catalog(id, slot.modules));
+  if (slot.file !== id.file) {
+    slot.specs = slot.catalog.get(id.file) ?? (await catalog(id, slot));
     slot.catalog.set(id.file, slot.specs);
     slot.file = id.file;
   }
-  const info = new ActiveTest(id);
+  const info = new ActiveTest(id, plan, slot.env, await slot.workspace(id));
   const current = slot;
-  return { kind: 'result', outcome: await active.run(info, () => current.execute(info, request.attempt)) };
+  const outcome = await active.run(info, () => current.execute(info, task));
+  if (
+    info.createdOutput &&
+    (plan.preserveOutput === 'never' ||
+      (plan.preserveOutput === 'failures-only' && info.status === info.expectedStatus))
+  ) {
+    await rm(id.outputDir, { recursive: true, force: true });
+  }
+  return { kind: 'result', outcome };
 }
-function catalog(id: Identity, modules: CommonJS) {
-  const env = {
-    ...process.env,
+function catalog(id: Identity, slot: Slot) {
+  Object.assign(slot.env, {
     TEST_WORKER_INDEX: String(id.workerIndex),
     TEST_PARALLEL_INDEX: String(id.parallelIndex),
-  };
-  return loadingEnv.run(env, () => collect(id.file, id.workerIndex, modules));
+  });
+  return loadingEnv.run(slot.env, () => collect(id.file, id.workerIndex, slot.modules));
 }
 isolateEnv();
 for (const stream of ['stdout', 'stderr'] as const) {
@@ -241,9 +292,12 @@ for (const stream of ['stdout', 'stderr'] as const) {
     encoding?: BufferEncoding | (() => void),
     callback?: () => void,
   ) => {
+    if (typeof chunk === 'string' && typeof encoding === 'string' && !/^utf-?8$/i.test(encoding)) {
+      chunk = Buffer.from(chunk, encoding);
+    }
     const done = typeof encoding === 'function' ? encoding : callback;
     parentPort?.postMessage({
-      event: { kind: 'output', stream, chunk, slot: active.getStore()?.parallelIndex },
+      event: { kind: 'output', stream, chunk, attemptId: active.getStore()?.attemptId },
     });
     if (done) {
       process.nextTick(done);

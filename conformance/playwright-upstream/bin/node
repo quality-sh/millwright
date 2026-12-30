@@ -5,8 +5,9 @@ if [[ ${1:-} == "$MW_CLI" ]]; then
   if [[ $role == candidate ]]; then
     shift
     if [[ ${1:-} == test ]]; then shift; fi
+    if [[ ${1:-} == merge-reports || ${1:-} == show-report ]]; then role=delegate; fi
     for arg in "$@"; do
-      if [[ $arg == --debug || $arg == --ui ]]; then role=delegate; fi
+      if [[ $arg == --debug || $arg == --ui || $arg == --watch || $arg == --pause ]]; then role=delegate; fi
     done
     set -- "$MW_RUNNER" "$@"
   fi

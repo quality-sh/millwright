@@ -27,3 +27,12 @@ test('rejects empty collection and duplicate identities', () => {
   assert.throws(() => decode([], 'oracle'));
   assert.throws(() => decode([['suite',['a','a']]], 'oracle'));
 });
+
+test('core excludes only delegated suites and merged reporter variants', async () => {
+  const { coreCase } = await import('./score.mjs');
+  assert.equal(coreCase('reporter-json','created › x'),true);
+  assert.equal(coreCase('reporter-line','merged › x'),false);
+  assert.equal(coreCase('reporter-html','created › x'),false);
+  assert.equal(coreCase('playwright.ct-react','x'),false);
+  assert.equal(coreCase('deps','merged › x'),true);
+});

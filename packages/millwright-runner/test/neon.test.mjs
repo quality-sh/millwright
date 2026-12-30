@@ -1,3 +1,4 @@
+import {read} from './read.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -22,7 +23,7 @@ function project(t, source) {
       { cwd, encoding: 'utf8', timeout: 30000 },
     );
     assert.ok(p.stdout, p.stderr);
-    return { ...JSON.parse(p.stdout), code: p.status };
+    return { ...read(p.stdout), code: p.status };
   }
   return { cwd, run };
 }
