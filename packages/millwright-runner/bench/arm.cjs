@@ -41,7 +41,11 @@ function invocation(env) {
   Object.assign(env, { MW_SUT_ORIGIN: TARGET_URL, MW_ROOTS: '1', MW_RENDERER_LIMIT: '8', MW_REQUIRE_CBOR: '1' });
   const args = [join(__dirname, '../../millwright/bin/millwright.mjs'), 'test'];
   if (ARM !== 'B') { args.push('--pack-renderers'); }
-  if (ARM === 'D') { args.push('--adaptive'); }
+  if (ARM === 'D') {
+    assert.ok(['32','64','128'].includes(W));
+    env.MILLWRIGHT_SCHED = join(env.MW_BIN, 'millwright-sched');
+    args.push('--adaptive');
+  }
   return args;
 }
 main()

@@ -1,95 +1,61 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { EventEmitter } from 'node:events';
 import {
-  chromium,
   type Browser,
   type BrowserContext,
   type BrowserContextOptions,
   type Page,
   type CDPSession,
 } from 'playwright-core';
-import { limit } from './engine.ts';
-import { protect } from './isolation.ts';
-import { setTimeout as delay } from 'node:timers/promises';
+import { limit, launchProfile } from './engine.ts';
+import { beforeClose, protect } from './isolation.ts';
+import { active } from './dsl.ts';
 
 const shared = new WeakMap<Browser, Map<string, Promise<BrowserContext>>>();
-const used = new WeakMap<BrowserContext, Set<string>>();
-type Warmup = { ready: Promise<void>; remaining: number; scripts: Map<string, string>; control: CDPSession };
+type Warmup = { ready: Promise<void>; remaining: number; control: CDPSession; close: () => Promise<void> };
 const warmups = new WeakMap<BrowserContext, Warmup>();
-async function discover(page: Page, site: string, pool: Warmup) {
-  const file = process.env.MW_ASSET_MANIFEST;
-  if (!file) return;
-  const paths = new Set(
-    (await readFile(file, 'utf8')).split('\n').map((line) => '/' + line.slice(64).trim()),
-  );
-  const scripts = await page.evaluate(() =>
-    Array.from(document.scripts)
-      .filter(
-        (s) => s.src && !s.integrity && s.crossOrigin === null && (!s.type || s.type === 'text/javascript'),
-      )
-      .map((s) => [s.src, s.getAttribute('src')]),
-  );
-  for (const [src, raw] of scripts) {
-    if (!src || !raw) continue;
-    const url = new URL(src);
-    if (url.origin === site && !url.search && paths.has(url.pathname))
-      pool.scripts.set(raw, `${url.protocol}//assets.localhost:${url.port}${url.pathname}`);
-  }
-}
-function sharedScripts(html: string, pool: Warmup) {
-  if (!/<base\s+href=["']\/["']\s*\/?>/i.test(html)) return html;
-  return html.replace(/<script\s[^<>]*>/gi, (tag) => {
-    if (/\s(?:integrity|crossorigin)\b/i.test(tag) || /\stype\s*=(?!["']text\/javascript["'])/i.test(tag))
-      return tag;
-    return tag.replace(
-      /(\ssrc=["'])([^"']+)(["'])/i,
-      (_, start, src, end) => start + (pool.scripts.get(src) ?? src) + end,
-    );
-  });
-}
-const redirected = new WeakSet<Page>();
-async function redirect(page: Page, site: string, pool: Warmup) {
-  if (!pool.scripts.size || redirected.has(page)) return;
-  await pool.control.send('Browser.setPermission', {
-    permission: { name: 'loopback-network' },
-    setting: 'granted',
-    origin: site,
-  });
-  redirected.add(page);
-  const session = await page.context().newCDPSession(page);
-  session.on('Fetch.requestPaused', async ({ requestId, responseStatusCode, responseHeaders }) => {
-    const resume = () => session.send('Fetch.continueRequest', { requestId }).catch(() => {});
-    if (
-      responseStatusCode !== 200 ||
-      !responseHeaders?.some(
-        (h) => h.name.toLowerCase() === 'content-type' && h.value.startsWith('text/html'),
-      )
-    )
-      return resume();
-    try {
-      const { body, base64Encoded } = await session.send('Fetch.getResponseBody', { requestId });
-      const html = base64Encoded ? Buffer.from(body, 'base64').toString() : body;
-      const rewritten = sharedScripts(html, pool);
-      if (rewritten === html) return resume();
-      await session.send('Fetch.fulfillRequest', {
-        requestId,
-        responseCode: 200,
-        body: Buffer.from(rewritten).toString('base64'),
-        responseHeaders: responseHeaders.filter(
-          (h) =>
-            !['content-length', 'content-encoding', 'transfer-encoding', 'etag', 'digest'].includes(
-              h.name.toLowerCase(),
-            ),
-        ),
-      });
-    } catch {
-      await resume();
+async function traceProfile(context: BrowserContext, session: CDPSession, path: string) {
+  const command = await session.send('Browser.getBrowserCommandLine');
+  const args = command.arguments;
+  const events: object[] = [];
+  let host = '';
+  session.on('Tracing.dataCollected', ({ value }) => {
+    for (const event of value) {
+      const name = Reflect.get(event, 'name');
+      const args: unknown = Reflect.get(event, 'args');
+      if (name !== 'v8.compile' || !args || typeof args !== 'object') continue;
+      const data: unknown = Reflect.get(args, 'data');
+      if (data && typeof data === 'object' && String(Reflect.get(data, 'url')).includes('assets.localhost'))
+        events.push({ name, host, ...data });
     }
   });
-  await session.send('Fetch.enable', {
-    patterns: [{ resourceType: 'Document', requestStage: 'Response', urlPattern: site + '/*' }],
-  });
+  const anchors = context.pages().length;
+  const version = context.browser()?.version();
+  return async (site: string, navigate: () => ReturnType<Page['goto']>) => {
+    host = new URL(site).host;
+    await session.send('Tracing.start', {
+      categories: 'v8,disabled-by-default-v8.compile,devtools.timeline',
+    });
+    try {
+      return await navigate();
+    } finally {
+      const done = new Promise<void>((resolve) => session.once('Tracing.tracingComplete', () => resolve()));
+      await session.send('Tracing.end');
+      await done;
+      await writeFile(
+        path,
+        JSON.stringify({
+          version,
+          anchors,
+          events,
+          cbor: args.includes('--remote-debugging-pipe=cbor'),
+          lazyPaint: args.includes('--enable-begin-frame-control'),
+        }),
+      );
+    }
+  };
 }
+const traces = new WeakMap<Warmup, Awaited<ReturnType<typeof traceProfile>>>();
 async function navigate(
   page: Page,
   site: string,
@@ -106,42 +72,48 @@ async function navigate(
     pool.ready = gate.promise;
   }
   await previous;
-  const timer = setTimeout(gate.resolve, 2500);
   try {
-    await redirect(page, site, pool);
-    const response = await page.goto(url, opts);
-    if (stage === 3) await discover(page, site, pool);
-    if (stage === 2 || stage === 1) await delay(stage === 2 ? 100 : 400);
+    const trace = traces.get(pool);
+    const load = () => page.goto(url, opts);
+    const response = await (trace ? trace(site, load) : load());
+    if (stage && response?.ok()) await page.waitForLoadState('load');
     return response;
   } finally {
-    clearTimeout(timer);
     gate.resolve();
   }
 }
-async function profile(browser: Browser, options: BrowserContextOptions) {
-  const session = await browser.newBrowserCDPSession();
-  const command = await session.send('Browser.getBrowserCommandLine').finally(() => session.detach());
-  const dir = command.arguments
-    .find((a) => a.startsWith('--user-data-dir='))
-    ?.slice('--user-data-dir='.length);
-  if (!dir) throw Error('Missing Chromium profile');
-  const [port, path] = (await readFile(`${dir}/DevToolsActivePort`, 'utf8')).split('\n');
-  const connection = await chromium.connectOverCDP(`ws://127.0.0.1:${Number(port)}${path}`);
-  browser.once('disconnected', () => void connection.close());
-  const context = connection.contexts()[0];
-  if (options.extraHTTPHeaders) await context.setExtraHTTPHeaders(options.extraHTTPHeaders);
-  const anchors = await Promise.all(Array.from({ length: limit }, () => context.newPage()));
-  const control = await context.newCDPSession(anchors[0]);
-  const wrapped = protect(context);
-  warmups.set(wrapped, { ready: Promise.resolve(), remaining: 3, scripts: new Map(), control });
-  return wrapped;
+async function profile(browser: Browser, options: BrowserContextOptions, pin: string) {
+  const use = active.getStore()?.project.use;
+  const launch = { headless: use?.headless, channel: use?.channel, ...use?.launchOptions };
+  const { context, close } = await active.exit(() => launchProfile(launch, pin, options.extraHTTPHeaders));
+  try {
+    const anchors = context.pages();
+    await Promise.all(Array.from({ length: limit - anchors.length }, () => context.newPage()));
+    const control = await context.newCDPSession(context.pages()[0]);
+    const wrapped = protect(context);
+    const pool = { ready: Promise.resolve(), remaining: 3, control, close };
+    if (process.env.MW_V8_TRACE)
+      traces.set(pool, await traceProfile(context, control, process.env.MW_V8_TRACE));
+    warmups.set(wrapped, pool);
+    const previous = beforeClose.get(browser);
+    beforeClose.set(browser, async () => {
+      await Promise.all([previous?.(), close()]);
+    });
+    browser.once('disconnected', () => void close().catch(() => {}));
+    if (!browser.isConnected()) throw Error('Browser disconnected');
+    return wrapped;
+  } catch (error) {
+    await close().catch(() => {});
+    throw error;
+  }
 }
-async function acquire(browser: Browser, options: BrowserContextOptions) {
+async function acquire(browser: Browser, options: BrowserContextOptions, pin: string) {
   const cache = shared.get(browser) ?? new Map<string, Promise<BrowserContext>>();
   shared.set(browser, cache);
   const key = JSON.stringify(options);
-  const compatible = !cache.size && Object.keys(options).every((k) => k === 'extraHTTPHeaders');
-  const pending = cache.get(key) ?? (compatible ? profile(browser, options) : browser.newContext(options));
+  const compatible = Object.keys(options).every((k) => k === 'extraHTTPHeaders');
+  const pending =
+    cache.get(key) ?? (compatible ? profile(browser, options, pin) : browser.newContext(options));
   cache.set(key, pending);
   try {
     return await pending;
@@ -181,19 +153,13 @@ async function stateFor(state: BrowserContextOptions['storageState'], sut: strin
   return { cookies, origins };
 }
 async function reset(context: BrowserContext, site: string) {
-  const sites = used.get(context) ?? new Set<string>();
-  used.set(context, sites);
-  if (!sites.has(site)) {
-    sites.add(site);
-    return;
-  }
   const anchor = warmups.get(context)?.control;
   const page = anchor ? undefined : await context.newPage();
   try {
     const session = anchor ?? (await context.newCDPSession(page!));
     await session.send('Storage.clearDataForOrigin', {
       origin: site,
-      storageTypes: 'cookies,local_storage,indexeddb,cache_storage,service_workers',
+      storageTypes: 'all',
     });
   } finally {
     await page?.close();
@@ -205,7 +171,9 @@ function scopedStorage(context: BrowserContext, site: string, sut: string) {
   return {
     async cookies(urls?: string | string[]) {
       const mapped = urls === undefined ? undefined : [urls].flat().map((url) => address(url, sut, site));
-      return (await context.cookies(mapped)).filter(own);
+      return (await context.cookies(mapped))
+        .filter(own)
+        .map((c) => ({ ...c, domain: new URL(sut).hostname }));
     },
     clearCookies(options?: Parameters<BrowserContext['clearCookies']>[0]) {
       return context.clearCookies({ ...options, domain });
@@ -233,6 +201,7 @@ function pageFor(
   context: BrowserContext,
   track: (p: Page) => Page,
   pool?: Warmup,
+  base = sut,
 ) {
   const handlers = new WeakMap<Function, Function>();
   return new Proxy(page, {
@@ -245,7 +214,7 @@ function pageFor(
       }
       if (key === 'goto') {
         return (path: string, opts?: Parameters<Page['goto']>[1]) =>
-          navigate(target, site, pool, address(path, sut, site), opts);
+          navigate(target, site, pool, address(new URL(path, base).href, sut, site), opts);
       }
       const value = Reflect.get(target, key);
       if (typeof value !== 'function') {
@@ -274,6 +243,48 @@ function pageFor(
     },
   });
 }
+function fresh(origin: string) {
+  const url = new URL(origin);
+  const seed = BigInt('0x' + url.hostname.split('.')[0].replaceAll('-', '')).toString(36);
+  url.hostname = `${crypto.randomUUID()}-${seed}.localhost`;
+  return url.origin;
+}
+async function restrict(context: BrowserContext, page: Page, site: string) {
+  const url = new URL(site);
+  url.hostname = 'assets.localhost';
+  const session = await context.newCDPSession(page);
+  await session.send('Network.enable');
+  await session.send('Network.setBlockedURLs', {
+    urlPatterns: [
+      { urlPattern: site + '/*', block: false },
+      { urlPattern: url.origin + '/*', block: false },
+      { urlPattern: '*://*', block: true },
+      { urlPattern: '*://*:*/*', block: true },
+    ],
+  });
+}
+async function open(
+  browser: Browser,
+  options: BrowserContextOptions,
+  origin: string | undefined,
+  trace: boolean,
+) {
+  const { storageState, baseURL, ...settings } = options;
+  const sut = new URL(process.env.MW_SUT_ORIGIN ?? baseURL ?? '').origin;
+  if (!origin || !baseURL || new URL(baseURL).origin !== sut)
+    throw Error('Packed contexts require a registered synthetic origin and matching baseURL');
+  const rest = Object.fromEntries(Object.entries(settings).filter(([, v]) => v !== undefined));
+  const registered = new URL(origin);
+  const state = await stateFor(storageState, sut, registered.origin);
+  if (trace || state.origins.length) {
+    const context = await browser.newContext({ ...rest, storageState: state });
+    return { context, site: registered.origin, sut, dedicated: true, baseURL };
+  }
+  const site = fresh(origin);
+  const context = await acquire(browser, rest, registered.hash.slice(1));
+  await context.addCookies(state.cookies.map((c) => ({ ...c, domain: new URL(site).hostname })));
+  return { context, site, sut, dedicated: false, baseURL };
+}
 // @provenance rule: rule_mw_pack_renderers_origin_isolation
 export async function packedContext(
   browser: Browser,
@@ -281,21 +292,7 @@ export async function packedContext(
   origin?: string,
   trace = false,
 ) {
-  const { storageState, baseURL, ...rest } = options;
-  const sut = new URL(process.env.MW_SUT_ORIGIN ?? baseURL ?? '').origin;
-  if (!origin || baseURL?.replace(/\/+$/, '') !== sut) {
-    throw Error('Packed contexts require a registered synthetic origin and matching baseURL');
-  }
-  const site = new URL(origin).origin;
-  const state = await stateFor(storageState, sut, site);
-  const dedicated = trace || state.origins.length > 0;
-  const context = dedicated
-    ? await browser.newContext({ ...rest, storageState: state })
-    : await acquire(browser, rest);
-  if (!dedicated) {
-    await reset(context, site);
-    await context.addCookies(state.cookies);
-  }
+  const { context, site, sut, dedicated, baseURL } = await open(browser, options, origin, trace);
   const pages = new Map<Page, Page>();
   const storage = scopedStorage(context, site, sut);
   const events = new EventEmitter();
@@ -305,13 +302,16 @@ export async function packedContext(
     if (known) {
       return known;
     }
-    const wrapped = pageFor(page, sut, site, facade, track, warmups.get(context));
+    const wrapped = pageFor(page, sut, site, facade, track, warmups.get(context), baseURL);
     pages.set(page, wrapped);
     for (const [key, ms] of timeouts) {
       page[key](ms);
     }
     page.once('close', () => pages.delete(page));
-    page.on('popup', track);
+    page.on('popup', (p) => {
+      track(p);
+      void restrict(context, p, site).catch(() => p.close().catch(() => {}));
+    });
     events.emit('page', wrapped);
     return wrapped;
   }
@@ -320,19 +320,38 @@ export async function packedContext(
       await context.close();
       return;
     }
-    await Promise.allSettled([...pages.keys()].map((page) => page.close()));
-    await context.clearCookies({ domain: new URL(site).hostname });
-    events.removeAllListeners();
+    try {
+      await Promise.all([...pages.keys()].map((page) => page.close()));
+      await reset(context, site);
+    } catch (error) {
+      await (warmups.get(context)?.close() ?? context.close()).catch(() => {});
+      throw error;
+    } finally {
+      events.removeAllListeners();
+    }
+  }
+  let closing: Promise<void> | undefined;
+  async function newPage() {
+    if (closing) throw Error('Closed packed context');
+    const page = await context.newPage();
+    try {
+      await restrict(context, page, site);
+      if (closing) throw Error('Closed packed context');
+      return track(page);
+    } catch (error) {
+      await page.close();
+      throw error;
+    }
   }
   // @provenance rule: rule_mw_packed_facade
   const facade: BrowserContext = new Proxy(context, {
     get(target, key) {
       if (Object.hasOwn(storage, key)) return Reflect.get(storage, key);
       if (key === 'newPage') {
-        return async () => track(await context.newPage());
+        return newPage;
       }
       if (key === 'close') {
-        return close;
+        return () => (closing ??= close());
       }
       if (key === 'pages') {
         return () => [...pages.values()];
@@ -345,7 +364,7 @@ export async function packedContext(
           }
         };
       }
-      const value = Reflect.get(target, key);
+      if (key === 'then') return undefined;
       if (
         [
           'on',
@@ -357,12 +376,14 @@ export async function packedContext(
           'prependOnceListener',
         ].includes(String(key))
       ) {
-        return (event: string, ...args: unknown[]) =>
-          event === 'page'
-            ? Reflect.apply(Reflect.get(events, key), events, [event, ...args])
-            : value(event, ...args);
+        return (event: string, ...args: unknown[]) => {
+          if (event !== 'page') throw Error(`Unsupported packed event: ${event}`);
+          Reflect.apply(Reflect.get(events, key), events, [event, ...args]);
+          return facade;
+        };
       }
-      return value;
+      if (dedicated && key === 'tracing') return target.tracing;
+      throw Error(`Unsupported packed context operation: ${String(key)}`);
     },
   });
   return facade;

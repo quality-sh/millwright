@@ -16,9 +16,7 @@ export const packed = flags.includes('--pack-renderers') || env.MW_PACK_RENDERER
 export function numeric(name: string, fallback: number) {
   const i = flags.indexOf(name);
   const n = Number(
-    i >= 0
-      ? flags[i + 1]
-      : (flags.find((a) => a.startsWith(name + '='))?.split('=')[1] ?? fallback),
+    i >= 0 ? flags[i + 1] : (flags.find((a) => a.startsWith(name + '='))?.split('=')[1] ?? fallback),
   );
   if (!Number.isInteger(n) || n < 1 || n > 64) {
     throw Error(`Invalid ${name}`);
@@ -30,11 +28,6 @@ type Options = LaunchOptions & { wsPath?: string; port?: number };
 export type Launch = { options: Options; key?: string; port: MessagePort };
 // @provenance rule: rule_mw_runner_public
 async function gateway(options: Options) {
-  const disk = packed ? await mkdtemp(join(tmpdir(), 'mw-cache-')) : undefined;
-  const cleanup = () => disk && rm(disk, { recursive: true, force: true, maxRetries: 3 });
-  if (disk) {
-    options.args = [...(options.args ?? []), `--disk-cache-dir=${disk}`, '--enable-automation', '--remote-debugging-port=0'];
-  }
   const server = await chromium.launchServer({
     ...options,
     host: '127.0.0.1',
@@ -43,11 +36,7 @@ async function gateway(options: Options) {
     handleSIGINT: false,
     handleSIGTERM: false,
     handleSIGHUP: false,
-  }).catch(async error => {
-    await cleanup();
-    throw error;
   });
-  server.once('close', () => void cleanup());
   const upstream = new URL(server.wsEndpoint());
   const front = createServer((_, res) => res.writeHead(404).end());
   const path = '/' + (options.wsPath ?? upstream.pathname).replace(/^\/+/, '');
@@ -104,7 +93,10 @@ async function startProxy(binary: string) {
   if (!env.MW_SUT_ORIGIN) {
     throw Error('MW_SUT_ORIGIN required');
   }
-  const args = [env.MW_NO_ASSET_CACHE ? '--asset-cache=false' : '--asset-cache', `--sut-origin=${env.MW_SUT_ORIGIN}`];
+  const args = [
+    env.MW_NO_ASSET_CACHE ? '--asset-cache=false' : '--asset-cache',
+    `--sut-origin=${env.MW_SUT_ORIGIN}`,
+  ];
   if (packed) {
     args.push('--pack-renderers', `--renderer-limit=${limit}`);
   }
@@ -132,15 +124,21 @@ async function startProxy(binary: string) {
 }
 type ProxyInfo = Awaited<ReturnType<typeof startProxy>>;
 function shell() {
-  const path = env.MW_REAL_CHROME ?? env.CHROME_BIN ?? chromium.executablePath()
-    .replace('/chromium-', '/chromium_headless_shell-')
-    .replace('/chrome-linux64/chrome', '/chrome-headless-shell-linux64/chrome-headless-shell');
+  const path =
+    env.MW_REAL_CHROME ??
+    env.CHROME_BIN ??
+    chromium
+      .executablePath()
+      .replace('/chromium-', '/chromium_headless_shell-')
+      .replace('/chrome-linux64/chrome', '/chrome-headless-shell-linux64/chrome-headless-shell');
   return existsSync(path) ? path : undefined;
 }
 function canShim(options: Options) {
-  return process.platform === 'linux' && options.headless !== false && !options.channel && !options.executablePath;
+  return (
+    process.platform === 'linux' && options.headless !== false && !options.channel && !options.executablePath
+  );
 }
-function prepare(options: Options, proxy?: ProxyInfo) {
+function prepare(options: Options, proxy?: Pick<ProxyInfo, 'pin' | 'server'>) {
   const args = [
     ...(options.args ?? []),
     '--disable-dev-shm-usage',
@@ -169,6 +167,35 @@ function prepare(options: Options, proxy?: ProxyInfo) {
     } else if (env.MW_REQUIRE_CBOR) throw Error('Missing matching Chromium headless shell');
   }
   return { ...options, args };
+}
+export async function launchProfile(options: LaunchOptions, pin: string, headers?: Record<string, string>) {
+  const launch = prepare({ ...options }, { pin, server: '' });
+  if (
+    !env.MW_CDP_SHIM ||
+    launch.executablePath !== env.MW_CDP_SHIM ||
+    launch.env?.MW_PIPE_FORMAT !== 'cbor'
+  ) {
+    throw Error('Packed profiles require the CBOR shim');
+  }
+  const dir = await mkdtemp(join(tmpdir(), 'mw-cache-'));
+  const cleanup = () => rm(dir, { force: true, recursive: true, maxRetries: 5 });
+  try {
+    const context = await chromium.launchPersistentContext(join(dir, 'profile'), {
+      ...launch,
+      args: [...launch.args, `--disk-cache-dir=${join(dir, 'cache')}`, '--enable-automation'],
+      extraHTTPHeaders: headers,
+      handleSIGINT: false,
+      handleSIGTERM: false,
+      handleSIGHUP: false,
+    });
+    let closing: Promise<void> | undefined;
+    const close = () => (closing ??= context.close().finally(cleanup));
+    context.once('close', () => void close().catch(() => {}));
+    return { context, close };
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
 }
 export class Supervisor {
   roots = new Map<string, ReturnType<typeof gateway>>();
@@ -224,7 +251,8 @@ export class Supervisor {
         root.then((r) => r.server.once('close', forget), forget);
       }
       const { endpoint, server } = await root;
-      port.postMessage({ endpoint, origins: packed ? proxy?.origins : undefined });
+      const origins = packed ? proxy?.origins?.map((origin) => `${origin}#${proxy.pin ?? ''}`) : undefined;
+      port.postMessage({ endpoint, origins });
       port.once('message', async () => {
         await server.kill().catch(() => {});
         port.postMessage('closed');
