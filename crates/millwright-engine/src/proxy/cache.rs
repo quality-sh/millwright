@@ -32,8 +32,6 @@ impl<'a> Lease<'a> {
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
         let mut cache = self.cache.lock().unwrap();
-        // Release this reference while holding the index lock. Concurrent
-        // failed fetches must agree on which lease was last.
         let slot = self.slot.take().unwrap();
         if Arc::strong_count(&slot) == 2
             && cache.get(self.key).is_some_and(|s| Arc::ptr_eq(s, &slot))

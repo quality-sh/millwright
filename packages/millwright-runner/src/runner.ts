@@ -1,0 +1,383 @@
+#!/usr/bin/env node
+import { startServers, stopServers } from './server.ts';
+import { spawnSync } from 'node:child_process';
+import { Worker } from 'node:worker_threads';
+import { join } from 'node:path';
+import { report } from './report.ts';
+import { label, catalog, testId, type Event } from './results.ts';
+import { Supervisor, type Launch } from './engine.ts';
+import { schedule, stopScheduler } from './scheduler.ts';
+import type { Request, Outcome, Attempt, Reply } from './host.ts';
+import type { Group, Plan } from './plan.ts';
+import type { Identity } from './dsl.ts';
+
+const supervisor = new Supervisor();
+let hostErrors = 0;
+let reporter: Awaited<ReturnType<typeof report>> | undefined;
+const pendingEvents: (Event | Error)[] = [];
+function deliver(event: Event | Error) {
+  try {
+    if (event instanceof Error) {
+      if (reporter) {
+        reporter.error({ message: event.message, stack: event.stack });
+      } else {
+        console.error(event);
+      }
+    } else if (reporter) {
+      reporter.event(event);
+    } else if (event.kind === 'output') {
+      process[event.stream].write(event.chunk);
+    }
+  } catch (e) {
+    console.error(e);
+  }
+}
+function receive(event: Event | Error) {
+  if (reporter) {
+    deliver(event);
+  } else {
+    pendingEvents.push(event);
+  }
+}
+function flush() {
+  pendingEvents.splice(0).forEach(deliver);
+}
+type HostMessage =
+  { seq: number; result: Reply; error?: Error } | { launch: Launch } | { unowned: Error } | { event: Event };
+class Host {
+  thread = new Worker(new URL('./host.ts', import.meta.url), { argv: process.argv.slice(2) });
+  seq = 0;
+  pending = new Map<number, PromiseWithResolvers<Reply>>();
+  exited = false;
+  constructor() {
+    this.thread.on('message', (message: HostMessage) => {
+      if ('event' in message) {
+        receive(message.event);
+        return;
+      }
+      if ('launch' in message) {
+        void supervisor.serve(message.launch);
+        return;
+      }
+      if ('unowned' in message) {
+        hostErrors++;
+        receive(message.unowned);
+        return;
+      }
+      const { seq, result, error } = message;
+      const call = this.pending.get(seq);
+      this.pending.delete(seq);
+      if (error) {
+        call?.reject(error);
+      } else {
+        call?.resolve(result);
+      }
+    });
+    this.thread.on('error', (e) => this.fail(e));
+    this.thread.on('exit', (code) => this.fail(Error(`Worker exited unexpectedly (${code})`)));
+  }
+  fail(e: Error) {
+    this.exited = true;
+    for (const p of this.pending.values()) {
+      p.reject(e);
+    }
+    this.pending.clear();
+  }
+  call(request: Request) {
+    if (this.exited) {
+      throw Error('Worker exited unexpectedly');
+    }
+    const seq = ++this.seq;
+    const pending = Promise.withResolvers<Reply>();
+    this.pending.set(seq, pending);
+    this.thread.postMessage({ seq, request });
+    return pending.promise;
+  }
+  async close() {
+    if (this.exited) {
+      return;
+    }
+    try {
+      await this.call({ kind: 'close' });
+    } finally {
+      this.exited = true;
+      await this.thread.terminate();
+    }
+  }
+}
+let host: Host;
+let ready: Promise<Plan>;
+let stopping = false;
+function start(resume = false) {
+  host = new Host();
+  ready = host.call({ kind: resume ? 'resume' : 'discover' }).then((reply) => {
+    if (reply.kind !== 'plan') {
+      throw Error('Expected catalog');
+    }
+    return reply.plan;
+  });
+  return ready;
+}
+async function execute(attempt: Attempt): Promise<Outcome> {
+  try {
+    if (host.exited && !stopping) {
+      start(true);
+    }
+    await ready;
+    const reply = await host.call({ kind: 'attempt', attempt });
+    if (reply.kind !== 'result') {
+      throw Error('Expected outcome');
+    }
+    return reply.outcome;
+  } catch (e) {
+    return {
+      status: 'failed',
+      expectedStatus: 'passed',
+      errors: [{ message: String(e), stack: e instanceof Error ? e.stack : undefined }],
+      attachments: [],
+      peakOverlap: 0,
+    };
+  }
+}
+let worker = 0,
+  attemptId = 0;
+async function attemptResult(blocked: boolean, attempt: Attempt): Promise<Outcome> {
+  if (blocked) {
+    return { status: 'skipped', expectedStatus: 'passed', errors: [], attachments: [], peakOverlap: 0 };
+  }
+  return execute(attempt);
+}
+function unexpected(result: Outcome) {
+  return result.status !== 'skipped' && result.status !== result.expectedStatus;
+}
+function flaky(retry: number, plan: Plan) {
+  return retry && plan.failOnFlakyTests;
+}
+function halt(job: Group, stop: () => boolean, limit: number, count: number) {
+  return stopping || stop() || (!job.cleanup && limit > 0 && count >= limit);
+}
+function nextIndex(group: Group, i: number) {
+  return group.tests[i + 1]?.index ?? -1;
+}
+const projects = new Map<string, Plan['projects'][number]>();
+const outputs = new Map<string, number>();
+const indices = new Map<number, number>();
+function identity(job: Group, i: number, parallelIndex: number, retry: number): Identity {
+  const workerIndex = indices.get(parallelIndex) ?? worker++;
+  indices.set(parallelIndex, workerIndex);
+  const { title, titlePath, tags, annotations, expectTimeout, line, column } = job.tests[i];
+  const project = projects.get(job.project)!;
+  const file = titlePath[1].replace(/(\.(spec|test))?\.[^.]+$/, '');
+  const name = [
+    file,
+    ...titlePath.slice(2),
+    job.project,
+    retry ? `retry${retry}` : '',
+    job.repeat ? `repeat${job.repeat}` : '',
+  ]
+    .filter(Boolean)
+    .join('-')
+    .replace(/[^\w-]+/g, '-');
+  const base = join(project.outputDir, name.slice(0, 180) || 'test');
+  let outputDir = base;
+  while (outputs.has(outputDir)) {
+    const count = (outputs.get(base) ?? 0) + 1;
+    outputs.set(base, count);
+    outputDir = `${base}-${count}`;
+  }
+  outputs.set(outputDir, 0);
+  return {
+    testId: testId(job, job.tests[i]),
+    attemptId: ++attemptId,
+    title,
+    titlePath,
+    tags,
+    annotations,
+    expectTimeout,
+    project,
+    line,
+    column,
+    repeatEachIndex: job.repeat,
+    file: job.file,
+    retry,
+    workerIndex,
+    parallelIndex,
+    outputDir,
+  };
+}
+function segment(job: Group, i: number) {
+  const serial = job.tests[i].serial;
+  let end = i;
+  if (serial >= 0) {
+    while (job.tests[end + 1]?.serial === serial) {
+      end++;
+    }
+  }
+  return end;
+}
+async function run() {
+  const plan = await start();
+  if (plan.list && !plan.error) {
+    return list(plan);
+  }
+  return runPlan(plan);
+}
+function list(plan: Plan) {
+  flush();
+  const tests = catalog(plan).suite.allTests();
+  console.log('Listing tests:');
+  for (const test of tests) {
+    console.log(`  ${label(test)}`);
+  }
+  const files = new Set(tests.map((t) => t.location.file)).size;
+  console.log(
+    `Total: ${tests.length} test${tests.length === 1 ? '' : 's'} in ${files} file${files === 1 ? '' : 's'}`,
+  );
+  return hostErrors ? 1 : 0;
+}
+function configureProxy(plan: Plan) {
+  const env = process.env;
+  if (!env.MW_PROXY_BINARY) { return; }
+  const origins = new Set(plan.projects.flatMap(({ baseURL }) =>
+    typeof baseURL === 'string' && /^https?:/.test(baseURL) ? [new URL(baseURL).origin] : []));
+  if (origins.size === 1) { env.MW_SUT_ORIGIN ??= [...origins][0]; }
+  if (env.MW_SUT_ORIGIN) { env.MW_ASSET_PROXY = env.MW_PROXY_BINARY; }
+}
+async function runPlan(plan: Plan) {
+  configureProxy(plan);
+  for (const project of plan.projects) {
+    projects.set(project.name, project);
+  }
+  const output = (reporter = await report(plan));
+  flush();
+  if (plan.error) {
+    output.error({
+      message: plan.error.message,
+      stack: plan.error.message.startsWith('No tests found') ? String(plan.error) : plan.error.stack,
+    });
+    return output.finish(1);
+  }
+  if (plan.globalTimeout) {
+    setTimeout(() => terminate(1), plan.globalTimeout).unref();
+  }
+  try {
+    await startServers(plan);
+    await host.call({ kind: 'setup' });
+  } catch (e) {
+    output.error({
+      message: e instanceof Error ? e.message : String(e),
+      stack: e instanceof Error ? e.stack : undefined,
+    });
+    return output.finish(1);
+  }
+  let failures = 0;
+  async function group(job: Group, slot: number, stop: () => boolean) {
+    let count = 0;
+    const blocked = new Set<number>();
+    for (let start = 0; start < job.tests.length;) {
+      if (blocked.has(job.tests[start].index)) {
+        start++;
+        continue;
+      }
+      const end = segment(job, start);
+      for (let retry = 0; ; retry++) {
+        let limit: number | undefined;
+        let affected: number[] = [];
+        for (let i = start; i <= end; i++) {
+          if (halt(job, stop, plan.maxFailures, failures)) {
+            return count;
+          }
+          const test = job.tests[i];
+          const id = identity(job, i, slot, retry);
+          output.begin(id, test);
+          const outcome = await attemptResult(limit !== undefined, { id, test, next: nextIndex(job, i) });
+          output.end(id, outcome);
+          if (unexpected(outcome)) {
+            limit = test.retries;
+            affected = outcome.blocked ?? [];
+          }
+        }
+        if (limit === undefined) {
+          if (flaky(retry, plan)) {
+            failures++;
+            count++;
+          }
+          break;
+        }
+        indices.delete(slot);
+        if (retry >= limit) {
+          affected.forEach((i) => blocked.add(i));
+          failures++;
+          count++;
+          break;
+        }
+      }
+      start = end + 1;
+    }
+    return count;
+  }
+  await phases(plan, group);
+  if (stopping) {
+    return 1;
+  }
+  await host.close();
+  return output.finish(failures + hostErrors);
+}
+async function phases(plan: Plan, group: Parameters<typeof schedule>[1]) {
+  const failed = new Set<string>();
+  for (const groups of Map.groupBy(plan.groups, (g) => g.phase).values()) {
+    if (stopping) {
+      return 1;
+    }
+    indices.clear();
+    const job = groups[0];
+    if (job.dependencies.some((d) => failed.has(d))) {
+      failed.add(job.project);
+      continue;
+    }
+    if (await schedule({ ...plan, groups }, group)) {
+      failed.add(job.project);
+    }
+  }
+}
+async function shutdown() {
+  stopScheduler();
+  if (stopping) {
+    return;
+  }
+  try {
+    await host?.close();
+  } finally {
+    flush();
+    stopServers();
+    await supervisor.close();
+  }
+}
+function terminate(code: number) {
+  if (stopping) {
+    return;
+  }
+  stopping = true;
+  stopServers();
+  flush();
+  stopScheduler();
+  void Promise.allSettled([host?.thread.terminate(), supervisor.close(), reporter?.finish(1, true)]).then(() =>
+    process.exit(code),
+  );
+}
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.once(signal, () => terminate(signal === 'SIGINT' ? 130 : 143));
+}
+const args = process.argv.slice(2);
+const command = ['merge-reports', 'show-report'].includes(args[0]);
+if (command || args.some((a) => ['--watch', '--pause', '--debug', '--ui'].includes(a))) {
+  process.exitCode =
+    spawnSync('npx', ['playwright', ...(command ? args : ['test', ...args])], { stdio: 'inherit' }).status ?? 1;
+} else {
+  process.exitCode = await run()
+    .finally(shutdown)
+    .catch((error) => {
+      console.error(error);
+      return 1;
+    });
+}

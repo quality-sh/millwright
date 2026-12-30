@@ -1,0 +1,34 @@
+{
+  "name": "millwright-runner",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "bin": {
+    "millwright-runner": "src/runner.ts"
+  },
+  "scripts": {
+    "build": "tsc",
+    "lint": "eslint src test --max-warnings=0",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@playwright/test": "1.62.1",
+    "@types/pngjs": "^6.0.5",
+    "acorn": "^8.19.2",
+    "get-tsconfig": "^4.14.8",
+    "ignore": "^7.0.18",
+    "minimatch": "^11.0.31",
+    "pixelmatch": "^8.0.0",
+    "playwright-core": "1.62.1",
+    "pngjs": "^7.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "eslint": "^9",
+    "prettier": "^3",
+    "typescript": "5.9",
+    "typescript-eslint": "^8"
+  }
+}

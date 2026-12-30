@@ -38,7 +38,6 @@ pub fn isolate(cmd: &mut Command) {
     #[cfg(target_os = "linux")]
     {
         let parent = std::process::id();
-        // The spawning OS thread must outlive Chrome. Only signal-safe calls after fork.
         unsafe {
             cmd.pre_exec(move || {
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {

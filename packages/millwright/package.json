@@ -13,30 +13,18 @@
     "millwright": "./bin/millwright.mjs"
   },
   "files": [
-    "bin/millwright.mjs",
-    "src/package.json",
-    "src/*.js",
-    "src/*.mjs",
-    "!src/*.test.mjs",
-    "dist/"
+    "bin",
+    "dist"
   ],
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.22.0"
   },
   "peerDependencies": {
     "@playwright/test": ">=1.62.0 <1.63.0"
   },
-  "optionalDependencies": {
-    "@millwright/sched-linux-x64": "0.1.0",
-    "@millwright/sched-linux-x64-musl": "0.1.0",
-    "@millwright/sched-linux-arm64": "0.1.0",
-    "@millwright/sched-linux-arm64-musl": "0.1.0",
-    "@millwright/sched-darwin-arm64": "0.1.0",
-    "@millwright/sched-darwin-x64": "0.1.0",
-    "@millwright/sched-win32-x64": "0.1.0"
-  },
   "repository": {
     "type": "git",
     "url": "https://github.com/quality-sh/millwright.git"
-  }
+  },
+  "exports": "./dist/index.js"
 }

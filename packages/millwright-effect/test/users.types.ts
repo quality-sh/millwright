@@ -12,5 +12,5 @@ type Declared = HttpApiEndpoint.Errors<typeof save>
 type Exhaustive<T extends never> = T
 type AllErrorsReachPage = Exhaustive<Exclude<Declared, SaveErrors>>
 type AllHandlersPresent = Exhaustive<Exclude<Declared, ValidationError | EmailTakenError>>
-// @ts-expect-error Catching ValidationError alone leaves EmailTakenError in the channel.
-type MissingHandler = Exhaustive<Exclude<Extract<SaveErrors, Declared>, ValidationError>>
+type Unhandled = Exclude<Extract<SaveErrors, Declared>, ValidationError>
+type MissingHandler = Exhaustive<Exclude<EmailTakenError, Unhandled>>

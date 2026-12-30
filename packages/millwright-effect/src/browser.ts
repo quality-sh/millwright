@@ -37,7 +37,6 @@ export function createHttpApiObserver() {
     pending.get(fiber.id)?.unsubscribe()
     const call: Call = {
       endpoint, status: null,
-      // A response-only request or interruption may bypass transformResponse.
       unsubscribe: fiber.addObserver(() => pending.delete(fiber.id))
     }
     pending.set(fiber.id, call)
@@ -106,7 +105,6 @@ export function attachAtomRegistry(registry: AtomRegistry.AtomRegistry) {
   }
 }
 
-// 4.1.3 runs request execution and response decoding in the same endpoint fiber.
 export function instrumentAtomHttpApi(
   { observer }: ReturnType<typeof attachAtomRegistry>,
   identify: (request: HttpClientRequest.HttpClientRequest) => Endpoint

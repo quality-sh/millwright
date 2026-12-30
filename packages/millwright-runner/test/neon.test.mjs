@@ -1,0 +1,272 @@
+import {read} from './read.mjs';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { schedule } from '../src/scheduler.ts';
+
+function project(t, source) {
+  mkdirSync('evidence', { recursive: true });
+  const cwd = mkdtempSync(resolve('evidence/neon-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  writeFileSync(
+    join(cwd, 'test.spec.ts'),
+    `import {test as base,expect} from '@playwright/test';\n${source}`,
+  );
+  function run(...args) {
+    const p = spawnSync(
+      process.execPath,
+      [resolve('src/runner.ts'), '--reporter=json', ...args, 'test.spec.ts'],
+      { cwd, encoding: 'utf8', timeout: 30000 },
+    );
+    assert.ok(p.stdout, p.stderr);
+    return { ...read(p.stdout), code: p.status };
+  }
+  return { cwd, run };
+}
+
+test('nonparallel file keeps nested serial segments in order and retries the failing policy', (t) => {
+  const { run } = project(
+    t,
+    `
+    let n=0;
+    base('prefix',()=>{n++});
+    base.describe.serial('middle',()=>{
+      base.describe('retry',()=>{
+        base.describe.configure({retries:1});
+        base('first',({},info)=>{if(!info.retry){expect(n).toBe(1);throw Error('retry')}n++});
+      });
+      base('last',()=>expect(n).toBe(1));
+    });
+    base('suffix',()=>expect(n).toBe(1));
+  `,
+  );
+  const { code, results } = run('--workers=3');
+  assert.equal(code, 0, JSON.stringify(results));
+  assert.deepEqual(
+    results.map((r) => [r.title, r.status]),
+    [
+      ['prefix', 'passed'],
+      ['first', 'failed'],
+      ['last', 'skipped'],
+      ['first', 'passed'],
+      ['last', 'passed'],
+      ['suffix', 'passed'],
+    ],
+  );
+  assert.equal(new Set(results.map((r) => r.parallelIndex)).size, 1);
+});
+test('afterAll failure discards the unhealthy slot and late setup unwinds', (t) => {
+  const { run } = project(
+    t,
+    `
+    import {writeFileSync,existsSync} from 'node:fs';
+    const test=base.extend({late:async({},use)=>{await new Promise(r=>setTimeout(r,150));await use(1);writeFileSync('clean','yes')}});
+    test.describe('timeout',()=>{
+      test.describe.configure({timeout:60});
+      test('late',({late})=>{throw Error('body ran')});
+    });
+    test.describe('bad',()=>{
+      test.afterAll(()=>{throw Error('cleanup failure')});
+      test('body',async()=>{await new Promise(r=>setTimeout(r,200));expect(existsSync('clean')).toBe(true)});
+    });
+    test('fresh',()=>{});
+  `,
+  );
+  const { results } = run();
+  assert.deepEqual(
+    results.map((r) => r.status),
+    ['timedOut', 'failed', 'passed'],
+  );
+  assert.deepEqual(results[1].errors, [{ message: 'cleanup failure' }]);
+  assert.equal(new Set(results.map((r) => r.workerIndex)).size, 3);
+});
+test('fixture scanner, output directory, duplicate titles, expected failure and symlink safety', (t) => {
+  const { run, cwd } = project(
+    t,
+    `
+    const test=base.extend({url:undefined,obj:{name:'OK'}});
+    test.describe('one',()=>test('same',({url='http://demo',obj:{name},...rest}={},info)=>{
+      console.log('noise');
+      expect(url).toBe('http://demo');expect(name).toBe('OK');
+      expect(info.outputPath()).toBe(info.outputDir);
+      expect(()=>info.snapshotPath('redirect','x')).toThrow(/Symlink/);
+    }));
+    test.describe('two',()=>test('same',({},info)=>info.fail()));
+  `,
+  );
+  mkdirSync(join(cwd, 'test.spec.ts-snapshots'));
+  symlinkSync(cwd, join(cwd, 'test.spec.ts-snapshots/redirect'));
+  const { suites, results } = run();
+  assert.deepEqual(
+    suites[0].suites.map((s) => [s.title, ...s.specs.map((spec) => spec.title)]),
+    [
+      ['one', 'same'],
+      ['two', 'same'],
+    ],
+  );
+  assert.equal(results[0].status, 'passed', JSON.stringify(results));
+  assert.match(results[1].errors[0].message, /Expected to fail/);
+});
+test('zero-argument screenshots, options, animation stability, file ARIA and poll toBeOK', (t) => {
+  const { run, cwd } = project(
+    t,
+    `
+    base('snap',async({page})=>{
+      let count=0;
+      await expect.poll(()=>({ok:()=>++count===2}),{intervals:[1]}).toBeOK();
+      expect(count).toBe(2);
+      await page.setContent('<button>Pending</button>');
+      await page.evaluate(()=>setTimeout(()=>document.querySelector('button').textContent='Ready',100));
+      await expect(page.locator('body')).toMatchAriaSnapshot('- button /Read.*/');
+      await expect(page.locator('body')).toMatchAriaSnapshot({name:'button.aria.yml'});
+      await expect(page).toHaveScreenshot();
+      await expect(page).toHaveScreenshot({name:'mask.png',mask:[page.locator('button')],fullPage:true,threshold:0.2,maxDiffPixelRatio:0.01,maxDiffPixels:20});
+    });
+  `,
+  );
+  for (const args of [['-u'], []]) {
+    const { results, code } = run(...args);
+    assert.equal(code, 0, JSON.stringify(results));
+  }
+  assert.match(readFileSync(join(cwd, 'test.spec.ts-snapshots/button.aria.yml'), 'utf8'), /Ready/);
+});
+test('screenshots disable animations and require two successive stable frames on comparison', (t) => {
+  const { run } = project(
+    t,
+    `
+    import {PNG} from 'pngjs';
+    base('stable',async()=>{
+      let calls=0;
+      const options=[];
+      const target={screenshot:async opts=>{
+        calls++;
+        options.push(opts.animations);
+        const image=new PNG({width:2,height:2});
+        image.data.fill(255);
+        return PNG.sync.write(image);
+      }};
+      await expect(target).toHaveScreenshot({name:'stable.png',timeout:600});
+      expect(options).toEqual(['disabled','disabled']);
+      expect(calls).toBe(2);
+    });
+  `,
+  );
+  const updated = run('-u');
+  const compared = run();
+  assert.deepEqual(
+    [updated.code, compared.code],
+    [0, 0],
+    JSON.stringify([updated.results, compared.results]),
+  );
+});
+test('clock marker is configurable in the installed clock realm', { skip: !process.env.MW_CDP_SHIM }, (t) => {
+  const { run } = project(
+    t,
+    `
+    base('clock',async({page})=>{
+      expect(await page.evaluate(()=>Object.getOwnPropertyDescriptor(globalThis,'__MILLWRIGHT_TIMEWARP_INSTALLED__')?.configurable)).toBe(true);
+    });
+  `,
+  );
+  const old = process.env.MW_TIMEWARP_FACTOR;
+  process.env.MW_TIMEWARP_FACTOR = '2';
+  try {
+    const result = run();
+    assert.equal(result.code, 0, JSON.stringify(result.results));
+  } finally {
+    if (old) {
+      process.env.MW_TIMEWARP_FACTOR = old;
+    } else {
+      delete process.env.MW_TIMEWARP_FACTOR;
+    }
+  }
+});
+test('coordinator waits for reclaim and stop does not schedule another job', async (t) => {
+  const previous = process.env.MILLWRIGHT_COORDINATOR_URL;
+  process.env.MILLWRIGHT_COORDINATOR_URL = 'https://coord.invalid/';
+  t.after(() => {
+    if (previous) {
+      process.env.MILLWRIGHT_COORDINATOR_URL = previous;
+    } else {
+      delete process.env.MILLWRIGHT_COORDINATOR_URL;
+    }
+  });
+  const routes = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.match(url, /^https:\/\/coord\.invalid\/v1\//);
+    const route = url.split('/').pop();
+    routes.push(route);
+    if (route === 'claim') {
+      assert.equal(JSON.parse(init.body).wait_for_reclaim, true);
+    }
+    return Response.json({ action: 'stop' });
+  });
+  await schedule({ groups: [], workers: 1, maxFailures: 0 }, async () => assert.fail('unexpected job'));
+  assert.deepEqual(routes, ['register', 'claim']);
+});
+test('coordinator drain releases adaptive slots that never received admission', (t) => {
+  const { cwd } = project(t, '');
+  const binary = join(cwd, 'gate.cjs');
+  writeFileSync(
+    binary,
+    `#!/usr/bin/env node
+    require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+      const {cmd}=JSON.parse(line);
+      console.log(JSON.stringify(cmd==='quit'?{ok:true}:{ok:true,target_workers:1,violations:0,active:0,dispatches:0,completions:0}));
+    })`,
+    { mode: 0o755 },
+  );
+  const source = `import {schedule} from './src/scheduler.ts';
+    globalThis.fetch=async()=>Response.json({action:'done'});
+    process.argv.push('--adaptive');
+    await schedule({groups:[],workers:3,maxFailures:0},async()=>{throw Error('unexpected')});`;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', source], {
+    env: { ...process.env, MILLWRIGHT_SCHED: binary, MILLWRIGHT_COORDINATOR_URL: 'https://coord.invalid' },
+    timeout: 3000,
+    encoding: 'utf8',
+  });
+  assert.equal(child.status, 0, child.stderr || String(child.error));
+});
+test('SIGTERM shuts down supervised browser and scheduler processes', { timeout: 20000 }, async (t) => {
+  const { cwd } = project(
+    t,
+    `
+    base('hold',async({page})=>{
+      await page.setContent('<button>Loaded</button>');
+      console.log('runner-active');
+      await new Promise(()=>{});
+    });
+  `,
+  );
+  const child = spawn(process.execPath, [resolve('src/runner.ts'), '--adaptive', 'test.spec.ts'], { cwd });
+  t.after(() => child.kill('SIGKILL'));
+  const exited = once(child, 'exit');
+  const lines = createInterface({ input: child.stdout });
+  const active = await Promise.race([
+    exited.then(() => false),
+    (async () => {
+      for await (const line of lines) {
+        if (line === 'runner-active') {
+          return true;
+        }
+      }
+      return false;
+    })(),
+  ]);
+  assert.equal(active, true);
+  const children = readFileSync(`/proc/${child.pid}/task/${child.pid}/children`, 'utf8')
+    .trim()
+    .split(/\s+/)
+    .map(Number);
+  assert.ok(children.length >= 2);
+  child.kill('SIGTERM');
+  const [code] = await exited;
+  assert.equal(code, 143);
+  for (const pid of children) {
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  }
+});

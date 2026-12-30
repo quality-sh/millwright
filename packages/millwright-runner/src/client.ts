@@ -1,0 +1,132 @@
+import { MessageChannel, parentPort } from 'node:worker_threads';
+import { once } from 'node:events';
+import {
+  chromium as raw,
+  firefox as ff,
+  webkit as wk,
+  request as api,
+  type LaunchOptions,
+  type Browser,
+  type BrowserType,
+} from 'playwright-core';
+import { active, info } from './dsl.ts';
+import { protect, checkOptions } from './isolation.ts';
+import { numeric, type Launch } from './engine.ts';
+const roots = numeric('--roots', 1);
+function launch(options: Launch['options'], key?: string) {
+  const { port1, port2 } = new MessageChannel();
+  const ready = Promise.withResolvers<{ endpoint: string; origins?: string[] }>();
+  port1.once(
+    'message',
+    ({ endpoint, origins, error }: { endpoint: string; origins?: string[]; error?: Error }) => {
+      if (error) {
+        ready.reject(error);
+      } else {
+        ready.resolve({ endpoint, origins });
+      }
+    },
+  );
+  parentPort?.postMessage({ launch: { options, key, port: port2 } }, [port2]);
+  async function stop() {
+    port1.postMessage('close');
+    await once(port1, 'message');
+    port1.close();
+  }
+  let closing: Promise<void> | undefined;
+  const close = () => (closing ??= stop());
+  return ready.promise.then((data) => ({ ...data, close, release: () => port1.close() }));
+}
+async function connect(data: Awaited<ReturnType<typeof launch>>, key?: string) {
+  try {
+    const browser = protect(await raw.connect(data.endpoint));
+    if (key) {
+      data.release();
+    } else {
+      browser.once('disconnected', () => void data.close());
+    }
+    return browser;
+  } catch (error) {
+    await data.close();
+    throw error;
+  }
+}
+function browserType(type: BrowserType) {
+  return new Proxy(type, {
+    get(target, key) {
+      if (target === raw && key === 'launch') {
+        return async (options: LaunchOptions = {}) => {
+          const data = await launch(options);
+          return connect(data);
+        };
+      }
+      if (target === raw && key === 'launchServer') {
+        return async (options: Launch['options'] = {}) => {
+          const { endpoint, close } = await launch(options);
+          return { wsEndpoint: () => endpoint, close, kill: close };
+        };
+      }
+      const value = Reflect.get(target, key);
+      if (
+        ['launch', 'launchServer', 'launchPersistentContext', 'connect', 'connectOverCDP'].includes(
+          String(key),
+        )
+      ) {
+        return async (...args: unknown[]) => {
+          args.forEach(checkOptions);
+          const result = await Reflect.apply(value, target, args);
+          return key === 'launchServer' ? result : protect(result);
+        };
+      }
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+export const chromium = browserType(raw);
+export const firefox = browserType(ff);
+export const webkit = browserType(wk);
+export const request = new Proxy(api, {
+  get(target, key) {
+    if (key === 'newContext') {
+      return async (options: Parameters<typeof api.newContext>[0]) => {
+        checkOptions(options);
+        return api.newContext(options);
+      };
+    }
+    return Reflect.get(target, key);
+  },
+});
+class BrowserPool {
+  pending = new Map<string, Promise<Browser>>();
+  origins?: string[];
+  async connect(key: string, options: LaunchOptions) {
+    const data = await launch(options, key);
+    this.origins = data.origins;
+    return connect(data, key);
+  }
+  async get(options: LaunchOptions = {}): Promise<Browser> {
+    const key = JSON.stringify([info().parallelIndex % roots, options]);
+    let pending = this.pending.get(key);
+    if (!pending) {
+      pending = active.exit(() => this.connect(key, options));
+      this.pending.set(key, pending);
+      const forget = () => {
+        if (this.pending.get(key) === pending) {
+          this.pending.delete(key);
+        }
+      };
+      pending.then((b) => b.once('disconnected', forget), forget);
+    }
+    const browser = await pending;
+    if (!browser.isConnected()) {
+      if (this.pending.get(key) === pending) {
+        this.pending.delete(key);
+      }
+      return this.get(options);
+    }
+    return browser;
+  }
+  async close() {
+    await Promise.allSettled([...this.pending.values()].map(async (p) => (await p).close()));
+  }
+}
+export const pool = new BrowserPool();

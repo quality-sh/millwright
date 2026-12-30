@@ -1,4 +1,3 @@
-//! Loopback forward and reverse proxy with one cacheable origin.
 mod cache;
 mod tunnel;
 use crate::{invalid, Fault, Result};
@@ -531,7 +530,6 @@ async fn forward(
     strip(&mut h);
     rewrite(&mut h, &["origin", "referer"], &local, &real);
     let browser_encoding = h.get_all("accept-encoding").iter().cloned().collect();
-    // Hashes describe the original script, before transfer compression.
     if !s.manifest.is_empty() || !eligible {
         h.insert("accept-encoding", HeaderValue::from_static("identity"));
     }
@@ -730,8 +728,6 @@ async fn forward(
     Ok(downstream(response, &real, &local))
 }
 
-// A redirect keeps the original URL as V8's compilation key. Only name a
-// shared source after an anonymous request established that it is reusable.
 fn document(
     s: &Shared,
     request: &CacheKey,

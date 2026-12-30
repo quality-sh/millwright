@@ -5,8 +5,6 @@ use tokio::{
     sync::oneshot,
 };
 
-// Linux ties PDEATHSIG to the thread that called fork, not the whole runtime.
-// A dedicated owner also reaps failed launches and cancelled warmups.
 pub(super) struct Chrome {
     stop: Option<oneshot::Sender<()>>,
     owner: Option<std::thread::JoinHandle<()>>,

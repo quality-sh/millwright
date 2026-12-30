@@ -1,15 +1,10 @@
-name: Millwright CI, Conformance & 4-Arm Benchmark
+name: Millwright CI and conformance
 
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
-    inputs:
-      run_benchmarks:
-        description: "Run 4-arm synthetic + multi-page CUJ benchmarks"
-        type: boolean
-        default: true
 
 jobs:
   millwright-effect:
@@ -62,64 +57,23 @@ jobs:
       - run: PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci
       - run: npm run build
       - run: npm run typecheck
-      - run: node --test bench/runtime-hardening.test.cjs conformance/package.test.mjs
+      - run: npm ci --prefix packages/millwright-runner
+      - run: npm ci --prefix packages/millwright-effect
+      - run: npm run build --prefix packages/millwright-runner
+      - run: npm run typecheck --prefix packages/millwright-effect
+      - run: packages/millwright-runner/node_modules/.bin/eslint packages/millwright{,-runner,-effect} --max-warnings=0
+      - run: python3 scripts/check-zero-patch.py
       - name: Install Chromium headless shell
         run: |
           npx playwright install --with-deps chromium-headless-shell
-          cargo build --release --bin millwright-sched
-      - name: Run OSS unit tests and mega-stack parity (stacks, TypeScript, WebGL, Wasm)
-        run: node --test packages/millwright/src/cgroup.test.mjs bench/oss-concurrency-bench.test.js
-      - name: Run full 3-engine conformance matrix + defect/security witnesses
-        if: ${{ !cancelled() }}
-        run: npm run test:conformance
-
-  benchmark-4arm:
-    name: 4-Arm CI Benchmark (2-vCPU & 4-vCPU)
-    needs: [rust-verify, conformance]
-    if: github.event_name != 'workflow_dispatch' || inputs.run_benchmarks == true
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-      - name: Install dependencies, Rust scheduler & Chromium headless shell
+          cargo build --locked --release -p millwright-scheduler -p millwright-engine
+          echo "$PWD/target/release" >> "$GITHUB_PATH"
+          echo "MW_CDP_SHIM=$PWD/target/release/mw-cdp-shim" >> "$GITHUB_ENV"
+          echo "MW_PACKED_PROXY=$PWD/target/release/mw-asset-proxy" >> "$GITHUB_ENV"
+      - name: Runner and isolation checks
+        working-directory: packages/millwright-runner
         run: |
-          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci
-          npm run build
-          npx playwright install --with-deps chromium-headless-shell
-          cargo build --release --bin millwright-sched
-      - name: Record runner resource budget
-        run: node packages/millwright/bin/millwright.mjs --print-budget
-      - name: Run 2-vCPU (taskset -c 0,1) wait-heavy SPA & synthetic light benchmarks
-        run: |
-          BENCH_CPUS=0,1 BENCH_REPS=2 python3 bench/spa-wait/run-spa-bench.py
-          cp bench/results/summary-spa.md bench/results/summary-spa-2vcpu.md
-          WORKLOAD=light BENCH_CPUS=0,1 BENCH_REPS=2 BENCH_NS=4,8,16 python3 bench/run-4arm.py
-          cp bench/results/summary-light.md bench/results/summary-light-2vcpu.md
-      - name: Run native 4-vCPU runner wait-heavy SPA benchmark
-        run: |
-          BENCH_CPUS="" BENCH_REPS=2 python3 bench/spa-wait/run-spa-bench.py
-          cp bench/results/summary-spa.md bench/results/summary-spa-4vcpu.md
-      - name: Publish benchmark summary
-        run: |
-          {
-            echo "## Millwright Real GitHub Actions 4-Arm Benchmark Results"
-            echo ""
-            echo "Runner: \`ubuntu-latest\` ($(nproc) vCPU / $(free -h | awk '/Mem:/ {print $2}') RAM)"
-            echo ""
-            echo "### Wait-Heavy Enterprise SPA (48 journeys, ~1.05 MB immutable SPA + ~1.1s API wait — 2 vCPU via taskset -c 0,1)"
-            cat bench/results/summary-spa-2vcpu.md
-            echo ""
-            echo "### Wait-Heavy Enterprise SPA (Native 4 vCPU)"
-            cat bench/results/summary-spa-4vcpu.md
-            echo ""
-            echo "### Synthetic Light Workload (2 vCPU via taskset -c 0,1)"
-            cat bench/results/summary-light-2vcpu.md
-          } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: millwright-bench-results
-          path: bench/results/
+          npm test
+          python3 -B -m unittest discover -s test -p '*_test.py'
+          node test/conformance.mjs
+          node test/conformance.mjs --additional

@@ -193,6 +193,7 @@ async fn probe(stream: UnixStream, format: Format) -> Result<UnixStream> {
     Ok(io.into_inner())
 }
 
+// @provenance rule: rule_mw_shim_cbor
 pub async fn run() -> Result<()> {
     let factor = env::var("MW_TIMEWARP_FACTOR")
         .ok()
@@ -217,7 +218,8 @@ pub async fn run() -> Result<()> {
     }
     let input = pipe::Receiver::from_owned_fd_unchecked(unsafe { OwnedFd::from_raw_fd(3) })?;
     let out = pipe::Sender::from_owned_fd_unchecked(unsafe { OwnedFd::from_raw_fd(4) })?;
-    let controlled = frame_control(&env::args().skip(1).collect::<Vec<_>>());
+    let controlled = env::var_os("MW_NO_LAZY_PAINT").is_none()
+        && frame_control(&env::args().skip(1).collect::<Vec<_>>());
     let (mut child, io) = match connect(format, controlled).await {
         Err(e) if format == Format::Cbor && env::var_os("MW_REQUIRE_CBOR").is_none() => {
             eprintln!("CBOR unavailable: {e}; retrying JSON");

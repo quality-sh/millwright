@@ -34,6 +34,8 @@ mod tests {
         assert!(scheduler.active());
     }
 
+    // @provenance verification: examples
+    // @provenance rule: rule_mw_render_capture
     #[test]
     fn serialized_detach() {
         let mut scheduler = BrowserBeginFrameScheduler::default();
@@ -174,7 +176,6 @@ mod regression {
         assert!(reply.get("result").is_none());
     }
     // @provenance verification: examples
-    // @provenance rule: rule_mw_render_capture
     // @provenance rule: rule_mw_render_callbacks
     #[test]
     fn navigation_burst_skips_display_until_capture() {

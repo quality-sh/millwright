@@ -1,0 +1,333 @@
+import { parentPort } from 'node:worker_threads';
+import {
+  active,
+  step,
+  checkPath,
+  Deadline,
+  ActiveTest,
+  errorOf,
+  Skip,
+  type Suite,
+  type Use,
+  type Spec,
+  type Identity,
+  type Status,
+  type Attachment,
+} from './dsl.ts';
+import { install, collect, CommonJS } from './loader.ts';
+import { join } from 'node:path';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { isolateEnv, loadingEnv } from './isolation.ts';
+import { pool } from './client.ts';
+import { Fixtures, Scope, fixtureScope } from './fixtures.ts';
+import { discover, initialize, finish, defaults, type Case, type Plan } from './plan.ts';
+
+export type Attempt = { id: Identity; test: Case; next: number };
+export type Outcome = {
+  status: Status;
+  expectedStatus: Status;
+  errors: {
+    message: string;
+    stack?: string;
+    location?: { file: string; line: number; column: number };
+    snippet?: string;
+  }[];
+  attachments: Attachment[];
+  blocked?: number[];
+  peakOverlap: number;
+  startTime?: Date;
+  duration?: number;
+  bodyStart?: number;
+  bodyEnd?: number;
+};
+export type Request = { kind: 'discover' | 'setup' | 'close' | 'resume' } | { kind: 'attempt'; attempt: Attempt };
+export type Reply = { kind: 'plan'; plan: Plan } | { kind: 'result'; outcome: Outcome } | { kind: 'closed' };
+const bodies = new Set<ActiveTest>();
+let peakOverlap = 0;
+async function bounded(info: ActiveTest, task: () => Promise<void>) {
+  const timeout = Promise.withResolvers<never>();
+  const timer = setTimeout(() => timeout.reject(new Deadline('Teardown timeout')), info.teardownBudget());
+  try {
+    await Promise.race([task(), timeout.promise]);
+  } catch (e) {
+    info.record(e);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+class Slot {
+  env = { ...process.env };
+  scratch?: string;
+  async workspace(id: Identity) {
+    const root = id.project.outputDir;
+    checkPath(root);
+    await mkdir(root, { recursive: true, mode: 0o700 });
+    return (this.scratch ??= await mkdtemp(join(root, `.playwright-artifacts-${id.workerIndex}-`)));
+  }
+  last?: ActiveTest;
+  file = '';
+  profile = '';
+  previous?: Fixtures;
+  async close() {
+    const fixtures = this.previous;
+    if (fixtures) {
+      const { info } = fixtures;
+      await active.run(info, async () => {
+        await bounded(info, () => this.after(fixtures, [...this.opened].reverse(), 'afterAll'));
+        this.opened.clear();
+        await bounded(info, () => this.scope.close(info));
+      });
+      this.previous = undefined;
+    }
+  }
+
+  async dispose() {
+    await this.close();
+    if (this.scratch) {
+      await rm(this.scratch, { recursive: true, force: true });
+    }
+  }
+  specs: Spec[] = [];
+  catalog = new Map<string, Spec[]>();
+  modules = new CommonJS();
+  scope = new Scope();
+  opened = new Set<Suite>();
+  skipped = new Set<Suite>();
+  blocked?: number[];
+  async before(spec: Spec, fixtures: Fixtures, entered: Suite[]) {
+    for (const suite of spec.suites) {
+      for (const { predicate, apply } of suite.conditions) {
+        if (await predicate(await fixtures.args(predicate, [], false), fixtures.info)) {
+          apply();
+        }
+      }
+    }
+    await this.open(spec, fixtures);
+    await fixtures.auto();
+    for (const suite of spec.suites) {
+      entered.unshift(suite);
+      for (const fn of suite.beforeEach) {
+        await fixtures.invoke(fn);
+      }
+    }
+  }
+  async open(spec: Spec, fixtures: Fixtures) {
+    for (const suite of spec.suites) {
+      if (this.skipped.has(suite)) {
+        throw new Skip();
+      }
+      if (!this.opened.has(suite)) {
+        this.opened.add(suite);
+        try {
+          for (const fn of suite.beforeAll) {
+            await fixtures.invoke(fn, true);
+          }
+        } catch (e) {
+          if (e instanceof Skip) {
+            this.skipped.add(suite);
+          } else {
+            this.blocked = this.specs.flatMap((spec, i) => (spec.suites.includes(suite) ? [i] : []));
+          }
+          throw e;
+        }
+      }
+    }
+  }
+  async after(fixtures: Fixtures, hooks: Suite[], kind: 'afterAll' | 'afterEach') {
+    for (const fn of hooks.flatMap((s) => s[kind])) {
+      try {
+        await fixtures.invoke(fn, kind === 'afterAll');
+      } catch (e) {
+        fixtures.info.record(e instanceof Skip ? Error(`Cannot skip in ${kind}`) : e);
+      }
+    }
+  }
+  async fixtures(info: ActiveTest, spec: Spec) {
+    const overrides = spec.suites.reduce<Use>((use, s) => ({ ...use, ...s.use }), {});
+    const options = { ...defaults.get(info.project.name), ...overrides };
+    info.project = { ...info.project, use: options };
+    const profile = JSON.stringify([
+      info.project.name,
+      options.browserName,
+      options.launchOptions,
+      options.channel,
+      options.headless,
+    ]);
+    if ((this.profile && this.profile !== profile) || this.scope.disconnected()) {
+      await this.close();
+      this.scope = new Scope();
+    }
+    this.profile = profile;
+    return (this.previous = new Fixtures(this.scope, info, spec.definitions, options, overrides));
+  }
+  async execute(info: ActiveTest, { test, next }: Attempt) {
+    this.last = info;
+    const entered: Suite[] = [];
+    const spec = this.specs[test.index];
+    checkPath(info.outputDir);
+    info.createdOutput = !!(await mkdir(info.outputDir, { recursive: true, mode: 0o700 }));
+    const fixtures = await this.fixtures(info, spec);
+    info.expectedStatus = test.fail ? 'failed' : 'passed';
+    info.slowed = test.slowed;
+    info.setTimeout(test.timeout);
+    let bodyStart: number | undefined;
+    let bodyEnd: number | undefined;
+    const run = async () => {
+      const args = await step('Before Hooks', 'hook', async () => {
+        return Promise.race([
+          this.before(spec, fixtures, entered).then(() => fixtures.args(spec.body, [], false)),
+          info.deadline.promise,
+        ]);
+      });
+      if (info.status === 'timedOut') {
+        return;
+      }
+      bodyStart = Date.now();
+      bodies.add(info);
+      peakOverlap = Math.max(peakOverlap, bodies.size);
+      await spec.body(args, info);
+      await new Promise<void>((r) => setImmediate(r));
+    };
+    if (test.skip) {
+      info.status = 'skipped';
+      info.expectedStatus = 'skipped';
+    } else {
+      try {
+        await Promise.race([run(), info.deadline.promise]);
+      } catch (e) {
+        info.record(e);
+      }
+      bodyEnd = Date.now();
+      bodies.delete(info);
+      clearTimeout(info.timer);
+      info.teardownEnd = Date.now() + (info.timeout || 30000);
+      await step('After Hooks', 'hook', () => bounded(info, () => this.after(fixtures, entered, 'afterEach')));
+    }
+    clearTimeout(info.timer);
+    await bounded(info, () => fixtures.local.close(info));
+    const following = info.status === info.expectedStatus || info.status === 'skipped' ? this.specs[next] : null;
+    const closing = [...this.opened].reverse().filter((s) => !following?.suites.includes(s));
+    info.teardownEnd = undefined;
+    await bounded(info, () => this.after(fixtures, closing, 'afterAll'));
+    for (const s of closing) {
+      this.opened.delete(s);
+    }
+    if (info.status === 'passed' && info.expectedStatus === 'failed') {
+      info.errors.push(Error('Expected to fail, but passed.'));
+    }
+    if (info.status !== 'skipped' && info.status !== info.expectedStatus) {
+      await this.dispose();
+      slots.delete(info.parallelIndex);
+    }
+    return {
+      blocked: this.blocked,
+      status: info.status,
+      startTime: new Date(info.started),
+      duration: info.duration,
+      bodyStart,
+      bodyEnd,
+      expectedStatus: info.expectedStatus,
+      errors: info.errors.map((e) => ({ message: e.message, stack: e.stack })),
+      annotations: info.annotations,
+      attachments: info.attachments,
+      peakOverlap,
+    };
+  }
+}
+let plan: Plan;
+const slots = new Map<number, Slot>();
+function outputOwner() {
+  const owner = active.getStore(),
+    scope = fixtureScope.getStore();
+  if (owner && scope?.closed && slots.get(owner.parallelIndex)?.scope === scope) {
+    return;
+  }
+  return owner?.attemptId;
+}
+async function handle(request: Request): Promise<Reply> {
+  if (request.kind === 'discover' || request.kind === 'resume') {
+    plan = await discover();
+    return { kind: 'plan', plan };
+  }
+  if (request.kind === 'setup') {
+    await initialize();
+    return { kind: 'closed' };
+  }
+  if (request.kind !== 'attempt') {
+    await Promise.all([...slots.values()].map((s) => s.dispose()));
+    await pool.close();
+    await finish();
+    return { kind: 'closed' };
+  }
+  return attempt(request.attempt);
+}
+async function attempt(task: Attempt): Promise<Reply> {
+  const { id } = task;
+  let slot = slots.get(id.parallelIndex);
+  if (slot?.last?.workerIndex !== id.workerIndex) {
+    await slot?.dispose();
+    slot = new Slot();
+    slots.set(id.parallelIndex, slot);
+  }
+  if (slot.file !== id.file) {
+    slot.specs = slot.catalog.get(id.file) ?? (await catalog(id, slot));
+    slot.catalog.set(id.file, slot.specs);
+    slot.file = id.file;
+  }
+  const info = new ActiveTest(id, plan, slot.env, await slot.workspace(id));
+  const current = slot;
+  const outcome = await active.run(info, () => current.execute(info, task));
+  if (
+    info.createdOutput &&
+    (plan.preserveOutput === 'never' ||
+      (plan.preserveOutput === 'failures-only' && info.status === info.expectedStatus))
+  ) {
+    await rm(id.outputDir, { recursive: true, force: true });
+  }
+  return { kind: 'result', outcome };
+}
+function catalog(id: Identity, slot: Slot) {
+  Object.assign(slot.env, {
+    TEST_WORKER_INDEX: String(id.workerIndex),
+    TEST_PARALLEL_INDEX: String(id.parallelIndex),
+  });
+  return loadingEnv.run(slot.env, () => collect(id.file, id.workerIndex, slot.modules));
+}
+isolateEnv();
+for (const stream of ['stdout', 'stderr'] as const) {
+  process[stream].write = (
+    chunk: string | Uint8Array,
+    encoding?: BufferEncoding | (() => void),
+    callback?: () => void,
+  ) => {
+    if (typeof chunk === 'string' && typeof encoding === 'string' && !/^utf-?8$/i.test(encoding)) {
+      chunk = Buffer.from(chunk, encoding);
+    }
+    const done = typeof encoding === 'function' ? encoding : callback;
+    parentPort?.postMessage({
+      event: { kind: 'output', stream, chunk, attemptId: outputOwner() },
+    });
+    if (done) {
+      process.nextTick(done);
+    }
+    return true;
+  };
+}
+function contain(e: unknown) {
+  const owner = active.getStore();
+  if (!owner) {
+    parentPort?.postMessage({ unowned: errorOf(e) });
+    return;
+  }
+  owner.deadline.reject(e);
+}
+process.on('unhandledRejection', contain);
+process.on('uncaughtException', contain);
+install();
+parentPort?.on('message', async ({ seq, request }: { seq: number; request: Request }) => {
+  try {
+    parentPort?.postMessage({ seq, result: await handle(request) });
+  } catch (e) {
+    parentPort?.postMessage({ seq, error: errorOf(e) });
+  }
+});
