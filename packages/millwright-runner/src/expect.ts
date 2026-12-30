@@ -98,16 +98,22 @@ async function screenshot(target: Page | Locator, input: string | Shot = {}, opt
   );
   let last: PNG | undefined;
   let bytes = Buffer.alloc(0);
+  const timeout = options.timeout ?? info().expectTimeout;
+  const end = Date.now() + timeout;
   const pass = await poll(async () => {
-    bytes = Buffer.from(await target.screenshot({ ...capture, type: 'png' }));
+    bytes = Buffer.from(
+      await target.screenshot({
+        animations: 'disabled',
+        ...capture,
+        type: 'png',
+        timeout: Math.max(1, end - Date.now()),
+      }),
+    );
     const image = PNG.sync.read(bytes);
-    if (!update) {
-      return !!expected && compare(expected, image, options);
-    }
     const stable = !!last && compare(last, image, options);
     last = image;
-    return stable;
-  }, options.timeout);
+    return stable && (update || (!!expected && compare(expected, image, options)));
+  }, timeout);
   if (pass && update) {
     await atomic(path, bytes);
   }

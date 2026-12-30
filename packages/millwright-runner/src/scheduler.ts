@@ -205,22 +205,21 @@ export async function schedule(
   const adaptive = process.argv.includes('--adaptive');
   const gate = (scheduler = adaptive || env.MILLWRIGHT_SCHED ? new Admission(plan.workers) : undefined);
   let failures = 0;
+  let drained = false;
   let change = Promise.withResolvers<void>();
   function wake() {
     change.resolve();
     change = Promise.withResolvers<void>();
   }
   async function loop(slot: number) {
-    while (!queue.stopped) {
+    while (!queue.stopped && !drained) {
       if (adaptive && gate && slot >= gate.target) {
         await change.promise;
         continue;
       }
       const lease = await queue.claim();
       if (!lease) {
-        if (!queue.url) {
-          queue.stopped = true;
-        }
+        drained = true;
         wake();
         return;
       }

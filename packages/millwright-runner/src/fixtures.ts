@@ -82,7 +82,10 @@ async function exposeClock(page: Page) {
   }
   function describeClock(scale: number) {
     if (Reflect.get(globalThis, Symbol.for('millwright.timewarp'))) {
-      Object.defineProperty(globalThis, '__MILLWRIGHT_TIMEWARP_INSTALLED__', { value: scale });
+      Object.defineProperty(globalThis, '__MILLWRIGHT_TIMEWARP_INSTALLED__', {
+        value: scale,
+        configurable: true,
+      });
     }
   }
   await page.addInitScript(describeClock, factor);
