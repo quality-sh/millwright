@@ -1,0 +1,78 @@
+import json
+import os
+from pathlib import Path
+import subprocess as sp
+import sys
+import time
+
+from score import score
+
+here = Path(__file__).resolve().parent
+sys.path.insert(0, str(here.parents[1] / 'packages/millwright-runner/bench'))
+from measure import cg, w, arm, file, read, counter, memory, drain
+
+
+def events():
+    records = []
+    path = Path(str(file) + '.events')
+    if path.exists():
+        for line in path.read_text().splitlines():
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                records.append({'corrupt': True})
+    return records
+
+
+def run():
+    limits = {name: read(name) for name in ('memory.max', 'memory.swap.max', 'cpu.max')}
+    if list(limits.values()) != ['8589934592', '0', '400000 100000'] or read('cgroup.procs'):
+        raise RuntimeError(limits)
+    peaks = {'node': 0, 'chromium': 0}
+    start = time.monotonic()
+    proc = sp.Popen(['timeout', '-k', '5', '420', 'bash', str(here / 'arm.sh')])
+    try:
+        while proc.poll() is None:
+            for name, value in memory().items():
+                peaks[name] = max(peaks[name], value)
+            time.sleep(.1)
+    finally:
+        elapsed = time.monotonic() - start
+        sp.run(['sudo', 'tee', cg / 'cgroup.kill'], input=b'1\n', check=True)
+        drain()
+    records = events()
+    rows = {}
+    for event in records:
+        if 'attemptKey' in event:
+            row = rows.setdefault(event['attemptKey'], {})
+            if 'status' in row and 'status' in event:
+                row['duplicate'] = True
+            row.update(event)
+    catalog = next((e['catalog'] for e in records if 'catalog' in e), [])
+    reference = file.parent / f'{w}-catalog.json'
+    if arm == 'stock':
+        reference.write_text(json.dumps(catalog))
+    web = arm in ('stock', 'isolated', 'packed')
+    expected = json.loads(reference.read_text()) if web else catalog
+    verdict = records[-1].get('verdict') if records else None
+    if (sorted(expected) != sorted(catalog) or any(e.get('corrupt') or e.get('fatal') for e in records)
+            or any(r.get('duplicate') for r in rows.values()) or not peaks['chromium']
+            or (web and (len(expected) < 64 or not peaks['node']))):
+        verdict = 'invalid'
+    kills = counter('memory.events', 'oom_kill')
+    oom = counter('memory.events', 'oom')
+    result = score(list(rows.values()), expected, w, elapsed, proc.returncode, kills or oom, verdict)
+    stats = Path(str(file) + '.stats')
+    try:
+        proxy = json.loads(stats.read_text()) if stats.exists() else None
+    except json.JSONDecodeError:
+        proxy = None
+    result.update(arm=arm, W=w, limits=limits, memory_peak=int(read('memory.peak')),
+                  oom_kill=kills, oom=oom, cpu_s=counter('cpu.stat', 'usage_usec') / 1e6,
+                  rss_peak_bytes=peaks, proxy=proxy, verdict=verdict)
+    print(json.dumps(result), flush=True)
+    file.write_text(json.dumps(result))
+
+
+if __name__ == '__main__':
+    run()
