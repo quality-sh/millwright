@@ -270,3 +270,32 @@ test('SIGTERM shuts down supervised browser and scheduler processes', { timeout:
     assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
   }
 });
+
+test('deferred retries use the highest matching count on the latest failure', (t) => {
+  const {cwd, run} = project(t, `
+    import {appendFileSync} from 'node:fs';
+    base('first',({},info)=>{appendFileSync('order','a');throw Error(info.retry?'other':'temporary')});
+    base('second',()=>appendFileSync('order','b'));
+  `);
+  writeFileSync(join(cwd,'playwright.config.mjs'), `export default {retryStrategy:'deferred',retries:[{count:1},{condition:/temporary/g,count:3}]}`);
+  const {code,results} = run();
+  assert.equal(code,1);
+  assert.equal(results.length,3);
+  assert.equal(readFileSync(join(cwd,'order'),'utf8'),'aba');
+});
+
+test('pooled browser lists only the calling worker’s contexts', (t) => {
+  const { run } = project(t, `
+    import {writeFileSync,existsSync} from 'node:fs';
+    for (const i of [0,1]) base('context '+i,async ({browser})=>{
+      const context = await browser.newContext();
+      writeFileSync('ready'+i,'');
+      await expect.poll(()=>existsSync('ready'+(1-i))).toBe(true);
+      expect(browser.contexts()).toHaveLength(1);
+      await context.close();
+      expect(browser.contexts()).toHaveLength(0);
+    });
+  `);
+  const { code, results } = run('--workers=2', '--fully-parallel', '--roots=1');
+  assert.equal(code, 0, JSON.stringify(results));
+});

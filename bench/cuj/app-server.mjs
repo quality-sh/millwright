@@ -1,10 +1,8 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 
-// Self-contained multi-route SaaS Analytics Dashboard server for realistic CUJ E2E benchmarking.
-// Features real HttpOnly cookie auth, async filtered API endpoints, tenant-scoped CRUD, detail views, and logout.
 
-const sessions = new Map(); // sid -> { user, panels: [...] }
+const sessions = new Map();
 
 function parseCookies(req) {
   const header = req.headers.cookie || '';
@@ -201,7 +199,6 @@ export function startCujServer(port = 0) {
 
     if (req.method === 'GET' && url.pathname === '/api/panels') {
       const q = (url.searchParams.get('q') || '').toLowerCase();
-      // Realistic API backend latency (60ms)
       await new Promise(r => setTimeout(r, 60));
       const panels = q
         ? session.panels.filter(p => p.title.toLowerCase().includes(q))

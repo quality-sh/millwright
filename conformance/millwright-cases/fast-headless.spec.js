@@ -1,7 +1,5 @@
 import { test, expect } from '@playwright/test';
 
-// Verifies opt-in --fast-headless preserves desktop hover/pointer media queries
-// (via merged --blink-settings) while skipping image decoding.
 
 // @provenance verification: examples
 // @provenance rule: rule_mw_fast_headless_media_parity

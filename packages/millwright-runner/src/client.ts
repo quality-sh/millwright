@@ -103,6 +103,7 @@ class BrowserPool {
     this.origins = data.origins;
     return connect(data, key);
   }
+  // @provenance rule: rule_mw_pool_crash_respawn
   async get(options: LaunchOptions = {}): Promise<Browser> {
     const key = JSON.stringify([info().parallelIndex % roots, options]);
     let pending = this.pending.get(key);

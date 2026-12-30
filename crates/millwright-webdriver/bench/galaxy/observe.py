@@ -29,7 +29,6 @@ def pytest_configure(config):
     if not hasattr(config, "workerinput"):
         return
     record("worker", parent=os.getppid(), worker=config.workerinput["workerid"])
-    # The upstream Remote factory has no environment knob for the CfT path.
     options = Options.to_capabilities
 
     def pinned(self):
@@ -45,13 +44,9 @@ def pytest_configure(config):
     def measured(self, driver_command, params=None):
         nonlocal first
         if first and driver_command == Command.NEW_SESSION:
-            # Avoid overflowing ChromeDriver's TCP accept backlog. No barrier
-            # or hold after session creation; the actual overlap is measured.
             time.sleep(int(config.workerinput["workerid"][2:]) * 0.04)
             first = False
         if driver_command == Command.NEW_SESSION:
-            # Both drivers see the same filesystem. Selenium Grid's ZIP
-            # transfer extension isn't available on standalone ChromeDriver.
             self.file_detector = UselessFileDetector()
         if driver_command == Command.QUIT:
             record("end", sid=self.session_id)

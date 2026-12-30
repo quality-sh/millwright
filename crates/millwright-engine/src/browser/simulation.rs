@@ -149,7 +149,7 @@ pub(super) fn trace(method: &str, params: &Value, events: &Events) {
     }
 }
 
-// @provenance verification: property
+// @provenance verification: examples
 // @provenance rule: rule_mw_pool_crash_respawn
 #[tokio::test(start_paused = true)]
 async fn simultaneous_replacement_after_disconnect() {
@@ -222,8 +222,6 @@ async fn screenshot_recovers_when_navigation_replaces_surface() {
     peer.await.unwrap();
 }
 
-// @provenance verification: property
-// @provenance rule: rule_mw_webdriver_context
 #[tokio::test(start_paused = true)]
 async fn burst_close_crash_and_timeout() {
     let (tx, mut requests) = mpsc::channel::<Request>(128);
@@ -366,8 +364,6 @@ async fn early_frame_world_waits_for_injection() {
     assert_eq!(call.await.unwrap().unwrap(), json!(42));
 }
 
-// @provenance verification: examples
-// @provenance rule: rule_mw_packed_facade
 #[tokio::test(start_paused = true)]
 async fn packed_teardown_releases_renderer_input_before_destroying_dialog_owner() {
     let (mut page, mut requests, state, _) = closing_page();

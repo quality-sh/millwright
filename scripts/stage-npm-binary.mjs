@@ -1,7 +1,4 @@
 #!/usr/bin/env node
-// Stages the compiled Rust `millwright-sched` release binary into its platform-specific
-// npm optionalDependency package directory (`dist/npm/@millwright/sched-<os>-<arch>`),
-// matching the esbuild / Biome / Provenance prebuilt distribution pattern.
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -51,6 +48,14 @@ const destBin = path.join(binDir, target.bin);
 fs.copyFileSync(srcBin, destBin);
 if (!target.bin.endsWith('.exe'))
   fs.chmodSync(destBin, 0o755);
+
+if (!target.bin.endsWith('.exe')) {
+  for (const name of ['mw-cdp-shim', 'mw-asset-proxy', 'mw-daemon']) {
+    const dest = path.join(binDir, name);
+    fs.copyFileSync(path.join(path.dirname(srcBin), name), dest);
+    fs.chmodSync(dest, 0o755);
+  }
+}
 
 const pkgManifest = {
   name: target.pkg,

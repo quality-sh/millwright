@@ -1,7 +1,6 @@
 use millwright_scheduler::*;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
-/// Deterministic xorshift64* PRNG for reproducible DST fault injection.
 struct Rng(u64);
 impl Rng {
     fn new(seed: u64) -> Self {
@@ -49,7 +48,6 @@ fn explore_bfs(initial: SchedulerState, mutant: Mutant, max_states: usize) -> Ex
     while let Some((state, path)) = queue.pop_front() {
         let mut transitions: Vec<(String, SchedulerState, bool)> = Vec::new();
 
-        // 1. Dispatch onto each slot.
         for slot in 0..state.workers {
             let mut nxt = state.clone();
             let eff = nxt.dispatch(Some(slot), mutant);
@@ -59,10 +57,9 @@ fn explore_bfs(initial: SchedulerState, mutant: Mutant, max_states: usize) -> Ex
             }
         }
 
-        // 2. Deliver completions for BOTH live leases AND stale/unknown/already-terminal leases.
         let mut candidate_tokens: Vec<LeaseToken> =
             state.slots.iter().filter_map(|s| s.active_lease).collect();
-        // Inject stale tokens from terminal_log + synthetic unknown token.
+
         for (tok, _) in state.terminal_log.iter().take(2) {
             candidate_tokens.push(*tok);
         }
@@ -103,7 +100,6 @@ fn explore_bfs(initial: SchedulerState, mutant: Mutant, max_states: usize) -> Ex
             }
         }
 
-        // 3. Explicit cancel.
         {
             let mut nxt = state.clone();
             if nxt.cancel() == TransitionEffect::Changed {
@@ -111,7 +107,6 @@ fn explore_bfs(initial: SchedulerState, mutant: Mutant, max_states: usize) -> Ex
             }
         }
 
-        // 4. Enter teardown phase.
         {
             let mut nxt = state.clone();
             if nxt.enter_teardown_phase() == TransitionEffect::Changed {
@@ -203,7 +198,6 @@ fn two_test_model(
 // @provenance rule: rule_mw_sched_safety_invariants
 #[test]
 fn exhaustive_bfs_clean_model_and_all_8_mutants_caught() {
-    // Clean model: immediate retries, 2 workers, 2 tests, 1 retry each.
     let clean = explore_bfs(
         two_test_model(RetryStrategy::Immediate, Some(1), 2),
         Mutant::None,
@@ -224,7 +218,6 @@ fn exhaustive_bfs_clean_model_and_all_8_mutants_caught() {
         clean.states, clean.edges
     );
 
-    // Clean model: isolated retries + project concurrency limit = 1.
     let clean_iso = explore_bfs(
         two_test_model(RetryStrategy::Isolated, None, 1),
         Mutant::None,
@@ -240,7 +233,6 @@ fn exhaustive_bfs_clean_model_and_all_8_mutants_caught() {
         clean_iso.states, clean_iso.edges
     );
 
-    // Clean model: serial suite (2 tests) + teardown test under maxFailures = 1.
     let serial_teardown = SchedulerState::new(
         2,
         RetryStrategy::Immediate,
@@ -288,7 +280,6 @@ fn exhaustive_bfs_clean_model_and_all_8_mutants_caught() {
         clean_st.states, clean_st.edges
     );
 
-    // Verify all 8 single-fault mutants produce counterexamples.
     let mutant_cases = [
         (
             Mutant::DoubleLease,
@@ -400,17 +391,14 @@ fn max_failures_exempts_teardown_phase_and_rewrites_inflight_to_interrupted() {
     assert_eq!(l0.worker_index, 0);
     assert_eq!(l1.worker_index, 1);
 
-    // Test 0 fails -> hits maxFailures=1, drops queued test 2 without emitting skipped.
     st.complete(l0, AttemptOutcome::Failed, false, Mutant::None);
     assert_eq!(st.stopped_reason, Some(StopReason::MaxFailures));
     assert!(st.queue.is_empty());
     assert!(st.tests[&2].results.is_empty());
 
-    // In-flight test 1 completes -> rewritten to Interrupted (`dispatcher.ts:336`).
     st.complete(l1, AttemptOutcome::Passed, false, Mutant::None);
     assert_eq!(st.tests[&1].results[0].2, AttemptOutcome::Interrupted);
 
-    // Teardown phase still runs despite maxFailures (`tasks.ts:400`)!
     assert_eq!(st.enter_teardown_phase(), TransitionEffect::Changed);
     assert_eq!(
         st.dispatch(Some(0), Mutant::None),
@@ -419,7 +407,7 @@ fn max_failures_exempts_teardown_phase_and_rewrites_inflight_to_interrupted() {
     let lt = st.slots[0].active_lease.unwrap();
     assert_eq!(lt.test_id, 3);
     assert_eq!(lt.slot, 0);
-    // Worker 0 failed so teardown gets fresh worker_index 2!
+
     assert_eq!(lt.worker_index, 2);
     st.complete(lt, AttemptOutcome::Passed, false, Mutant::None);
     assert_eq!(st.tests[&3].results[0].2, AttemptOutcome::Passed);
@@ -437,7 +425,7 @@ fn dst_fault_injection_2000_seeds() {
 
     for seed in 1u64..=2000 {
         let mut rng = Rng::new(seed);
-        let workers = 1 + rng.gen_range(6); // 1..=6 slots
+        let workers = 1 + rng.gen_range(6);
         let strategy = if rng.gen_range(2) == 0 {
             RetryStrategy::Immediate
         } else {
@@ -496,7 +484,6 @@ fn dst_fault_injection_2000_seeds() {
 
             let action = rng.gen_range(100);
             if action < 40 {
-                // Dispatch
                 st.dispatch(None, Mutant::None);
                 for s in &st.slots {
                     if let Some(tok) = s.active_lease {
@@ -506,7 +493,6 @@ fn dst_fault_injection_2000_seeds() {
                     }
                 }
             } else if action < 75 {
-                // Complete an active lease
                 let active: Vec<LeaseToken> =
                     st.slots.iter().filter_map(|s| s.active_lease).collect();
                 if !active.is_empty() {
@@ -531,7 +517,6 @@ fn dst_fault_injection_2000_seeds() {
                     st.dispatch(None, Mutant::None);
                 }
             } else if action < 88 {
-                // Fault injection: deliver stale/duplicate/unknown completion and prove strict no-op!
                 let fake_tok = if !seen_tokens.is_empty() && rng.gen_range(2) == 0 {
                     seen_tokens[rng.gen_range(seen_tokens.len())]
                 } else {
@@ -560,13 +545,11 @@ fn dst_fault_injection_2000_seeds() {
                     total_stale_rejected += 1;
                 }
             } else if action < 96 {
-                // Fault injection: random worker crash
                 let slot = rng.gen_range(workers);
                 if st.crash_worker(slot, Mutant::None) == TransitionEffect::Changed {
                     total_crashes += 1;
                 }
             } else {
-                // Fault injection: rare explicit cancellation (SIGINT / globalTimeout)
                 if rng.gen_range(6) == 0 {
                     st.cancel();
                 } else if st.active_count() == 0
@@ -581,7 +564,6 @@ fn dst_fault_injection_2000_seeds() {
                 }
             }
 
-            // Stop early once drained in teardown or cancelled.
             if st.stopped_reason == Some(StopReason::Cancelled) && st.active_count() == 0 {
                 break;
             }
@@ -594,7 +576,6 @@ fn dst_fault_injection_2000_seeds() {
             }
         }
 
-        // Liveness drain under fair delivery: ensure every started run terminates cleanly!
         let mut drain_guard = 0;
         while drain_guard < 500 {
             drain_guard += 1;

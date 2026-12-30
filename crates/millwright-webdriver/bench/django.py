@@ -30,8 +30,6 @@ def cpu(group):
 
 
 def wrapper(path, group, binary):
-    # ChromeDriver discovers the shell next to its own executable. Move the
-    # shell before exec so the entire renderer tree inherits the browser leaf.
     path.write_text(f'''#!/bin/bash
 set -eu
 echo $$ > "{group}/cgroup.procs"
@@ -49,8 +47,6 @@ def arm(mode):
     write(bench / 'memory.swap.max', 0)
     write(bench / 'cgroup.subtree_control', '+cpu +memory')
     sp.run(['sudo', 'mkdir', driver, browser], check=True)
-    # Only delegate migration between the measured leaves. Enter each top
-    # level cgroup via sudo from the runner's original service cgroup.
     sp.run(['sudo', 'chown', str(os.getuid()), bench / 'cgroup.procs',
             browser / 'cgroup.procs', driver / 'cgroup.procs'], check=True)
     wrapper(STOCK.with_name('chrome'), browser, SHELL)
@@ -74,8 +70,6 @@ def arm(mode):
                 raise RuntimeError(f'Driver startup: {url}')
             args += ['--selenium-hub=' + url, '--external-host=localhost']
         else:
-            # Native Selenium uses a local file detector. Stock ChromeDriver
-            # does not implement Grid's /se/file extension.
             launcher = WORK / 'launch-stock'
             launcher.write_text(f'''#!/bin/bash
 set -eu

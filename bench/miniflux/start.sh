@@ -26,7 +26,6 @@ curl -fsS --retry 30 --retry-all-errors --retry-delay 1 http://127.0.0.1:3000/he
 }
 echo "HEALTH_PATH=healthcheck" >>"$GITHUB_ENV"
 echo "Miniflux ready after ${SECONDS}s"
-# Only disposable, non-admin accounts are used through the tunnel.
 seq 1 128 | xargs -P 8 -n 1 bash -c '
   curl -fsS -u "admin:$ADMIN_PASSWORD" -H "Content-Type: application/json" \
     -d "{\"username\":\"reader$1\",\"password\":\"bench-$GITHUB_RUN_ID-$1\"}" \

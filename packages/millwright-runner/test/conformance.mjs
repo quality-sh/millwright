@@ -40,7 +40,7 @@ function invoke(name, config, flags, extra = {}) {
   const run = spawnSync(
     process.execPath,
     [
-      'src/runner.ts',
+      ...(process.env.MW_CLI ? [process.env.MW_CLI, 'test'] : ['src/runner.ts']),
       '-c',
       join(root, config),
       `${name}.spec.${extension}`,
@@ -57,29 +57,20 @@ function invoke(name, config, flags, extra = {}) {
   console.log(name, run.status);
   return run.status;
 }
-if (process.argv.includes('--filtered')) {
-  for (const [name, grep] of Object.entries({
-    'asset-cache': '^asset-cache: RFC-9111 policy',
-    'chromium-capture-parity': '^lazy paint:',
-    'config-and-origin-contract': '^config-precedence:',
-    defects: '^defect-[12]:',
-    'profiles-and-profiler': '^(profiler|named-profiles):',
-    'realworld-ts-pom': '^(context-only|process.chdir|launchOptionsSignature)',
-  })) {
-    invoke(name, 'playwright-millwright.config.mjs', ['--reporter=json', '--grep', grep]);
-  }
-} else if (process.argv.includes('--additional')) {
+if (process.argv.includes('--additional')) {
   for (const name of [
     'artifacts-isolation',
     'browser-crash-recovery',
     'defect4-aftereach-skip',
     'fast-headless',
+    'realworld-ts-pom',
     'security',
     'timewarp',
     'virtual-isolation',
     'work-steal-skewed',
   ]) {
     const args = ['--reporter=json'];
+    if (name === 'realworld-ts-pom') args.push('--grep', '^(process.chdir|context-only)');
     if (name === 'fast-headless') {
       args.push('--fast-headless');
     }

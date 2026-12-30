@@ -1,12 +1,3 @@
-//! Persistent zero-dependency Rust scheduler binary for Millwright (`millwright-sched`).
-//!
-//! Supports two modes in one small static binary:
-//! 1. Default (no args): stdin/stdout NDJSON coprocess running the live AIMD 3-gate admission
-//!    controller (`aimd::AimdController`) + 12-invariant shadow monitor.
-//! 2. `serve`: zero-dependency HTTP/1.1 JSON dynamic cross-runner work-stealing coordinator
-//!    (`work_steal::WorkStealCoordinator`) with LPT ordering, monotonic lease fencing,
-//!    automatic crash reclaim, global `max_failures` fast-stop, and optional Bearer auth.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -100,7 +91,6 @@ impl LiveMonitor {
     fn on_complete(&mut self, slot: usize, duration_ms: f64) {
         self.completions += 1;
         if self.active_slots.remove(&slot).is_some() && !self.warmed_slots.insert(slot) {
-            // A slot's first job includes worker and browser startup.
             self.aimd.record_latency_ms(duration_ms);
         }
     }
@@ -130,8 +120,6 @@ impl LiveMonitor {
         self.stopped = true;
     }
 }
-
-// ---------------- Minimal Zero-Dependency JSON Parser & Escaper ----------------
 
 #[derive(Debug, Clone)]
 enum JsonVal {
@@ -292,7 +280,6 @@ impl<'a> JsonParser<'a> {
                     _ => return Err("invalid escape".into()),
                 }
             } else {
-                // Handle UTF-8 multi-byte characters cleanly
                 let start = self.pos - 1;
                 let s = std::str::from_utf8(&self.bytes[start..]).map_err(|_| "invalid utf8")?;
                 let ch = s.chars().next().ok_or("eof")?;
@@ -330,7 +317,7 @@ impl<'a> JsonParser<'a> {
             .ok_or_else(|| "invalid number".into())
     }
     fn parse_arr(&mut self) -> Result<JsonVal, String> {
-        self.pos += 1; // '['
+        self.pos += 1;
         let mut items = Vec::new();
         if self.peek() == Some(b']') {
             self.pos += 1;
@@ -349,7 +336,7 @@ impl<'a> JsonParser<'a> {
         }
     }
     fn parse_obj(&mut self) -> Result<JsonVal, String> {
-        self.pos += 1; // '{'
+        self.pos += 1;
         let mut map = BTreeMap::new();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -412,8 +399,6 @@ fn now_epoch_ms() -> u64 {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
-
-// ---------------- Work-Stealing HTTP/1.1 Server (`millwright-sched serve`) ----------------
 
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -548,7 +533,6 @@ fn handle_http_connection(mut stream: TcpStream, state: Arc<ServerState>) {
         return;
     }
 
-    // Routes: /v1/runs/<run_id>/(register|claim|heartbeat|release|complete|status)
     let segs: Vec<&str> = raw_path.trim_start_matches('/').split('/').collect();
     if segs.len() != 4 || segs[0] != "v1" || segs[1] != "runs" || segs[2].is_empty() {
         write_http_response(&mut stream, 404, "Not Found", "{\"error\":\"not_found\"}");
@@ -807,7 +791,6 @@ fn handle_http_connection(mut stream: TcpStream, state: Arc<ServerState>) {
 }
 
 fn run_serve_mode(args: &[String]) {
-    // Tier-1 Security: bind strictly to 127.0.0.1 by default
     let mut bind_addr = String::from("127.0.0.1:7700");
     let mut lease_ttl_ms: u64 = 30_000;
     let mut auth_token = env::var("MILLWRIGHT_COORD_TOKEN")
@@ -898,10 +881,6 @@ fn run_serve_mode(args: &[String]) {
     }
 }
 
-// ---------------- Default NDJSON AIMD + Shadow Invariant Coprocess ----------------
-
-// Commands are flat. Reject nested values, duplicate keys and trailing data
-// before applying any state transition to the monitor.
 fn parse_command(line: &str) -> Result<JsonVal, String> {
     let mut parser = JsonParser::new(line);
     parser.flat = true;

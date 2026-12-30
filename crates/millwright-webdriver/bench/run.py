@@ -35,8 +35,6 @@ def cell(mode):
     write(cg / 'memory.swap.max', 0)
 
     def launch(args):
-        # Move the wrapper itself, then exec as the runner user. Its PID
-        # remains the driver PID for /proc accounting.
         return sp.Popen(['bash', '-ec',
                          'echo $$ | sudo tee "$1/cgroup.procs" >/dev/null; shift; exec "$@"',
                          'cell', cg, 'taskset', '-c', ','.join(map(str, allowed[:cpus])),

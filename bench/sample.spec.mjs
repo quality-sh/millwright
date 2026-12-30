@@ -3,7 +3,6 @@ import { scenario } from './scenario.mjs';
 
 test.describe.configure({ mode: 'parallel' });
 
-// Module-global isolation sentinel: every worker gets its own independent module scope
 let workerSeenTests = 0;
 
 for (let i = 0; i < 48; i++) {

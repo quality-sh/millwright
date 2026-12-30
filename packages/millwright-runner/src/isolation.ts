@@ -1,3 +1,4 @@
+import { flags } from './flags.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { BrowserContextOptions, Browser, Page, BrowserContext } from 'playwright-core';
 import { active } from './dsl.ts';
@@ -30,7 +31,7 @@ export function isolateEnv() {
 }
 export function validate(options?: BrowserContextOptions) {
   if (
-    process.argv.includes('--strict-isolation') &&
+    flags.includes('--strict-isolation') &&
     (options?.ignoreHTTPSErrors || options?.clientCertificates?.length)
   ) {
     throw Error('Strict isolation disallows ignoreHTTPSErrors and clientCertificates');
@@ -42,7 +43,7 @@ export function checkOptions(value: unknown) {
   }
   validate(Object.fromEntries(Object.entries(value)));
   if (
-    process.argv.includes('--strict-isolation') &&
+    flags.includes('--strict-isolation') &&
     'args' in value &&
     Array.isArray(value.args) &&
     value.args.some((a) =>
@@ -82,15 +83,28 @@ function eventArgs(method: string, event: unknown, args: unknown[]) {
   }
   return args;
 }
+const owners = new WeakMap<object, number>();
+function created(method: string, value: unknown) {
+  if (!(value instanceof Object)) return value;
+  const owner = active.getStore()?.workerIndex;
+  if (owner !== undefined) {
+    if (method === 'newContext') owners.set(value, owner);
+    if (method === 'newPage' && 'context' in value && typeof value.context === 'function') {
+      owners.set(value.context(), owner);
+    }
+  }
+  return wrap(value);
+}
 function output(method: string, event: unknown, result: unknown): unknown {
   if ((method === 'browser' || method === 'context') && result instanceof Object) {
     return wrap(result);
   }
   if (['newContext', 'newPage', 'opener'].includes(method) || (method === 'waitForEvent' && pageEvent(event))) {
-    return Promise.resolve(result).then((v) => (v instanceof Object ? wrap(v) : v));
+    return Promise.resolve(result).then((v) => created(method, v));
   }
-  if ((method === 'pages' || method === 'contexts') && Array.isArray(result)) {
-    return result.map(wrap);
+  if (['pages', 'contexts'].includes(method) && Array.isArray(result)) {
+    const owner = active.getStore()?.workerIndex;
+    return result.filter(v => method === 'pages' || owners.get(v) === owner).map(wrap);
   }
   return result instanceof Object ? (facades.get(result) ?? result) : result;
 }

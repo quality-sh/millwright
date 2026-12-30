@@ -1,11 +1,12 @@
 #!/usr/bin/env node
+import { flags } from './flags.ts';
 import { startServers, stopServers } from './server.ts';
 import { spawnSync } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
 import { join } from 'node:path';
 import { report } from './report.ts';
 import { label, catalog, testId, type Event } from './results.ts';
-import { Supervisor, type Launch } from './engine.ts';
+import { packed, Supervisor, type Launch } from './engine.ts';
 import { schedule, stopScheduler } from './scheduler.ts';
 import type { Request, Outcome, Attempt, Reply } from './host.ts';
 import type { Group, Plan } from './plan.ts';
@@ -45,7 +46,7 @@ function flush() {
 type HostMessage =
   { seq: number; result: Reply; error?: Error } | { launch: Launch } | { unowned: Error } | { event: Event };
 class Host {
-  thread = new Worker(new URL('./host.ts', import.meta.url), { argv: process.argv.slice(2) });
+  thread = new Worker(new URL('./host.' + import.meta.url.split('.').at(-1), import.meta.url), { argv: process.argv.slice(2) });
   seq = 0;
   pending = new Map<number, PromiseWithResolvers<Reply>>();
   exited = false;
@@ -147,9 +148,15 @@ async function attemptResult(blocked: boolean, attempt: Attempt): Promise<Outcom
   }
   return execute(attempt);
 }
+function retries(test: Group['tests'][number], result: Outcome) {
+  if (!test.rules) return test.retries;
+  const matches = (re?: RegExp) => !re || result.errors.some(e => new RegExp(re).test(e.message));
+  return Math.max(0, ...test.rules.filter(r => matches(r.condition)).map(r => r.count));
+}
 function unexpected(result: Outcome) {
   return result.status !== 'skipped' && result.status !== result.expectedStatus;
 }
+function initialRetry(job: Group) { return job.retry ?? 0; }
 function flaky(retry: number, plan: Plan) {
   return retry && plan.failOnFlakyTests;
 }
@@ -237,11 +244,11 @@ function list(plan: Plan) {
 }
 function configureProxy(plan: Plan) {
   const env = process.env;
-  if (!env.MW_PROXY_BINARY) { return; }
+  if (!packed && !env.MW_PROXY_BINARY) { return; }
   const origins = new Set(plan.projects.flatMap(({ baseURL }) =>
     typeof baseURL === 'string' && /^https?:/.test(baseURL) ? [new URL(baseURL).origin] : []));
   if (origins.size === 1) { env.MW_SUT_ORIGIN ??= [...origins][0]; }
-  if (env.MW_SUT_ORIGIN) { env.MW_ASSET_PROXY = env.MW_PROXY_BINARY; }
+  if (env.MW_SUT_ORIGIN && env.MW_PROXY_BINARY) { env.MW_ASSET_PROXY = env.MW_PROXY_BINARY; }
 }
 async function runPlan(plan: Plan) {
   configureProxy(plan);
@@ -271,7 +278,7 @@ async function runPlan(plan: Plan) {
     return output.finish(1);
   }
   let failures = 0;
-  async function group(job: Group, slot: number, stop: () => boolean) {
+  async function group(job: Group, slot: number, stop: () => boolean, defer: (retry: Group) => void) {
     let count = 0;
     const blocked = new Set<number>();
     for (let start = 0; start < job.tests.length;) {
@@ -280,7 +287,7 @@ async function runPlan(plan: Plan) {
         continue;
       }
       const end = segment(job, start);
-      for (let retry = 0; ; retry++) {
+      for (let retry = initialRetry(job); ; retry++) {
         let limit: number | undefined;
         let affected: number[] = [];
         for (let i = start; i <= end; i++) {
@@ -293,7 +300,7 @@ async function runPlan(plan: Plan) {
           const outcome = await attemptResult(limit !== undefined, { id, test, next: nextIndex(job, i) });
           output.end(id, outcome);
           if (unexpected(outcome)) {
-            limit = test.retries;
+            limit = retries(test, outcome);
             affected = outcome.blocked ?? [];
           }
         }
@@ -309,6 +316,10 @@ async function runPlan(plan: Plan) {
           affected.forEach((i) => blocked.add(i));
           failures++;
           count++;
+          break;
+        }
+        if (plan.deferred) {
+          defer({ ...job, key: `${job.key}:retry:${start}:${retry}`, retry: retry + 1, tests: job.tests.slice(start, end + 1) });
           break;
         }
       }
@@ -370,7 +381,7 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
 }
 const args = process.argv.slice(2);
 const command = ['merge-reports', 'show-report'].includes(args[0]);
-if (command || args.some((a) => ['--watch', '--pause', '--debug', '--ui'].includes(a))) {
+if (command || flags.some((a) => ['--watch', '--pause', '--debug', '--ui'].includes(a))) {
   process.exitCode =
     spawnSync('npx', ['playwright', ...(command ? args : ['test', ...args])], { stdio: 'inherit' }).status ?? 1;
 } else {

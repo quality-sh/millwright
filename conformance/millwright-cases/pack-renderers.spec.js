@@ -2,17 +2,6 @@ import fs from 'node:fs';
 import http from 'node:http';
 import { test, expect } from '@playwright/test';
 
-// Phase 3A Witness: Zero-Fork Single-Renderer Multi-Test Packing (--pack-renderers)
-// with the explicit declarative SyntheticOriginRouter contract.
-//
-// Verifies across 16 parallel tests / 8 workers packed into <= 2 Chromium Renderer OS processes:
-// 1. Explicit 'passthrough' mode (default): preserves `Host: t<slot>-o<idx>.localhost:<port>`
-//    end-to-end, strips wildcard Set-Cookie Domain attributes, keeps storage/cookies/routes/pages
-//    100% isolated, and shares immutable assets when --pack-host-invariant-assets is declared.
-// 2. 1-to-1 per-origin alias bijection: two distinct hostnames on the SAME port (`127.0.0.1:<port>`
-//    and `localhost:<port>`) receive distinct aliases (`t<slot>-o0` vs `t<slot>-o1`) with isolated storage.
-// 3. Zero silent 403 retry: a genuine HTTP 403 response hits upstream exactly once and does not
-//    mutate routing mode.
 
 function countChildRenderers(rootPid) {
   const pids = fs.readdirSync('/proc').filter(d => /^\d+$/.test(d)).map(Number);
@@ -66,7 +55,6 @@ async function getSharedTestServer() {
           const reqHost = req.headers.host;
           res.writeHead(302, {
             'Location': `http://${reqHost}/app?id=${id}`,
-            // Deliberately emit a wildcard Domain attribute to verify proxy strips it
             'Set-Cookie': `srv_cookie=val_${id}; Domain=.localhost; Path=/`,
             'Cache-Control': 'no-store',
           });
@@ -109,21 +97,16 @@ for (let i = 0; i < 16; i++) {
     const { baseUrl, port, getAssetFetches } = await getSharedTestServer();
     expect(context.__bwPackedSession).toBeTruthy();
 
-    // Navigate via 302 redirect that sets a wildcard Domain=.localhost cookie
     await page.goto(`${baseUrl}/redirect?id=${i}`, { waitUntil: 'load' });
 
-    // Per-test context.route() must stay isolated strictly to this worker's page
     await context.route('**/mocked', route => route.fulfill({ status: 200, body: `mock-${i}` }));
 
-    // Transparent URL parity: page.url() and toHaveURL() both report the real 127.0.0.1 URL
     expect(page.url()).toBe(`${baseUrl}/app?id=${i}`);
     await expect(page).toHaveURL(`${baseUrl}/app?id=${i}`);
     await expect(page.locator('#ok')).toHaveText('ready');
 
-    // context.pages() must expose ONLY this test's page, never sibling workers' pages
     expect(context.pages().length).toBe(1);
 
-    // Dirty every client-side storage layer + globals, then hold briefly so all 8 overlap
     await page.evaluate(async (id) => {
       document.cookie = `client_c=c_${id}; path=/`;
       localStorage.setItem('k', `ls_${id}`);
@@ -147,12 +130,10 @@ for (let i = 0; i < 16; i++) {
 
     await page.waitForTimeout(250);
 
-    // Verify hard OS Renderer process limit (<= 2 renderers hosting all 8 concurrent tests!)
     const rendererCount = countChildRenderers(process.pid);
     expect(rendererCount).toBeGreaterThanOrEqual(1);
     expect(rendererCount).toBeLessThanOrEqual(2);
 
-    // Verify server saw matching Host/Origin + ONLY this worker's cookie, and storage is 100% intact
     const state = await page.evaluate(async () => {
       const echo = await (await fetch('/api/echo', { method: 'POST' })).json();
       const mocked = await (await fetch('/mocked')).text();
@@ -186,11 +167,9 @@ for (let i = 0; i < 16; i++) {
     expect(state.idbVal).toBe(`idb_${i}`);
     expect(state.cacheVal).toBe(`cache_${i}`);
     expect(state.mocked).toBe(`mock-${i}`);
-    // Explicit passthrough mode preserves 1-to-1 per-origin synthetic Host & Origin end-to-end
     expect(state.echo.host).toMatch(new RegExp(`^t\\d+-o\\d+\\.localhost:${port}$`));
     expect(state.echo.origin).toBe(`http://${state.echo.host}`);
     expect(state.echo.cookie).toBe(`srv_cookie=val_${i}; client_c=c_${i}`);
-    // With --pack-host-invariant-assets declared, --asset-cache deduplicates /shared.js across slots
     expect(getAssetFetches()).toBeLessThanOrEqual(8);
   });
 }
@@ -201,7 +180,6 @@ test('packed-multi-origin-and-403-fidelity: distinct same-port aliases and zero 
   const { port, getForbiddenHits } = await getSharedTestServer();
   expect(context.__bwPackedSession).toBeTruthy();
 
-  // Origin A: 127.0.0.1:<port>
   await page.goto(`http://127.0.0.1:${port}/app`, { waitUntil: 'load' });
   const originA = await page.evaluate(async () => {
     localStorage.setItem('which', 'origin-A');
@@ -211,13 +189,11 @@ test('packed-multi-origin-and-403-fidelity: distinct same-port aliases and zero 
     return { host: echo.host, status: res.status, body };
   });
 
-  // Genuine 403 must reach upstream EXACTLY once (never silently retried or mutated to rewrite mode)
   expect(originA.status).toBe(403);
   expect(originA.body.error).toBe('forbidden');
   expect(getForbiddenHits()).toBe(1);
   expect(originA.host).toMatch(new RegExp(`^t\\d+-o0\\.localhost:${port}$`));
 
-  // Origin B: localhost:<port> (different hostname on the EXACT SAME port)
   await page.goto(`http://localhost:${port}/app`, { waitUntil: 'load' });
   const originB = await page.evaluate(async () => {
     const existing = localStorage.getItem('which');
@@ -226,7 +202,6 @@ test('packed-multi-origin-and-403-fidelity: distinct same-port aliases and zero 
     return { existing, host: echo.host };
   });
 
-  // Must get a distinct alias (t<slot>-o1) and MUST NOT see Origin A's localStorage!
   expect(originB.existing).toBeNull();
   expect(originB.host).toMatch(new RegExp(`^t\\d+-o1\\.localhost:${port}$`));
   expect(originB.host).not.toBe(originA.host);

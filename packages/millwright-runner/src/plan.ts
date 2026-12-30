@@ -1,3 +1,4 @@
+import { flags } from './flags.ts';
 import ignore from 'ignore';
 import type { Server } from './server.ts';
 import { defaultTerminal, defaultMatch } from './defaults.ts';
@@ -15,6 +16,7 @@ import { collect, source, configurePaths, affected } from './loader.ts';
 export type Case = ReturnType<typeof metadata> & {
   index: number;
   retries: number;
+  rules?: Exclude<Settings['retries'], number>;
   timeout: number;
   slowed: boolean;
   skip: boolean;
@@ -22,6 +24,7 @@ export type Case = ReturnType<typeof metadata> & {
   serial: number;
 };
 export type Group = {
+  retry?: number;
   file: string;
   key: string;
   tests: Case[];
@@ -32,6 +35,7 @@ export type Group = {
   dependencies: string[];
 };
 export type Plan = {
+  deferred?: boolean;
   rootDir: string;
   configDir: string;
   projects: ReturnType<typeof projectInfo>[];
@@ -73,6 +77,7 @@ type Project = Partial<Settings> & {
 };
 type Config = Project &
   Pick<Plan, 'webServer' | 'preserveOutput'> & {
+    retryStrategy?: string;
     shard?: { current: number; total: number };
     workers?: string | number;
     reporter?: string | Plan['reporter'];
@@ -91,7 +96,7 @@ const { values: v, positionals } = parseArgs({
   args: process.argv
     .slice(2)
     .map((arg, i) =>
-      arg === '--only-changed' && !process.argv[i + 3]?.match(/^[^-]/) ? '--only-changed=HEAD' : arg,
+      flags[i] === '--only-changed' && !process.argv[i + 3]?.match(/^[^-]/) ? '--only-changed=HEAD' : arg,
     ),
   options: {
     grep: { ...str, short: 'g' },
@@ -296,12 +301,17 @@ function settings(spec: Spec, p: Project) {
   };
   return spec.suites.reduce((acc, s) => ({ ...acc, ...s.settings }), base);
 }
+function retryCount(value: Settings['retries']) {
+  if (v.retries !== undefined) return { retries: count(v.retries) };
+  if (!Array.isArray(value)) return { retries: count(value) };
+  return { retries: Math.max(0, ...value.map(rule => count(rule.count))), rules: value };
+}
 function testCase(index: number, spec: Spec, data: ReturnType<typeof metadata>, config: Settings, serial: number) {
   return {
     ...data,
     index,
     serial,
-    retries: count(v.retries ?? config.retries),
+    ...retryCount(config.retries),
     timeout: count(v.timeout ?? config.timeout) * (spec.suites.some((s) => s.slow) ? 3 : 1),
     slowed: spec.suites.some((s) => s.slow),
     skip: spec.suites.some((s) => s.skip),
@@ -643,7 +653,7 @@ function projectInfo(root: string, config: Config, p: Project) {
     ...snapshotSettings(project, root),
     metadata: project.metadata ?? {},
     ...projectPaths(project, root),
-    retries: count(v.retries ?? project.retries ?? 0),
+    retries: retryCount(project.retries ?? 0).retries,
     timeout: count(v.timeout ?? project.timeout ?? 30000),
     repeatEach: count(v['repeat-each'] ?? project.repeatEach ?? 1),
     dependencies: project.dependencies ?? [],
@@ -653,6 +663,7 @@ function projectInfo(root: string, config: Config, p: Project) {
 }
 function buildPlan(groups: Group[], root: string, config: Config): Plan {
   return {
+    deferred: config.retryStrategy === 'deferred',
     rootDir: projectPaths(config, root).testDir,
     configDir: root,
     webServer: config.webServer,

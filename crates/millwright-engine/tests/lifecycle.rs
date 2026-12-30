@@ -20,7 +20,6 @@ fn chrome_dies_if_the_shim_is_killed() {
     let fd = pipe.as_raw_fd();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_mw-cdp-shim"));
     cmd.env("MW_REAL_CHROME", probe).stdout(Stdio::piped());
-    // Give the child copies of the same socket on both Playwright descriptors.
     unsafe {
         cmd.pre_exec(move || {
             for dest in [3, 4] {

@@ -27,6 +27,12 @@ jobs:
           key: chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/millwright-effect/package-lock.json') }}
       - run: npx playwright install --with-deps chromium-headless-shell
       - run: npm test
+      - run: |
+          npm ci
+          npm run build
+          npm run build:rust
+        working-directory: ${{ github.workspace }}
+      - run: node ../millwright/bin/millwright.mjs test dist/test --workers=1 --reporter=list
 
   rust-verify:
     name: Rust Scheduler BFS, Mutation, DST & AIMD
@@ -75,5 +81,28 @@ jobs:
         run: |
           npm test
           python3 -B -m unittest discover -s test -p '*_test.py'
-          node test/conformance.mjs
-          node test/conformance.mjs --additional
+      - run: npm run test:conformance
+      - run: node --test packages/millwright/cli.test.mjs
+      - run: npm run stage:npm-binary
+      - run: node packages/millwright/smoke.mjs
+
+  playwright-compat:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        playwright: ['1.62.1', '1.66.1', 'next']
+    continue-on-error: ${{ matrix.playwright == 'next' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: npm install --no-save @playwright/test@${{ matrix.playwright }} playwright-core@${{ matrix.playwright }}
+      - run: npx playwright install --with-deps chromium-headless-shell
+      - run: npm run build
+      - run: npm run build:rust
+      - run: npm run test:conformance
+      - run: node conformance/grid.mjs

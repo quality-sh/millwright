@@ -42,7 +42,7 @@ with (root / "results/cold.ndjson").open("w") as out:
                 WebDriverWait(session, 45).until(
                     lambda d: d.execute_script("return !!document.querySelector('#masthead')"))
                 landing = time.monotonic() - start
-                time.sleep(2)  # fixed observation tail for lazy chunks
+                time.sleep(2)
                 after = metrics(session)
                 cpu_seconds = cpu() - cpu_start
                 resources = session.execute_script("""

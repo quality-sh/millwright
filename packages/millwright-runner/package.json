@@ -3,14 +3,14 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=22.15.0"
+    "node": ">=22.22.0"
   },
   "bin": {
     "millwright-runner": "src/runner.ts"
   },
   "scripts": {
     "build": "tsc",
-    "lint": "eslint src test --max-warnings=0",
+    "lint": "eslint src test bench --max-warnings=0",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {

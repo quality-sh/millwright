@@ -156,7 +156,6 @@ def run(remote):
                   (group / "memory.events").read_text(), file=f)
     if arm == "chromedriver" and width == 16 and rc != 124:
         write(bench / "cgroup.kill", 1)
-        # A fresh cgroup for the unscored stock-browser diagnostic.
         diag = base / "cold"
         sp.run(["sudo", "mkdir", diag], check=True)
         probe = launch(diag, "cold.log", python, here / "cold.py", url)
@@ -176,7 +175,6 @@ if __name__ == "__main__":
     if (int((bench / "memory.max").read_text()), int((bench / "memory.swap.max").read_text())) != (8589934592, 0):
         raise RuntimeError("Invalid BENCH_CGROUP limits")
     sp.run(["sudo", "mkdir", driver, browser, client], check=True)
-    # Moving between siblings requires write permission on the common parent.
     for group in (bench, driver, browser, client):
         sp.run(["sudo", "chown", str(os.getuid()), group / "cgroup.procs"], check=True)
     try:

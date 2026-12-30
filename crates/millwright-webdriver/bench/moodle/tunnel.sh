@@ -1,5 +1,4 @@
 set -euo pipefail
-# Exchange only ephemeral public keys. No HTTP or WebDriver listener is public.
 peer=browser-key
 if [[ $ROLE == browser ]]; then peer=sut-endpoint; fi
 until gh run download "$GITHUB_RUN_ID" -n "$peer-$W-$GITHUB_RUN_ATTEMPT" -D peer 2>/dev/null; do
@@ -10,7 +9,6 @@ key="$RUNNER_TEMP/key"
 if [[ $ROLE == sut ]]; then
   sudo mkdir -p /run/sshd
   install -m 600 peer/key.pub "$HOME/moodle-authorized"
-  # No shell, no arbitrary forwarding, no password authentication.
   sudo /usr/sbin/sshd -f /dev/null -h "$key" -p 2222 -E "$PWD/results/sshd.log" \
     -o UsePAM=yes -o ListenAddress=127.0.0.1 -o "AuthorizedKeysFile=$HOME/moodle-authorized" \
     -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \

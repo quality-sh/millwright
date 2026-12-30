@@ -10,7 +10,6 @@ docker run -d --name pg -e POSTGRES_PASSWORD=bench -p 127.0.0.1:55432:5432 postg
 cd upstream
 php "$(which composer)" install --no-interaction --prefer-dist --no-scripts
 composer show > ../results/packages
-# Apache's systemd service has PrivateTmp. Both SAPIs must see the same sites.
 mkdir -m 777 ../mdata ../bdata
 cp "../$BENCH/config.php" .
 sed -i "s/WIDTH/$W/;s|CHROME_WRAPPER|/tmp/moodle-chrome|" config.php

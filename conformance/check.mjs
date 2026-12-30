@@ -34,7 +34,6 @@ const rules = [
     assert.deepEqual(names(bodies(e)), ['first', 'second']);
     assert.deepEqual(bodies(e).map(x => x.counter), [1, 2]);
     check(bodies(e)[0].worker === bodies(e)[1].worker, 'same virtual worker expected');
-    // Ratified Provenance resolution res_worker_index_zero_based: workerIndex starts at 0
     assert.equal(bodies(e)[0].worker, 0, 'workerIndex must be zero-based');
   }, e => { const b = bodies(e); [b[0].name, b[1].name] = ['second', 'first']; }],
 

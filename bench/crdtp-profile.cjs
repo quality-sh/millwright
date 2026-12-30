@@ -1,7 +1,5 @@
 'use strict';
 
-// Diagnostic only: count main-thread CPU around the codec, not pipe I/O,
-// Playwright dispatch or time spent waiting for Chromium.
 const codec = require('./crdtp.cjs');
 const { writeSync } = require('node:fs');
 const stats = {
@@ -26,8 +24,6 @@ exports.encode = message => {
 };
 
 exports.createReader = schedule => {
-  // The transport schedules each decode on the next task. Framing includes
-  // scheduling that task but never includes decoding its message.
   const feed = codec.createReader(decode => schedule(() => measure(stats.decode, decode)));
   return chunk => {
     stats.framing.bytes += chunk.length;

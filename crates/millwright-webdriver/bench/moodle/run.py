@@ -96,8 +96,6 @@ async def browser_arm(mode):
                                       data=body, headers={'Content-Type': 'application/json'}) as response:
                 data = await response.read()
                 end = time.monotonic()
-                # Exclude handshake, teardown and readiness probes. Count workers
-                # only across their actual in-session command windows.
                 if path.startswith('session/') and len(path.split('/')) > 2:
                     spans.setdefault(worker, [begin, end])[1] = end
                 print(json.dumps([begin, end, worker, request.method, path, response.status,

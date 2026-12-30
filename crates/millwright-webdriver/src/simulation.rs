@@ -3,8 +3,6 @@ use browser::simulation::{
     add_root, closing_page, dialog_page, end_trace, kill_first, traced_pool,
 };
 use tokio::time::timeout;
-// @provenance verification: property
-// @provenance rule: rule_mw_webdriver_windows
 #[tokio::test(start_paused = true)]
 async fn close_waits_for_target_destruction() {
     let (page, mut requests, state, loads) = closing_page();

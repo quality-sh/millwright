@@ -1,7 +1,5 @@
 const fs = require('node:fs');
 
-// The JSON reporter can merge repeated tests under the first spec ID.
-// Capture Playwright's actual execution IDs before serialization.
 module.exports = class RepeatIds {
   onBegin(_config, suite) {
     const groups = new Map();

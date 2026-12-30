@@ -1,3 +1,4 @@
+import { flags } from './flags.ts';
 import { Module, registerHooks, createRequire, findPackageJSON } from 'node:module';
 import { compileFunction, constants } from 'node:vm';
 import { pathToFileURL, fileURLToPath } from 'node:url';
@@ -7,8 +8,8 @@ import { getTsconfig, createPathsMatcher, parseTsconfig } from 'get-tsconfig';
 import { parse, tokenizer } from 'acorn';
 import { collection, Suite, type Spec } from './dsl.ts';
 import './entry.ts';
-const entry = new URL('./entry.ts', import.meta.url).href;
-const core = new URL('./browser.ts', import.meta.url).href;
+const entry = new URL('./entry.' + import.meta.url.split('.').at(-1), import.meta.url).href;
+const core = new URL('./browser.' + import.meta.url.split('.').at(-1), import.meta.url).href;
 import './browser.ts';
 const matchers = new Map<string, ReturnType<typeof createPathsMatcher>>();
 let tsconfig: string | undefined;
@@ -16,7 +17,7 @@ export function configurePaths(path?: string) {
   tsconfig = path ? resolve(path) : undefined;
   matchers.clear();
 }
-const imports = process.argv.some((arg) => arg.split('=')[0] === '--only-changed')
+const imports = flags.some((arg) => arg.split('=')[0] === '--only-changed')
   ? new Map<string, Set<string>>()
   : undefined;
 const files = new Map<string, boolean>();

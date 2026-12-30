@@ -1,4 +1,3 @@
-// Curated full-stack workload, not the upstream shared-account plugin suite.
 const { test, expect } = require('@playwright/test');
 const { randomUUID } = require('node:crypto');
 
@@ -32,7 +31,6 @@ for (const hours of [1, 6]) {
   for (const minutes of [5, 15, 30, 60]) {
     for (let series = 1; series <= 8; series++) {
       test(`Grafana ${hours}h sample → ${minutes}m / ${series} series`, async ({ page }) => {
-        // Establish the tunnel origin and authenticate over Chromium's connection.
         await page.goto('/api/health', { waitUntil: 'domcontentloaded', timeout: 0 });
         await request(page, '/login', { user: 'admin', password: process.env.GRAFANA_PASSWORD });
         expect((await request(page, '/api/user')).login).toBe('admin');

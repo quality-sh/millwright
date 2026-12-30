@@ -1,7 +1,3 @@
-# /// script
-# requires-python = "==3.12.*"
-# dependencies = ["pillow==12.1.1", "cryptography==50.0.1", "requests==2.32.3"]
-# ///
 import argparse
 import json
 import multiprocessing

@@ -106,6 +106,7 @@ function pageFor(page: Page, sut: string, site: string, context: BrowserContext,
     },
   });
 }
+// @provenance rule: rule_mw_pack_renderers_origin_isolation
 export async function packedContext(
   browser: Browser,
   options: BrowserContextOptions,
@@ -154,6 +155,7 @@ export async function packedContext(
     await context.clearCookies({ domain: new URL(site).hostname });
     events.removeAllListeners();
   }
+  // @provenance rule: rule_mw_packed_facade
   const facade: BrowserContext = new Proxy(context, {
     get(target, key) {
       if (key === 'newPage') {

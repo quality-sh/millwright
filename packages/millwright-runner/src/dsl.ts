@@ -12,7 +12,7 @@ export type Values = Record<string, unknown>;
 export type Body = (args: Values, info: ActiveTest) => unknown;
 export type Settings = {
   mode: 'default' | 'serial' | 'parallel';
-  retries: number;
+  retries: number | { count: number; condition?: RegExp }[];
   timeout: number;
 };
 export interface Use extends BrowserContextOptions, Values {

@@ -30,11 +30,11 @@ jobs:
             rust_target: aarch64-unknown-linux-gnu
             bin_name: millwright-sched
           - target_key: darwin-arm64
-            os: macos-14
+            os: macos-15
             rust_target: aarch64-apple-darwin
             bin_name: millwright-sched
           - target_key: darwin-x64
-            os: macos-13
+            os: macos-15-intel
             rust_target: x86_64-apple-darwin
             bin_name: millwright-sched
           - target_key: win32-x64
@@ -51,9 +51,9 @@ jobs:
         with:
           node-version: "22"
       - name: Run Rust verifier tests on host
-        run: cargo test --release
+        run: cargo test --release ${{ runner.os == 'Windows' && '-p millwright-scheduler' || '--workspace' }}
       - name: Build release millwright-sched binary
-        run: cargo build --release --target ${{ matrix.rust_target }} --bin millwright-sched
+        run: npm run build:rust -- --target ${{ matrix.rust_target }}
       - name: Stage npm optionalDependency package
         run: |
           node scripts/stage-npm-binary.mjs ${{ matrix.target_key }} target/${{ matrix.rust_target }}/release/${{ matrix.bin_name }}
@@ -100,4 +100,4 @@ jobs:
           for tgz in dist/tarballs/millwright-sched-*.tgz; do
             npm publish "$tgz" --access public
           done
-          npm publish dist/tarballs/millwright-*.tgz --access public
+          npm publish dist/tarballs/millwright-[0-9]*.tgz --access public

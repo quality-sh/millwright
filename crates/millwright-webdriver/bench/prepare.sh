@@ -9,8 +9,6 @@ npm ci --no-audit --no-fund
 npm run build
 cp "$here/adapter.mjs" .
 sed "s|./dist/server.js|./adapter.mjs|" interop.mjs > rust-interop.mjs
-# Keep the journey body and assertions intact. Only externalize the servers
-# and select the matching shell for the upstream driver.
 sed -e '/^import { startSpaServer }/d' \
     -e "s|import { start } from './dist/server.js';|import chrome from 'selenium-webdriver/chrome.js';|" \
     -e 's/const site = await startSpaServer();/const site = {baseUrl:process.env.BASE_URL};/' \

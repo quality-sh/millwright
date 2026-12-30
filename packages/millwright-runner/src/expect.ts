@@ -1,3 +1,4 @@
+import { flags } from './flags.ts';
 import { expect as base, mergeExpects as merge } from '@playwright/test';
 import { readFile, writeFile, rename, rm } from 'node:fs/promises';
 import { readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs';
@@ -7,7 +8,7 @@ import type { Page, Locator } from 'playwright-core';
 import { PNG } from 'pngjs';
 import pixelmatch from 'pixelmatch';
 import { active, info, type ActiveTest } from './dsl.ts';
-const update = process.argv.includes('--update-snapshots') || process.argv.includes('-u');
+const update = flags.includes('--update-snapshots') || flags.includes('-u');
 
 type Matcher = { isNot: boolean };
 function ignored(matcher: Matcher) {

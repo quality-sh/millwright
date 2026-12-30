@@ -1,12 +1,3 @@
-//! Pure deterministic AIMD 3-gate admission controller for Millwright CI runners.
-//!
-//! Calibrated for constrained GitHub Actions Linux runners (2 vCPU / 8 GiB and 4 vCPU / 16 GiB)
-//! per `docs/research/github-runner-optimizations.md`:
-//! - Memory gate: hold >= 0.65, multiplicative shed >= 0.78
-//! - CPU gate: hold >= 0.86, shed one above 0.94
-//! - Latency gate (p95 / baseline_p95): hold >= 1.8, multiplicative shed >= 2.5
-//! - Additive increase (+1) only when all 3 gates are green and slots are saturated.
-
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 
@@ -46,11 +37,10 @@ impl AimdConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ResourceSample {
-    /// Current cgroup or host memory utilization ratio in `[0.0, 1.0+]`.
     pub mem_ratio: f64,
-    /// Current CPU utilization ratio in `[0.0, 1.0+]`.
+
     pub cpu_ratio: f64,
-    /// Number of currently active worker slots.
+
     pub active_slots: usize,
 }
 
@@ -176,7 +166,6 @@ impl AimdController {
     }
 }
 
-/// Parse a Linux CPU list string like `"0-1"`, `"0,2,4-7"` into sorted CPU IDs.
 pub fn parse_cpu_list(spec: &str) -> Vec<usize> {
     let mut ids = BTreeSet::new();
     for part in spec.trim().split(',') {
@@ -199,8 +188,6 @@ pub fn parse_cpu_list(spec: &str) -> Vec<usize> {
     ids.into_iter().collect()
 }
 
-/// Read the CPU IDs allowed for this process from `/proc/self/status` (`Cpus_allowed_list`),
-/// respecting `taskset` and Linux cpuset cgroups.
 pub fn allowed_cpu_ids() -> Vec<usize> {
     if let Ok(status) = fs::read_to_string("/proc/self/status") {
         for line in status.lines() {
@@ -225,8 +212,6 @@ pub fn allowed_cpu_count() -> usize {
         .unwrap_or(2)
 }
 
-/// Use the workload cgroup, never the host-wide root counters. Otherwise
-/// count the coordinator (our parent) and its Chromium/worker descendants.
 #[derive(Debug, Clone)]
 pub struct LinuxCpuSampler {
     stat: Option<std::path::PathBuf>,
@@ -245,7 +230,7 @@ impl LinuxCpuSampler {
             .ok()
             .and_then(|text| {
                 let group = text.lines().find_map(|l| l.strip_prefix("0::/"))?;
-                // Desktop user slices can include unrelated shells and builds.
+
                 if group.is_empty() || group.starts_with("user.slice/") {
                     return None;
                 }
@@ -293,7 +278,7 @@ impl LinuxCpuSampler {
                 root = Some(parent);
             }
             children.entry(parent).or_default().push(pid);
-            // Fields 14..17 include CPU of reaped children. Linux USER_HZ is 100 on x86/arm.
+
             ticks.insert(
                 pid,
                 fields
@@ -327,8 +312,6 @@ impl LinuxCpuSampler {
     }
 }
 
-/// Read current Linux cgroup v2 memory ratio (`memory.current / memory.max`), falling back
-/// to `/proc/meminfo` (`(MemTotal - MemAvailable) / MemTotal`).
 pub fn read_linux_memory_ratio() -> f64 {
     if let (Ok(cur_s), Ok(max_s)) = (
         fs::read_to_string("/sys/fs/cgroup/memory.current"),
@@ -391,7 +374,6 @@ mod tests {
         });
         assert_eq!(ctrl.target_workers(), 16);
 
-        // Memory pressure >= 78% -> multiplicative decrease 16 -> 8
         let d1 = ctrl.step(ResourceSample {
             mem_ratio: 0.80,
             cpu_ratio: 0.50,
@@ -400,7 +382,6 @@ mod tests {
         assert_eq!(d1.action, AimdAction::Shed);
         assert_eq!(d1.target_workers, 8);
 
-        // Memory in hold band [65%, 78%) -> holds at 8
         let d2 = ctrl.step(ResourceSample {
             mem_ratio: 0.70,
             cpu_ratio: 0.50,
@@ -409,7 +390,6 @@ mod tests {
         assert_eq!(d2.action, AimdAction::Hold);
         assert_eq!(d2.target_workers, 8);
 
-        // All gates green & saturated -> additive increase 8 -> 9
         let d3 = ctrl.step(ResourceSample {
             mem_ratio: 0.50,
             cpu_ratio: 0.60,
@@ -418,7 +398,6 @@ mod tests {
         assert_eq!(d3.action, AimdAction::Increase);
         assert_eq!(d3.target_workers, 9);
 
-        // Idle slots (< target) -> holds instead of inflating unnecessarily
         let d4 = ctrl.step(ResourceSample {
             mem_ratio: 0.40,
             cpu_ratio: 0.30,
@@ -441,7 +420,6 @@ mod tests {
         }
         assert!((ctrl.latency_ratio() - 1.0).abs() < 1e-6);
 
-        // Spike p95 to 300ms (3.0x baseline >= 2.5x shed gate)
         ctrl.record_latency_ms(300.0);
         let d1 = ctrl.step(ResourceSample {
             mem_ratio: 0.30,
@@ -451,7 +429,6 @@ mod tests {
         assert_eq!(d1.action, AimdAction::Shed);
         assert_eq!(d1.target_workers, 2);
 
-        // Repeated sheds floor cleanly at min_workers = 1
         let d2 = ctrl.step(ResourceSample {
             mem_ratio: 0.90,
             cpu_ratio: 0.95,

@@ -20,8 +20,6 @@ createdb -h 127.0.0.1 -p 5433 -U runner galaxy
 echo $! >results/server.pid
 curl --retry 90 --retry-delay 2 --retry-connrefused -fsS http://127.0.0.1:8088/api/version
 
-# A single encrypted WebSocket carries SSH local forwarding. The origin is
-# never public; the only allowed key can forward to Galaxy and read counters.
 sudo mkdir -p /run/sshd
 cat > "$RUNNER_TEMP/sshd.conf" <<EOF
 ListenAddress 127.0.0.1

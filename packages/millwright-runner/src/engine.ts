@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs';
+import { flags } from './flags.ts';
 import { chromium, type LaunchOptions } from 'playwright-core';
 import { createServer } from 'node:http';
 import { connect } from 'node:net';
@@ -8,13 +10,13 @@ import { writeFile } from 'node:fs/promises';
 import type { MessagePort } from 'node:worker_threads';
 import { checkOptions } from './isolation.ts';
 const env = process.env;
-export const packed = process.argv.includes('--pack-renderers') || env.MW_PACK_RENDERERS === '1';
+export const packed = flags.includes('--pack-renderers') || env.MW_PACK_RENDERERS === '1';
 export function numeric(name: string, fallback: number) {
-  const i = process.argv.indexOf(name);
+  const i = flags.indexOf(name);
   const n = Number(
     i >= 0
-      ? process.argv[i + 1]
-      : (process.argv.find((a) => a.startsWith(name + '='))?.split('=')[1] ?? fallback),
+      ? flags[i + 1]
+      : (flags.find((a) => a.startsWith(name + '='))?.split('=')[1] ?? fallback),
   );
   if (!Number.isInteger(n) || n < 1 || n > 64) {
     throw Error(`Invalid ${name}`);
@@ -118,6 +120,15 @@ async function startProxy(binary: string) {
   }
 }
 type ProxyInfo = Awaited<ReturnType<typeof startProxy>>;
+function shell() {
+  const path = env.MW_REAL_CHROME ?? env.CHROME_BIN ?? chromium.executablePath()
+    .replace('/chromium-', '/chromium_headless_shell-')
+    .replace('/chrome-linux64/chrome', '/chrome-headless-shell-linux64/chrome-headless-shell');
+  return existsSync(path) ? path : undefined;
+}
+function canShim(options: Options) {
+  return process.platform === 'linux' && options.headless !== false && !options.channel && !options.executablePath;
+}
 function prepare(options: Options, proxy?: ProxyInfo) {
   const args = [
     ...(options.args ?? []),
@@ -128,7 +139,7 @@ function prepare(options: Options, proxy?: ProxyInfo) {
   if (packed) {
     args.push(`--renderer-process-limit=${limit}`, '--disable-site-isolation-trials');
   }
-  if (process.argv.includes('--fast-headless')) {
+  if (flags.includes('--fast-headless')) {
     args.push(
       '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4,imagesEnabled=false',
     );
@@ -139,9 +150,12 @@ function prepare(options: Options, proxy?: ProxyInfo) {
   if (proxy && !packed) {
     options.proxy = { server: proxy.server };
   }
-  if (env.MW_CDP_SHIM) {
-    options.env = { ...env, MW_PIPE_FORMAT: 'cbor', ...options.env };
-    options.executablePath = env.MW_CDP_SHIM;
+  if (env.MW_CDP_SHIM && canShim(options)) {
+    const chrome = shell();
+    if (chrome) {
+      options.env = { ...env, MW_REAL_CHROME: chrome, MW_PIPE_FORMAT: 'cbor', ...options.env };
+      options.executablePath = env.MW_CDP_SHIM;
+    } else if (env.MW_REQUIRE_CBOR) throw Error('Missing matching Chromium headless shell');
   }
   return { ...options, args };
 }
@@ -150,15 +164,14 @@ export class Supervisor {
   proxy?: Promise<ProxyInfo>;
   closed = false;
   async start() {
-    if (packed && (!env.MW_ASSET_PROXY || !env.MW_CDP_SHIM)) {
-      throw Error('Packed renderers require Track 1 binaries');
+    const binary = packed ? (env.MW_PACKED_PROXY ?? env.MW_ASSET_PROXY) : env.MW_ASSET_PROXY;
+    if (packed && (!binary || !env.MW_CDP_SHIM)) {
+      throw Error('Packed renderers require mw-asset-proxy and mw-cdp-shim');
     }
-    if (!env.MW_ASSET_PROXY) {
+    if (!binary) {
       return;
     }
-    const proxy = await startProxy(
-      packed ? (env.MW_PACKED_PROXY ?? env.MW_ASSET_PROXY) : env.MW_ASSET_PROXY,
-    );
+    const proxy = await startProxy(binary);
     proxy.child.once('exit', () => {
       this.proxy = undefined;
       for (const root of this.roots.values()) {

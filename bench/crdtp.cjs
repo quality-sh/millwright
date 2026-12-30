@@ -1,8 +1,5 @@
 'use strict';
 
-// Diagnostic codec for Chromium 151's local CDP pipe, not general-purpose CBOR.
-// See third_party/inspector_protocol/crdtp/cbor.h. Each container is wrapped
-// in tag 24 + byte string with a 32-bit big-endian length.
 class Writer {
   buffer = Buffer.allocUnsafe(8192);
   offset = 0;
@@ -140,8 +137,6 @@ function decode(bytes) {
   return result;
 }
 
-// Preserve Playwright's one-task-per-message delivery. Accumulate fragments
-// only until the frame completes, then concatenate once for large responses.
 function createReader(schedule) {
   const header = Buffer.allocUnsafe(7);
   let size = 0, received = 0, parts = [];

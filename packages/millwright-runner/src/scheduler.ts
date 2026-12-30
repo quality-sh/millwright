@@ -1,3 +1,4 @@
+import { flags } from './flags.ts';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { hostname } from 'node:os';
@@ -200,11 +201,11 @@ export function stopScheduler() {
 }
 export async function schedule(
   plan: Plan,
-  run: (group: Group, slot: number, stop: () => boolean) => Promise<number>,
+  run: (group: Group, slot: number, stop: () => boolean, defer: (retry: Group) => void) => Promise<number>,
 ) {
   const queue = new Queue(plan.groups);
   await queue.register(plan.maxFailures);
-  const adaptive = process.argv.includes('--adaptive');
+  const adaptive = flags.includes('--adaptive');
   const gate = (scheduler = adaptive || env.MILLWRIGHT_SCHED ? new Admission(plan.workers) : undefined);
   let failures = 0;
   let drained = false;
@@ -230,7 +231,14 @@ export async function schedule(
         const start = performance.now();
         await gate?.send('dispatch', { slot, job: group.key });
         try {
-          return await run(group, slot, () => stopping || (!!queue.url && queue.stopped));
+          const pending = [group];
+          const defer = (retry: Group) => {
+            if (queue.url) pending.push(retry);
+            else { drained = false; queue.groups.set(retry.key, retry); }
+          };
+          let failed = 0;
+          for (const job of pending) failed += await run(job, slot, () => stopping || (!!queue.url && queue.stopped), defer);
+          return failed;
         } finally {
           await gate?.send('complete', { slot, duration_ms: performance.now() - start });
           wake();

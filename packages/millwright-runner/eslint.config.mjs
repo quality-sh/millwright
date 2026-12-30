@@ -4,7 +4,7 @@ const comments = {
     return {
       Program() {
         for (const token of context.sourceCode.getAllComments()) {
-          if (token.type === 'Line' && /^ @provenance \S/.test(token.value)) { continue; }
+          if (token.type === 'Line' && /^ @provenance (rule|verifies|verification|requirement|resolution): \S+$/.test(token.value)) { continue; }
           if (token.type === 'Shebang' && token.range[0] === 0 && token.value.startsWith('/usr/bin/env ')) { continue; }
           context.report({ loc: token.loc, message: 'Only Provenance annotations are allowed' });
         }
@@ -15,7 +15,7 @@ const comments = {
 export default [
   { ignores: ['**/node_modules/**', '**/dist/**', '**/evidence/**', '**/test-results/**'] },
   {
-    files: ['**/*.ts'],
+    files: ['**/*.ts', '**/*.mts', '**/*.cts'],
     languageOptions: { parser: ts.parser, parserOptions: { projectService: true } },
     plugins: { '@typescript-eslint': ts.plugin },
     rules: {

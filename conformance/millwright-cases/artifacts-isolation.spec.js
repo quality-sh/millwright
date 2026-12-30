@@ -1,7 +1,5 @@
 import { test, expect } from '@playwright/test';
 
-// Verifies parallel trace + screenshot-on-failure + error-context isolation across concurrent
-// single-isolate virtual workers (zero cross-worker trace or screenshot leakage).
 
 test.describe.configure({ mode: 'parallel' });
 
@@ -12,7 +10,6 @@ test.use({
 
 // @provenance verification: examples
 // @provenance rule: rule_mw_virtual_artifact_scoping
-// @provenance rule: rule_mw_warm_context_purity
 async function verifyPassingArtifactIsolation(page) {
   await page.setContent('<h1 id="ok">passing worker page</h1>');
   await page.waitForTimeout(200);
