@@ -1,7 +1,7 @@
-name: Strict two-VM four-arm Grafana showdown
+name: Strict two-VM Grafana packed V8 and adaptive
 on:
   workflow_dispatch:
-concurrency: mw-bench-named-tunnel
+concurrency: { group: mw-bench-named-tunnel, cancel-in-progress: false }
 permissions:
   contents: read
   actions: read
@@ -88,19 +88,6 @@ jobs:
           export MW_BIN="$PWD/target/release" NODE_PATH="$RUNNER_TEMP/grafana/node_modules"
           export MW_REAL_CHROME="$HOME/.cache/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-linux64/chrome-headless-shell"
           test -x "$MW_BIN/mw-asset-proxy"
-      - name: Build the pinned patched baseline
-        run: |
-          baseline="$RUNNER_TEMP/patched-baseline"
-          sha=5707a27cb8bc9095bc6f5d1691c9d9f56f4ade74
-          git fetch --depth=1 origin "$sha"
-          git worktree add --detach "$baseline" "$sha"
-          cd "$baseline"
-          test "$(git rev-parse HEAD)" = "$sha"
-          npm ci
-          npm run build
-          git diff --exit-code HEAD
-          mv node_modules "$RUNNER_TEMP/baseline-build-deps"
-          ln -s "$RUNNER_TEMP/grafana/node_modules" node_modules
       - name: Download Grafana handoff
         run: |
           for n in {1..100}; do
@@ -108,12 +95,11 @@ jobs:
             if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" --jq '.jobs[] | select(.name=="app-host") | .status' | grep -qx completed; then exit 1; fi
             sleep 5
           done
-      - name: Verify separate hosts and run the scaling and compatibility matrices
+      - name: Verify separate hosts and run scaling and adaptive workloads
         env:
           CF_BENCH_AUTH: ${{ secrets.CF_BENCH_AUTH }}
         run: |
           unset GH_TOKEN
-          export MW_SHOWDOWN=1
           bash packages/millwright-runner/bench/run.sh
       - uses: actions/upload-artifact@v4
         if: always()

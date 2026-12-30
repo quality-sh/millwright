@@ -1,6 +1,51 @@
 pub mod aimd;
 pub mod work_steal;
 
+pub trait Policy<Input> {
+    type Output;
+    fn decide(&mut self, input: Input) -> Self::Output;
+}
+
+pub struct GroupPriority {
+    pub estimated_ms: u64,
+    pub longest_ms: u64,
+    pub preferred: bool,
+}
+
+pub struct Lpt;
+impl Policy<GroupPriority> for Lpt {
+    type Output = (bool, u64);
+    fn decide(&mut self, group: GroupPriority) -> Self::Output {
+        let floor = group.longest_ms.saturating_mul(85) / 100;
+        (
+            group.preferred && group.estimated_ms >= floor,
+            group.estimated_ms,
+        )
+    }
+}
+#[test]
+fn custom_order_cannot_reassign_a_live_lease() {
+    use work_steal::{ClaimDecision, GroupSpec, WorkStealCoordinator};
+    struct Shortest;
+    impl Policy<GroupPriority> for Shortest {
+        type Output = std::cmp::Reverse<u64>;
+        fn decide(&mut self, group: GroupPriority) -> Self::Output {
+            std::cmp::Reverse(group.estimated_ms)
+        }
+    }
+    let mut c = WorkStealCoordinator::new(100);
+    let groups = [10, 20].map(|estimated_ms| GroupSpec {
+        key: estimated_ms.to_string(),
+        estimated_ms,
+        worker_hash: String::new(),
+    });
+    c.register_groups("run", &groups, 0, 0);
+    for expected in ["10", "20"] {
+        let decision = c.claim_with("run", "runner", &[], false, 1, &mut Shortest);
+        assert!(matches!(decision, ClaimDecision::Run {group_key,..} if group_key == expected));
+    }
+}
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub type TestId = u32;
