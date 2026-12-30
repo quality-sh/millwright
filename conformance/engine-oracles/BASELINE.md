@@ -1,5 +1,25 @@
 # Engine upstream oracles
 
+## Lazy Paint
+
+[Run 52699991048](https://github.com/quality-sh/millwright/actions/runs/52699991048) tested `69144dca5389e7d1cd992e6fd6edac9b5a3b41d9`: **2,687/2,687 stock passes matched (100.00%)**. The downloaded artifacts contain exactly the same passing IDs for stock, the shim and the prior stock baseline (run 52692501323). Both arms skipped 22 and failed seven of 2,716 paired cases, including the shared OOPIF reconnect failure. All 13 cache controls matched; the 18 required cache misses remain.
+
+`65bb20e8eb8a3871d002810b66a83c86a3954832` requests `noDisplayUpdates: true` for normal bursts, network activity, animation and runtime callbacks. Idle pages stop ticking. Display frames cover compositor barriers, outstanding display-dependent commands and active screencasts. A timeout yields the slot without satisfying a barrier. `Another frame is pending` defers a barrier retry to the next tick; a stale reply cannot satisfy the retry.
+
+[Run 52697348385](https://github.com/quality-sh/millwright/actions/runs/52697348385) matched 2,480/2,480 page passes and 206/207 library passes (2,686/2,687). The only lost pass was `library/capabilities.spec.ts:247`. Locally, the trace showed a pending `exitFullscreen()` call waiting for `fullscreenchange`. `69144dc` requests display updates while a runtime expression, function declaration or string argument contains a direct `.requestFullscreen(` or `.exitFullscreen(` call. This is a source-text heuristic; indirect calls can escape detection. The upstream test then passed three times locally.
+
+On CPUs 2,3, Chrome Headless Shell 151.0.7922.34 completed four successive fresh-page grid screenshots in JSON and four in required CBOR. A separate JSON wire trace at `65bb20e` counted 34 skipped-display requests and nine display requests across four successful captures. The local CBOR selection passed 66/66: 41 screenshot regressions, 23 OOPIF cases and both CBOR cases. With `--site-per-process` and `MW_TIMEWARP_FACTOR=3`, `Animation.getPlaybackRate` returned 3. All 102 Rust tests including the 11 opt-in Chromium tests passed, as did workspace Clippy with warnings denied.
+
+Direct CDP control with the same frame flags, four fresh pages per sequence. Each pre-capture frame acknowledged. Timeouts occurred after fonts loaded (10 s each).
+
+| Frames after navigation, before capture | Display frames during readback | Completed |
+|---|---|---:|
+| Display only | None | 0/4 |
+| Animate-only, then display | None | 0/4 |
+| Animate-only, then display | Every 32 ms until reply | 4/4 |
+
+A prior skipped display does not permanently wedge Chromium. A successful pre-capture frame alone does not guarantee readback progress. The older scheduler at `4151f1b` also completed 40/40 fresh-page captures in a local JSON trace without a busy reply. The original unacknowledged navigation frame did not recur in that trace. A paused-clock regression exercises the recorded timeout and busy reply sequence independently of browser timing.
+
 ## Before and after
 
 [Run 52692501323](https://github.com/quality-sh/millwright/actions/runs/52692501323) tested `895225b79d318117d669d758a13e54f4dcfe414e` with the pinned versions below. All 15 jobs succeeded. The 2,687 stock pass IDs were identical in both runs. The shim recovered all 67 lost passes.
@@ -8,6 +28,7 @@
 |---|---:|---:|---:|---:|---:|
 | [Before](https://github.com/quality-sh/millwright/actions/runs/52688936055) | 2436 / 2480 | 184 / 207 | 2620 / 2687 | 97.51% | 67 |
 | [After](https://github.com/quality-sh/millwright/actions/runs/52692501323) | 2480 / 2480 | 207 / 207 | 2687 / 2687 | 100.00% | 0 |
+| [Lazy Paint](https://github.com/quality-sh/millwright/actions/runs/52699991048) | 2480 / 2480 | 207 / 207 | 2687 / 2687 | 100.00% | 0 |
 
 Of 2,716 paired cases, both arms skipped 22 and failed seven: six expected page failures and the same unexpected OOPIF reconnect failure at `library/chromium/oopif.spec.ts:372`. The shared-cache counts below were unchanged, including 13/13 asset controls and 18 required misses.
 
@@ -182,4 +203,6 @@ gh run download 52688936055 --pattern 'evidence-*' -D /tmp/mw-engine-oracles/gha
 node conformance/engine-oracles/score.mjs /tmp/mw-engine-oracles/gha
 gh run download 52692501323 --pattern 'evidence-*' -D /tmp/mw-engine-oracles/v2
 node conformance/engine-oracles/score.mjs /tmp/mw-engine-oracles/v2
+gh run download 52699991048 --pattern 'evidence-*' -D /tmp/mw-engine-oracles/lazy
+node conformance/engine-oracles/score.mjs /tmp/mw-engine-oracles/lazy
 ```
