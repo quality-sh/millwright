@@ -40,6 +40,9 @@ fn write(v: &Value, out: &mut Vec<u8>) -> Result<()> {
 }
 #[derive(Debug)]
 struct StackLimit;
+#[derive(Debug, thiserror::Error)]
+#[error("CDP notification exceeds stack limit")]
+struct DeepNotification;
 impl std::fmt::Display for StackLimit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("CBOR: stack limit exceeded")
@@ -116,11 +119,15 @@ impl<'a> Cursor<'a> {
                         self.string(k, len, out)?;
                         out.push(b':');
                     }
+                    let params = depth == 0 && map && &out[key_start..] == br#""params":"#;
                     let result = depth == 0
                         && map
                         && &out[key_start..] == br#""result":"#
                         && self.0.starts_with(&[0xd8, 24]);
                     if let Err(error) = self.value(out, depth + 1) {
+                        if params && error.is::<StackLimit>() {
+                            return Err(DeepNotification.into());
+                        }
                         if !result || !error.is::<StackLimit>() {
                             return Err(error);
                         }
@@ -162,15 +169,22 @@ impl<'a> Cursor<'a> {
         Ok(())
     }
 }
-pub fn transcode(bytes: &[u8]) -> Result<Vec<u8>> {
+pub fn transcode(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut cursor = Cursor(bytes);
-    cursor.value(&mut out, 0)?;
+    if let Err(error) = cursor.value(&mut out, 0) {
+        if error.is::<DeepNotification>() {
+            return Ok(None);
+        }
+        return Err(error);
+    }
     if !cursor.0.is_empty() {
         bail!("trailing bytes")
     };
-    Ok(out)
+    Ok(Some(out))
 }
 pub fn decode(bytes: &[u8]) -> Result<Value> {
-    Ok(serde_json::from_slice(&transcode(bytes)?)?)
+    Ok(serde_json::from_slice(
+        &transcode(bytes)?.ok_or(DeepNotification)?,
+    )?)
 }

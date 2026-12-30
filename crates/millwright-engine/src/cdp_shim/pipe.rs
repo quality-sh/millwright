@@ -37,13 +37,13 @@ fn frame_control(args: &[String]) -> bool {
             }))
     })
 }
-fn flags(args: impl IntoIterator<Item = String>, format: Format) -> Vec<String> {
+fn flags(args: impl IntoIterator<Item = String>, format: Format, controlled: bool) -> Vec<String> {
     let mut args: Vec<_> = args
         .into_iter()
         .filter(|a| a.split('=').next() != Some("--remote-debugging-pipe"))
         .collect();
     args.retain(|a| a.split('=').next() != Some("--enable-begin-frame-control"));
-    if frame_control(&args) {
+    if controlled {
         args.push("--enable-begin-frame-control".into());
         for flag in [
             "--run-all-compositor-stages-before-draw",
@@ -83,12 +83,12 @@ fn flags(args: impl IntoIterator<Item = String>, format: Format) -> Vec<String> 
     });
     args
 }
-fn spawn(format: Format) -> Result<(Child, UnixStream)> {
+fn spawn(format: Format, controlled: bool) -> Result<(Child, UnixStream)> {
     let (parent, child) = std::os::unix::net::UnixStream::pair()?;
     parent.set_nonblocking(true)?;
     let fd = child.as_raw_fd();
     let mut cmd = Command::new(process::chrome());
-    cmd.args(flags(env::args().skip(1), format))
+    cmd.args(flags(env::args().skip(1), format, controlled))
         .kill_on_drop(true);
     process::isolate(&mut cmd);
     unsafe {
@@ -155,8 +155,8 @@ async fn send(w: &mut (impl AsyncWrite + Unpin), format: Format, msg: &Value) ->
     w.write_all(&buf).await?;
     Ok(())
 }
-async fn connect(format: Format) -> Result<(Child, UnixStream)> {
-    let (mut child, stream) = spawn(format)?;
+async fn connect(format: Format, controlled: bool) -> Result<(Child, UnixStream)> {
+    let (mut child, stream) = spawn(format, controlled)?;
     match probe(stream, format).await {
         Ok(stream) => Ok((child, stream)),
         Err(e) => {
@@ -217,11 +217,12 @@ pub async fn run() -> Result<()> {
     }
     let input = pipe::Receiver::from_owned_fd_unchecked(unsafe { OwnedFd::from_raw_fd(3) })?;
     let out = pipe::Sender::from_owned_fd_unchecked(unsafe { OwnedFd::from_raw_fd(4) })?;
-    let (mut child, io) = match connect(format).await {
+    let controlled = frame_control(&env::args().skip(1).collect::<Vec<_>>());
+    let (mut child, io) = match connect(format, controlled).await {
         Err(e) if format == Format::Cbor && env::var_os("MW_REQUIRE_CBOR").is_none() => {
             eprintln!("CBOR unavailable: {e}; retrying JSON");
             format = Format::Json;
-            connect(format).await?
+            connect(format, controlled).await?
         }
         result => result?,
     };
@@ -235,7 +236,7 @@ pub async fn run() -> Result<()> {
         child.id().unwrap()
     );
     let pid = child.id().unwrap();
-    let result = relay(&mut child, io, input, out, format, factor).await;
+    let result = relay(&mut child, io, input, out, format, factor, controlled).await;
     process::kill_group(pid);
     stop(&mut child).await;
     result
@@ -277,6 +278,7 @@ async fn relay(
     out: pipe::Sender,
     format: Format,
     factor: Option<f64>,
+    controlled: bool,
 ) -> Result<()> {
     let (r, w) = io.into_split();
     let (w, mut chrome_writer) = writer(w);
@@ -285,7 +287,6 @@ async fn relay(
     let mut from_pw = frames(BufReader::new(input), Format::Json);
     let exit = child.wait();
     tokio::pin!(exit);
-    let controlled = frame_control(&env::args().skip(1).collect::<Vec<_>>());
     let mut scheduler = BrowserBeginFrameScheduler::default();
     let mut clock = time::interval(Duration::from_millis(16));
     clock.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -294,10 +295,10 @@ async fn relay(
             _ = &mut exit => break,
             result=&mut chrome_writer=>{result??;break},
             result=&mut pw_writer=>{result??;break},
-            _ = clock.tick(), if scheduler.active() => scheduler.tick(),
+            _ = clock.tick(), if controlled && scheduler.active() => scheduler.tick(),
             cmd = from_pw.recv() => {
                 let Some(Ok(mut bytes)) = cmd else { break };
-                if format == Format::Json && memchr::memmem::find(&bytes,b"sessionId").is_none() {
+                if format == Format::Json && (!controlled || memchr::memmem::find(&bytes,b"sessionId").is_none()) {
                     bytes.push(0);
                     enqueue(&w,bytes).await?;
                     continue;
@@ -310,9 +311,10 @@ async fn relay(
             msg = from_chrome.recv() => {
                 let Some(Ok(mut bytes)) = msg else { break };
                 if format == Format::Cbor {
-                    bytes = transcode(&bytes)?;
+                    let Some(json) = transcode(&bytes)? else {continue};
+                    bytes = json;
                 }
-                if !controlled || forward_reply(&mut scheduler, &bytes, &w, format, factor).await? {
+                if (!controlled && factor.is_none()) || forward_reply(&mut scheduler, &bytes, &w, format, factor).await? {
                     bytes.push(0);
                     enqueue(&out,bytes).await?;
                 }
@@ -332,13 +334,18 @@ async fn forward_reply(
     factor: Option<f64>,
 ) -> Result<bool> {
     if let Some(id) = reply_id(bytes) {
-        scheduler.complete(id);
+        scheduler.reply(
+            id,
+            id <= -1000000 && memchr::memmem::find(bytes, b"Another frame is pending").is_some(),
+        );
         return Ok(id > -1000000);
     }
     if needs_inspection(bytes) {
-        let event: Value = serde_json::from_slice(bytes)?;
+        let Ok(event) = serde_json::from_slice::<Value>(bytes) else {
+            return Ok(true);
+        };
         if let Some(id) = event["id"].as_i64() {
-            scheduler.complete(id);
+            scheduler.event(&event);
             return Ok(id > -1000000);
         }
         if let Some(sid) = scheduler.event(&event) {
@@ -358,10 +365,9 @@ fn isolation_keeps_native_pipe_without_frame_control() {
         "--isolate-origins=https://example.org",
         "--enable-features=SitePerProcess",
     ] {
-        let args = flags(
-            [flag, "--enable-begin-frame-control"].map(String::from),
-            Format::Cbor,
-        );
+        let raw = [flag, "--enable-begin-frame-control"].map(String::from);
+        let controlled = frame_control(&raw);
+        let args = flags(raw, Format::Cbor, controlled);
         assert!(args.iter().any(|a| a == flag));
         assert!(args.iter().any(|a| a == "--remote-debugging-pipe=cbor"));
         assert!(!args.iter().any(|a| a == "--enable-begin-frame-control"));
@@ -381,6 +387,7 @@ fn merge_keeps_distinct_switches_and_last_setting() {
         ]
         .map(String::from),
         Format::Cbor,
+        true,
     );
     for expected in [
         "--disable-features=A,B,C",

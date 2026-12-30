@@ -103,6 +103,28 @@ mod regression {
         );
     }
     #[test]
+    fn deep_notification_is_dropped() {
+        let mut wire = b"\xbf\x66method\x69Page.test".to_vec();
+        wire.extend(b"\x66params\xd8\x18\x5a");
+        wire.extend(641u32.to_be_bytes());
+        wire.extend([0x9f; 320]);
+        wire.push(0);
+        wire.extend([0xff; 321]);
+        assert!(super::codec::transcode(&wire).unwrap().is_none());
+    }
+    #[test]
+    fn internal_ids_do_not_keep_pacing_alive() {
+        let mut q = Scheduler::default();
+        q.event(&json!({"method":"Target.attachedToTarget","params":{"sessionId":"a","targetInfo":{"type":"page"}}}));
+        q.queue(cmd("a", "Runtime.evaluate", -1000000));
+        for _ in 0..4 {
+            q.tick();
+            let frame = q.next().unwrap();
+            q.complete(frame["id"].as_i64().unwrap());
+        }
+        assert!(!q.active());
+    }
+    #[test]
     fn deep_result_returns_session_error() {
         let mut wire = b"\xbf\x62id\x01\x66result\xd8\x18\x5a".to_vec();
         wire.extend(641u32.to_be_bytes());
@@ -120,32 +142,55 @@ mod regression {
             .contains("CBOR: stack limit exceeded"));
         assert!(reply.get("result").is_none());
     }
-    // @provenance verifies: rule_mw_render_capture
+    // @provenance verification: examples
+    // @provenance rule: rule_mw_render_capture
+    // @provenance rule: rule_mw_render_callbacks
     #[test]
-    fn navigation_burst_can_present_before_capture() {
+    fn navigation_burst_skips_display_until_capture() {
         let mut q = Scheduler::default();
         for sid in ["a", "b", "c", "d"] {
             q.event(&json!({"method":"Target.attachedToTarget","params":{"sessionId":sid,"targetInfo":{"type":"page"}}}));
             q.queue(cmd(sid, "Page.navigate", 1));
             q.tick();
             let burst = q.next().unwrap();
-            assert_eq!(burst["params"]["noDisplayUpdates"], false);
+            assert_eq!(burst["params"]["noDisplayUpdates"], true);
             q.queue(cmd(sid, "Page.captureScreenshot", 2));
             q.event(&json!({"id":burst["id"],"result":{"hasDamage":false}}));
             let barrier = q.next().unwrap();
             assert_eq!(barrier["params"]["noDisplayUpdates"], false);
             q.event(&json!({"id":barrier["id"],"result":{"hasDamage":true}}));
             assert_eq!(q.next().unwrap()["id"], 2);
+            q.tick();
+            let readback = q.next().unwrap();
+            assert_eq!(readback["params"]["noDisplayUpdates"], false);
+            q.complete(readback["id"].as_i64().unwrap());
+            q.complete(2);
+            q.tick();
+            assert_eq!(q.next().unwrap()["params"]["noDisplayUpdates"], true);
             q.detach(sid);
         }
     }
-    // @provenance verifies: rule_mw_render_input
+    // @provenance verification: examples
+    // @provenance rule: rule_mw_render_input
+    #[test]
+    fn wheel_waits_for_display_commit() {
+        let mut q = Scheduler::default();
+        q.event(&json!({"method":"Target.attachedToTarget","params":{"sessionId":"a","targetInfo":{"type":"page"}}}));
+        q.queue(json!({"sessionId":"a","id":7,"method":"Input.dispatchMouseEvent","params":{"type":"mouseWheel"}}));
+        let frame = q.next().unwrap();
+        q.complete(frame["id"].as_i64().unwrap());
+        assert_eq!(q.next().unwrap()["id"], 7);
+        q.tick();
+        assert_eq!(q.next().unwrap()["params"]["noDisplayUpdates"], false);
+    }
+    // @provenance verification: examples
+    // @provenance rule: rule_mw_render_input
     #[test]
     fn navigation_does_not_cancel_pending_stability_check() {
         let mut q = Scheduler::default();
         q.event(&json!({"method":"Target.attachedToTarget","params":{"sessionId":"a","targetInfo":{"type":"page"}}}));
         q.queue(cmd("a", "Runtime.callFunctionOn", 7));
-        q.event(&cmd("a", "Page.frameNavigated", 8));
+        q.event(&json!({"sessionId":"a","method":"Page.frameNavigated","params":{"frame":{"id":"top","url":"about:blank"},"type":"Navigation"}}));
         for _ in 0..5 {
             q.tick();
             let frame = q.next().unwrap();
@@ -194,6 +239,26 @@ mod regression {
         }
         q.event(&json!({"id":frame["id"]}));
         assert_eq!(q.next().unwrap()["id"], 1);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn watchdog_and_busy_reply_do_not_release_capture() {
+        let mut q = Scheduler::default();
+        q.queue(cmd("a", "Page.captureScreenshot", 3));
+        let first = q.next().unwrap();
+        advance(Duration::from_millis(501)).await;
+        q.tick();
+        let retry = q.next().unwrap();
+        assert_eq!(retry["method"], "HeadlessExperimental.beginFrame");
+        q.event(
+            &json!({"id":retry["id"],"error":{"code":-32000,"message":"Another frame is pending"}}),
+        );
+        q.complete(first["id"].as_i64().unwrap());
+        assert!(q.next().is_none());
+        q.tick();
+        let flush = q.next().unwrap();
+        assert_eq!(flush["params"]["noDisplayUpdates"], false);
+        q.complete(flush["id"].as_i64().unwrap());
+        assert_eq!(q.next().unwrap()["id"], 3);
     }
     #[tokio::test(start_paused = true)]
     async fn stalled_target_yields() {

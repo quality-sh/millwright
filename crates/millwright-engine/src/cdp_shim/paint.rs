@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use tokio::time::{Duration, Instant};
 struct Flight {
+    barrier: bool,
     id: i64,
     session: String,
     deadline: Instant,
@@ -17,6 +18,7 @@ struct Activity {
     burst: u8,
     cast: bool,
     pending: HashSet<i64>,
+    display_pending: HashSet<i64>,
     network: HashSet<String>,
     animations: HashMap<String, Instant>,
 }
@@ -35,6 +37,7 @@ pub(super) struct BrowserBeginFrameScheduler {
     pages: HashMap<String, Activity>,
     queues: HashMap<String, VecDeque<Job>>,
     ready: VecDeque<String>,
+    deferred: Vec<String>,
     flight: Option<Flight>,
     serial: i64,
 }
@@ -47,6 +50,7 @@ impl BrowserBeginFrameScheduler {
         self.pages.remove(sid);
         self.queues.remove(sid);
         self.ready.retain(|s| s != sid);
+        self.deferred.retain(|s| s != sid);
         if self.flight.as_ref().is_some_and(|f| f.session == sid) {
             self.flight = None;
         }
@@ -58,20 +62,39 @@ impl BrowserBeginFrameScheduler {
         if id > -1000000 {
             for page in self.pages.values_mut() {
                 page.pending.remove(&id);
+                page.display_pending.remove(&id);
             }
         }
     }
     pub fn active(&self) -> bool {
-        self.flight.is_some() || self.pages.values().any(Activity::active)
+        self.flight.is_some()
+            || !self.deferred.is_empty()
+            || self.pages.values().any(Activity::active)
+    }
+    fn retry(&mut self, busy: bool) {
+        let flight = self.flight.take().unwrap();
+        let sid = flight.session;
+        if flight.barrier {
+            self.queues.get_mut(&sid).unwrap()[0].ticks += 1;
+            self.ready.retain(|s| s != &sid);
+            if busy {
+                self.deferred.push(sid);
+            } else {
+                self.ready.push_back(sid);
+            }
+        }
+    }
+    pub fn reply(&mut self, id: i64, busy: bool) {
+        if busy && self.flight.as_ref().is_some_and(|f| f.id == id) {
+            self.retry(true);
+        }
+        self.complete(id);
     }
     pub fn tick(&mut self) {
         let now = Instant::now();
+        self.ready.extend(self.deferred.drain(..));
         if self.flight.as_ref().is_some_and(|f| f.deadline <= now) {
-            let sid = self.flight.take().unwrap().session;
-            if let Some(i) = self.ready.iter().position(|s| s == &sid) {
-                self.ready.remove(i);
-                self.ready.push_back(sid);
-            }
+            self.retry(false);
         }
         for (sid, a) in &mut self.pages {
             a.animations.retain(|_, t| *t > now);
@@ -96,7 +119,7 @@ impl BrowserBeginFrameScheduler {
         let sid = msg["sessionId"].as_str().unwrap_or_default();
         let method = msg["method"].as_str().unwrap_or_default();
         if let Some(id) = msg["id"].as_i64() {
-            self.complete(id);
+            self.reply(id, msg["error"]["message"] == "Another frame is pending");
         }
         if method == "Target.detachedFromTarget" {
             self.detach(p["sessionId"].as_str()?);
@@ -177,8 +200,11 @@ impl BrowserBeginFrameScheduler {
                 _ => {}
             }
             if method.starts_with("Runtime.") || method.starts_with("Input.") || ticks > 0 {
-                if let Some(n) = msg["id"].as_i64() {
+                if let Some(n) = msg["id"].as_i64().filter(|n| *n > -1000000) {
                     a.pending.insert(n);
+                    if ticks > 0 {
+                        a.display_pending.insert(n);
+                    }
                 }
             }
         } else if sid.is_empty() {
@@ -218,6 +244,12 @@ impl BrowserBeginFrameScheduler {
         let q = self.queues.get_mut(&sid)?;
         let job = q.front_mut()?;
         let frame = job.ticks > 0;
+        let barrier = frame && job.command.is_some();
+        let display = barrier
+            || self
+                .pages
+                .get(&sid)
+                .is_some_and(|a| a.cast || !a.display_pending.is_empty());
         let cmd = if frame {
             job.ticks -= 1;
             if job.command.is_none() {
@@ -234,9 +266,17 @@ impl BrowserBeginFrameScheduler {
         } else {
             self.ready.push_back(sid.clone());
         }
-        let message=cmd.unwrap_or_else(||json!({"id":self.id(),"method":"HeadlessExperimental.beginFrame","sessionId":sid,"params":{"noDisplayUpdates":false}}));
+        let message = cmd.unwrap_or_else(|| {
+            json!({
+                "id": self.id(),
+                "method": "HeadlessExperimental.beginFrame",
+                "sessionId": sid,
+                "params": {"noDisplayUpdates": !display}
+            })
+        });
         if message["method"] == "HeadlessExperimental.beginFrame" {
             self.flight = Some(Flight {
+                barrier,
                 id: message["id"].as_i64()?,
                 session: sid,
                 deadline: Instant::now() + Duration::from_millis(500),
