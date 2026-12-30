@@ -237,7 +237,7 @@ export class Scope {
         args,
         async (value) => {
           if (called) {
-            throw Error(`Fixture ${name} called use twice`);
+            throw Error('Cannot provide fixture value for the second time');
           }
           called = true;
           ready.resolve(value);
@@ -246,7 +246,10 @@ export class Scope {
         info,
       ),
     );
-    done.then(() => ready.reject(Error(`Fixture ${name} did not call use`)), ready.reject);
+    done.then(
+      () => ready.reject(Error(`use() was not called in fixture "${name.split(':')[0]}"`)),
+      ready.reject,
+    );
     const value = await ready.promise;
     const dispose = async () => {
       release.resolve();
@@ -301,17 +304,27 @@ export class Fixtures {
   layer(name: string, chain: string[]) {
     const defs = this.definitions.get(name);
     if (!defs) {
-      throw Error(`Unknown fixture ${name}`);
+      const caller = chain.at(-1)?.split(':')[0];
+      throw Error(`${caller ? `Fixture "${caller}"` : 'Test'} has unknown parameter "${name}".`);
     }
     const parent = chain.at(-1);
     const index = parent?.startsWith(name + ':')
       ? Number(parent.slice(name.length + 1)) - 1
       : defs.length - 1;
     const key = `${name}:${index}`;
-    if (index < 0 || chain.includes(key)) {
-      throw Error(`Fixture cycle: ${[...chain, key].join(' -> ')}`);
+    if (index < 0) {
+      throw Error(`Fixture "${name}" references itself, but does not have a base implementation.`);
     }
-    return { key, def: defs[index] };
+    if (chain.includes(key)) {
+      const cycle = [...chain.slice(chain.indexOf(key)), key].map((k) => `"${k.split(':')[0]}"`);
+      throw Error(`Fixtures ${cycle.join(' -> ')} form a dependency cycle:`);
+    }
+    const def = defs[index];
+    const scope = tuple(def) ? def[1].scope : undefined;
+    if (scope && !['test', 'worker'].includes(scope)) {
+      throw Error(`Fixture "${name}" has unknown { scope: '${scope}' }`);
+    }
+    return { key, def };
   }
   async resolve(name: string, chain: string[], workerOnly: boolean): Promise<unknown> {
     const { key, def } = this.layer(name, chain);
@@ -346,10 +359,12 @@ export class Fixtures {
     return args;
   }
   async auto() {
-    for (const [name, stack] of this.definitions) {
-      const value = stack.at(-1);
-      if (tuple(value) && value[1].auto) {
-        await this.resolve(name, [], false);
+    for (const worker of [true, false]) {
+      for (const [name, stack] of this.definitions) {
+        const value = stack.at(-1);
+        if (tuple(value) && value[1].auto && (value[1].scope === 'worker') === worker) {
+          await this.resolve(name, [], false);
+        }
       }
     }
   }

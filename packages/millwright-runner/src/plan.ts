@@ -1,4 +1,5 @@
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, statSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { glob } from 'node:fs/promises';
 import { dirname, resolve, relative, basename } from 'node:path';
@@ -7,8 +8,11 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { minimatch } from 'minimatch';
 import type { Spec, Use, Settings, Identity } from './dsl.ts';
-import { collect, source } from './loader.ts';
+import { collect, source, configurePaths, affected } from './loader.ts';
 export type Case = Pick<Identity, 'title' | 'tags' | 'annotations' | 'titlePath' | 'expectTimeout'> & {
+  line: number;
+  column: number;
+  parents: { title: string; line: number; column: number }[];
   index: number;
   retries: number;
   timeout: number;
@@ -26,6 +30,11 @@ export type Group = {
   dependencies: string[];
 };
 export type Plan = {
+  rootDir: string;
+  configDir: string;
+  projects: object[];
+  quiet: boolean;
+  error?: Error;
   groups: Group[];
   workers: number;
   maxFailures: number;
@@ -37,6 +46,7 @@ export type Plan = {
 };
 type Pattern = string | RegExp;
 type Project = Partial<Settings> & {
+  metadata?: object;
   name?: string;
   testDir?: string;
   use?: Use;
@@ -63,6 +73,7 @@ type Config = Project & {
 const str = { type: 'string' } as const;
 const bool = { type: 'boolean' } as const;
 const { values: v, positionals } = parseArgs({
+  args: process.argv.slice(2).map((arg) => (arg === '--only-changed' ? '--only-changed=HEAD' : arg)),
   options: {
     grep: { ...str, short: 'g' },
     config: { ...str, short: 'c' },
@@ -94,8 +105,12 @@ const { values: v, positionals } = parseArgs({
     'repeat-each': str,
     'forbid-only': bool,
     'pass-with-no-tests': bool,
-    'grep-invert': str,
+    'grep-invert': { ...str, short: 'G' },
     list: bool,
+    'test-list': str,
+    'test-list-invert': str,
+    'only-changed': str,
+    tsconfig: str,
   },
   allowPositionals: true,
 });
@@ -155,7 +170,7 @@ async function filesFor(project: Project, cwd: string) {
   const selected = (file: string) => !inputs.length || inputs.some((p) => includes(p, file));
   const accepted = (file: string) =>
     !matches(file, project.testIgnore) &&
-    matches(file, project.testMatch ?? '**/*.{spec,test}.{ts,js,mjs,cjs,mts}');
+    matches(file, project.testMatch ?? '**/*.{spec,test}.{ts,tsx,js,jsx,mjs,cjs,mts,cts}');
   const direct = inputs.filter((p) => statSync(p.file, { throwIfNoEntry: false })?.isFile());
   if (inputs.length && direct.length === inputs.length) {
     return direct
@@ -174,7 +189,11 @@ async function filesFor(project: Project, cwd: string) {
   return [...files].sort();
 }
 function metadata(spec: Spec, file: string, project: Project) {
-  const tags = spec.suites.flatMap((s) => s.tags);
+  const tags = [
+    ...spec.suites.flatMap((s) => s.title.match(/@\S+/g) ?? []),
+    ...(spec.title.match(/@\S+/g) ?? []),
+    ...spec.suites.flatMap((s) => s.tags),
+  ];
   const titlePath = [
     project.name ?? '',
     relative(process.cwd(), file),
@@ -182,6 +201,9 @@ function metadata(spec: Spec, file: string, project: Project) {
     spec.title,
   ];
   return {
+    line: spec.line,
+    column: spec.column,
+    parents: spec.suites.filter((s) => s.title).map((s) => ({ title: s.title, ...s.location })),
     tags,
     titlePath,
     title: spec.title,
@@ -189,10 +211,37 @@ function metadata(spec: Spec, file: string, project: Project) {
     expectTimeout: project.expect?.timeout ?? 5000,
   };
 }
+function readList(file?: string) {
+  if (!file) {
+    return;
+  }
+  return readFileSync(file, 'utf8')
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter((s) => s && !s.startsWith('#'))
+    .map((line) => {
+      const parts = line.split(/\s+[›>]\s+/);
+      const project = parts[0].startsWith('[') ? parts.shift()?.slice(1, -1) : undefined;
+      const path = parts.shift()?.replace(/:\d+(?::\d+)?$/, '');
+      return { project, path, parts };
+    });
+}
+const include = readList(v['test-list']);
+const exclude = readList(v['test-list-invert']);
+function listed(list: ReturnType<typeof readList>, [name, file, ...titles]: string[]) {
+  return list?.some(
+    ({ project, path, parts }) =>
+      (project === undefined || project === name) &&
+      (file === path || file.endsWith('/' + path)) &&
+      parts.every((part, i) => part === titles[i]),
+  );
+}
 function selected(spec: Spec, data: ReturnType<typeof metadata>, focused: boolean) {
   const full = [...data.titlePath, ...data.tags].join(' ');
   const match = (pat: string) => [full, spec.title].some((x) => new RegExp(pat).test(x));
   return (
+    listed(include, data.titlePath) !== false &&
+    !listed(exclude, data.titlePath) &&
     (!focused || spec.suites.some((s) => s.only)) &&
     (!v.grep || match(v.grep)) &&
     (!v['grep-invert'] || !match(v['grep-invert']))
@@ -277,7 +326,7 @@ function order(config: Config) {
   const teardown = new Set<string>();
   function add(name: string, stack: string[]) {
     if (stack.includes(name)) {
-      throw Error('Project cycle: ' + name);
+      throw Error(`Circular dependency detected between projects: ${[...stack, name].join(' -> ')}`);
     }
     if (sorted.has(name)) {
       return;
@@ -326,6 +375,7 @@ async function setup(config: Config, root: string) {
   }
 }
 async function configure(resume: boolean) {
+  configurePaths(v.tsconfig);
   const file =
     v.config ??
     ['ts', 'js', 'mjs', 'cjs', 'mts'].map((ext) => `playwright.config.${ext}`).find((p) => existsSync(p));
@@ -363,8 +413,11 @@ function browserConfig(config: Config): Config {
   return config;
 }
 function reporters(root: string, config: Config): Plan['reporter'] {
-  const value = v.reporter ?? config.reporter ?? 'list';
+  const value = v.reporter || config.reporter || (process.env.CI ? 'dot' : 'list');
   const entries: Plan['reporter'] = typeof value === 'string' ? value.split(',').map((n) => [n]) : value;
+  if (process.env.PW_TEST_REPORTER) {
+    entries.push([process.env.PW_TEST_REPORTER]);
+  }
   const require = createRequire(resolve(root, 'package.json'));
   return entries.map(([n, o]) => {
     if (['json', 'junit', 'html', 'dot', 'list', 'line', 'null', 'blob', 'github'].includes(n)) {
@@ -394,7 +447,7 @@ async function jobsFor(config: Config, root: string) {
     defaults.set(project.name ?? '', projectUse(project, root));
     for (const file of await filesFor(project, cwd)) {
       if (!initial.has(file)) {
-        initial.set(file, await collect(file, 0));
+        initial.set(file, await collect(file, -1));
       }
       const lines = paths(cwd)
         .filter((p) => includes(p, file) && p.line)
@@ -404,7 +457,31 @@ async function jobsFor(config: Config, root: string) {
       }
     }
   }
-  return jobs;
+  return v['only-changed'] ? changedJobs(jobs, changes(root, v['only-changed'])) : jobs;
+}
+function changedJobs(jobs: Job[], changed: Set<string>) {
+  const selected = jobs.filter((job) => affected(job.file, changed));
+  const dependencies = new Set(selected.flatMap((job) => job.project.dependencies ?? []));
+  for (const job of jobs.toReversed()) {
+    if (dependencies.has(job.project.name ?? '')) {
+      job.project.dependencies?.forEach((name) => dependencies.add(name));
+    }
+  }
+  return jobs.filter((job) => selected.includes(job) || dependencies.has(job.project.name ?? ''));
+}
+function changes(cwd: string, ref: string) {
+  const git = (...args: string[]) =>
+    execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const root = git('rev-parse', '--show-toplevel').trim();
+  const hash = git('rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`).trim();
+  const tracked = git('diff', '--name-only', '-z', hash, '--');
+  const untracked = git('ls-files', '--others', '--exclude-standard', '--full-name', '-z');
+  return new Set(
+    (tracked + untracked)
+      .split('\0')
+      .filter(Boolean)
+      .map((path) => resolve(root, path)),
+  );
 }
 function shard(groups: Group[]) {
   if (!v.shard) {
@@ -418,6 +495,13 @@ function shard(groups: Group[]) {
 }
 export async function discover(resume = false): Promise<Plan> {
   const { config, root } = await configure(resume);
+  try {
+    return await collectPlan(config, root);
+  } catch (error) {
+    return { ...buildPlan([], root, config), error: error instanceof Error ? error : Error(String(error)) };
+  }
+}
+async function collectPlan(config: Config, root: string) {
   const jobs = await jobsFor(config, root);
   const focused = [...initial.values()].some((specs) => specs.some((s) => s.suites.some((x) => x.only)));
   if (focused && (config.forbidOnly || v['forbid-only'])) {
@@ -430,13 +514,44 @@ export async function discover(resume = false): Promise<Plan> {
       initial.delete(file);
     }
   }
-  if (!groups.length && !v['pass-with-no-tests']) {
-    throw Error('No tests found');
+  if (!groups.length && !v['pass-with-no-tests'] && !v['only-changed'] && !v.shard) {
+    throw Error(
+      'No tests found' +
+        (positionals.length
+          ? '.\nMake sure that arguments are regular expressions matching test files.\nYou may need to escape symbols like "$" or "*" and quote the arguments.'
+          : ''),
+    );
   }
   return buildPlan(groups, root, config);
 }
-function buildPlan(groups: Group[], root: string, config: Config) {
+function projectPaths(project: Config, root: string) {
   return {
+    testDir: resolve(root, project.testDir ?? '.'),
+    outputDir: resolve(root, project.outputDir ?? 'test-results'),
+  };
+}
+function projectInfo(root: string, config: Config, p: Project) {
+  const project = { ...config, ...p };
+  const name = project.name ?? '';
+  return {
+    name,
+    id: name,
+    metadata: project.metadata ?? {},
+    ...projectPaths(project, root),
+    retries: count(v.retries ?? project.retries ?? 0),
+    timeout: count(v.timeout ?? project.timeout ?? 30000),
+    repeatEach: count(v['repeat-each'] ?? project.repeatEach ?? 1),
+    dependencies: project.dependencies ?? [],
+    testMatch: [project.testMatch ?? '**/*.@(spec|test).?(c|m)[jt]s?(x)'].flat().map(String),
+    testIgnore: [project.testIgnore ?? []].flat().map(String),
+  };
+}
+function buildPlan(groups: Group[], root: string, config: Config): Plan {
+  return {
+    rootDir: projectPaths(config, root).testDir,
+    configDir: root,
+    quiet: !!v.quiet,
+    projects: (config.projects ?? [{}]).map((p) => projectInfo(root, config, p)),
     groups,
     list: !!v.list,
     workers: workers(v.workers ?? config.workers ?? 1),

@@ -100,7 +100,13 @@ test('fixture scanner, output directory, duplicate titles, expected failure and 
   mkdirSync(join(cwd, 'test.spec.ts-snapshots'));
   symlinkSync(cwd, join(cwd, 'test.spec.ts-snapshots/redirect'));
   const { suites, results } = run();
-  assert.equal(suites[0].specs.length, 2);
+  assert.deepEqual(
+    suites[0].suites.map((s) => [s.title, ...s.specs.map((spec) => spec.title)]),
+    [
+      ['one', 'same'],
+      ['two', 'same'],
+    ],
+  );
   assert.equal(results[0].status, 'passed', JSON.stringify(results));
   assert.match(results[1].errors[0].message, /Expected to fail/);
 });
@@ -238,7 +244,7 @@ test('SIGTERM shuts down supervised browser and scheduler processes', { timeout:
   const child = spawn(process.execPath, [resolve('src/runner.ts'), '--adaptive', 'test.spec.ts'], { cwd });
   t.after(() => child.kill('SIGKILL'));
   const exited = once(child, 'exit');
-  const lines = createInterface({ input: child.stderr });
+  const lines = createInterface({ input: child.stdout });
   const active = await Promise.race([
     exited.then(() => false),
     (async () => {

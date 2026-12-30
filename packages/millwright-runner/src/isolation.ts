@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { BrowserContextOptions, Browser, Page, BrowserContext } from 'playwright-core';
 import { active } from './dsl.ts';
+export const loadingEnv = new AsyncLocalStorage<NodeJS.ProcessEnv>();
 export function isolateEnv() {
   const exit = process.exit;
   process.exit = (code): never => {
@@ -13,7 +14,7 @@ export function isolateEnv() {
     throw error;
   };
   const base = process.env;
-  const current = () => active.getStore()?.env ?? base;
+  const current = () => active.getStore()?.env ?? loadingEnv.getStore() ?? base;
   process.env = new Proxy(
     {},
     {

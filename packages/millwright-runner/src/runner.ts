@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
 import { join } from 'node:path';
 import { report } from './report.ts';
+import { label, catalog, type Event } from './results.ts';
 import { Supervisor, type Launch } from './engine.ts';
 import { schedule, stopScheduler } from './scheduler.ts';
 import type { Request, Outcome, Attempt, Reply } from './host.ts';
@@ -11,7 +12,10 @@ import type { Identity } from './dsl.ts';
 
 const supervisor = new Supervisor();
 let hostErrors = 0;
-type HostMessage = { seq: number; result: Reply; error?: Error } | { launch: Launch } | { unowned: Error };
+let reporter: Awaited<ReturnType<typeof report>> | undefined;
+const pendingEvents: Event[] = [];
+type HostMessage =
+  { seq: number; result: Reply; error?: Error } | { launch: Launch } | { unowned: Error } | { event: Event };
 class Host {
   thread = new Worker(new URL('./host.ts', import.meta.url), { stdout: true, argv: process.argv.slice(2) });
   seq = 0;
@@ -23,28 +27,33 @@ class Host {
     } else {
       this.thread.stdout.pipe(process.stderr, { end: false });
     }
-    this.thread.on(
-      'message',
-      (message: HostMessage) => {
-        if ('launch' in message) {
-          void supervisor.serve(message.launch);
-          return;
-        }
-        if ('unowned' in message) {
-          hostErrors++;
-          console.error('Unowned asynchronous error', message.unowned);
-          return;
-        }
-        const { seq, result, error } = message;
-        const call = this.pending.get(seq);
-        this.pending.delete(seq);
-        if (error) {
-          call?.reject(error);
+    this.thread.on('message', (message: HostMessage) => {
+      if ('event' in message) {
+        if (reporter) {
+          reporter.event(message.event);
         } else {
-          call?.resolve(result);
+          pendingEvents.push(message.event);
         }
-      },
-    );
+        return;
+      }
+      if ('launch' in message) {
+        void supervisor.serve(message.launch);
+        return;
+      }
+      if ('unowned' in message) {
+        hostErrors++;
+        reporter?.error({ message: message.unowned.message, stack: message.unowned.stack });
+        return;
+      }
+      const { seq, result, error } = message;
+      const call = this.pending.get(seq);
+      this.pending.delete(seq);
+      if (error) {
+        call?.reject(error);
+      } else {
+        call?.resolve(result);
+      }
+    });
     this.thread.on('error', (e) => this.fail(e));
     this.thread.on('exit', (code) => this.fail(Error(`Worker exited unexpectedly (${code})`)));
   }
@@ -105,7 +114,7 @@ async function execute(attempt: Attempt): Promise<Outcome> {
     return {
       status: 'failed',
       expectedStatus: 'passed',
-      errors: [{ message: String(e) }],
+      errors: [{ message: String(e), stack: e instanceof Error ? e.stack : undefined }],
       attachments: [],
       peakOverlap: 0,
     };
@@ -164,15 +173,27 @@ function segment(job: Group, i: number) {
 }
 async function run() {
   const plan = await start();
-  if (plan.list) {
-    for (const job of plan.groups) {
-      for (const t of job.tests) {
-        console.log(t.titlePath.join(' › '));
-      }
+  if (plan.list && !plan.error) {
+    const tests = catalog(plan).suite.allTests();
+    console.log('Listing tests:');
+    for (const test of tests) {
+      console.log(`  ${label(test)}`);
     }
+    const files = new Set(tests.map((t) => t.location.file)).size;
+    console.log(
+      `Total: ${tests.length} test${tests.length === 1 ? '' : 's'} in ${files} file${files === 1 ? '' : 's'}`,
+    );
     return 0;
   }
-  const reporter = await report(plan);
+  const output = (reporter = await report(plan));
+  pendingEvents.splice(0).forEach(output.event);
+  if (plan.error) {
+    output.error({
+      message: plan.error.message,
+      stack: plan.error.message.startsWith('No tests found') ? String(plan.error) : plan.error.stack,
+    });
+    return output.finish(1);
+  }
   if (plan.globalTimeout) {
     setTimeout(() => terminate(1), plan.globalTimeout).unref();
   }
@@ -189,9 +210,9 @@ async function run() {
           }
           const test = job.tests[i];
           const id = identity(plan, job, i, slot, retry);
-          reporter.begin(id);
+          output.begin(id, test);
           const outcome = await attemptResult(limit !== undefined, { id, test, next: nextIndex(job, i) });
-          reporter.end(id, outcome);
+          output.end(id, outcome);
           if (unexpected(outcome)) {
             limit = test.retries;
           }
@@ -227,8 +248,7 @@ async function run() {
   }
   await host.close();
   failures += hostErrors;
-  await reporter.finish(failures);
-  return failures ? 1 : 0;
+  return output.finish(failures);
 }
 async function shutdown() {
   stopScheduler();
@@ -241,7 +261,9 @@ async function shutdown() {
 function terminate(code: number) {
   stopping = true;
   stopScheduler();
-  void Promise.allSettled([host?.thread.terminate(), supervisor.close()]).then(() => process.exit(code));
+  void Promise.allSettled([host?.thread.terminate(), supervisor.close(), reporter?.finish(1, true)]).then(
+    () => process.exit(code),
+  );
 }
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, () => terminate(signal === 'SIGINT' ? 130 : 143));
@@ -250,5 +272,10 @@ const args = process.argv.slice(2);
 if (args.includes('--debug') || args.includes('--ui')) {
   process.exitCode = spawnSync('npx', ['playwright', 'test', ...args], { stdio: 'inherit' }).status ?? 1;
 } else {
-  process.exitCode = await run().finally(shutdown);
+  process.exitCode = await run()
+    .finally(shutdown)
+    .catch((error) => {
+      console.error(error);
+      return 1;
+    });
 }

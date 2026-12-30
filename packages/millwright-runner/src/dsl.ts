@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { parentPort } from 'node:worker_threads';
 import { mkdirSync, lstatSync } from 'node:fs';
 import { copyFile, writeFile } from 'node:fs/promises';
 import { expect } from './expect.ts';
@@ -24,8 +25,8 @@ export interface Use extends BrowserContextOptions, Values {
   exposeClock?: boolean;
   screenshot?: string;
 }
-export type Status = 'passed' | 'failed' | 'timedOut' | 'skipped';
-export type Attachment = { name: string; path: string; contentType: string };
+export type Status = 'passed' | 'failed' | 'timedOut' | 'skipped' | 'interrupted';
+export type Attachment = { name: string; path?: string; body?: Uint8Array; contentType: string };
 export type Identity = {
   titlePath: string[];
   tags: string[];
@@ -111,6 +112,8 @@ export class ActiveTest {
   config: { projects: { outputDir: string }[] };
   constructor(id: Identity) {
     Object.assign(this, id);
+    this.env.TEST_WORKER_INDEX = String(id.workerIndex);
+    this.env.TEST_PARALLEL_INDEX = String(id.parallelIndex);
     const outputDir = dirname(dirname(id.outputDir));
     this.config = { projects: [{ outputDir }] };
   }
@@ -119,7 +122,7 @@ export class ActiveTest {
     this.timeout = ms;
     if (ms > 0) {
       this.timer = setTimeout(
-        () => this.deadline.reject(new Deadline(`Test timeout of ${ms}ms exceeded`)),
+        () => this.deadline.reject(new Deadline(`Test timeout of ${ms}ms exceeded.`)),
         ms + this.started - Date.now(),
       );
     }
@@ -127,6 +130,7 @@ export class ActiveTest {
   record(e: unknown) {
     if (e instanceof Skip && !this.errors.length) {
       this.status = 'skipped';
+      this.expectedStatus = 'skipped';
       return;
     }
     this.errors.push(errorOf(e));
@@ -143,6 +147,10 @@ export class ActiveTest {
       await copyFile(data.path, path);
     } else if (data.body !== undefined) {
       await writeFile(path, data.body);
+      const contentType =
+        data.contentType ?? (typeof data.body === 'string' ? 'text/plain' : 'application/octet-stream');
+      this.attachments.push({ name, body: Buffer.from(data.body), contentType });
+      return;
     } else {
       throw Error('Attachment requires path or body');
     }
@@ -150,6 +158,25 @@ export class ActiveTest {
   }
 }
 export const active = new AsyncLocalStorage<ActiveTest>();
+const stepContext = new AsyncLocalStorage<number>();
+let sequence = 0;
+export async function step<T>(title: string, category: string, fn: () => Promise<T>) {
+  const id = ++sequence;
+  const slot = info().parallelIndex;
+  const data = { id, slot, title, category, parent: stepContext.getStore() };
+  parentPort?.postMessage({ event: { ...data, kind: 'begin', time: Date.now() } });
+  let error;
+  try {
+    return await stepContext.run(id, fn);
+  } catch (e) {
+    if (!(e instanceof Skip || e instanceof StepSkip)) {
+      error = { message: errorOf(e).message, stack: errorOf(e).stack };
+    }
+    throw e;
+  } finally {
+    parentPort?.postMessage({ event: { ...data, kind: 'end', time: Date.now(), error } });
+  }
+}
 export function info() {
   const value = active.getStore();
   if (!value) {
@@ -158,6 +185,7 @@ export function info() {
   return value;
 }
 export class Suite {
+  location = { line: 0, column: 0 };
   conditions: { predicate: Body; apply: () => void }[] = [];
   title = '';
   tags: string[] = [];
@@ -174,7 +202,14 @@ export class Suite {
   afterEach: Body[] = [];
 }
 export type Definitions = Map<string, unknown[]>;
-export type Spec = { title: string; line: number; body: Body; suites: Suite[]; definitions: Definitions };
+export type Spec = {
+  title: string;
+  line: number;
+  column: number;
+  body: Body;
+  suites: Suite[];
+  definitions: Definitions;
+};
 function metadata(details: unknown) {
   if (!details || typeof details !== 'object') {
     return { tags: [], annotations: [] };
@@ -192,13 +227,12 @@ function layers(base: Definitions, extra: Definitions) {
   }
   return map;
 }
-function line() {
-  return Number(
-    new Error().stack
-      ?.split('\n')
-      .find((l) => l.includes('.spec.') || l.includes('.test.'))
-      ?.match(/:(\d+):\d+\)?$/)?.[1],
-  );
+function location() {
+  const match = new Error().stack
+    ?.split('\n')
+    .find((l) => l.includes('.spec.') || l.includes('.test.'))
+    ?.match(/:(\d+):(\d+)\)?$/);
+  return { line: Number(match?.[1] ?? 1), column: Number(match?.[2] ?? 1) };
 }
 export const collection = new AsyncLocalStorage<{ suites: Suite[]; specs: Spec[] }>();
 function catalog() {
@@ -218,6 +252,7 @@ function describeAs(flags: Partial<Suite>) {
     suites.push(
       Object.assign(new Suite(), flags, {
         settings: { ...flags.settings },
+        location: location(),
         ...metadata(details),
         title: typeof name === 'string' ? name : '',
       }),
@@ -267,7 +302,7 @@ function define(definitions: Definitions) {
       const state = catalog();
       state.specs.push({
         title,
-        line: line(),
+        ...location(),
         body,
         definitions,
         suites: [...state.suites, Object.assign(new Suite(), flags, metadata(details))],
@@ -307,7 +342,7 @@ function define(definitions: Definitions) {
     only: declare({ only: true }),
     skip: modifier('skip'),
     fixme: modifier('skip'),
-    fail: modifier('fail'),
+    fail: Object.assign(modifier('fail'), { only: declare({ fail: true, only: true }) }),
     slow: modifier('slow'),
     info,
     get expect() {
@@ -332,14 +367,16 @@ function define(definitions: Definitions) {
     step: Object.assign(
       async <T>(title: string, fn: (step: Pick<ActiveTest, 'skip' | 'attach'>) => Promise<T>) => {
         try {
-          return await fn({
-            skip: (condition = true) => {
-              if (condition) {
-                throw new StepSkip();
-              }
-            },
-            attach: info().attach.bind(info()),
-          });
+          return await step(title, 'test.step', () =>
+            fn({
+              skip: (condition = true) => {
+                if (condition) {
+                  throw new StepSkip();
+                }
+              },
+              attach: info().attach.bind(info()),
+            }),
+          );
         } catch (e) {
           if (e instanceof StepSkip) {
             return;

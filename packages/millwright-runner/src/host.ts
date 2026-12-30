@@ -1,6 +1,7 @@
 import { parentPort } from 'node:worker_threads';
 import {
   active,
+  step,
   checkPath,
   Deadline,
   ActiveTest,
@@ -12,18 +13,23 @@ import {
   type Status,
   type Attachment,
 } from './dsl.ts';
-import { install, collect, CommonJS, discoveryModules } from './loader.ts';
+import { install, collect, CommonJS } from './loader.ts';
 import { mkdir } from 'node:fs/promises';
-import { isolateEnv } from './isolation.ts';
+import { isolateEnv, loadingEnv } from './isolation.ts';
 import { pool } from './client.ts';
 import { Fixtures, Scope } from './fixtures.ts';
-import { discover, finish, initial, defaults, type Case, type Plan } from './plan.ts';
+import { discover, finish, defaults, type Case, type Plan } from './plan.ts';
 
 export type Attempt = { id: Identity; test: Case; next: number };
 export type Outcome = {
   status: Status;
   expectedStatus: Status;
-  errors: { message: string }[];
+  errors: {
+    message: string;
+    stack?: string;
+    location?: { file: string; line: number; column: number };
+    snippet?: string;
+  }[];
   attachments: Attachment[];
   peakOverlap: number;
   startTime?: Date;
@@ -134,8 +140,10 @@ class Slot {
     let bodyStart: number | undefined;
     let bodyEnd: number | undefined;
     const run = async () => {
-      await this.before(spec, fixtures, entered);
-      const args = await fixtures.args(spec.body, [], false);
+      const args = await step('Before Hooks', 'hook', async () => {
+        await this.before(spec, fixtures, entered);
+        return fixtures.args(spec.body, [], false);
+      });
       if (info.status === 'timedOut') {
         return;
       }
@@ -147,6 +155,7 @@ class Slot {
     };
     if (test.skip) {
       info.status = 'skipped';
+      info.expectedStatus = 'skipped';
     } else {
       try {
         await Promise.race([run(), info.deadline.promise]);
@@ -156,7 +165,9 @@ class Slot {
       bodyEnd = Date.now();
       bodies.delete(info);
       clearTimeout(info.timer);
-      await bounded(info, () => this.after(fixtures, entered, 'afterEach'));
+      await step('After Hooks', 'hook', () =>
+        bounded(info, () => this.after(fixtures, entered, 'afterEach')),
+      );
     }
     clearTimeout(info.timer);
     await bounded(info, () => fixtures.local.close(info));
@@ -181,7 +192,8 @@ class Slot {
       bodyStart,
       bodyEnd,
       expectedStatus: info.expectedStatus,
-      errors: info.errors.map((e) => ({ message: e.message })),
+      errors: info.errors.map((e) => ({ message: e.message, stack: e.stack })),
+      annotations: info.annotations,
       attachments: info.attachments,
       peakOverlap,
     };
@@ -215,14 +227,30 @@ async function handle(request: Request): Promise<Reply> {
   return { kind: 'result', outcome: await active.run(info, () => current.execute(info, request.attempt)) };
 }
 function catalog(id: Identity, modules: CommonJS) {
-  const saved = id.workerIndex === 0 ? initial.get(id.file) : undefined;
-  if (saved) {
-    initial.delete(id.file);
-    return saved;
-  }
-  return collect(id.file, id.workerIndex, id.workerIndex === 0 ? discoveryModules : modules);
+  const env = {
+    ...process.env,
+    TEST_WORKER_INDEX: String(id.workerIndex),
+    TEST_PARALLEL_INDEX: String(id.parallelIndex),
+  };
+  return loadingEnv.run(env, () => collect(id.file, id.workerIndex, modules));
 }
 isolateEnv();
+for (const stream of ['stdout', 'stderr'] as const) {
+  process[stream].write = (
+    chunk: string | Uint8Array,
+    encoding?: BufferEncoding | (() => void),
+    callback?: () => void,
+  ) => {
+    const done = typeof encoding === 'function' ? encoding : callback;
+    parentPort?.postMessage({
+      event: { kind: 'output', stream, chunk, slot: active.getStore()?.parallelIndex },
+    });
+    if (done) {
+      process.nextTick(done);
+    }
+    return true;
+  };
+}
 function contain(e: unknown) {
   const owner = active.getStore();
   if (!owner) {
