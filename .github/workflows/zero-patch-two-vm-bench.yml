@@ -1,9 +1,7 @@
 name: Zero-patch Playwright strict two-VM Grafana benchmark
 on:
   workflow_dispatch:
-  push:
-    branches: [exp/zero-patch-playwright]
-    paths: [.github/workflows/zero-patch-two-vm-bench.yml, 'packages/millwright-runner/**']
+concurrency: mw-bench-named-tunnel
 permissions:
   contents: read
   actions: read
@@ -26,7 +24,11 @@ jobs:
           bash bench/grafana/start.sh
           cat /proc/sys/kernel/random/boot_id > /tmp/tunnel-handoff/boot
           docker exec grafana sh -c 'cd /usr/share/grafana && sha256sum public/build/*.js' > /tmp/tunnel-handoff/build.sha256
-          bash packages/millwright-runner/bench/tunnel.sh
+      - name: Start named tunnel and verify edge authentication
+        env:
+          TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
+          CF_BENCH_AUTH: ${{ secrets.CF_BENCH_AUTH }}
+        run: bash packages/millwright-runner/bench/tunnel.sh
       - uses: actions/upload-artifact@v4
         with:
           name: grafana-${{ github.run_attempt }}
@@ -34,9 +36,19 @@ jobs:
       - name: Keep the SUT alive for the bench VM
         run: |
           for n in {1..300}; do
-            if gh run download "$GITHUB_RUN_ID" -n "done-$GITHUB_RUN_ATTEMPT" -D /tmp/done 2>/dev/null; then break; fi
+            if gh run download "$GITHUB_RUN_ID" -n "done-$GITHUB_RUN_ATTEMPT" -D /tmp/done 2>/dev/null; then exit 0; fi
+            kill -0 "$(cat /tmp/tunnel.pid)"
             sleep 15
           done
+          exit 1
+      - name: Stop tunnel and Grafana
+        if: always()
+        run: |
+          if test -s /tmp/tunnel.pid; then
+            pid=$(cat /tmp/tunnel.pid)
+            kill -TERM "$pid" 2>/dev/null || true
+            timeout 35 tail --pid="$pid" -f /dev/null || kill -KILL "$pid" 2>/dev/null || true
+          fi
           docker rm -f grafana
   bench-runner:
     runs-on: ubuntu-24.04
@@ -74,13 +86,17 @@ jobs:
           export MW_BIN="$PWD/target/release" NODE_PATH="$RUNNER_TEMP/grafana/node_modules"
           export MW_REAL_CHROME="$HOME/.cache/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-linux64/chrome-headless-shell"
           bash packages/millwright-runner/bench/build-sites.sh
-      - name: Verify separate hosts and run all three arms
+      - name: Download Grafana handoff
         run: |
           for n in {1..100}; do
             if gh run download "$GITHUB_RUN_ID" -n "grafana-$GITHUB_RUN_ATTEMPT" -D /tmp/tunnel-handoff 2>/dev/null; then break; fi
             if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" --jq '.jobs[] | select(.name=="app-host") | .status' | grep -qx completed; then exit 1; fi
             sleep 5
           done
+      - name: Verify separate hosts and run all three arms
+        env:
+          CF_BENCH_AUTH: ${{ secrets.CF_BENCH_AUTH }}
+        run: |
           unset GH_TOKEN
           bash packages/millwright-runner/bench/run.sh
       - uses: actions/upload-artifact@v4

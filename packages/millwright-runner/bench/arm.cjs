@@ -7,9 +7,16 @@ const assert = require('node:assert/strict');
 const { TARGET_URL, MW_BIN, ARM, W, ADMIN_PASSWORD } = process.env;
 async function main() {
   assert.equal(require('@playwright/test/package.json').version, '1.62.1');
-  const api = await request.newContext({ baseURL: TARGET_URL });
+  assert.equal(TARGET_URL, 'https://mw-bench.quality.sh');
+  assert.ok(process.env.CF_BENCH_AUTH);
+  const api = await request.newContext({
+    baseURL: TARGET_URL,
+    extraHTTPHeaders: { 'x-mw-bench-auth': process.env.CF_BENCH_AUTH },
+    maxRedirects: 0,
+  });
   try {
     const health = await api.get('/api/health', { timeout: 15000 });
+    assert.equal(health.status(), 200);
     const data = await health.json();
     assert.equal(data.database, 'ok');
     assert.equal(data.version, '11.4.0');

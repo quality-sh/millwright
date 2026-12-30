@@ -3,9 +3,12 @@ here=$(realpath "$(dirname "$0")")
 export MW_BIN="$GITHUB_WORKSPACE/target/release"
 export MW_REAL_CHROME="$HOME/.cache/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-linux64/chrome-headless-shell"
 export NODE_PATH="$RUNNER_TEMP/grafana/node_modules"
-TARGET_URL=$(node "$GITHUB_WORKSPACE/bench/quick-tunnel.mjs" /tmp/tunnel-handoff/url.txt)
+: "${CF_BENCH_AUTH:?}"
+echo "::add-mask::$CF_BENCH_AUTH"
+TARGET_URL=$(< /tmp/tunnel-handoff/url.txt)
+[[ "$TARGET_URL" == https://mw-bench.quality.sh ]]
 export TARGET_URL
-bash "$here/health.sh" "$TARGET_URL" 60
+bash "$here/health.sh" "$TARGET_URL" 45
 export ADMIN_PASSWORD=$(openssl pkeyutl -decrypt -inkey "$RUNNER_TEMP/bench.key" -pkeyopt rsa_padding_mode:oaep -in /tmp/tunnel-handoff/session.enc)
 echo "::add-mask::$ADMIN_PASSWORD"
 test -n "$ADMIN_PASSWORD"
@@ -24,7 +27,8 @@ cat /proc/sys/kernel/random/boot_id > /tmp/mw-results/bench-boot
 cd "$RUNNER_TEMP/grafana"
 cat > playwright.config.cjs <<'JS'
 module.exports = {fullyParallel:true,timeout:90000,testDir:'e2e/plugin-e2e/plugin-e2e-api-tests/as-admin-user',
-  use:{baseURL:process.env.TARGET_URL,storageState:'auth.json',provisioningRootDir:require('node:path').resolve('conf/provisioning')}};
+  use:{baseURL:process.env.TARGET_URL,extraHTTPHeaders: { 'x-mw-bench-auth': process.env.CF_BENCH_AUTH },
+    storageState:'auth.json',provisioningRootDir:require('node:path').resolve('conf/provisioning')}};
 JS
 echo '+cpu +memory' | sudo tee /sys/fs/cgroup/cgroup.subtree_control
 for W in 16 32 64 128; do
