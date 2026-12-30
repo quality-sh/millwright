@@ -97,6 +97,7 @@ const bool = { type: 'boolean' } as const;
 const { values: v, positionals } = parseArgs({
   args: process.argv
     .slice(2)
+    .filter((arg, i) => i <= flags.length || !arg.startsWith('--'))
     .map((arg, i) =>
       flags[i] === '--only-changed' && !process.argv[i + 3]?.match(/^[^-]/) ? '--only-changed=HEAD' : arg,
     ),

@@ -261,6 +261,10 @@ export async function report(plan: Plan) {
   };
   const capture = plan.reporter.some(([name]) => !['dot', 'list', 'line', 'null'].includes(name));
   const reporters = await Promise.all(plan.reporter.map(([name, options]) => create(run, name, options)));
+  const reportSteps = reporters.some((r, i) => plan.reporter[i][0].startsWith('/') &&
+    ('onStepBegin' in r || 'onStepEnd' in r || 'onTestEnd' in r || ('onBegin' in r && 'onEnd' in r)));
+  if (!plan.quiet && plan.reporter.every(([name]) => name.startsWith('/')) && !reporters.some(r => 'onStdOut' in r))
+    reporters.push({ onStdOut: (chunk, test) => { if (!test) process.stdout.write(chunk); } });
   if (!reporters.some((r) => r.printsToStdio?.() ?? true)) {
     reporters.unshift(terminal(defaultTerminal, run));
   }
@@ -291,7 +295,7 @@ export async function report(plan: Plan) {
   return {
     suite,
     reportTitles: plan.reporter.some(([name]) => name === 'json'),
-    reportSteps: reporters.some(r => 'onStepBegin' in r || 'onStepEnd' in r),
+    reportSteps,
     event: events(reporters, slots),
     error(raw: Diagnostic) {
       const error = diagnostic(raw);

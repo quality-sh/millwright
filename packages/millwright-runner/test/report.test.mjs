@@ -211,7 +211,9 @@ test('retained trace survives explicit close and records video and HAR', (t) => 
   const r = p.run(['--reporter=json']);
   const result = JSON.parse(r.stdout).suites[0].specs[0].tests[0].results[0];
   assert.match(result.error.message, /after close/);
-  assert.deepEqual(result.attachments.map((a) => a.name).sort(), ['har', 'trace', 'video']);
+  assert.deepEqual(result.attachments.map((a) => a.name).sort(), ['error-context', 'har', 'trace', 'video']);
+  const markdown = result.attachments.find((a) => a.name === 'error-context');
+  assert.match(readFileSync(markdown.path, 'utf8'), /after close/);
   for (const a of result.attachments) {
     assert.ok(readFileSync(a.path).length);
   }

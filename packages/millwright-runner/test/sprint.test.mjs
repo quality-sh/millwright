@@ -405,3 +405,35 @@ test('global setup sees the port baseURL', async (t) => {
   );
   assert.equal(p.run().code, 0);
 });
+test('end-of-run suite reporters can inspect nested result steps without step callbacks', (t) => {
+  const p = project(t, `test('tree',()=>test.step('inner',async()=>expect(true).toBe(true)))`);
+  p.write(
+    'reporter.ts',
+    `import {writeFileSync} from 'node:fs';export default class {
+    onBegin(config,suite){this.suite=suite}
+    onEnd(){const steps=this.suite.allTests()[0].results[0].steps;
+      writeFileSync('tree',JSON.stringify(steps.map(s=>[s.category,s.steps.map(child=>child.category)])))}}`,
+  );
+  assert.equal(p.run('--reporter=./reporter.ts,json').code, 0);
+  assert.deepEqual(JSON.parse(readFileSync(p.path('tree'))), [
+    ['hook', []],
+    ['test.step', ['expect']],
+    ['hook', []],
+  ]);
+});
+test('separator keeps custom flags in argv without turning them into file filters', (t) => {
+  const p = project(t, `test('argv',({},info)=>expect(info.config.argv).toContain('--env=staging'))`);
+  assert.equal(p.run('--', '--env=staging').code, 0);
+});
+test('custom reporter without stream callbacks preserves global setup output and argv', (t) => {
+  const p = project(t, '', `{reporter:'./r.ts',globalSetup:'./setup.ts'}`);
+  p.write('r.ts', `export default class {onBegin(config){console.log('reporter:',config.argv.at(-1))}}`);
+  p.write('setup.ts', `export default config=>console.log('setup:',config.argv.at(-1))`);
+  const result = spawnSync(process.execPath, [p.args[0], '--', '--env=staging'], {
+    cwd: p.dir,
+    encoding: 'utf8',
+    timeout: 15000,
+  });
+  assert.match(result.stdout, /setup: --env=staging/);
+  assert.match(result.stdout, /reporter: --env=staging/);
+});
