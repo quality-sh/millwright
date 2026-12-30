@@ -10,7 +10,7 @@ import {
 } from 'playwright-core';
 import { parse } from 'acorn';
 import { resolve } from 'node:path';
-import { errorOf, type ActiveTest, type Body, type Use, type Values, type Definitions } from './dsl.ts';
+import { Deadline, errorOf, type ActiveTest, type Body, type Use, type Values, type Definitions } from './dsl.ts';
 import { pool, firefox, webkit } from './client.ts';
 import { packed } from './engine.ts';
 import { packedContext } from './packed.ts';
@@ -308,7 +308,7 @@ export class Scope {
     for (const dispose of this.cleanup.splice(0).reverse()) {
       const timeout = Promise.withResolvers<never>();
       const timer = setTimeout(
-        () => timeout.reject(Error('Fixture teardown timeout')),
+        () => timeout.reject(new Deadline('Fixture teardown timeout')),
         Math.max(1, until - Date.now()),
       );
       try {
