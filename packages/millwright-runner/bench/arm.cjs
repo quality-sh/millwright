@@ -42,6 +42,7 @@ function invocation(env) {
   const args = [join(__dirname, '../../millwright/bin/millwright.mjs'), 'test'];
   if (ARM !== 'B') { args.push('--pack-renderers'); }
   if (ARM === 'D') {
+    if (env.MW_BENCH_SHADOW === '1') env.MW_SHADOW = '1';
     assert.ok(['32','64','128'].includes(W));
     env.MILLWRIGHT_SCHED = join(env.MW_BIN, 'millwright-sched');
     args.push('--adaptive');

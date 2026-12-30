@@ -1,6 +1,11 @@
 name: Strict two-VM Grafana packed V8 and adaptive
 on:
   workflow_dispatch:
+    inputs:
+      shadow:
+        description: Record pressure and lifecycle traces for adaptive runs
+        type: boolean
+        default: false
 concurrency: { group: mw-bench-named-tunnel, cancel-in-progress: false }
 permissions:
   contents: read
@@ -97,6 +102,7 @@ jobs:
           done
       - name: Verify separate hosts and run scaling and adaptive workloads
         env:
+          MW_BENCH_SHADOW: ${{ inputs.shadow && '1' || '0' }}
           CF_BENCH_AUTH: ${{ secrets.CF_BENCH_AUTH }}
         run: |
           unset GH_TOKEN

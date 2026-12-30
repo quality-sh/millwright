@@ -13,6 +13,7 @@ import { resolve } from 'node:path';
 import { Deadline, errorOf, type ActiveTest, type Body, type Use, type Values, type Definitions } from './dsl.ts';
 import { pool, firefox, webkit } from './client.ts';
 import { packed } from './engine.ts';
+import { phase } from './shadow.ts';
 import { packedContext } from './packed.ts';
 import { validate, beforeClose } from './isolation.ts';
 const env = process.env;
@@ -46,7 +47,9 @@ function recording(option: Use['trace'], retry: number) {
 }
 type Provide<T> = (value: T) => Promise<void>;
 async function withContext(options: Use, browser: Browser, use: Provide<BrowserContext>, info: ActiveTest) {
+  phase(info.attemptId, 'context');
   const { config, context, trace, video } = await openContext(options, browser, info);
+  phase(info.attemptId, 'setup');
   const videos: Video[] = [];
   const path = info.outputPath('trace.zip');
   let stopping: Promise<void> | undefined;
@@ -170,7 +173,9 @@ function builtins(options: Use): Values {
       info: ActiveTest,
     ) => withContext({ ...options, ...resolved }, browser, use, info),
     page: async ({ context }: { context: BrowserContext }, use: Provide<unknown>, info: ActiveTest) => {
+      phase(info.attemptId, 'page');
       const page = await context.newPage();
+      phase(info.attemptId, 'setup');
       if (options.exposeClock !== false && env.MW_EXPOSE_CLOCK !== '0') {
         await exposeClock(page);
       }

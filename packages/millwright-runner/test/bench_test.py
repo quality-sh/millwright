@@ -10,6 +10,11 @@ with patch.dict(os.environ, BENCH_CGROUP='.', W='2', ARM='B', MW_RESULT='test.js
 
 
 class Bench(unittest.TestCase):
+    def test_shadow_does_not_certify_unreached_concurrency(self):
+        with patch.object(measure, 'arm', 'D'), patch.object(measure, 'w', 64):
+            samples = [dict(active=12, target_workers=14)]
+            self.assertFalse(measure.concurrency_ok(dict(peakOverlap=12, body_peak=10), samples))
+
     def test_drain(self):
         with patch.object(measure, 'read', side_effect=['1', '2', '']) as read:
             measure.drain()

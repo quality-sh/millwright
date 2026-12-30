@@ -1,4 +1,5 @@
 import { parentPort } from 'node:worker_threads';
+import { phase } from './shadow.ts';
 import {
   active,
   step,
@@ -183,6 +184,7 @@ class Slot {
         return;
       }
       bodyStart = Date.now();
+      phase(info.attemptId, 'body');
       bodies.add(info);
       peakOverlap = Math.max(peakOverlap, bodies.size);
       await spec.body(args, info);
@@ -198,6 +200,7 @@ class Slot {
         info.record(e);
       }
       bodyEnd = Date.now();
+      phase(info.attemptId, 'teardown');
       bodies.delete(info);
       clearTimeout(info.timer);
       info.teardownEnd = Date.now() + (info.timeout || 30000);

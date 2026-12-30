@@ -83,7 +83,11 @@ async fn dispatch(
         && req.uri().path() == "/__mw/stats"
         && req.method() == Method::GET
     {
-        return Ok(axum::Json(s.stats.snapshot()).into_response());
+        let mut stats = s.stats.snapshot();
+        if let Some(live) = &s.pressure {
+            stats["pressure"] = live.snapshot(std::time::Instant::now());
+        }
+        return Ok(axum::Json(stats).into_response());
     }
     if req.uri().scheme_str() != Some("http") {
         return Err(StatusCode::BAD_REQUEST);

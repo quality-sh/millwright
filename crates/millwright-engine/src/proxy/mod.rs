@@ -1,4 +1,5 @@
 mod cache;
+mod pressure;
 mod tunnel;
 use crate::{invalid, Fault, Result};
 use axum::{
@@ -47,6 +48,7 @@ struct Shared {
     cache: CacheMode,
     entries: SyncMutex<Cache>,
     stats: Stats,
+    pressure: Option<pressure::Live>,
     tls: Option<TlsAcceptor>,
     manifest: HashMap<String, String>,
 }
@@ -203,6 +205,8 @@ impl Proxy {
             cache,
             entries: SyncMutex::default(),
             stats: Stats::default(),
+            pressure: (std::env::var("MW_SHADOW").as_deref() == Ok("1"))
+                .then(pressure::Live::default),
             tls: tls.clone(),
             manifest,
             upstream,
@@ -427,15 +431,17 @@ impl Upstream for Network {
 }
 #[cfg(any(test, feature = "simulation"))]
 mod fixture;
-async fn fetch(s: &Shared, builder: reqwest::RequestBuilder) -> FetchResult {
+async fn fetch(s: &Shared, builder: reqwest::RequestBuilder, kind: &'static str) -> FetchResult {
     #[cfg(any(test, feature = "simulation"))]
     s.requests.fetch_add(1, Relaxed);
     let start = std::time::Instant::now();
+    let flight = s.pressure.as_ref().map(|live| live.start(kind, start));
     let response = s.upstream.fetch(builder).await;
-    s.stats.observe(
-        start.elapsed().as_millis() as u64,
-        response.as_ref().ok().map(|r| r.status().as_u16()),
-    );
+    let status = response.as_ref().ok().map(|r| r.status().as_u16());
+    s.stats.observe(start.elapsed().as_millis() as u64, status);
+    if let Some(flight) = flight {
+        flight.finish(std::time::Instant::now(), status);
+    }
     response
 }
 
@@ -474,7 +480,7 @@ async fn private_response(
     s.stats.bypass.fetch_add(1, Relaxed);
     strip(&mut headers);
     rewrite(&mut headers, &["origin", "referer"], local, real);
-    let upstream = fetch(s, s.client.get(url).headers(headers)).await?;
+    let upstream = fetch(s, s.client.get(url).headers(headers), "asset").await?;
     let status = upstream.status();
     let mut headers = upstream.headers().clone();
     strip(&mut headers);
@@ -635,11 +641,16 @@ async fn forward(
         None
     };
     let rewrite_html = method == Method::GET && !h.contains_key("authorization");
+    let kind = if s.pressure.is_some() {
+        pressure::classify(&h, parts.uri.path(), eligible)
+    } else {
+        "other"
+    };
     let mut builder = s.client.request(method.clone(), &url).headers(h);
     if !matches!(method, Method::GET | Method::HEAD) {
         builder = builder.body(reqwest::Body::wrap_stream(body.into_data_stream()));
     }
-    let upstream = fetch(&s, builder).await?;
+    let upstream = fetch(&s, builder, kind).await?;
     let mut response = Response::new(Body::empty());
     *response.status_mut() = upstream.status();
     *response.headers_mut() = upstream.headers().clone();

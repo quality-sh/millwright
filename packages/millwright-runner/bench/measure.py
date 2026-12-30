@@ -97,7 +97,7 @@ def cached(proxy):
 def concurrency_ok(result, samples):
     if arm != 'D':
         return result['peakOverlap'] == result['body_peak'] == w
-    return (0 < result['body_peak'] <= result['peakOverlap'] <= w
+    return (0 < result['body_peak'] <= result['peakOverlap'] == w
             and any(s['active'] > 0 for s in samples)
             and all(0 <= s['active'] <= w and 1 <= s['target_workers'] <= w for s in samples))
 

@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { flags } from './flags.ts';
+import { shadow } from './shadow.ts';
 import { chromium, type LaunchOptions } from 'playwright-core';
 import { createServer } from 'node:http';
 import { connect } from 'node:net';
@@ -210,7 +211,9 @@ export class Supervisor {
       return;
     }
     const proxy = await startProxy(binary);
+    if (shadow) shadow.server = proxy.server;
     proxy.child.once('exit', () => {
+      if (shadow) shadow.server = undefined;
       this.proxy = undefined;
       for (const root of this.roots.values()) {
         void root.then((r) => r.server.kill()).catch(() => {});

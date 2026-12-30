@@ -1,4 +1,5 @@
 import { flags } from './flags.ts';
+import { shadow } from './shadow.ts';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { hostname } from 'node:os';
@@ -54,6 +55,7 @@ class Admission {
           throw Error(line);
         }
         this.target = reply.target_workers ?? this.target;
+        shadow?.limit(this.target);
         if (env.MW_RESULT && ['init', 'sample', 'stats'].includes(first.cmd)) {
           this.curve.push(JSON.stringify({ at: Date.now(), cmd: first.cmd, ...reply }));
         }

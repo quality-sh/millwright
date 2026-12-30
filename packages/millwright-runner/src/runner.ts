@@ -9,6 +9,7 @@ import { report } from './report.ts';
 import { label, catalog, testId, type Event } from './results.ts';
 import { packed, Supervisor, type Launch } from './engine.ts';
 import { schedule, stopScheduler } from './scheduler.ts';
+import { shadow, type Transition } from './shadow.ts';
 import type { Request, Outcome, Attempt, Reply } from './host.ts';
 import type { Group, Plan } from './plan.ts';
 import type { Identity } from './dsl.ts';
@@ -45,7 +46,11 @@ function flush() {
   pendingEvents.splice(0).forEach(deliver);
 }
 type HostMessage =
-  { seq: number; result: Reply; error?: Error } | { launch: Launch } | { unowned: Error } | { event: Event };
+  | { transition: Transition }
+  | { seq: number; result: Reply; error?: Error }
+  | { launch: Launch }
+  | { unowned: Error }
+  | { event: Event };
 class Host {
   thread = new Worker(new URL('./host.' + import.meta.url.split('.').at(-1), import.meta.url), { argv: process.argv.slice(2) });
   seq = 0;
@@ -53,6 +58,10 @@ class Host {
   exited = false;
   constructor() {
     this.thread.on('message', (message: HostMessage) => {
+      if ('transition' in message) {
+        shadow?.transition(message.transition);
+        return;
+      }
       if ('event' in message) {
         receive(message.event);
         return;
@@ -147,7 +156,10 @@ async function attemptResult(blocked: boolean, attempt: Attempt): Promise<Outcom
   if (blocked) {
     return { status: 'skipped', expectedStatus: 'passed', errors: [], attachments: [], peakOverlap: 0 };
   }
-  return execute(attempt);
+  shadow?.begin(attempt.id);
+  const result = await execute(attempt);
+  shadow?.end(attempt.id.attemptId, result.status);
+  return result;
 }
 function retries(test: Group['tests'][number], result: Outcome) {
   if (!test.rules) return test.retries;
@@ -328,6 +340,7 @@ async function runPlan(plan: Plan) {
     }
     return count;
   }
+  shadow?.start();
   await phases(plan, group);
   if (stopping) {
     return 1;
@@ -354,6 +367,7 @@ async function phases(plan: Plan, group: Parameters<typeof schedule>[1]) {
 }
 async function shutdown() {
   stopScheduler();
+  await shadow?.close();
   if (stopping) {
     return;
   }
