@@ -34,7 +34,10 @@ function valid(cmd: Command, r: Reply, max: number) {
 }
 class Admission {
   curve: string[] = [];
-  child = spawn(env.MILLWRIGHT_SCHED || 'millwright-sched', [], { stdio: ['pipe', 'pipe', 'inherit'] });
+  child = spawn(env.MILLWRIGHT_SCHED || 'millwright-sched', [], {
+    stdio: ['pipe', 'pipe', 'inherit'],
+    env: flags.includes('--pack-renderers') ? { ...env, MW_PACK_RENDERERS: '1' } : env,
+  });
   replies = createInterface({ input: this.child.stdout });
   queue: { cmd: Command; pending: PromiseWithResolvers<void> }[] = [];
   target = 1;

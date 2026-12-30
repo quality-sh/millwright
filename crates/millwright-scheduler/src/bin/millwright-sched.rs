@@ -14,6 +14,8 @@ use millwright_scheduler::aimd::{
 use millwright_scheduler::work_steal::{ClaimDecision, GroupSpec, WorkStealCoordinator};
 
 struct LiveMonitor {
+    packed: bool,
+    last_growth_completion: u64,
     max_workers: usize,
     aimd: SafetyEnvelope<Aimd>,
     cpu_sampler: LinuxCpuSampler,
@@ -36,6 +38,8 @@ impl LiveMonitor {
         let mut cfg = AimdConfig::for_max_workers(max_w);
         cfg.initial_workers = initial_w;
         Self {
+            packed: env::var("MW_PACK_RENDERERS").as_deref() == Ok("1"),
+            last_growth_completion: 0,
             max_workers: max_w,
             aimd: AimdController::new(cfg),
             cpu_sampler: LinuxCpuSampler::new(),
@@ -107,6 +111,7 @@ impl LiveMonitor {
             return;
         }
         let decision = self.aimd.step(ResourceSample {
+            growth_blocked: self.packed && self.last_growth_completion == self.completions,
             mem_ratio,
             cpu_ratio,
             active_slots: self.active_slots.len(),
@@ -114,6 +119,9 @@ impl LiveMonitor {
         });
         if decision.action == AimdAction::Shed {
             self.last_shed_at = Some(now);
+        }
+        if decision.action == AimdAction::Increase {
+            self.last_growth_completion = self.completions;
         }
     }
 
@@ -1064,9 +1072,31 @@ fn run_stdio_coprocess() {
 }
 
 #[test]
+fn packed_warmup_needs_completed_work_before_growth() {
+    let initial = 2 * allowed_cpu_count();
+    let mut monitor = LiveMonitor::new(initial + 8);
+    monitor.packed = true;
+    for slot in 0..initial {
+        monitor.on_dispatch(slot, slot.to_string(), None).unwrap();
+    }
+    for _ in 0..50 {
+        monitor.on_sample(0.1, 0.2);
+    }
+    assert_eq!(monitor.aimd.target_workers(), initial);
+    monitor.on_complete(0, 100.);
+    monitor.on_dispatch(0, "second".into(), None).unwrap();
+    monitor.on_sample(0.1, 0.2);
+    monitor.on_dispatch(initial, "extra".into(), None).unwrap();
+    monitor.on_sample(0.1, 0.2);
+    assert_eq!(monitor.aimd.target_workers(), initial + 1);
+    monitor.on_sample(0.1, 0.9);
+    assert_eq!(monitor.aimd.target_workers(), initial.div_ceil(2));
+}
+#[test]
 fn io_bound_ramps_without_completions() {
     let initial = 2 * allowed_cpu_count();
     let mut monitor = LiveMonitor::new(initial + 4);
+    monitor.packed = false;
     for slot in 0..initial {
         monitor.on_dispatch(slot, slot.to_string(), None).unwrap();
     }
