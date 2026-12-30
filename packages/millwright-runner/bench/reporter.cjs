@@ -5,7 +5,16 @@ function emit(event) {
 function attemptKey(test, result) {
   return JSON.stringify([test.id ?? test.outputDir, test.repeatEachIndex, result.retry]);
 }
+function diagnostic(error) {
+  if (!error) { return; }
+  const frames = String(error.stack).match(/[\w.-]+\.(?:ts|js|cjs):\d+:\d+/g);
+  const kinds = ['Timeout', 'fixture', 'Cannot read', 'browser closed', 'net::ERR', 'Expected', 'not a function', 'ECONNREFUSED'];
+  return { kind: kinds.find(k => error.message?.includes(k)) ?? 'other', frames: frames?.slice(0, 5) };
+}
 module.exports = class Reporter {
+  onError(error) {
+    emit({ diagnostic: diagnostic(error) });
+  }
   onBegin(config, suite) {
     emit({ total: suite.allTests().length, workers: config.workers });
   }
@@ -37,6 +46,7 @@ module.exports = class Reporter {
       attemptKey: attemptKey(test, result),
       slot,
       title: test.title,
+      diagnostic: diagnostic(result.errors?.[0]),
       status,
       duration,
       retry,

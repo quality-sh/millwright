@@ -49,6 +49,21 @@ test('CommonJS uses the DSL and soft failures continue', (t) => {
   assert.equal(code, 1);
   assert.equal(results[0].errors.length, 2);
 });
+test('ESM specs collect CommonJS plugin fixtures without loading a second test runtime', (t) => {
+  const dir = mkdtempSync(resolve('plugin-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const plugin = resolve(dir, 'node_modules/plugin');
+  const peer = resolve(dir, 'node_modules/@playwright/test');
+  mkdirSync(plugin, { recursive: true });
+  mkdirSync(peer, { recursive: true });
+  writeFileSync(resolve(peer, 'index.js'), `throw Error('second runtime')`);
+  writeFileSync(resolve(plugin, 'index.js'), `exports.test = require('@playwright/test').test.extend({ answer: 42 });`);
+  const spec = resolve(dir, 'plugin.spec.ts');
+  writeFileSync(spec, `import {test} from 'plugin'; test('plugin', async ({answer}) => test.expect(answer).toBe(42));`);
+  const result = spawnSync(process.execPath, ['src/runner.ts', '--reporter=json', spec], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(read(result.stdout).results[0].status, 'passed');
+});
 test('serial retries replay prefix and skip tail', (t) => {
   const { results } = run(
     t,

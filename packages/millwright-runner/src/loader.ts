@@ -116,6 +116,9 @@ export function install() {
       return transform(file, readFileSync(file, 'utf8')) ?? next(url, context);
     },
     resolve(name, context, next) {
+      if (/[/\\]node_modules[/\\](?:@playwright[/\\]test[/\\]index|playwright[/\\]test)\.js$/.test(name)) {
+        return { url: new URL('./entry.cjs', import.meta.url).href, shortCircuit: true };
+      }
       if (name === '@playwright/test' || name === 'playwright/test') {
         return { url: entry, shortCircuit: true };
       }
