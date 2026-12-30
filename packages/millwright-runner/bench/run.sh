@@ -3,8 +3,9 @@ here=$(realpath "$(dirname "$0")")
 export MW_BIN="$GITHUB_WORKSPACE/target/release"
 export MW_REAL_CHROME="$HOME/.cache/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-linux64/chrome-headless-shell"
 export NODE_PATH="$RUNNER_TEMP/grafana/node_modules"
-echo '127.0.0.1 grafana.test' | sudo tee -a /etc/hosts
-export TARGET_URL=http://grafana.test:4343
+TARGET_URL=$(node "$GITHUB_WORKSPACE/bench/quick-tunnel.mjs" /tmp/tunnel-handoff/url.txt)
+export TARGET_URL
+bash "$here/health.sh" "$TARGET_URL" 60
 export ADMIN_PASSWORD=$(openssl pkeyutl -decrypt -inkey "$RUNNER_TEMP/bench.key" -pkeyopt rsa_padding_mode:oaep -in /tmp/tunnel-handoff/session.enc)
 echo "::add-mask::$ADMIN_PASSWORD"
 test -n "$ADMIN_PASSWORD"

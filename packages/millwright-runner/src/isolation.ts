@@ -35,22 +35,108 @@ export function validate(options?: BrowserContextOptions) {
     throw Error('Strict isolation disallows ignoreHTTPSErrors and clientCertificates');
   }
 }
-const register = new Set(['on', 'once', 'addListener', 'route']);
+export function checkOptions(value: unknown) {
+  if (!value || typeof value !== 'object') {
+    return;
+  }
+  validate(Object.fromEntries(Object.entries(value)));
+  if (
+    process.argv.includes('--strict-isolation') &&
+    'args' in value &&
+    Array.isArray(value.args) &&
+    value.args.some((a) =>
+      /^--(?:ignore-certificate-errors(?:-spki-list)?|allow-insecure-localhost)(?:=|$)/.test(a),
+    )
+  ) {
+    throw Error('Strict isolation disallows insecure browser arguments');
+  }
+}
+const register = new Set([
+  'on',
+  'once',
+  'addListener',
+  'prependListener',
+  'prependOnceListener',
+  'route',
+  'routeWebSocket',
+  'exposeFunction',
+  'exposeBinding',
+]);
 const remove = new Set(['off', 'removeListener', 'unroute']);
+const waits = new Set(['waitForEvent', 'waitForRequest', 'waitForResponse']);
 const facades = new WeakMap<object, object>();
-function wrap<T extends Browser | BrowserContext | Page>(target: T): T {
-  const listeners = new WeakMap<Function, Function>();
-  function handler(method: string, fn: Function) {
-    if (remove.has(method)) {
-      return listeners.get(fn) ?? fn;
+function pageEvent(event: unknown) {
+  return event === 'page' || event === 'popup';
+}
+function eventArgs(method: string, event: unknown, args: unknown[]) {
+  if (method === 'exposeBinding') {
+    const source = args[0];
+    if (source && typeof source === 'object') {
+      args[0] = Object.fromEntries(
+        Object.entries(source).map(([k, v]) => [k, k === 'page' || k === 'context' ? wrap(v) : v]),
+      );
     }
-    if (!register.has(method)) {
-      return fn;
+  } else if (pageEvent(event) && !method.startsWith('expose') && args[0] instanceof Object) {
+    args[0] = wrap(args[0]);
+  }
+  return args;
+}
+function output(method: string, event: unknown, result: unknown): unknown {
+  if ((method === 'browser' || method === 'context') && result instanceof Object) {
+    return wrap(result);
+  }
+  if (
+    ['newContext', 'newPage', 'opener'].includes(method) ||
+    (method === 'waitForEvent' && pageEvent(event))
+  ) {
+    return Promise.resolve(result).then((v) => (v instanceof Object ? wrap(v) : v));
+  }
+  if ((method === 'pages' || method === 'contexts') && Array.isArray(result)) {
+    return result.map(wrap);
+  }
+  return result instanceof Object ? (facades.get(result) ?? result) : result;
+}
+function wrap<T extends object>(target: T): T;
+function wrap(target: object): object {
+  const existing = facades.get(target);
+  if (existing) {
+    return existing;
+  }
+  const listeners = new WeakMap<Function, Map<unknown, Function>>();
+  function handler(method: string, event: unknown, fn: Function) {
+    const table = listeners.get(fn) ?? new Map<unknown, Function>();
+    if (remove.has(method)) {
+      return table.get(event) ?? fn;
     }
     const resume = AsyncLocalStorage.snapshot();
-    const bound = (...args: unknown[]) => resume(() => Reflect.apply(fn, proxy, args));
-    listeners.set(fn, bound);
+    const bound = (...args: unknown[]) =>
+      resume(() => Reflect.apply(fn, proxy, eventArgs(method, event, args)));
+    if (register.has(method)) {
+      listeners.set(fn, table);
+      table.set(event, bound);
+    }
     return bound;
+  }
+  function bind(method: string, args: unknown[]) {
+    const event = args[0];
+    if ((register.has(method) || remove.has(method)) && typeof args[1] === 'function') {
+      args[1] = handler(method, event, args[1]);
+    }
+    if (!waits.has(method)) {
+      return;
+    }
+    const i = method === 'waitForEvent' ? 1 : 0;
+    const value = args[i];
+    if (typeof value === 'function') {
+      args[i] = handler(method, event, value);
+    } else if (
+      value &&
+      typeof value === 'object' &&
+      'predicate' in value &&
+      typeof value.predicate === 'function'
+    ) {
+      args[i] = { ...value, predicate: handler(method, event, value.predicate) };
+    }
   }
   const proxy = new Proxy(target, {
     get(obj, key) {
@@ -60,25 +146,23 @@ function wrap<T extends Browser | BrowserContext | Page>(target: T): T {
       }
       return (...args: unknown[]) => {
         if (key === 'newContext' || key === 'newPage') {
-          validateContext(args[0]);
+          checkOptions(args[0]);
         }
-        if (typeof args[1] === 'function') {
-          args[1] = handler(String(key), args[1]);
-        }
+        bind(String(key), args);
         const result = Reflect.apply(value, obj, args);
-        if (key === 'newContext' || key === 'newPage') {
-          return Promise.resolve(result).then(wrap);
-        }
-        return facades.get(result) ?? result;
+        return output(String(key), args[0], result);
       };
     },
   });
   facades.set(target, proxy);
+  facades.set(proxy, proxy);
   return proxy;
 }
-function validateContext(value: unknown) {
-  if (value && typeof value === 'object') {
-    validate(Object.fromEntries(Object.entries(value)));
+export function protect<T extends Browser | BrowserContext | Page>(browser: T): T;
+export function protect(browser: unknown): object;
+export function protect(browser: unknown) {
+  if (!browser || typeof browser !== 'object') {
+    throw Error('Missing browser');
   }
+  return wrap(browser);
 }
-export const protect = (browser: Browser) => wrap(browser);

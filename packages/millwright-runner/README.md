@@ -23,15 +23,18 @@ reporters and retries; one shared execution thread hosts the async slots.
   for authenticated coordinators.
 - `MW_CDP_SHIM` selects the shim executable; `MW_REAL_CHROME` selects Chromium.
   `MW_ASSET_PROXY` selects the asset proxy executable and requires
-  `MW_SUT_ORIGIN`. `--strict-isolation` rejects `ignoreHTTPSErrors` and client
-  certificates on built-in contexts and requests.
+  `MW_SUT_ORIGIN`. `--strict-isolation` rejects `ignoreHTTPSErrors`, client
+  certificates and user-supplied certificate bypass flags on browser and
+  request entry points.
 - `--update-snapshots` writes named baselines next to the spec. Snapshot
-  comparisons are byte-exact; inline ARIA comparisons normalize indentation.
+  comparisons are byte-exact for text and buffers. Screenshots compare stable
+  frames with pixel tolerances. ARIA supports ordered subsets and regex names.
 - `--ui` and `--debug` delegate to stock `npx playwright test`.
 
 ## Checks
 
 From this package, run `npm run build`, `npm run lint`, and `npm test`.
+Run `python3 -B -m unittest discover -s test -p '*_test.py'` for the benchmark harness.
 `taskset -c 2,3 node test/conformance.mjs` runs the unchanged PW cases and
 their trace checker. The `--additional` and `--filtered` modes exercise
 additional Millwright witnesses without starting a local application server.
@@ -39,13 +42,18 @@ Each invocation keeps its logs in a new `evidence/` directory.
 
 ## Boundaries
 
-The ESM cache key isolates the spec, not its transitive imports. CommonJS
-resolution is supported, but Node caches CommonJS bodies by filename.
-Overlapping tests share the execution thread's environment. A thread exit
-interrupts all its in-flight attempts. The public Chromium server retains
-Playwright's own WebSocket discovery and origin behavior. Use an isolated
-runner host. The runner handles a single configuration, browser launch
-profile and reporter per run; it does not implement Playwright's project graph.
+Each virtual worker has its own ESM import keys and CommonJS cache for local
+helpers. Installed dependencies and the JavaScript runtime are shared. Test
+environment changes, asynchronous errors and `process.exit()` calls follow the
+active attempt. A native host crash still interrupts in-flight attempts.
+The runner supports project dependencies, teardown projects, multiple launch
+profiles and reporter arrays. The Chromium gateway binds to loopback, hides
+endpoint discovery and rejects foreign WebSocket origins.
+
+Packed mode requires a matching `baseURL` and `MW_SUT_ORIGIN`. Pages navigate
+through synthetic hosts and report the application URL to the test. Traced
+tests and tests with saved origin storage use dedicated contexts. Other tests
+share contexts by options and clear origin storage before reusing a slot.
 
 For density measurements, follow the repository's two-VM benchmark rules.
 Require a separate full-stack application host and an 8 GiB, zero-swap

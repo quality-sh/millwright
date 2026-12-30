@@ -49,14 +49,7 @@ async function main() {
   const [code] = await once(child, 'exit');
   process.exitCode = code ?? 1;
 }
-require('./transport.cjs')()
-  .then(async (bridge) => {
-    try {
-      await main();
-    } finally {
-      bridge.close();
-    }
-  })
+main()
   .catch((e) => {
     console.error(e);
     process.exitCode = 1;

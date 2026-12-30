@@ -188,7 +188,7 @@ function metadata(details: unknown) {
 function layers(base: Definitions, extra: Definitions) {
   const map = new Map(base);
   for (const [key, defs] of extra) {
-    map.set(key, [...new Set([...(map.get(key) ?? []), ...defs])]);
+    map.set(key, [...(map.get(key) ?? []), ...defs]);
   }
   return map;
 }
@@ -257,9 +257,6 @@ function hook(kind: 'beforeEach' | 'afterEach' | 'beforeAll' | 'afterAll') {
     suite()[kind].push(body);
   };
 }
-function declaration(x: unknown, y: unknown): x is string {
-  return typeof x === 'string' && !y && !active.getStore();
-}
 function define(definitions: Definitions) {
   function declare(flags: Partial<Suite>) {
     return (title: string, details: Values | Body, callback?: Body) => {
@@ -287,16 +284,9 @@ function define(definitions: Definitions) {
         suite().conditions.push({ predicate: condition, apply: () => apply(true, reason) });
         return;
       }
-      if (declaration(condition, reason)) {
-        declare({ [kind]: true })(condition, () => {});
-        return;
-      }
-      if (typeof condition === 'string' && callback) {
-        declare({ [kind]: true })(condition, callback);
-        return;
-      }
-      if (typeof condition === 'string' && typeof reason === 'function') {
-        declare({ [kind]: true })(condition, reason);
+      if (typeof condition === 'string' && !active.getStore()) {
+        const details = typeof reason === 'string' ? {} : (reason ?? {});
+        declare({ [kind]: true })(condition, details, callback ?? (() => {}));
         return;
       }
       if (!condition) {

@@ -1,22 +1,26 @@
 set -euo pipefail
-here=$(realpath "$(dirname "$0")")
-openssl req -newkey rsa:2048 -nodes -x509 -days 1 -subj /CN=grafana.test -addext 'subjectAltName=DNS:grafana.test' -keyout /tmp/site.key -out /tmp/tunnel-handoff/site.crt 2>/dev/null
-nohup node "$here/transport.cjs" </dev/null >/tmp/transport.log 2>&1 &
-transport=$!
-curl -fsSL https://github.com/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-x86_64-unknown-linux-musl.tar.gz -o /tmp/bore.tar.gz
-echo 'e484d1e3acba77169b773f31a5bfb34192d4b660f44a094a658a2522cd2270f7  /tmp/bore.tar.gz' | sha256sum -c -
-tar xzf /tmp/bore.tar.gz -C /tmp
-for attempt in {1..5}; do
-  nohup /tmp/bore local 3443 --to bore.pub </dev/null >/tmp/tunnel.log 2>&1 &
+curl -fsSL https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64 -o /tmp/cloudflared
+echo '758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2  /tmp/cloudflared' | sha256sum -c -
+chmod +x /tmp/cloudflared
+for attempt in {1..3}; do
+  log="/tmp/tunnel-$attempt.log"
+  nohup /tmp/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:3000 </dev/null >"$log" 2>&1 &
   relay=$!
-  for n in {1..15}; do
-    kill -0 "$transport" || { cat /tmp/transport.log; exit 1; }
-    if grep 'listening at' /tmp/tunnel.log | grep -Eo 'bore\.pub:[0-9]+' | cut -d: -f2 | grep -vx 7835 > /tmp/tunnel-handoff/port; then exit 0; fi
+  for n in {1..30}; do
     if ! kill -0 "$relay" 2>/dev/null; then break; fi
+    if grep -Eo 'https://[a-z0-9.-]+\.trycloudflare\.com' "$log" > /tmp/candidate.txt; then
+      TARGET_URL=$(node "$GITHUB_WORKSPACE/bench/quick-tunnel.mjs" /tmp/candidate.txt)
+      sleep 20
+      if bash "$GITHUB_WORKSPACE/packages/millwright-runner/bench/health.sh" "$TARGET_URL" 45; then
+        printf '%s\n' "$TARGET_URL" > /tmp/tunnel-handoff/url.txt
+        exit 0
+      fi
+      break
+    fi
     sleep 1
   done
-  cat /tmp/tunnel.log
+  cat "$log"
   kill "$relay" 2>/dev/null || true
-  sleep "$((attempt * 3))"
+  wait "$relay" || true
 done
 exit 1

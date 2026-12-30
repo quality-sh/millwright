@@ -8,7 +8,7 @@ import {
 import { parse } from 'acorn';
 import { resolve } from 'node:path';
 import { errorOf, type ActiveTest, type Body, type Use, type Values, type Definitions } from './dsl.ts';
-import { pool } from './client.ts';
+import { pool, firefox, webkit } from './client.ts';
 import { packed } from './engine.ts';
 import { packedContext } from './packed.ts';
 import { validate } from './isolation.ts';
@@ -46,7 +46,12 @@ type Provide<T> = (value: T) => Promise<void>;
 async function withContext(options: Use, browser: Browser, use: Provide<BrowserContext>, info: ActiveTest) {
   const config = contextOptions(options);
   const context = packed
-    ? await packedContext(browser, config, pool.origins?.[info.parallelIndex])
+    ? await packedContext(
+        browser,
+        config,
+        pool.origins?.[info.parallelIndex],
+        tracing(options, info.retry).capture,
+      )
     : await browser.newContext(config);
   try {
     if (options.actionTimeout !== undefined) {
@@ -91,19 +96,37 @@ async function exposeClock(page: Page) {
   await page.addInitScript(describeClock, factor);
   await page.evaluate(describeClock, factor);
 }
+async function browserFor(options: Use) {
+  const launch = { headless: options.headless, channel: options.channel, ...options.launchOptions };
+  if (options.browserName === 'firefox' || options.browserName === 'webkit') {
+    return (options.browserName === 'firefox' ? firefox : webkit).launch(launch);
+  }
+  return pool.get(launch);
+}
 function builtins(options: Use): Values {
   return {
     browserName: 'chromium',
+    ...Object.fromEntries(contextKeys.map((key) => [key, undefined])),
+    contextOptions: undefined,
     ...options,
     browser: [
-      async ({}, use: Provide<Browser>) =>
-        use(
-          await pool.get({ headless: options.headless, channel: options.channel, ...options.launchOptions }),
-        ),
+      async ({}, use: Provide<Browser>) => {
+        const browser = await browserFor(options);
+        try {
+          await use(browser);
+        } finally {
+          if (options.browserName === 'firefox' || options.browserName === 'webkit') {
+            await browser.close();
+          }
+        }
+      },
       { scope: 'worker' },
     ],
-    context: async ({ browser }: { browser: Browser }, use: Provide<BrowserContext>, info: ActiveTest) =>
-      withContext(options, browser, use, info),
+    context: async (
+      { browser, ...resolved }: { browser: Browser },
+      use: Provide<BrowserContext>,
+      info: ActiveTest,
+    ) => withContext({ ...options, ...resolved }, browser, use, info),
     page: async ({ context }: { context: BrowserContext }, use: Provide<unknown>, info: ActiveTest) => {
       const page = await context.newPage();
       if (options.exposeClock !== false && env.MW_EXPOSE_CLOCK !== '0') {
@@ -127,8 +150,8 @@ function builtins(options: Use): Values {
         }
       }
     },
-    request: async ({}, use: Provide<unknown>) => {
-      const client = await request.newContext(contextOptions(options, true));
+    request: async (resolved: Use, use: Provide<unknown>) => {
+      const client = await request.newContext(contextOptions({ ...options, ...resolved }, true));
       try {
         await use(client);
       } finally {
@@ -137,8 +160,11 @@ function builtins(options: Use): Values {
     },
   };
 }
-function dependencies(fn: Function) {
+function expression(fn: Function) {
   const source = fn.toString();
+  if (source.includes('[native code]')) {
+    return;
+  }
   let tree;
   try {
     tree = parse(`(${source})`, { ecmaVersion: 'latest' });
@@ -147,12 +173,15 @@ function dependencies(fn: Function) {
   }
   const statement = tree.body[0];
   if (statement.type !== 'ExpressionStatement') {
-    return [];
+    return;
   }
   const expr = statement.expression;
   const prop = expr.type === 'ObjectExpression' ? expr.properties[0] : undefined;
-  const value = prop?.type === 'Property' ? prop.value : expr;
-  if (value.type !== 'FunctionExpression' && value.type !== 'ArrowFunctionExpression') {
+  return prop?.type === 'Property' ? prop.value : expr;
+}
+function dependencies(fn: Function) {
+  const value = expression(fn);
+  if (!value || (value.type !== 'FunctionExpression' && value.type !== 'ArrowFunctionExpression')) {
     return [];
   }
   const first = value.params[0];
@@ -184,6 +213,21 @@ export class Scope {
   closed = false;
   cache = new Map<string, unknown>();
   cleanup: (() => Promise<void>)[] = [];
+  disconnected() {
+    for (const [key, value] of this.cache) {
+      if (
+        key.startsWith('browser:') &&
+        value &&
+        typeof value === 'object' &&
+        'isConnected' in value &&
+        typeof value.isConnected === 'function' &&
+        !value.isConnected()
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
   async start(name: string, fn: Factory, args: Values, info: ActiveTest) {
     const ready = Promise.withResolvers<unknown>();
     const release = Promise.withResolvers<void>();
@@ -253,16 +297,6 @@ export class Fixtures {
     for (const [name, values] of definitions) {
       this.definitions.set(name, [...(this.definitions.get(name) ?? []), ...values]);
     }
-    const browser = worker.cache.get('browser:0');
-    if (
-      browser &&
-      typeof browser === 'object' &&
-      'isConnected' in browser &&
-      typeof browser.isConnected === 'function' &&
-      !browser.isConnected()
-    ) {
-      worker.cache.delete('browser:0');
-    }
   }
   layer(name: string, chain: string[]) {
     const defs = this.definitions.get(name);
@@ -288,7 +322,7 @@ export class Fixtures {
     if (!factory(value)) {
       return value;
     }
-    const worker = flags.scope === 'worker';
+    const worker = flags.scope === 'worker' || (name === 'browser' && !flags.scope);
     if (workerOnly && !worker) {
       throw Error(`Worker cannot depend on ${name}`);
     }
@@ -301,7 +335,12 @@ export class Fixtures {
   }
   async args(fn: Function, chain: string[], worker: boolean) {
     const args: Values = {};
-    for (const name of dependencies(fn)) {
+    const names = dependencies(fn);
+    const key = chain.at(-1);
+    if (key === 'context:0' || key === 'request:0') {
+      names.push('contextOptions', ...(key === 'context:0' ? contextKeys : common));
+    }
+    for (const name of names) {
       args[name] = await this.resolve(name, chain, worker);
     }
     return args;
