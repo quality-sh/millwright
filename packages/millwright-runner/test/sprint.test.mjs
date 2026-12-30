@@ -1,0 +1,407 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter, once } from 'node:events';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { crc32, inflateRawSync } from 'node:zlib';
+import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
+import { setImmediate as tick } from 'node:timers/promises';
+import { ActiveTest, active, step, stepContext } from '../src/dsl.ts';
+import { Artifacts, Scope } from '../src/fixtures.ts';
+import { observe, protect } from '../src/isolation.ts';
+import { Zip } from '../src/zip.ts';
+import { read } from './read.mjs';
+
+function project(t, body = '', config = '{}') {
+  mkdirSync('evidence', { recursive: true });
+  const dir = mkdtempSync(resolve('evidence/sprint-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = (name) => resolve(dir, name);
+  const write = (name, text) => writeFileSync(path(name), text);
+  write('a.spec.ts', `import {test, expect} from '@playwright/test';\n${body || "test('a',()=>{})"}`);
+  write('playwright.config.ts', `export default ${config}`);
+  const args = [resolve('src/runner.ts'), '--reporter=json'];
+  function run(...flags) {
+    const p = spawnSync(process.execPath, [...args, ...flags], {
+      cwd: dir,
+      timeout: 15000,
+      encoding: 'utf8',
+      killSignal: 'SIGKILL',
+      env: {
+        ...process.env,
+        MW_ASSET_PROXY: process.env.MW_PACKED_PROXY ?? '',
+        MW_SUT_ORIGIN: 'https://example.com',
+      },
+    });
+    assert.ok(p.stdout, p.stderr + String(p.error));
+    return { ...read(p.stdout), code: p.status };
+  }
+  const info = new ActiveTest(
+    { project: {}, file: path('a.spec.ts'), titlePath: [], outputDir: dir, attemptId: 1, retry: 0 },
+    { rootDir: dir, reporter: [] },
+    {},
+    dir,
+  );
+  return { info, path, write, run, dir, args };
+}
+function context(tracing = {}) {
+  const ctx = Object.assign(new EventEmitter(), { tracing, pages: () => [page], newPage: async () => page });
+  const page = {
+    context: () => ctx,
+    close: async () => {},
+    isClosed: () => false,
+    locator: () => ({ ariaSnapshot: async () => 'button "Save"' }),
+    screenshot: async () => Buffer.from('png'),
+  };
+  return { ctx, page };
+}
+function entries(path) {
+  const b = readFileSync(path),
+    files = new Map();
+  let i = 0;
+  while (b.readUInt32LE(i) === 0x04034b50) {
+    const start = i + 30 + b.readUInt16LE(i + 26),
+      data = start + b.readUInt16LE(i + 28);
+    const name = b.toString('utf8', i + 30, start),
+      bytes = b.subarray(data, data + b.readUInt32LE(i + 18));
+    const body = b.readUInt16LE(i + 8) === 8 ? inflateRawSync(bytes) : bytes;
+    assert.equal(crc32(body), b.readUInt32LE(i + 14));
+    assert.ok(!files.has(name));
+    files.set(name, body);
+    i = data + bytes.length;
+  }
+  assert.equal(b.readUInt32LE(i), 0x02014b50);
+  assert.equal(b.readUInt16LE(b.length - 12), files.size);
+  assert.equal(b.readUInt32LE(b.length - 6), i);
+  return files;
+}
+// @provenance verifies: rule_mw_virtual_artifact_scoping
+test('trace contains two contexts, linked locator and concurrent file/body attachments', (t) => {
+  const p = project(
+    t,
+    `test.use({trace:'on'});test('zip',async({browser,page},info)=>{
+    const peer=await browser.newPage();await peer.setContent('peer');
+    await page.setContent('<button>Save</button>');await page.getByText('Save').click();
+    await Promise.all([info.attach('file',{path:'data'}),info.attach('inline',{body:'hello'})]);await peer.close()})`,
+  );
+  p.write('data', Buffer.from([255, 0, 1]));
+  const r = p.run();
+  assert.equal(r.code, 0, JSON.stringify(r.results));
+  const files = entries(p.path('test-results/a-zip/trace.zip'));
+  const lines = (name) => files.get(name).toString().trim().split('\n').map(JSON.parse);
+  const events = lines('test.trace');
+  for (const [name, data] of [
+    ['file', Buffer.from([255, 0, 1])],
+    ['inline', Buffer.from('hello')],
+  ]) {
+    const id = events.find((e) => e.title === `Attach "${name}"`).callId;
+    const [a] = events.find((e) => e.callId === id && e.type === 'after').attachments;
+    assert.equal(a.name, name);
+    assert.equal(a.sha1, createHash('sha1').update(data).digest('hex'));
+    assert.deepEqual(files.get('resources/' + a.sha1), data);
+    assert.ok(!('base64' in a));
+  }
+  const traces = [...files.keys()].filter((k) => k.endsWith('.trace') && k !== 'test.trace');
+  assert.equal(traces.length, 2);
+  const click = traces.flatMap(lines).find((e) => e.method === 'click');
+  assert.ok(click.stepId);
+  assert.ok(events.some((e) => e.stepId === click.stepId && e.title.startsWith('Click')));
+});
+test('concurrent newPage shares pending tracing start', async (t) => {
+  const { info } = project(t),
+    gate = Promise.withResolvers();
+  let starts = 0;
+  const { ctx } = context({
+    start: () => {
+      starts++;
+      return gate.promise;
+    },
+    stop: async () => {},
+  });
+  await new Artifacts().begin(info, { trace: 'on' });
+  const pages = active.run(info, () => Promise.all([protect(ctx).newPage(), protect(ctx).newPage()]));
+  await tick();
+  gate.resolve();
+  await pages;
+  assert.equal(starts, 1);
+});
+test('save waits for in-flight page close before archiving', async (t) => {
+  const { info, path } = project(t),
+    gate = Promise.withResolvers(),
+    started = Promise.withResolvers();
+  const { ctx, page } = context({
+    start: async () => {},
+    stop: async ({ path }) => {
+      started.resolve();
+      await gate.promise;
+      const zip = new Zip([]);
+      zip.add('trace.network', Buffer.from('finished'));
+      writeFileSync(path, zip.finish());
+    },
+  });
+  const save = await new Artifacts().begin(info, { trace: 'on' });
+  await observe.get(info)(protect(ctx), protect(page));
+  const closing = protect(page).close();
+  await started.promise;
+  const saving = save(async () => {});
+  await tick();
+  const early = info.attachments.length || existsSync(path('1.trace'));
+  gate.resolve();
+  await Promise.all([closing, saving]);
+  assert.equal(early, false);
+  assert.equal(entries(path('trace.zip')).get('0-trace.network').toString(), 'finished');
+  assert.ok(!existsSync(path('1-0.zip')));
+});
+test('crashed stop leaves healthy stops and archive intact and removes partial files', async (t) => {
+  const { info, dir, path } = project(t);
+  let stops = 0;
+  const save = await new Artifacts().begin(info, { trace: 'on' });
+  for (const crash of [true, false])
+    await observe.get(info)(
+      context({
+        start: async () => {},
+        stop: async ({ path }) => {
+          stops++;
+          if (crash) {
+            writeFileSync(path, 'broken');
+            throw Error('disconnected');
+          }
+          const zip = new Zip([]);
+          zip.add('trace.stacks', Buffer.from('survived'));
+          writeFileSync(path, zip.finish());
+        },
+      }).ctx,
+    );
+  await save(async () => {});
+  assert.equal(stops, 2);
+  assert.equal(entries(path('trace.zip')).get('0-trace.stacks').toString(), 'survived');
+  assert.deepEqual(
+    readdirSync(dir).filter((s) => s.endsWith('.zip')),
+    ['trace.zip'],
+  );
+});
+test('passing failure-only mode never requests PNG encoding', async (t) => {
+  const { info } = project(t),
+    { ctx, page } = context();
+  const shot = t.mock.method(page, 'screenshot');
+  const save = await new Artifacts().begin(info, { screenshot: 'only-on-failure' });
+  await observe.get(info)(ctx, page);
+  await save(async () => {});
+  assert.equal(shot.mock.callCount(), 0);
+});
+test('no orphan markdown without page', (t) => {
+  const p = project(t, `test('empty',()=>{throw Error('oops')})`);
+  assert.equal(p.run().code, 1);
+  assert.ok(!existsSync(p.path('test-results/a-empty/error-context.md')));
+});
+test('screenshot off still attaches a real ARIA snapshot', (t) => {
+  const p = project(
+    t,
+    `test('aria',async({page})=>{await page.setContent('<button>Visible</button>');throw Error('oops')})`,
+  );
+  const [r] = p.run().results;
+  assert.deepEqual(
+    r.attachments.map((a) => a.name),
+    ['error-context'],
+  );
+  assert.match(readFileSync(r.attachments[0].path, 'utf8'), /button "Visible"/);
+});
+// @provenance verifies: rule_mw_pack_renderers_origin_isolation
+test('packed screenshots belong to one worker', { skip: !process.env.MW_PACKED_PROXY }, (t) => {
+  const p = project(
+    t,
+    `import {writeFileSync,existsSync} from 'node:fs';test.use({baseURL:'https://example.com/',screenshot:'on'});
+    for(const i of [0,1])test('shot '+i,async({page})=>{writeFileSync('ready'+i,'');await expect.poll(()=>existsSync('ready'+(1-i))).toBe(true);await page.setContent('page '+i)})`,
+  );
+  const r = p.run('--pack-renderers', '--workers=2', '--fully-parallel');
+  assert.equal(r.code, 0, JSON.stringify(r.results));
+  assert.deepEqual(
+    r.results.map((v) => v.attachments.length),
+    [1, 1],
+  );
+});
+test('step-free expect avoids allocating step state', (t) => {
+  const { info } = project(t);
+  active.run(info, () => step('match', 'expect', () => assert.equal(stepContext.getStore(), undefined)));
+});
+test('concurrent soft errors belong only to the owning step', async (t) => {
+  const { info } = project(t);
+  info.traceEvents = [];
+  await active.run(info, () =>
+    Promise.all([
+      step('ok', 'test.step', async () => tick()),
+      step('bad', 'test.step', async () => info.record(Error('soft'))),
+    ]),
+  );
+  const errors = info.traceEvents
+    .filter((e) => e.error)
+    .map((e) => info.traceEvents.find((b) => b.callId === e.callId).title);
+  assert.deepEqual(errors, ['bad']);
+});
+test('inactive main deadline stays cleared after independent hook', async (t) => {
+  const { info } = project(t);
+  info.timeout = 100;
+  await info.independent(async () => {}, 10);
+  clearTimeout(info.timer);
+  assert.equal(info.timer, undefined);
+});
+test('beforeAll slow survives nested fixture budgets', (t) => {
+  const p = project(t, `test.beforeAll(()=>test.slow());test('slow',({},i)=>expect(i.timeout).toBe(3000))`);
+  assert.equal(p.run('--timeout=1000').code, 0);
+});
+test('zero test timeout leaves teardown unlimited', async (t) => {
+  const { info } = project(t);
+  const scope = new Scope();
+  info.teardownEnd = 1;
+  scope.cleanup.push({ name: 'zero', dispose: () => new Promise((r) => setTimeout(r, 20)) });
+  await scope.close(info);
+  assert.deepEqual(info.errors, []);
+});
+test('hook and fixture independent deadlines report the owner', (t) => {
+  const p = project(
+    t,
+    `test.describe('hook',()=>{test.beforeAll(()=>{test.setTimeout(25);return new Promise(()=>{})});test('timeout',()=>{})});
+    const fx=test.extend({late:[async()=>new Promise(()=>{}),{timeout:25}]});fx('fixture',({late})=>{})`,
+  );
+  const { results } = p.run();
+  assert.match(results[0].errors[0].message, /beforeAll.*25ms/);
+  assert.match(results[1].errors[0].message, /late.*25ms/);
+});
+test('separator preserves positional filters', (t) => {
+  const p = project(t);
+  p.write('b.spec.ts', `import {test} from '@playwright/test';test('b',()=>{})`);
+  assert.deepEqual(
+    p.run('--', 'a.spec.ts').results.map((r) => r.title),
+    ['a'],
+  );
+});
+test('member and nested module assignments survive loader', (t) => {
+  const p = project(
+    t,
+    `const obj={module:{}};obj.module.exports=7;function set(module){module.exports=9}test('member',()=>{expect(obj.module.exports).toBe(7);set(obj.module);expect(obj.module.exports).toBe(9)})`,
+  );
+  assert.equal(p.run().code, 0);
+});
+test('mixed config respects declared path bindings', (t) => {
+  const p = project(t);
+  p.write(
+    'playwright.config.ts',
+    `import path from 'node:path';const __dirname='.',__filename='a';module.exports={testDir:path.resolve(__dirname)}`,
+  );
+  assert.equal(p.run().code, 0);
+});
+function service(t, script, options = '') {
+  const p = project(
+    t,
+    `test('ready',()=>expect(process.env.SERVICE).toBe('first'))`,
+    `{webServer:{command:'exec node server.cjs',wait:{stderr:/ready (?<service>\\w+)/g},stderr:'ignore',timeout:2000,gracefulShutdown:{signal:'SIGTERM',timeout:250},${options}}}`,
+  );
+  p.write(
+    'server.cjs',
+    `const fs=require('node:fs');fs.writeFileSync('pid',String(process.pid));${script};console.error('ready first');setInterval(()=>{},1000)`,
+  );
+  return p;
+}
+test('global stderr match freezes first capture and graceful shutdown runs', (t) => {
+  const p = service(
+    t,
+    `process.on('SIGTERM',()=>{fs.writeFileSync('done','ok');process.exit()});setImmediate(()=>console.error('ready second'))`,
+  );
+  assert.equal(p.run().code, 0);
+  assert.equal(readFileSync(p.path('done'), 'utf8'), 'ok');
+});
+test('unresponsive graceful server receives SIGKILL', (t) => {
+  const p = service(t, `process.on('SIGTERM',()=>fs.writeFileSync('ignored','yes'))`);
+  assert.equal(p.run().code, 0);
+  assert.ok(existsSync(p.path('ignored')));
+  assert.throws(() => process.kill(Number(readFileSync(p.path('pid'))), 0), { code: 'ESRCH' });
+});
+test('detached grandchild retaining stdio cannot hold shutdown', (t) => {
+  const p = service(
+    t,
+    `const g=require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>{},10000)'],{detached:true,stdio:'inherit'});fs.writeFileSync('grand',String(g.pid));g.unref()`,
+  );
+  const start = Date.now();
+  try {
+    assert.equal(p.run().code, 0);
+    assert.ok(Date.now() - start < 6000);
+  } finally {
+    if (existsSync(p.path('grand')))
+      try {
+        process.kill(Number(readFileSync(p.path('grand'))), 'SIGKILL');
+      } catch (e) {
+        assert.equal(e.code, 'ESRCH');
+      }
+  }
+});
+test('readiness requires both endpoint and wait', (t) => {
+  const p = service(t, '', `url:'http://127.0.0.1:0',timeout:600`);
+  const r = p.run();
+  assert.equal(r.code, 1);
+  assert.match(JSON.stringify(r.errors), /Timed out waiting/);
+});
+test('gracefulShutdown alone is not a readiness condition', (t) => {
+  const p = service(t, '', 'wait:undefined,timeout:400');
+  assert.equal(p.run().code, 1);
+  assert.ok(!existsSync(p.path('pid')));
+});
+test('SIGTERM during initial probe leaves no child', { timeout: 10000 }, async (t) => {
+  const server = createServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const p = service(t, '', `url:'http://127.0.0.1:${server.address().port}'`);
+  const child = spawn(process.execPath, p.args, { cwd: p.dir });
+  t.after(() => child.kill('SIGKILL'));
+  const exit = once(child, 'exit');
+  const [, res] = await once(server, 'request');
+  child.kill('SIGTERM');
+  res.writeHead(503).end();
+  assert.equal((await exit)[0], 143);
+  assert.ok(!existsSync(p.path('pid')));
+});
+test('SIGKILL fallback reaches a stubborn child of the command shell', (t) => {
+  const p = service(
+    t,
+    `process.on('SIGTERM',()=>fs.writeFileSync('ignored','yes'))`,
+    `command:'echo boot && node server.cjs'`,
+  );
+  assert.equal(p.run().code, 0);
+  assert.ok(existsSync(p.path('ignored')));
+  const pid = Number(readFileSync(p.path('pid')));
+  if (existsSync(`/proc/${pid}/stat`) && !readFileSync(`/proc/${pid}/stat`, 'utf8').includes(') Z ')) {
+    process.kill(pid, 'SIGKILL');
+    assert.fail('server still running');
+  }
+});
+test('timeout closes the active step with its error and inline type imports', (t) => {
+  const p = project(
+    t,
+    `test('step',async()=>{await test.step('blocked',()=>new Promise(()=>{}))})`,
+    `{timeout:100}`,
+  );
+  p.write(
+    'reporter.ts',
+    `import { type Reporter, type TestStep } from '@playwright/test/reporter';
+    import {writeFileSync} from 'node:fs';export default class R implements Reporter {
+      onStepEnd(t,r,s:TestStep){if(s.title==='blocked')writeFileSync('error',String(s.error?.message))}
+    }`,
+  );
+  assert.equal(p.run('--reporter=./reporter.ts,json').code, 1);
+  assert.match(readFileSync(p.path('error'), 'utf8'), /timeout of 100ms/);
+});
+test('global setup sees the port baseURL', async (t) => {
+  const server = createServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const { port } = server.address();
+  const p = project(t, '', `{webServer:{port:${port},reuseExistingServer:true},globalSetup:'./setup.ts'}`);
+  p.write(
+    'setup.ts',
+    `export default config=>{if(config.projects[0].use.baseURL!=='http://localhost:${port}')throw Error('missing URL')}`,
+  );
+  assert.equal(p.run().code, 0);
+});

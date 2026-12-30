@@ -84,7 +84,7 @@ class Slot {
         await this.after(fixtures, [...this.opened].reverse(), 'afterAll');
         this.opened.clear();
         await this.scope.close(info, true);
-        clearTimeout(info.timer);
+        info.clearTimer();
         if (this.reported !== undefined) {
           for (const unowned of info.errors.slice(this.reported)) parentPort?.postMessage({ unowned });
         }
@@ -180,7 +180,7 @@ class Slot {
     checkPath(info.outputDir);
     info.createdOutput = !!(await mkdir(info.outputDir, { recursive: true, mode: 0o700 }));
     const fixtures = await this.fixtures(info, spec);
-    const save = await this.artifacts.begin(info, fixtures.options);
+    const save = test.skip ? undefined : await this.artifacts.begin(info, fixtures.options);
     info.expectedStatus = test.fail ? 'failed' : 'passed';
     info.slowed = test.slowed;
     info.setTimeout(test.timeout);
@@ -214,7 +214,7 @@ class Slot {
       }
       bodyEnd = Date.now();
       bodies.delete(info);
-      clearTimeout(info.timer);
+      info.clearTimer();
       info.teardownEnd = Date.now() + (info.timeout || 30000);
       await step('After Hooks', 'hook', async () => {
         await bounded(info, () => this.after(fixtures, entered, 'afterEach'));
@@ -222,12 +222,12 @@ class Slot {
         await this.finishSuites(info, fixtures, next);
       });
     }
-    clearTimeout(info.timer);
+    info.clearTimer();
     if (test.skip) await this.finishSuites(info, fixtures, next);
     if (info.status === 'passed' && info.expectedStatus === 'failed') {
       info.errors.push(Error('Expected to fail, but passed.'));
     }
-    await save(() => step('Worker Cleanup', 'hook', () => this.close())).catch(e => info.record(e));
+    await save?.(() => step('Worker Cleanup', 'hook', () => this.close())).catch(e => info.record(e));
     if (info.status !== 'skipped' && info.status !== info.expectedStatus) {
       await this.dispose();
       slots.delete(info.parallelIndex);

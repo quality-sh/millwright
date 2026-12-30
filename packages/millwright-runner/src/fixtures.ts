@@ -1,8 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { rm, writeFile, readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { Zip } from './zip.ts';
 import { createHash } from 'node:crypto';
 import playwright from './browser.ts';
 import type { Video } from 'playwright-core';
@@ -12,6 +11,7 @@ import { resolve, relative } from 'node:path';
 import {
   active,
   caller,
+  tracking,
   step,
   hookInfo,
   stepContext,
@@ -60,46 +60,8 @@ function recording(option: Use['trace'], retry: number) {
 function retain(mode: string, retry: number) {
   return (mode.startsWith('retain-') && !(retry && mode.endsWith('-and-retries'))) || mode === 'on-first-failure';
 }
-const zip = `
-import sys,zipfile,shutil,json,base64
-target,events,*inputs=sys.argv[1:]
-with zipfile.ZipFile(target,'w',compression=zipfile.ZIP_DEFLATED) as out:
-    with open(events) as f:
-        trace=[json.loads(line) for line in f]
-    for event in trace:
-        for a in event.get('attachments',[]):
-            key='resources/'+a['sha1']
-            data=base64.b64decode(a.pop('base64'))
-            if key not in out.NameToInfo:
-                out.writestr(key,data)
-    out.writestr('test.trace',''.join(json.dumps(e)+'\\n' for e in trace))
-    ends={e['callId']:e['endTime'] for e in trace if e['type']=='after'}
-    calls=[e for e in trace if e.get('method')=='pw:api']
-    titles={'newPage':'Create page','goto':'Navigate to ','setContent':'Set content','click':'Click ','waitForEvent':'Wait for event '}
-    def link(line):
-        event=json.loads(line)
-        title=titles.get(event.get('method'))
-        if event['type']=='before' and title:
-            matches=[e for e in calls if e['title'].startswith(title) and e['startTime']<=event['startTime']<=ends.get(e['callId'],0)]
-            if len(matches)==1:
-                event['stepId']=matches[0]['stepId']
-                calls.remove(matches[0])
-                return (json.dumps(event)+'\\n').encode()
-        return line
-    for i,path in enumerate(inputs):
-        with zipfile.ZipFile(path) as src:
-            for name in src.namelist():
-                key=name if name.startswith('resources/') else f'{i}-{name}'
-                if key not in out.NameToInfo:
-                    with src.open(name) as data,out.open(key,'w') as dest:
-                        if name.endswith('.trace'):
-                            for line in data:
-                                dest.write(link(line))
-                        else:
-                            shutil.copyfileobj(data,dest)
-`;
 async function archive(info: ActiveTest, paths: string[]) {
-  const events = resolve(info.scratch, `${info.attemptId}.trace`);
+  const events = info.traceEvents ?? [], zip = new Zip(events);
   const header = {
     type: 'context-options',
     version: 8,
@@ -112,14 +74,14 @@ async function archive(info: ActiveTest, paths: string[]) {
     sdkLanguage: 'javascript',
     testTimeout: info.timeout,
   };
-  await resources(info);
-  await writeFile(events, [header, ...(info.traceEvents ?? [])].map((e) => JSON.stringify(e)).join('\n') + '\n');
+  await resources(info, zip);
+  zip.text('test.trace', [header, ...events].map(e => JSON.stringify(e)).join('\n') + '\n');
+  for (const [i, path] of paths.filter(existsSync).entries()) zip.merge(await readFile(path), i);
   const path = info.outputPath('trace.zip');
-  await promisify(execFile)('python3', ['-I', '-c', zip, path, events, ...paths.filter(existsSync)]);
-  await rm(events);
+  await writeFile(path, zip.finish());
   info.attachments.push({ name: 'trace', path, contentType: 'application/zip' });
 }
-async function resources(info: ActiveTest) {
+async function resources(info: ActiveTest, zip: Zip) {
   const options = info.project.use?.trace;
   if (typeof options !== 'object' || options.attachments !== false) {
     for (const event of info.traceEvents ?? []) {
@@ -130,7 +92,8 @@ async function resources(info: ActiveTest) {
       const data = a.body ? Buffer.from(a.body) : await readFile(a.path!).catch(() => undefined);
       if (!data) continue;
       const sha1 = createHash('sha1').update(data).digest('hex');
-      event.attachments = [{ name: a.name, contentType: a.contentType, sha1, base64: data.toString('base64') }];
+      zip.add('resources/' + sha1, data);
+      event.attachments = [{ name: a.name, contentType: a.contentType, sha1 }];
     }
   }
 }
@@ -141,64 +104,101 @@ export class Artifacts {
   async begin(info: ActiveTest, options: Use) {
     const trace = recording(options.trace, info.retry);
     if (trace.capture) info.traceEvents = [];
-    const paths: string[] = [];
+    const paths: string[] = [], complete = new Set<string>();
     const shot = typeof options.screenshot === 'string' ? { mode: options.screenshot } : options.screenshot;
-    const photos = new Map<Page, Buffer>();
-    const watched = new Map<BrowserContext, () => Promise<void>>();
+    const photos = new Map<Page, Buffer>(), pending = new Map<Page, Promise<void>>();
+    const deferred: (() => Promise<void>)[] = [];
+    const watched = new Map<BrowserContext, { start: Promise<void>; stop: () => Promise<void> }>();
+    const failed = () => info.status !== 'skipped' && info.status !== info.expectedStatus;
+    let snapshot = '';
+    let saving = false;
+    const fullPage = shot?.fullPage, mode = shot?.mode;
     const photograph = async (page: Page) => {
-      if (photos.has(page) || page.isClosed() || !captureShot(shot?.mode, true, info.retry)) return;
-      const image = await page.screenshot({ fullPage: shot?.fullPage, timeout: 5000 }).catch(() => undefined);
-      if (image) photos.set(page, image);
+      if (page.isClosed()) return;
+      const closing = !saving && this.owned.has(page);
+      if (failed() || closing) snapshot ||= await snapshotOf(page);
+      if (captureShot(mode, failed(), info.retry)) {
+        const image = await page.screenshot({ fullPage, timeout: 5000 }).catch(() => undefined);
+        if (image) photos.set(page, image);
+      } else if (closing && captureShot(mode, true, info.retry)) {
+        const browser = page.context().browser(), html = await page.content(), viewport = page.viewportSize();
+        if (browser) deferred.push(async () => {
+          const copy = await browser.newPage({ javaScriptEnabled: false, offline: true, viewport });
+          try {
+            await copy.route('**/*', route => route.abort());
+            await copy.setContent(html, { timeout: 2000, waitUntil: 'domcontentloaded' });
+            await photograph(copy);
+          } finally { await copy.close(); }
+        });
+      }
     };
-    const watch = async (context: BrowserContext) => {
-      if (watched.has(context)) return;
+    const capture = (page: Page) => {
+      if (!pending.has(page)) pending.set(page, photograph(page).catch(() => {}));
+      return pending.get(page)!;
+    };
+    const watch = (context: BrowserContext) => {
+      const known = watched.get(context);
+      if (known) return known;
       if (!this.contexts.has(context)) {
         this.contexts.add(context);
         context.once('close', () => this.contexts.delete(context));
       }
-      const path = resolve(info.scratch, `${info.attemptId}-${paths.length}.zip`);
-      const tracing = context.tracing;
-      if (trace.capture) {
-        await tracing.start({
-          screenshots: true,
-          snapshots: true,
-          sources: true,
-          ...(typeof options.trace === 'object' ? options.trace : {}),
-        });
-        tracingOwners.add(context);
+      const path = resolve(info.scratch, `${info.attemptId}-${watched.size}.zip`), tracing = context.tracing;
+      const start = Promise.resolve().then(async () => {
+        if (!trace.capture) return;
         paths.push(path);
-      }
-      const stop = async () => {
-        if (!watched.delete(context)) return;
-        await Promise.all(context.pages().map(photograph));
-        if (trace.capture) {
+        await tracing.start({ screenshots: true, snapshots: true, sources: true, ...(typeof options.trace === 'object' ? options.trace : {}) });
+        tracingOwners.add(context);
+      });
+      const finish = async () => {
+        await start;
+        try {
+          if (trace.capture) {
+            await tracing.stop({ path });
+            complete.add(path);
+          }
+        } finally {
           tracingOwners.delete(context);
-          await tracing.stop({ path });
+          await Promise.allSettled(context.pages().map(capture));
         }
       };
-      watched.set(context, stop);
+      let stopping: Promise<void> | undefined;
+      const stop = () => stopping ??= finish();
+      const state = { start, stop };
+      watched.set(context, state);
       beforeClose.set(context, stop);
-      for (const page of context.pages()) beforeClose.set(page, this.owned.has(page) ? stop : () => photograph(page));
+      for (const page of context.pages()) beforeClose.set(page, this.owned.has(page) ? stop : () => capture(page));
+      return state;
     };
-    observe.set(info, async (context, page) => {
-      const owned = page && !watched.has(context);
-      if (owned) this.owned.add(page);
-      await watch(context);
-      if (page) beforeClose.set(page, owned ? watched.get(context)! : () => photograph(page));
+    observe.set(info, async (context, page, owned) => {
+      if (page && (owned ?? !watched.has(context))) this.owned.add(page);
+      const { start, stop } = watch(context);
+      if (page) beforeClose.set(page, this.owned.has(page) ? stop : () => capture(page));
+      await start;
     });
-    for (const context of this.contexts) await watch(context);
+    await Promise.allSettled([...this.contexts].map(context => watch(context).start));
     return async (cleanup: () => Promise<void>) => {
+      saving = true;
       observe.delete(info);
-      for (const stop of watched.values()) await stop();
-      const failed = info.status !== 'skipped' && info.status !== info.expectedStatus;
-      await saveImages(info, failed, captureShot(shot?.mode, failed, info.retry) ? photos : new Map());
-      if (failed) await cleanup();
-      if (trace.capture && (!trace.retain || failed) && info.status !== 'skipped') await archive(info, paths);
-      await Promise.all(paths.map((path) => rm(path, { force: true })));
+      try {
+        await Promise.allSettled([...watched.values()].map(state => state.stop()));
+        await Promise.allSettled(pending.values());
+        if (failed()) await Promise.allSettled(deferred.map(render => render()));
+        await saveImages(info, failed(), photos, snapshot);
+        if (failed()) await cleanup();
+        if (trace.capture && (!trace.retain || failed()) && info.status !== 'skipped') await archive(info, paths.filter(path => complete.has(path)));
+      } finally {
+        for (const context of watched.keys()) beforeClose.delete(context);
+        for (const page of pending.keys()) beforeClose.delete(page);
+        await Promise.allSettled(paths.map(path => rm(path, { force: true })));
+      }
     };
   }
 }
-async function saveImages(info: ActiveTest, failed: boolean, photos: Map<Page, Buffer>) {
+async function snapshotOf(page: Page) {
+  return page.locator('body').ariaSnapshot({ timeout: 1000 }).then(text => text || '[]', () => '');
+}
+async function saveImages(info: ActiveTest, failed: boolean, photos: Map<Page, Buffer>, snapshot: string) {
   if (info.status === 'skipped') return;
   let i = 0;
   for (const image of photos.values()) {
@@ -206,15 +206,16 @@ async function saveImages(info: ActiveTest, failed: boolean, photos: Map<Page, B
     await writeFile(path, image);
     info.attachments.push({ name: 'screenshot', path, contentType: 'image/png' });
   }
-  if (!failed) return;
+  if (!failed || (!snapshot && !info.traceEvents)) return;
   const path = info.outputPath('error-context.md');
   const location = `${relative(info.config.rootDir, info.file)}:${info.line}:${info.column}`;
   await step('Attach "error-context"', 'attach', async () => {
     await writeFile(
       path,
-      `# Test info\n\n- Name: ${info.titlePath.slice(2).join(' › ')}\n- Location: ${location}\n\n# Errors\n\n${info.errors.map((e) => e.stack ?? e.message).join('\n')}\n`,
+      `# Test info\n\n- Name: ${info.titlePath.slice(2).join(' › ')}\n- Location: ${location}\n\n# Errors\n\n${info.errors.map((e) => e.stack ?? e.message).join('\n')}\n` +
+      (snapshot ? `\n# Page snapshot\n\n${snapshot}\n` : ''),
     );
-    if (photos.size) info.attachments.push({ name: 'error-context', path, contentType: 'text/markdown' });
+    info.addAttachment({ name: 'error-context', path, contentType: 'text/markdown' });
   });
 }
 type Provide<T> = (value: T) => Promise<void>;
@@ -254,6 +255,10 @@ async function withContext(options: Use, browser: Browser, use: Provide<BrowserC
     info.attachments.push({ name: 'har', path: resolve(config.recordHar.path), contentType: 'application/json' });
   }
 }
+function screenshotEnabled({ screenshot }: Use) {
+  const mode = typeof screenshot === 'string' ? screenshot : screenshot?.mode;
+  return !!mode && mode !== 'off';
+}
 async function openContext(options: Use, browser: Browser, info: ActiveTest) {
   const config = contextOptions(options);
   const trace = recording(options.trace, info.retry),
@@ -269,7 +274,7 @@ async function openContext(options: Use, browser: Browser, info: ActiveTest) {
         browser,
         config,
         pool.origins?.[info.parallelIndex],
-        trace.capture || video.capture || !!config.recordHar,
+      trace.capture || video.capture || !!config.recordHar || screenshotEnabled(options),
       )
     : await step('Create context', 'pw:api', () => browser.newContext(config));
   return { config, context, trace, video };
@@ -331,12 +336,12 @@ async function requestContext(options?: Parameters<typeof request.newContext>[0]
       const fn = Reflect.get(target, key);
       if (!['get', 'put', 'delete', 'patch', 'post', 'head'].includes(String(key))) return fn;
       return (url: string, ...args: unknown[]) => {
-        const path = new URL(url, options?.baseURL ?? 'http://localhost').pathname;
+        const path = URL.parse(url, options?.baseURL ?? 'http://localhost')?.pathname ?? url;
         return step(
           `${String(key).toUpperCase()} "${path}"`,
           'pw:api',
           () => Reflect.apply(fn, target, [url, ...args]),
-          caller(),
+          tracking() ? caller() : undefined,
         );
       };
     },
@@ -508,8 +513,8 @@ export class Scope {
         worker || limit !== undefined
           ? `Fixture "${name}" timeout of ${limit ?? info.timeout}ms exceeded during teardown.`
           : `Tearing down "${name}" exceeded the test timeout of ${info.timeout}ms.`;
-      const timer = setTimeout(() => timeout.reject(new Deadline(message)), limit ?? Math.max(1, until - Date.now()));
-      if (limit === 0) clearTimeout(timer);
+      const ms = limit ?? (info.timeout && Math.max(1, until - Date.now()));
+      const timer = ms ? setTimeout(() => timeout.reject(new Deadline(message)), ms) : undefined;
       try {
         await Promise.race([dispose(), timeout.promise]);
       } catch (error) {
@@ -628,6 +633,7 @@ export class Fixtures {
       title = flags.title ?? name;
     const run = () => scope.start(key, value, args, this.info, flags);
     const start = () => (flags.box ? run() : step(`Fixture "${title}"`, 'fixture', run, this.sites.get(name)));
+    const previous = this.info.fixture;
     this.info.fixture = title;
     try {
       if (flags.timeout === undefined) return await start();
@@ -637,7 +643,7 @@ export class Fixtures {
         throw this.problem(`Fixture "${title}" timeout of ${flags.timeout}ms exceeded during setup.`, name);
       throw e;
     } finally {
-      this.info.fixture = undefined;
+      this.info.fixture = previous;
     }
   }
   async args(fn: Function, chain: string[], worker: boolean) {

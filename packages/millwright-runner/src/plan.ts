@@ -96,7 +96,7 @@ const str = { type: 'string' } as const;
 const bool = { type: 'boolean' } as const;
 const { values: v, positionals } = parseArgs({
   args: process.argv
-    .slice(2, process.argv.includes('--') ? process.argv.indexOf('--') : undefined)
+    .slice(2)
     .map((arg, i) =>
       flags[i] === '--only-changed' && !process.argv[i + 3]?.match(/^[^-]/) ? '--only-changed=HEAD' : arg,
     ),
@@ -454,6 +454,7 @@ async function configure() {
     process.env.MILLWRIGHT_FAST_HEADLESS = '1';
   }
   configureOptions(config, root);
+  baseURL(config);
   const full = {
     ...config,
     argv: process.argv,
@@ -467,8 +468,9 @@ async function configure() {
   return { root, config: browserConfig(config) };
 }
 function configureOptions(config: Config, root: string) {
-  if (config.workers !== undefined && !/^\d+%?$/.test(String(config.workers)))
+  if (config.workers !== undefined && !/^-?\d+%?$/.test(String(config.workers)))
     throw Error('config.workers must be a number or percentage');
+  if (config.workers !== undefined) workers(config.workers);
   if (config.tsconfig === undefined || v.tsconfig) return;
   if (typeof config.tsconfig !== 'string') throw Error('config.tsconfig must be a string');
   const path = resolve(root, config.tsconfig);
@@ -534,7 +536,6 @@ function baseURL(config: Config) {
 }
 async function jobsFor(config: Config, root: string, initial: Map<string, Spec[]>) {
   const jobs: Job[] = [];
-  baseURL(config);
   const repeats = count(v['repeat-each'] ?? config.repeatEach ?? 1);
   for (const [phase, project] of order(config).entries()) {
     project.rootDir = projectPaths(config, root).testDir;

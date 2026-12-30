@@ -31,6 +31,8 @@ export interface Use extends BrowserContextOptions, Values {
 export type Status = 'passed' | 'failed' | 'timedOut' | 'skipped' | 'interrupted';
 export type Attachment = { name: string; path?: string; body?: Uint8Array; contentType: string };
 export type Identity = {
+  reportSteps?: boolean;
+  reportTitles?: boolean;
   attemptId: number;
   testId: string;
   titlePath: string[];
@@ -173,7 +175,7 @@ export class ActiveTest {
     const previous = this.timeout,
       start = Date.now(),
       origin = this.budgetStart;
-    const outer = this.separate;
+    const outer = this.separate, running = !!this.timer, slowed = this.slowed;
     this.budgetStart = start;
     this.separate = Promise.withResolvers<never>();
     this.setTimeout(timeout);
@@ -182,7 +184,9 @@ export class ActiveTest {
     } finally {
       this.separate = outer;
       this.budgetStart = origin + Date.now() - start;
-      this.setTimeout(previous);
+      this.clearTimer();
+      this.timeout = this.slowed && !slowed ? previous * 3 : previous;
+      if (running) this.setTimeout(this.timeout);
     }
   }
   config: Omit<Plan, 'groups'>;
@@ -192,12 +196,16 @@ export class ActiveTest {
     Object.assign(this, id);
     this.config = plan;
   }
-  setTimeout(ms: number) {
+  clearTimer() {
     clearTimeout(this.timer);
+    this.timer = undefined;
+  }
+  setTimeout(ms: number) {
+    this.clearTimer();
     this.timeout = ms;
     if (ms > 0) {
       this.timer = setTimeout(
-        () => (this.separate ?? this.deadline).reject(new Deadline(this.timeoutMessage())),
+        () => { this.timer = undefined; (this.separate ?? this.deadline).reject(new Deadline(this.timeoutMessage())); },
         ms + this.budgetStart - Date.now(),
       );
     }
@@ -208,6 +216,7 @@ export class ActiveTest {
       this.expectedStatus = 'skipped';
       return;
     }
+    for (let frame = stepContext.getStore(); frame; frame = frame.parent) frame.error ??= e;
     this.errors.push(errorOf(e));
     if (this.status !== 'timedOut') {
       this.status = e instanceof Deadline ? 'timedOut' : 'failed';
@@ -216,18 +225,23 @@ export class ActiveTest {
   outputPath(...parts: string[]) {
     return parts.join('') ? inside(this.outputDir, ...parts) : this.outputDir;
   }
+  private copies = 0;
+  addAttachment(item: Attachment) {
+    const index = this.attachments.push(item) - 1, frame = stepContext.getStore();
+    if (frame) frame.attachment = index;
+  }
   async attach(name: string, data: { path?: string; body?: string | Buffer; contentType?: string }) {
-    return step(`Attach "${name}"`, 'attach', () => this.store(name, data), caller());
+    return step(`Attach "${name}"`, 'attach', () => this.store(name, data), tracking() ? caller() : undefined);
   }
   private async store(name: string, data: { path?: string; body?: string | Buffer; contentType?: string }) {
     const { body, contentType } = data;
     if (data.path) {
-      const path = this.outputPath('attachments', `${this.attachments.length}-${name.replace(/\W/g, '-')}`);
+      const path = this.outputPath('attachments', `${this.copies++}-${name.replace(/\W/g, '-')}`);
       await copyFile(data.path, path);
-      this.attachments.push({ name, path, contentType: contentType ?? 'application/octet-stream' });
+      this.addAttachment({ name, path, contentType: contentType ?? 'application/octet-stream' });
     } else if (body !== undefined) {
       const type = typeof body === 'string' ? 'text/plain' : 'application/octet-stream';
-      this.attachments.push({
+      this.addAttachment({
         name,
         body: typeof body === 'string' ? Buffer.from(body) : body,
         contentType: contentType ?? type,
@@ -238,7 +252,9 @@ export class ActiveTest {
   }
 }
 export const active = new AsyncLocalStorage<ActiveTest>();
-export const stepContext = new AsyncLocalStorage<{ id: number; titles: string[] }>();
+type Frame = { id: number; titles: string[]; parent?: Frame; error?: unknown; attachment?: number };
+export const stepContext = new AsyncLocalStorage<Frame>();
+export function tracking(owner = active.getStore()) { return !!(owner?.traceEvents || owner?.reportSteps); }
 export const fixtureLocations = new WeakMap<object, ReturnType<typeof caller>>();
 function extend(definitions: Definitions, extra: Values) {
   const site = collection.getStore() && caller();
@@ -249,7 +265,7 @@ function extend(definitions: Definitions, extra: Values) {
   return define(layers(definitions, new Map(entries.map(([k, v]) => [k, [v]]))));
 }
 function stepLocation(category: string) {
-  return ['test.step', 'expect'].includes(category) ? caller() : undefined;
+  return tracking() && ['test.step', 'expect'].includes(category) ? caller() : undefined;
 }
 export const hookInfo = new WeakMap<Body, { title: string; location: ReturnType<typeof caller> }>();
 export function caller() {
@@ -260,11 +276,15 @@ let sequence = 0;
 export function step<T>(title: string, category: string, fn: () => T, at?: ReturnType<typeof caller>): T;
 export function step(title: string, category: string, fn: () => unknown, at?: ReturnType<typeof caller>) {
   const owner = active.getStore();
-  if (!owner) return fn();
+  if (!owner || (!tracking(owner) && category !== 'test.step')) return fn();
+  return recordedStep(owner, title, category, fn, at);
+}
+function recordedStep(owner: ActiveTest, title: string, category: string, fn: () => unknown, at?: ReturnType<typeof caller>) {
   const id = ++sequence;
   const { attemptId, traceEvents } = owner;
   const outer = stepContext.getStore();
   const titles = [...(outer?.titles ?? []), title];
+  const emit = owner.reportSteps || (category === 'test.step' && owner.reportTitles);
   const location = at ?? stepLocation(category);
   const data = { id, attemptId, title, category, parent: outer?.id, location };
   const callId = `step@${id}`;
@@ -278,13 +298,12 @@ export function step(title: string, category: string, fn: () => unknown, at?: Re
     method: category,
     params: {},
     stack: location ? [location] : [],
-    startTime: performance.now(),
+    startTime: Math.floor(performance.now() * 1e3) / 1e3,
   });
-  parentPort?.postMessage({ event: { ...data, kind: 'begin', time: Date.now() } });
-  const initial = owner.errors.length;
-  const attachment = owner.attachments.length;
+  if (emit) parentPort?.postMessage({ event: { ...data, kind: 'begin', time: Date.now() } });
+  const frame: Frame = { id, titles, parent: outer };
   function end(e?: unknown) {
-    const failure = e ?? owner?.errors[initial];
+    const failure = e ?? frame.error;
     const error =
       failure && !(failure instanceof Skip || failure instanceof StepSkip)
         ? { message: String(failure), stack: errorOf(failure).stack }
@@ -296,12 +315,15 @@ export function step(title: string, category: string, fn: () => unknown, at?: Re
       error,
       annotations,
       endTime: performance.now(),
-      attachment: category === 'attach' ? attachment : undefined,
+      attachment: category === 'attach' ? frame.attachment : undefined,
     });
-    parentPort?.postMessage({ event: { ...data, kind: 'end', time: Date.now(), error, annotations } });
+    if (emit) parentPort?.postMessage({ event: { ...data, kind: 'end', time: Date.now(), error, annotations } });
   }
+  return runStep(frame, fn, end);
+}
+function runStep(frame: Frame, fn: () => unknown, end: (e?: unknown) => void) {
   try {
-    const value = stepContext.run({ id, titles }, fn);
+    const value = stepContext.run(frame, fn);
     if (value instanceof Promise)
       return value.then(
         (result) => {

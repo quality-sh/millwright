@@ -230,7 +230,7 @@ test('first-failure screenshot respects fullPage and retry', (t) => {
   const r = p.run(['--reporter=json']);
   const [first, retry] = JSON.parse(r.stdout).suites[0].specs[0].tests[0].results;
   assert.ok(readFileSync(first.attachments.find((a) => a.name === 'screenshot').path).readUInt32BE(20) >= 1800);
-  assert.equal(retry.attachments.length, 0);
+  assert.deepEqual(retry.attachments.map(a => a.name), ['error-context']);
 });
 
 test('global timeout cancels retries and finishes reporters exactly once', (t) => {

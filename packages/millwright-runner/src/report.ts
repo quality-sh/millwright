@@ -6,8 +6,8 @@ registerHooks({
     if (!url.startsWith('file:') || !url.endsWith('.ts') || url.includes('/node_modules/')) return next(url, context);
     const text = readFileSync(new URL(url), 'utf8');
     const source = text.replace(
-      /^(\s*import)\s+(?=\{[^}]*\}\s+from\s+['"](?:@playwright\/test|playwright\/test)\/reporter['"])/gm,
-      '$1 type ',
+      /^(\s*import)\s+\{([^}]*)\}(?=\s+from\s+['"](?:@playwright\/test|playwright\/test)\/reporter['"])/gm,
+      (_, head: string, names: string) => head + ' type {' + names.replace(/\btype\s+/g, '') + '}',
     );
     return source === text ? next(url, context) : { format: 'module-typescript', source, shortCircuit: true };
   },
@@ -272,14 +272,14 @@ export async function report(plan: Plan) {
       return;
     }
     const { test, result, steps } = current;
+    const errors = outcome.errors.map(e => diagnostic({ ...e, message: e.stack?.split(/\r?\n\s+at\s+/, 1)[0] || e.message }));
     for (const step of [...steps.values()].reverse()) {
+      if (outcome.status === 'timedOut') step.error = errors[0];
       step.duration = Date.now() - step.startTime.getTime();
       reporters.forEach((r) => r.onStepEnd?.(test, result, step));
     }
     steps.clear();
-    const errors = outcome.errors.map((e) =>
-      diagnostic({ ...e, message: e.stack?.split('\n    at ')[0] ?? e.message }),
-    );
+
     Object.assign(result, outcome, { errors, error: errors[0] });
     test.expectedStatus = result.expectedStatus;
     test.annotations = result.annotations;
@@ -290,6 +290,8 @@ export async function report(plan: Plan) {
   let finished: Promise<number> | undefined;
   return {
     suite,
+    reportTitles: plan.reporter.some(([name]) => name === 'json'),
+    reportSteps: reporters.some(r => 'onStepBegin' in r || 'onStepEnd' in r),
     event: events(reporters, slots),
     error(raw: Diagnostic) {
       const error = diagnostic(raw);

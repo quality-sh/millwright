@@ -77,16 +77,26 @@ function syntax(text: string) {
   try {
     const raw = Array.from(tokenizer(text, { ecmaVersion: 'latest', sourceType: 'module' }));
     const tokens = raw.map((t) => (t.type.label === 'name' ? text.slice(t.start, t.end) : t.type.label));
+    let depth = 0;
+    const top = tokens.map(t => {
+      if (['{', '(', '[', '${'].includes(t)) depth++;
+      if (['}', ')', ']'].includes(t)) depth--;
+      return depth === 0;
+    });
+    const declared = (name: string) => tokens.some((t, i) => t === name &&
+      (top[i] && ['const', 'let', 'var', 'import', ','].includes(tokens[i - 1]) ||
+        tokens[i - 1] === 'as' || ['import', 'const', 'let', 'var'].includes(tokens[i - 2]) && tokens[i - 1] === '{'));
     const require =
       tokens.some((t, i) => t === 'require' && tokens[i + 1] === '(' && tokens[i - 1] !== '.') &&
       !tokens.some((t, i) => t === 'require' && ['const', 'let', 'var', 'import', 'as'].includes(tokens[i - 1]));
     const esm = tokens.some((t, i) => t === 'export' || (t === 'import' && tokens[i + 1] !== '('));
-    const index = tokens.findIndex((t, i) => t === 'module' && tokens.slice(i + 1, i + 4).join('') === '.exports=');
+    const index = tokens.findIndex((t, i) => top[i] && t === 'module' &&
+      tokens[i - 1] !== '.' && tokens[i - 1] !== '=>' && tokens.slice(i + 1, i + 4).join('') === '.exports=');
     return {
       require,
       esm,
-      dirname: tokens.includes('__dirname'),
-      filename: tokens.includes('__filename'),
+      dirname: tokens.includes('__dirname') && !declared('__dirname'),
+      filename: tokens.includes('__filename') && !declared('__filename'),
       assignment: index < 0 ? undefined : [raw[index].start, raw[index + 3].end],
     };
   } catch {

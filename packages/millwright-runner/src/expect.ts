@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import type { Page, Locator } from 'playwright-core';
 import { PNG } from 'pngjs';
 import pixelmatch from 'pixelmatch';
-import { active, info, step, type ActiveTest } from './dsl.ts';
+import { active, info, step, tracking, type ActiveTest } from './dsl.ts';
 const update = flags.includes('--update-snapshots') || flags.includes('-u');
 
 type Matcher = { isNot: boolean };
@@ -292,6 +292,7 @@ function matchers(
       }
       return (...args: unknown[]) => {
         try {
+          if (!owner && !tracking()) return Reflect.apply(value, receiver, args);
           const title = matcherTitle(
             key,
             subject,
