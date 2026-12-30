@@ -4,7 +4,8 @@ Standalone replay of [Millwright's two-VM Grafana workflow](https://github.com/q
 See [the protocol](protocol.md) for the prediction targets and exclusions.
 The lab uses archived traces, simulators and isolated browser probes.
 
-This directory contains research code, not a Millwright admission path.
+The [two-VM Grafana trial](grafana-joint.md) loaded the frozen Rust rule
+only for an opt-in benchmark. All nine queues failed qualification.
 Start with the [joint controller](joint/controller.rs) and [paired results](joint.md).
 The Rust module has no external dependencies or Cargo workspace changes.
 The lab's historical loopback and low-width probes are mechanism checks,
