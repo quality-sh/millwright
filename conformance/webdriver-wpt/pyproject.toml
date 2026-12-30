@@ -2,4 +2,4 @@
 name = "millwright-webdriver-wpt"
 version = "0.1.0"
 requires-python = "==3.12.*"
-dependencies = ["pillow==12.1.1", "cryptography==50.0.1", "requests==2.32.3"]
+dependencies = ["pillow==13.0.0", "cryptography==50.0.1", "requests==2.32.3"]
