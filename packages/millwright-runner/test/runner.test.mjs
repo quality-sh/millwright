@@ -37,6 +37,59 @@ test('TS modules have independent slot state and step info survives await', (t) 
   assert.equal(new Set(results.map((x) => x.parallelIndex)).size, 2);
   assert.equal(peakOverlap, 2);
 });
+test('CJS config discovers TypeScript specs importing dashboard JSON without attributes', (t) => {
+  const dir = mkdtempSync(resolve('dashboard-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const write = (name, value) => writeFileSync(resolve(dir, name), value);
+  write('package.json', '{"type":"module"}');
+  write('playwright.config.cjs', `module.exports = { testDir: 'dashboards-suite', fullyParallel: true };`);
+  mkdirSync(resolve(dir, 'dashboards-suite'));
+  write('dashboard.json', '{"title":"Dashboard links"}');
+  write('dashboards-suite/links.spec.ts', `import {test, Page, Locator} from '@playwright/test';
+    import dashboard from '../dashboard.json';
+    const cells: (Page | Locator)[] = require('../cells.json');
+    test(dashboard.title, () => test.expect(cells).toHaveLength(0));`);
+  write('cells.json', '[]');
+  const result = spawnSync(process.execPath, [resolve('src/runner.ts'), '--list'], { cwd: dir, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.match(result.stdout, /Dashboard links/);
+});
+for (const [name, files, body] of [
+  ['JSX and TSX', {
+    'page.tsx': 'export const X = () => <div>hi</div>;',
+    'view.jsx': 'export const View = () => <X />;',
+  }, `import {X} from './page.tsx'; import {View} from './view.jsx'; test(X.name + View.name, () => {});`],
+  ['typed modules and shebang', {
+    'page.mts': `#!/usr/bin/env node
+import {Page} from '@playwright/test';
+export const label = (p?: Page) => require('node:path').basename('/case');`,
+    'title.cts': `import {Page} from '@playwright/test'; export const title = (p?: Page) => 'title';`,
+  }, `import {label} from './page.mts'; import {title} from './title.cts'; test(label()+title(), () => {});`],
+  ['decorated class', {
+    'decorated.ts': `function dec(target: Function) { Object.assign(target, {label:'decorated'}); }
+@dec class C {}
+if (C.label !== 'decorated') throw Error('missing decorator');`,
+  }, `import './decorated'; test('decorated', () => {});`],
+  ['JSON module identity', { 'data.json': '{"value":42}' },
+    `import a from './data.json'; import b from './data.json' with { type: 'json' };
+    if (a !== b) throw Error('duplicate JSON'); test('identity', () => {});`],
+  ['local CommonJS requiring an ESM re-export', {
+    'value.mjs': `export const value = 'local';`,
+    'helper.mjs': `export {value} from './value.mjs';`,
+    'local.cjs': `module.exports = require('./helper.mjs').value;`,
+  }, `import label from './local.cjs'; test(label, () => {});`],
+]) {
+  test(`module discovery: ${name}`, (t) => {
+    const dir = mkdtempSync(resolve('discovery-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    for (const [file, text] of Object.entries(files)) writeFileSync(resolve(dir, file), text);
+    const spec = resolve(dir, 'module.spec.ts');
+    writeFileSync(spec, `import {test} from '@playwright/test';\n${body}`);
+    const result = spawnSync(process.execPath, ['src/runner.ts', '--list', spec], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    assert.match(result.stdout, /Total: 1 test/);
+  });
+}
 test('CommonJS uses the DSL and soft failures continue', (t) => {
   const { results, code } = run(
     t,
@@ -57,7 +110,11 @@ test('ESM specs collect CommonJS plugin fixtures without loading a second test r
   mkdirSync(plugin, { recursive: true });
   mkdirSync(peer, { recursive: true });
   writeFileSync(resolve(peer, 'index.js'), `throw Error('second runtime')`);
-  writeFileSync(resolve(plugin, 'index.js'), `exports.test = require('@playwright/test').test.extend({ answer: 42 });`);
+  writeFileSync(resolve(plugin, 'value.mjs'), 'export const answer = 42;');
+  writeFileSync(resolve(plugin, 'helpers.mjs'), `export {answer} from './value.mjs';`);
+  writeFileSync(resolve(plugin, 'index.js'), `exports.test = require('@playwright/test').test.extend({
+    answer: require('./helpers.mjs').answer
+  });`);
   const spec = resolve(dir, 'plugin.spec.ts');
   writeFileSync(spec, `import {test} from 'plugin'; test('plugin', async ({answer}) => test.expect(answer).toBe(42));`);
   const result = spawnSync(process.execPath, ['src/runner.ts', '--reporter=json', spec], { encoding: 'utf8' });

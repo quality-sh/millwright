@@ -327,17 +327,20 @@ async fn guard(
 }
 #[tokio::main]
 async fn main() -> Result<()> {
-    let port = std::env::var("PORT").unwrap_or("4444".into());
-    let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}"))
-        .await
-        .map_err(Fault::internal)?;
-    let mut config = Config {
-        port: listener.local_addr().map_err(Fault::internal)?.port(),
-        ..Config::default()
-    };
+    let mut port = std::env::var("PORT").unwrap_or("4444".into());
+    let mut config = Config::default();
     let mut args = Vec::new();
     for arg in std::env::args().skip(1) {
-        if let Some(root) = arg.strip_prefix("--download-root=") {
+        if matches!(arg.as_str(), "--help" | "-h") {
+            println!("millwright-webdriver [--port=4444] [--host=127.0.0.1] [--allowed-hosts=HOST,...] [--download-root=DIR] [--roots=N] [--pack-renderers] [--renderer-limit=N] [--asset-cache] [--sut-origin=URL]");
+            return Ok(());
+        } else if let Some(value) = arg.strip_prefix("--port=") {
+            port = value.to_owned();
+        } else if let Some(host) = arg.strip_prefix("--host=") {
+            if !matches!(host, "localhost" | "127.0.0.1") {
+                return Err(invalid());
+            }
+        } else if let Some(root) = arg.strip_prefix("--download-root=") {
             let path = tokio::fs::canonicalize(root)
                 .await
                 .map_err(Fault::internal)?;
@@ -346,16 +349,30 @@ async fn main() -> Result<()> {
             }
             config.root = Some(path);
         } else if let Some(hosts) = arg.strip_prefix("--allowed-hosts=") {
-            config
-                .hosts
-                .extend(hosts.split(',').map(|s| s.trim().to_owned()));
+            for host in hosts.split(',').map(str::trim) {
+                let authority = host
+                    .parse::<axum::http::uri::Authority>()
+                    .map_err(|_| invalid())?;
+                if authority.host() != host || host.is_empty() {
+                    return Err(invalid());
+                }
+                config.hosts.push(host.to_owned());
+            }
         } else {
             args.push(arg);
         }
     }
+    let port = port.parse::<u16>().map_err(|_| invalid())?;
     let (count, proxy) = millwright_engine::cli::configure(args).await?;
+    let socket = tokio::net::TcpSocket::new_v4().map_err(Fault::internal)?;
+    socket.set_reuseaddr(true).map_err(Fault::internal)?;
+    socket
+        .bind(([127, 0, 0, 1], port).into())
+        .map_err(Fault::internal)?;
+    config.port = socket.local_addr().map_err(Fault::internal)?.port();
     let pool = browser::Pool::with_script(count, proxy, DOM).await?;
     let app = application(pool, config);
+    let listener = socket.listen(1024).map_err(Fault::internal)?;
     println!("http://{}", listener.local_addr().map_err(Fault::internal)?);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(Fault::internal)?;

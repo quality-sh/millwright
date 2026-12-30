@@ -6,6 +6,7 @@ import { dirname, resolve, isAbsolute } from 'node:path';
 import { statSync, readFileSync } from 'node:fs';
 import { getTsconfig, createPathsMatcher, parseTsconfig } from 'get-tsconfig';
 import { parse, tokenizer } from 'acorn';
+import { transform as transpile } from 'sucrase';
 import { collection, Suite, type Spec } from './dsl.ts';
 import './entry.ts';
 const entry = new URL('./entry.' + import.meta.url.split('.').at(-1), import.meta.url).href;
@@ -117,35 +118,59 @@ function modulePackage(file: string) {
   const pkg = findPackageJSON(pathToFileURL(file));
   return !!pkg && JSON.parse(readFileSync(pkg, 'utf8')).type === 'module';
 }
-function transform(file: string, text: string) {
-  const parsed = syntax(text);
-  if (!parsed?.esm && !file.endsWith('x')) {
-    if (!parsed?.assignment || !file.endsWith('.ts') || !modulePackage(file)) return;
+const compiled = new Map<string, ReturnType<typeof transform>>();
+function parseSource(file: string) {
+  let text = readFileSync(file, 'utf8');
+  const transforms: ('typescript' | 'jsx')[] = [];
+  if (/\.[cm]?tsx?$/.test(file)) transforms.push('typescript');
+  if (/\.[jt]sx$/.test(file)) transforms.push('jsx');
+  if (transforms.length) text = transpile(text, { transforms, disableESTransforms: true, filePath: file }).code;
+  const decorated = transforms.length > 0 && /(?:^|[;{}(,]|\bexport(?:\s+default)?)\s*@/m.test(text);
+  if (decorated) {
+    const ts: typeof import('typescript') = createRequire(import.meta.url)('typescript');
+    text = ts.transpileModule(text, { compilerOptions: {
+      experimentalDecorators: true, target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext,
+    } }).outputText;
   }
+  return { text, parsed: syntax(text), decorated };
+}
+function transform(file: string) {
+  const { text, parsed, decorated } = parseSource(file);
+  if (!parsed?.esm && !/\.(?:[jt]sx|mts)$/.test(file)) {
+    if (file.endsWith('.cts')) return { format: 'commonjs', source: text, shortCircuit: true };
+    if (!decorated && (!parsed?.assignment || !file.endsWith('.ts') || !modulePackage(file))) return;
+  }
+  return { format: 'module', source: render(text, parsed), shortCircuit: true };
+}
+function render(text: string, parsed: ReturnType<typeof syntax>) {
   if (parsed?.assignment) {
-    const [start, end] = parsed.assignment;
-    text = text.slice(0, start) + 'export default ' + text.slice(end);
+    const [from, to] = parsed.assignment;
+    text = text.slice(0, from) + 'export default ' + text.slice(to);
   }
-  return {
-    format: /\.tsx?$/.test(file) ? 'module-typescript' : 'module',
-    source: preamble(parsed) + text,
-    shortCircuit: true,
-  };
+  const start = text.startsWith('#!') ? text.indexOf('\n') + 1 : 0;
+  return text.slice(0, start) + preamble(parsed) + text.slice(start);
+}
+const legacy = Number(process.versions.node.split('.')[0]) < 24;
+function localSource(file: string) {
+  if (file.endsWith('.css')) return { format: 'module', source: 'export default {};', shortCircuit: true };
+  if (!/\.[cm]?[jt]sx?$/.test(file)) return;
+  if (!compiled.has(file)) compiled.set(file, transform(file));
+  return compiled.get(file);
+}
+function attributes(url: string, input?: Record<string, string | undefined>) {
+  return url.endsWith('.json') && !input?.type ? { importAttributes: { ...input, type: 'json' } } : {};
 }
 export function install() {
   return registerHooks({
     load(url, context, next) {
-      if (!url.startsWith('file:') || url.includes('/node_modules/')) {
-        return next(url, context);
+      if (url.startsWith('file:') && !url.includes('/node_modules/')) {
+        const local = localSource(fileURLToPath(url));
+        if (local) return local;
       }
-      const file = fileURLToPath(url);
-      if (file.endsWith('.css')) {
-        return { format: 'module', source: 'export default {};', shortCircuit: true };
-      }
-      if (!/\.[jt]sx?$/.test(file)) {
-        return next(url, context);
-      }
-      return transform(file, readFileSync(file, 'utf8')) ?? next(url, context);
+      const loaded = next(url, context);
+      return legacy && loaded.format === 'commonjs' && loaded.source != null && context.conditions.includes('import')
+        ? { ...loaded, format: 'commonjs-sync' }
+        : loaded;
     },
     resolve(name, context, next) {
       if (/[/\\]node_modules[/\\](?:@playwright[/\\]test[/\\]index|playwright[/\\]test)\.js$/.test(name)) {
@@ -158,7 +183,8 @@ export function install() {
         return { url: core, shortCircuit: true };
       }
       const path = project(name, context.parentURL);
-      const result = next(path ?? name, context);
+      const resolved = next(path ?? name, context);
+      const result = { ...resolved, ...attributes(resolved.url, context.importAttributes) };
       const slot = context.parentURL?.startsWith('file:')
         ? new URL(context.parentURL).searchParams.get('mw_slot')
         : null;
