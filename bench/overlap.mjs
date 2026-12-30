@@ -1,5 +1,3 @@
-// Playwright's timeout accounting can count time before page.pause() twice.
-// Use worker-reported hook boundaries for elapsed time, including fixture work.
 export function measureWorkerTiming(tests, attempts, workers) {
   if (!Array.isArray(tests) || tests.length !== attempts.size || !tests.length)
     throw Error('missing worker timings');
@@ -30,7 +28,6 @@ export function measureWorkerTiming(tests, attempts, workers) {
   return { ...overlap, durationsMs };
 }
 
-// Playwright test intervals include fixture work and waits. They are not CPU time.
 export function measureOverlap(intervals) {
   const changes = new Map();
   for (const [start, end] of intervals) {

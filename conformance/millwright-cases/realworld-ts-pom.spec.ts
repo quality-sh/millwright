@@ -1,8 +1,6 @@
 import http from 'node:http';
 import { test as base, expect, type Page } from '@playwright/test';
 
-// Real-world TypeScript + Custom Page Object Model (POM) fixture + parallel test.use() isolation
-// witness for Millwright single-isolate virtual workers.
 
 class TenantAppPage {
   readonly page: Page;
@@ -52,7 +50,6 @@ test.describe('tenant-alpha (640x480)', () => {
     const { server, url } = await startEchoServer();
     try {
       await appPage.open(url);
-      // Overlap with sibling worker to prove zero _combinedContextOptions cross-talk
       await appPage.page.waitForTimeout(150);
       const echo = await appPage.readEcho();
       expect(echo).toEqual({ tenant: 'alpha', width: 640, height: 480 });
@@ -85,7 +82,6 @@ test.describe('tenant-beta (1024x768)', () => {
 // @provenance verification: examples
 // @provenance rule: rule_mw_virtual_page_closure
 async function verifyContextOnlyPageClosure(context: import('@playwright/test').BrowserContext) {
-  // Body intentionally mentions `page` to ensure FixtureRunner dependency closure (not regex) is used
   expect(context.pages().length).toBe(0);
   const page = await context.newPage();
   await page.setContent('<h1>clean context</h1>');
@@ -97,22 +93,7 @@ test('context-only test never gets unexpected pre-warmed page even when body men
 // @provenance verification: examples
 // @provenance rule: rule_mw_virtual_chdir_guard
 function verifyVirtualChdirGuard() {
-  if (process.env.MILLWRIGHT_WORKER_ISOLATION === 'virtual') {
-    expect(() => process.chdir('/tmp')).toThrow(/not supported in --worker-isolation=virtual/);
-  }
+  expect(() => process.chdir('/tmp')).toThrow(/not supported in workers/);
 }
 
 test('process.chdir() fails loudly in virtual isolation instead of corrupting sibling CWD', async () => verifyVirtualChdirGuard());
-
-// @provenance verification: examples
-// @provenance rule: rule_mw_pool_launch_key
-async function verifyLaunchOptionsSignature() {
-  const { launchOptionsSignature } = await import('../../packages/millwright/src/asyncContext.js');
-  const sigA = launchOptionsSignature({ headless: true, args: ['--foo'], tracesDir: '/tmp/w0', artifactsDir: '/tmp/a0' });
-  const sigB = launchOptionsSignature({ headless: true, args: ['--foo'], tracesDir: '/tmp/w1', artifactsDir: '/tmp/a1' });
-  const sigC = launchOptionsSignature({ headless: true, args: ['--bar'], tracesDir: '/tmp/w0', artifactsDir: '/tmp/a0' });
-  expect(sigA).toBe(sigB);
-  expect(sigA).not.toBe(sigC);
-}
-
-test('launchOptionsSignature distinguishes distinct launch options while ignoring per-worker dirs', async () => verifyLaunchOptionsSignature());

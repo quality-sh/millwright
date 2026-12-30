@@ -1,0 +1,418 @@
+import { read } from './read.mjs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+
+function project(t) {
+  const cwd = mkdtempSync(resolve('report-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  return {
+    cwd,
+    write: (file, text) => writeFileSync(resolve(cwd, file), text),
+    read: (file) => readFileSync(resolve(cwd, file), 'utf8'),
+    run: (args, env = {}) =>
+      spawnSync(process.execPath, [resolve('src/runner.ts'), ...args], {
+        cwd,
+        env: { ...process.env, ...env },
+        encoding: 'utf8',
+        timeout: 15000,
+      }),
+  };
+}
+
+test('text summary and supplementary JSON agree on retries, skips and failures', (t) => {
+  const p = project(t);
+  p.write(
+    'a.spec.js',
+    `import { test } from '@playwright/test';
+test.describe('nested', () => {
+  test('retry', ({}, info) => { if (!info.retry) throw Error('first'); });
+  test.skip('skip', () => {});
+  test('fail', () => { throw Error('last'); });
+  test('pass', () => console.log('hello'));
+});`,
+  );
+  const r = p.run(['--retries=1'], { PW_TEST_REPORTER: 'json', PLAYWRIGHT_JSON_OUTPUT_NAME: 'result.json' });
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /Running 4 tests using 1 worker/);
+  assert.match(r.stdout, /1\) a.spec.js:5:/);
+  assert.match(r.stdout, /1 failed[\s\S]+1 flaky[\s\S]+1 skipped[\s\S]+1 passed/);
+  const json = JSON.parse(p.read('result.json'));
+  assert.equal(json.stats.flaky, 1);
+  assert.equal(json.suites[0].suites[0].specs[0].tests[0].results.length, 2);
+});
+
+test('reporters receive ordered steps and both streams without contaminating stdout', (t) => {
+  const p = project(t);
+  p.write(
+    'a.spec.ts',
+    `import { test } from '@playwright/test';
+test('streams', async () => test.step('log', async () => { console.log('out'); console.error('err'); }));`,
+  );
+  p.write(
+    'custom.cjs',
+    `const log = x => require('node:fs').appendFileSync('events', x);
+module.exports = class {
+  onStepBegin(t,r,s) { log('+' + s.title); }
+  onStepEnd(t,r,s) { log('-' + s.title); }
+  onStdOut(chunk) { log(chunk); }
+  onStdErr(chunk) { log(chunk); }
+  onEnd() { log('end'); }
+}`,
+  );
+  p.write(
+    'playwright.config.cjs',
+    `module.exports = { reporter: [['./custom.cjs'], ['json'], ['junit', {outputFile:'j.xml'}]] };`,
+  );
+  const r = p.run([]);
+  assert.equal(r.status, 0, r.stderr);
+  const result = JSON.parse(r.stdout).suites[0].specs[0].tests[0].results[0];
+  assert.deepEqual(result.stderr, [{ text: 'err\n' }]);
+  assert.match(p.read('events'), /\+logout\nerr\n-log.*end/);
+  assert.match(p.read('j.xml'), /<system-out>.*out/);
+});
+
+test('test list narrows projects and resolves a TSX helper from a JS specifier', (t) => {
+  const p = project(t);
+  p.write('playwright.config.cjs', `module.exports={projects:[{name:'one'},{name:'two'}]}`);
+  p.write('helper.tsx', `export function value(): number { return 3; }`);
+  p.write(
+    'a.spec.ts',
+    `import {test,expect} from '@playwright/test';
+import {value} from './helper.js';
+test.describe('group',()=>test('selected',()=>expect(value()).toBe(3)));
+test('other',()=>{throw Error('unexpected')});`,
+  );
+  p.write('include.txt', '[two] › a.spec.ts:3:27 › group\n');
+  const run = p.run(['--test-list=include.txt', '--reporter=json']);
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(
+    read(run.stdout).results.map((r) => [r.title, r.project.name]),
+    [['selected', 'two']],
+  );
+});
+
+test('expired hook output is isolated and a throwing TypeScript reporter cannot break finalization', (t) => {
+  const p = project(t);
+  p.write(
+    'bad reporter.ts',
+    `import {appendFileSync} from 'node:fs';
+export default class Reporter {
+ constructor(options: object) { Object.keys(options) }
+ onStdOut(){throw Error('reporter broke')}
+ onStepEnd(t,r,s){appendFileSync('events', t.title+':'+s.title+';')}
+ onEnd(){appendFileSync('events','end;')}
+ onExit(){appendFileSync('events','exit;')}
+}`,
+  );
+  p.write(
+    'a.spec.ts',
+    `import {test} from '@playwright/test';
+const wait = ms=>new Promise(r=>setTimeout(r,ms));
+test.beforeEach(async ({},i)=>{if(i.title==='short'){i.setTimeout(40);await wait(100);console.log('late');await test.step('late',async()=>{})}});
+test('short',()=>{});test('next',async ()=>{process.stdout.write('e9','hex');await wait(200)});`,
+  );
+  const r = p.run(['--reporter=json,./bad reporter.ts']);
+  assert.match(r.stderr, /reporter broke/);
+  const report = JSON.parse(r.stdout);
+  assert.equal(report.results, undefined);
+  assert.deepEqual(report.suites[0].specs[1].tests[0].results[0].stdout, [{ buffer: '6Q==' }]);
+  assert.match(p.read('events'), /^short:Before Hooks;.*end;exit;$/);
+  assert.doesNotMatch(p.read('events'), /next:late/);
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_env_overlay
+test('worker environment, custom file locations, body-only attachments and module strings', (t) => {
+  const p = project(t);
+  p.write('playwright.config.js', `export default {testMatch:'**/*.case.ts'}`);
+  p.write(
+    'a.case.ts',
+    `import {test,expect} from '@playwright/test';
+import {existsSync} from 'node:fs';
+const text = 'module.exports require(';process.env.KEY = process.env.TEST_WORKER_INDEX;
+test('a@b @tag',async({},i)=>{expect(process.env.KEY).toBe(String(i.workerIndex));await i.attach('data',{body:Buffer.from('test')});expect(existsSync(i.outputPath('attachments','0-data'))).toBe(false)});`,
+  );
+  const r = p.run(['--reporter=json']);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  const spec = JSON.parse(r.stdout).suites[0].specs[0];
+  assert.equal(spec.line, 4);
+  assert.deepEqual(spec.tags, ['tag']);
+});
+
+test('discovery rejects focused tests before setup and flushes list output', (t) => {
+  const p = project(t);
+  p.write('playwright.config.cjs', `module.exports={globalSetup:'./setup.js',forbidOnly:true}`);
+  p.write('setup.js', `export default ()=>{throw Error('setup ran')}`);
+  p.write(
+    'a.spec.js',
+    `import {test} from '@playwright/test';console.log('collecting');test.only('focus',()=>{});`,
+  );
+  const r = p.run([]);
+  assert.match(r.stderr, /Focused tests forbidden/);
+  assert.match(r.stdout, /collecting/);
+  p.write('playwright.config.cjs', `module.exports={}`);
+  assert.match(p.run(['--list']).stdout, /collecting/);
+});
+
+test('project glob, grep, shard, beforeAll skip, inherited options and slow budget', (t) => {
+  const p = project(t);
+  p.write(
+    'playwright.config.cjs',
+    `module.exports={projects:[{name:'Chrome',grep:/run/,grepInvert:/other/,use:{n:7}}],shard:{current:1,total:2}}`,
+  );
+  p.write(
+    'a.spec.ts',
+    `import {test as base,expect} from '@playwright/test';
+const test=base.extend({n:[1,{option:true}]}).extend({n:2});
+test.describe('run',()=>{test.beforeAll(()=>test.skip());test('a',()=>{});test('b',()=>{throw Error()})});
+test('run c',({n},i)=>{test.slow();test.slow();expect(i.timeout).toBe(90000);expect(n).toBe(7)});
+test('run other',()=>{throw Error()});test('outside',()=>{throw Error()});`,
+  );
+  const r = p.run(['--project=ch*', '--reporter=json']);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const { stats } = JSON.parse(r.stdout);
+  assert.deepEqual([stats.skipped, stats.expected], [2, 1]);
+});
+
+test('webServer array waits for readiness and closes its process group', (t) => {
+  const p = project(t);
+  p.write(
+    'server.cjs',
+    `require('node:fs').writeFileSync('pid',String(process.pid));require('node:http').createServer((req,res)=>res.end(process.env.VALUE)).listen(38761)`,
+  );
+  p.write(
+    'playwright.config.cjs',
+    `module.exports={webServer:[{command:'node server.cjs',env:{VALUE:'ready'},url:'http://localhost:38761',timeout:3000},{command:'exit 1',port:38761,reuseExistingServer:true}]}`,
+  );
+  p.write(
+    'a.spec.ts',
+    `import {test,expect} from '@playwright/test';test('ready',async()=>expect(await (await fetch('http://localhost:38761')).text()).toBe('ready'))`,
+  );
+  const r = p.run([]);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.throws(() => process.kill(Number(p.read('pid')), 0), { code: 'ESRCH' });
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_artifact_scoping
+test('retained trace survives explicit close and records video and HAR', (t) => {
+  const p = project(t);
+  p.write(
+    'playwright.config.cjs',
+    `module.exports={use:{trace:'retain-on-failure',video:'on',recordHar:{path:'network.har'}}}`,
+  );
+  p.write(
+    'a.spec.ts',
+    `import {test} from '@playwright/test';test('close',async({page,context})=>{await page.setContent('hello');await context.close();throw Error('after close')})`,
+  );
+  const r = p.run(['--reporter=json']);
+  const result = JSON.parse(r.stdout).suites[0].specs[0].tests[0].results[0];
+  assert.match(result.error.message, /after close/);
+  assert.deepEqual(result.attachments.map((a) => a.name).sort(), ['har', 'trace', 'video']);
+  for (const a of result.attachments) {
+    assert.ok(readFileSync(a.path).length);
+  }
+});
+
+test('first-failure screenshot respects fullPage and retry', (t) => {
+  const p = project(t);
+  p.write(
+    'playwright.config.cjs',
+    `module.exports={retries:1,use:{screenshot:{mode:'on-first-failure',fullPage:true}}}`,
+  );
+  p.write(
+    'a.spec.ts',
+    `import {test} from '@playwright/test';test('fail',async({page})=>{await page.setContent('<main style="height:1800px">hi</main>');throw Error('fail')})`,
+  );
+  const r = p.run(['--reporter=json']);
+  const [first, retry] = JSON.parse(r.stdout).suites[0].specs[0].tests[0].results;
+  assert.ok(readFileSync(first.attachments.find((a) => a.name === 'screenshot').path).readUInt32BE(20) >= 1800);
+  assert.equal(retry.attachments.length, 0);
+});
+
+test('global timeout cancels retries and finishes reporters exactly once', (t) => {
+  const p = project(t);
+  p.write(
+    'report.cjs',
+    `const log=s=>require('node:fs').appendFileSync('log',s);module.exports=class{onTestBegin(){log('begin;')}async onEnd(){log('end;');await new Promise(r=>setTimeout(r,50))}onExit(){log('exit;')}}`,
+  );
+  p.write('a.spec.ts', `import {test} from '@playwright/test';test('wait',()=>new Promise(()=>{}))`);
+  const r = p.run(['--global-timeout=300', '--retries=20', '--reporter=./report.cjs']);
+  assert.equal(r.status, 1);
+  assert.equal(p.read('log'), 'begin;end;exit;');
+});
+
+test('beforeAll failure blocks only its suite and unrun tests are not ok', (t) => {
+  const p = project(t);
+  p.write(
+    'a.spec.ts',
+    `import {test} from '@playwright/test';test.describe('group',()=>{test.beforeAll(()=>{throw Error('bad')});test('first',()=>{});test('blocked',()=>{})});test('other',()=>{});`,
+  );
+  const r = p.run(['--reporter=json']);
+  const file = JSON.parse(r.stdout).suites[0];
+  const blocked = file.suites[0].specs[1];
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.tests[0].results.length, 0);
+  assert.equal(file.specs[0].ok, true);
+});
+
+test('JUnit removes terminal formatting and forbidden XML characters and preserves the step frame', (t) => {
+  const p = project(t);
+  p.write(
+    'a.spec.ts',
+    `import {test} from '@playwright/test';\ntest('frame',async()=>test.step('inner',async()=>{\n console.log('\\x00\\x1b[31mred\\x1b[0m'); throw Error('\\x1b[32mexpect(a).toBe(b)\\x1b[0m')\n}));`,
+  );
+  const r = p.run(['--reporter=junit']);
+  assert.match(r.stdout, /<failure .*type="expect.toBe"/);
+  assert.doesNotMatch(r.stdout, /[\x00\x1b]/);
+  assert.match(r.stdout, /a.spec.ts:3:/);
+});
+
+test('rejected route fails its attempt instead of hanging the navigation', (t) => {
+  const p = project(t);
+  p.write(
+    'a.spec.ts',
+    `import {test} from '@playwright/test';test('route',async({page})=>{await page.route('**/*',async()=>{throw Error('broken route')});await page.goto('http://route.invalid/')})`,
+  );
+  const r = p.run(['--timeout=2500', '--reporter=json']);
+  const result = JSON.parse(r.stdout).suites[0].specs[0].tests[0].results[0];
+  assert.equal(result.status, 'failed');
+  assert.match(result.error.message, /broken route/);
+});
+
+test('only-changed follows local CJS helpers, dependencies and teardown with a separate ref argument', (t) => {
+  const p = project(t);
+  p.write(
+    'playwright.config.cjs',
+    `module.exports={projects:[{name:'prep',testMatch:'prep.js',teardown:'clean'},{name:'clean',testMatch:'clean.js'},{name:'main',dependencies:['prep']}]}`,
+  );
+  const spec = `const {test}=require('@playwright/test');test('a',()=>{})`;
+  for (const name of ['prep.js', 'clean.js', 'other.spec.cjs']) {
+    p.write(name, spec);
+  }
+  p.write('a.spec.cjs', `require('./dep.cjs');${spec}`);
+  p.write('dep.cjs', `module.exports=1`);
+  const git = (...args) => {
+    const r = spawnSync('git', args, { cwd: p.cwd });
+    assert.equal(r.status, 0, String(r.stderr));
+  };
+  git('init', '-q');
+  git('add', '.');
+  git('-c', 'user.email=test@example.org', '-c', 'user.name=Test', 'commit', '-qm', 'base');
+  git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+  p.write('dep.cjs', `module.exports=2`);
+  const r = p.run(['--only-changed', 'origin/main', '--project=main', '--reporter=json']);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(
+    read(r.stdout).results.map((x) => x.project.name),
+    ['prep', 'main', 'clean'],
+  );
+});
+
+test('testInfo identity, snapshot tokens, scoped test.use, and configured toPass', (t) => {
+  const p = project(t);
+  p.write(
+    'playwright.config.cjs',
+    `module.exports={expect:{toPass:{timeout:80}},snapshotPathTemplate:'shots/{testName}/{arg}{ext}'}`,
+  );
+  p.write(
+    'a.spec.ts',
+    `import {test as base,expect} from '@playwright/test';
+const test=base.extend({x:1});test.describe('scope',()=>{test.use({x:2});test('here',async({x},i)=>{
+  expect(x).toBe(2);expect(i.testId).toBeTruthy();expect(i.snapshotPath('dir','a.png')).toContain('shots/scope-here/dir/a.png');
+  const start=Date.now();await expect(()=>{throw Error('no')}).toPass().catch(()=>{});expect(Date.now()-start).toBeLessThan(500);
+})});test('outer',({x})=>expect(x).toBe(1))`,
+  );
+  const r = p.run(['--timeout=1500']);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+});
+
+test('setup diagnostics include unowned errors, and teardown still runs', (t) => {
+  const p = project(t);
+  p.write('a.spec.ts', `import {test} from '@playwright/test';test('a',()=>{})`);
+  p.write('playwright.config.cjs', `module.exports={globalSetup:'./setup.ts',globalTeardown:'./teardown.ts'}`);
+  p.write(
+    'setup.ts',
+    `export default async()=>{console.log('setting up');Promise.reject(Error('unowned problem'));await new Promise(r=>setImmediate(r));throw Error('setup failed')}`,
+  );
+  p.write('teardown.ts', `import {writeFileSync} from 'node:fs';export default ()=>writeFileSync('done','ok')`);
+  const r = p.run([]);
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /setting up/);
+  assert.match(r.stderr, /unowned problem/);
+  assert.match(r.stderr, /setup failed/);
+  assert.equal(p.read('done'), 'ok');
+});
+
+test('failed setup project still runs teardown under max failures', (t) => {
+  const p = project(t);
+  p.write(
+    'playwright.config.cjs',
+    `module.exports={projects:[{name:'seed',testMatch:'seed.ts',teardown:'remove'},{name:'main',dependencies:['seed']},{name:'remove',testMatch:'remove.ts'}]}`,
+  );
+  for (const name of ['seed', 'main.spec', 'remove']) {
+    p.write(
+      name + '.ts',
+      `import {test} from '@playwright/test';test('${name}',()=>{if('${name}'!=='remove')throw Error('stop')})`,
+    );
+  }
+  const r = p.run(['--project=main', '--reporter=json', '-x']);
+  assert.equal(r.status, 1);
+  assert.deepEqual(
+    read(r.stdout).results.map((x) => x.title),
+    ['seed', 'remove'],
+  );
+});
+
+test('output retention is bounded without losing the next test and line retries expand the total', (t) => {
+  const p = project(t);
+  p.write(
+    'a.spec.ts',
+    `import {test} from '@playwright/test';test('volume',({},i)=>{if(!i.retry){process.stdout.write('z'.repeat(1100000));throw Error('retry')}});test('next',()=>console.log('next'))`,
+  );
+  const r = p.run(['--quiet', '--retries=1', '--reporter=line'], {
+    PW_TEST_REPORTER: 'json',
+    PLAYWRIGHT_JSON_OUTPUT_NAME: 'result.json',
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /\[2\/3\].*retry #1/);
+  assert.match(r.stdout, /\[3\/3\]/);
+  const report = JSON.parse(p.read('result.json'));
+  assert.deepEqual(report.suites[0].specs[0].tests[0].results[0].stdout, []);
+  assert.deepEqual(report.suites[0].specs[1].tests[0].results[0].stdout, [{ text: 'next\n' }]);
+});
+
+test('worker teardown output is visible without attaching it to the final test', (t) => {
+  const p = project(t);
+  p.write(
+    'a.spec.ts',
+    `import {test as base} from '@playwright/test';const test=base.extend({worker:[async({},use)=>{await use(1);console.log('worker done')},{auto:true,scope:'worker'}]});test('one',()=>{});test('two',()=>{});`,
+  );
+  const r = p.run([], { PW_TEST_REPORTER: 'json', PLAYWRIGHT_JSON_OUTPUT_NAME: 'result.json' });
+  assert.match(r.stdout, /worker done/);
+  assert.deepEqual(
+    read(p.read('result.json')).results.map((x) => x.stdout),
+    [[], []],
+  );
+});
+
+test('focused dependency can be selected on its own', (t) => {
+  const p = project(t);
+  p.write(
+    'playwright.config.cjs',
+    `module.exports={projects:[{name:'setup',testMatch:'setup.ts'},{name:'main',dependencies:['setup']}]}`,
+  );
+  p.write(
+    'setup.ts',
+    `import {test} from '@playwright/test';test('excluded',()=>{throw Error()});test.only('focus',()=>{})`,
+  );
+  p.write('a.spec.ts', `import {test} from '@playwright/test';test('main',()=>{})`);
+  const r = p.run(['--reporter=json']);
+  assert.deepEqual(
+    read(r.stdout).results.map((x) => x.title),
+    ['focus'],
+  );
+});

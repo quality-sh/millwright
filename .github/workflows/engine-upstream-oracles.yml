@@ -1,0 +1,86 @@
+name: Engine upstream oracles
+on:
+  workflow_dispatch:
+  push:
+    branches: [exp/engine-upstream-oracles]
+    paths:
+      - .github/workflows/engine-upstream-oracles.yml
+      - conformance/engine-oracles/**
+      - '!conformance/engine-oracles/BASELINE.md'
+permissions:
+  contents: read
+env:
+  BIN: ${{ github.workspace }}/target/debug
+  OUT: ${{ github.workspace }}/evidence
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --locked -p millwright-engine --bin mw-cdp-shim --bin mw-asset-proxy
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries
+          path: |
+            target/debug/mw-cdp-shim
+            target/debug/mw-asset-proxy
+  verify:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [cache, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    env:
+      PW: ${{ github.workspace }}/upstream
+      CACHE: ${{ github.workspace }}/upstream
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+      - uses: actions/download-artifact@v4
+        with:
+          name: binaries
+          path: target/debug
+      - run: chmod +x "$BIN"/mw-*
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.shard == 'cache' && 'http-tests/cache-tests' || 'microsoft/playwright' }}
+          ref: ${{ matrix.shard == 'cache' && '39450150029596b5da5bb4a380d91e06c9844faa' || '26a9e470a7b3c7822084b09fb7f13902c5f37b51' }}
+          path: upstream
+          persist-credentials: false
+      - if: matrix.shard == 'cache'
+        run: |
+          npm install --prefix "$CACHE" --omit=dev --ignore-scripts --no-audit
+          node conformance/engine-oracles/cache.mjs
+      - if: matrix.shard != 'cache'
+        run: |
+          mkdir stock
+          npm install --prefix stock --ignore-scripts --no-audit @playwright/test@1.62.1 debug@4.4.3 mime@4.1.0 ws@8.21.0 formidable@2.1.5
+          ln -s "$PWD/stock/node_modules" "$PW/node_modules"
+          ln -s ../../node_modules/playwright-core/lib "$PW/packages/playwright-core/lib"
+          stock/node_modules/.bin/playwright install --with-deps --only-shell chromium
+          bash conformance/engine-oracles/page.sh --shard=${{ matrix.shard }}/12
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidence-${{ matrix.shard }}
+          path: evidence/*.json
+          if-no-files-found: error
+  score:
+    needs: verify
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: evidence-*
+          path: reports
+      - run: node conformance/engine-oracles/score.mjs reports

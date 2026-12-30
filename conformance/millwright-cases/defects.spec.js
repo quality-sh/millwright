@@ -1,8 +1,6 @@
 import http from 'node:http';
 import { test, expect } from '@playwright/test';
 
-// Verifies Millwright's 4 ratified upstream Playwright v1.62.1 defect fixes
-// (res_fix_four_upstream_playwright_defects / req_documented_upstream_defect_fixes).
 
 test('defect-1: trial:true blocks page input events even with force:true and dragAndDrop', async ({ page }) => {
   await page.setContent(`
@@ -16,7 +14,6 @@ test('defect-1: trial:true blocks page input events even with force:true and dra
   await page.dragAndDrop('#src', '#dst', { trial: true });
   expect(await page.evaluate(() => window.__dragEvents || 0)).toBe(0);
 
-  // Control: real click without trial still fires
   await page.locator('#btn').click();
   expect(await page.evaluate(() => window.__clicks)).toBe(1);
 });

@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 
-// Real-world dogfood server started & stopped automatically by Playwright `webServer`.
 const port = Number(process.env.DOGFOOD_PORT || 41793);
 let bundleFetches = 0;
 

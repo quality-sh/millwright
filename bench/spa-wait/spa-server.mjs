@@ -1,15 +1,9 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 
-// Realistic Enterprise SPA + Staging-Latency Benchmark Server:
-// - ~900 KB immutable vendor/app JS bundles + ~150 KB immutable CSS (Cache-Control: immutable)
-//   with realistic 40ms CDN/origin fetch delay
-// - HttpOnly cookie authentication + tenant-isolated state
-// - Realistic staging API latency: login (250ms), list (300ms), create (250ms) = ~800ms I/O wait per test
 
 const sessions = new Map();
 
-// Build realistic ~750 KB vendor bundle + ~150 KB app bundle + ~150 KB CSS once at server startup
 const vendorPadding = Array.from({ length: 12000 }, (_, i) => `/* vendor_mod_${i}: 0123456789abcdef0123456789abcdef */`).join('\n');
 const vendorJs = `window.__VENDOR_LOADED = true;\nwindow.__VENDOR_MODULES = 12000;\n${vendorPadding}\n`;
 

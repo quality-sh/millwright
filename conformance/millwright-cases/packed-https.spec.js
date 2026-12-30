@@ -33,7 +33,6 @@ async function upstream() {
     }
     if (req.url === '/echo') {
       res.writeHead(200, { 'Content-Type': 'text/plain' });
-      // Preserve what the upstream saw through the proxy's text body rewrite.
       return res.end(Buffer.from(JSON.stringify(req.headers)).toString('base64'));
     }
     res.writeHead(200, { 'Content-Type': 'text/html' });

@@ -77,11 +77,8 @@ test('lazy paint: drag from a handle positioned by a resize callback', async ({ 
   await expect(source).toHaveAttribute('data-dragging', 'true');
 });
 
-// Verifies Millwright Chromium capture-parity contract (layout, hit-testing, ARIA,
-// on-demand screenshot, locator screenshot, and PDF capture) across isolated contexts.
 // @provenance verification: conformance
 // @provenance rule: rule_mw_chromium_prepaint_cut
-// @provenance rule: rule_mw_chromium_shared_v8_cache
 test('chromium capture parity: layout, transformed hit-test, ARIA, screenshot, and PDF match across isolated contexts', async ({ browser }) => {
   const server = http.createServer((req, res) => {
     if (req.url === '/bundle.js') {
@@ -139,12 +136,11 @@ test('chromium capture parity: layout, transformed hit-test, ARIA, screenshot, a
         const page = await ctx.newPage();
         await page.goto(url);
 
-        // 1. Pre-paint transform geometry & elementFromPoint hit-test parity
         const btn = page.getByRole('button', { name: 'Submit Order' });
         const box = await btn.boundingBox();
         expect(box).not.toBeNull();
-        expect(Math.round(box.x)).toBe(60); // 20 + translateX(40)
-        expect(Math.round(box.y)).toBe(50); // 20 + translateY(30)
+        expect(Math.round(box.x)).toBe(60);
+        expect(Math.round(box.y)).toBe(50);
 
         const hitId = await page.evaluate(() => {
           const el = document.elementFromPoint(80, 65);
@@ -152,11 +148,9 @@ test('chromium capture parity: layout, transformed hit-test, ARIA, screenshot, a
         });
         expect(hitId).toBe('action-btn');
 
-        // 2. Click interaction + isolated per-context JS state (shared V8 bytecode must NOT share runtime state!)
         await btn.click();
         await expect(page.getByRole('status')).toHaveText('clicked-1');
 
-        // 2b. CSS @keyframes opacity animationend must still fire under --lazy-paint (Radix/Tailwind exit animations)
         const animEnded = await page.evaluate(() => new Promise((resolve) => {
           const el = document.getElementById('fade-box');
           const timer = setTimeout(() => resolve(false), 1500);
@@ -165,7 +159,6 @@ test('chromium capture parity: layout, transformed hit-test, ARIA, screenshot, a
         }));
         expect(animEnded).toBe(true);
 
-        // 2c. Mouse wheel input must resolve promptly under --lazy-paint (Chromium compositor wheel gesture ACK)
         await page.evaluate(() => {
           window.__wheelCount = 0;
           window.addEventListener('wheel', () => { window.__wheelCount++; });
@@ -174,16 +167,13 @@ test('chromium capture parity: layout, transformed hit-test, ARIA, screenshot, a
         await page.mouse.wheel(0, 120);
         await expect.poll(() => page.evaluate(() => window.__wheelCount)).toBeGreaterThanOrEqual(1);
 
-        // 3. On-demand full-page PNG screenshot capture
         const png = await page.screenshot();
         expect(png.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe(true);
         expect(png.byteLength).toBeGreaterThan(500);
 
-        // 4. On-demand locator PNG screenshot capture
         const btnPng = await btn.screenshot();
         expect(btnPng.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe(true);
 
-        // 5. On-demand PDF capture
         const pdf = await page.pdf({ format: 'A4' });
         expect(pdf.subarray(0, 5).toString('ascii')).toBe('%PDF-');
       } finally {

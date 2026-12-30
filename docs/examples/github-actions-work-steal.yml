@@ -1,16 +1,3 @@
-# Example: Drop-In Millwright Dynamic Cross-Runner Work-Stealing on GitHub Actions
-#
-# Replaces static Playwright `--shard=1/4 .. 4/4` (which suffers 25-45% straggler tails)
-# with Millwright's formally verified Rust LPT work-stealing coordinator (`millwright coord`)
-# + single-isolate virtual workers + RFC-9111 loopback asset caching + native `playwright merge-reports`.
-#
-# How it works:
-# 1. Start `millwright coord` on a shared reachable host/runner (e.g., self-hosted CI box,
-#    Tailscale/WireGuard endpoint, or an ephemeral coordinator container in your VPC/cluster)
-#    with `--auth-token` and `--history-file` for Longest-Processing-Time-First (LPT) ordering.
-# 2. Point every parallel GitHub Actions matrix job at `--coordinator-url` with `--reporter=blob`.
-# 3. Merge all runner blobs with stock `npx playwright merge-reports` into HTML/JUnit/Allure!
-
 name: E2E Tests (Millwright Dynamic Work-Stealing)
 
 on:
@@ -35,50 +22,10 @@ jobs:
       - run: npm ci
       - run: npx playwright install --with-deps chromium-headless-shell
 
-      # Run Millwright with dynamic work-stealing + virtual workers + RFC-9111 asset proxy
       - name: Run Playwright suite via Millwright
         env:
           MILLWRIGHT_COORDINATOR_URL: ${{ vars.MILLWRIGHT_COORD_URL }}
           MILLWRIGHT_COORD_TOKEN: ${{ secrets.MILLWRIGHT_COORD_TOKEN }}
-          PLAYWRIGHT_BLOB_OUTPUT_FILE: blob-report/report-${{ matrix.runner }}.zip
-        run: |
-          npx millwright \
-            --adaptive \
-            --asset-cache \
-            --browser-roots=auto \
-            --run-id="${{ github.run_id }}-${{ github.run_attempt }}" \
-            --runner-id="gha-${{ matrix.runner }}" \
-            test --reporter=blob
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: blob-report-${{ matrix.runner }}
-          path: blob-report/
-          retention-days: 3
-
-  merge-reports:
-    name: Merge Playwright Blob Reports
-    needs: [e2e]
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-      - run: npm ci
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: blob-report-*
-          path: all-blob-reports
-          merge-multiple: true
-      - name: Merge dynamic-sharding blobs into unified HTML report
-        run: npx playwright merge-reports --reporter=html all-blob-reports
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: playwright-html-report
-          path: playwright-report/
-          retention-days: 14
+          MILLWRIGHT_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          MILLWRIGHT_RUNNER_ID: gha-${{ matrix.runner }}
+        run: npx millwright test --adaptive --reporter=list

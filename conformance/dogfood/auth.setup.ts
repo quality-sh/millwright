@@ -12,6 +12,5 @@ setup('authenticate and persist storageState + produced env', async ({ page }) =
   await expect(page.locator('#bundle')).toHaveText('v1');
 
   await page.context().storageState({ path: authFile });
-  // Propagate env produced by setup project to dependent projects (tests producedEnvByProjectId)
   process.env.DOGFOOD_SETUP_ENV = 'from-setup-project';
 });

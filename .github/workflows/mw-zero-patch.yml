@@ -1,0 +1,96 @@
+name: Millwright stock Playwright two-VM proof
+on:
+  workflow_dispatch:
+  push:
+    branches: [exp/zero-patch-rust-engine]
+    paths: [.github/workflows/mw-zero-patch.yml, 'crates/millwright-engine/**']
+permissions:
+  contents: read
+  actions: read
+env:
+  GH_TOKEN: ${{ github.token }}
+  GRAFANA_IMAGE: grafana/grafana-oss:11.4.0
+jobs:
+  app-host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start Grafana and publish the encrypted handoff
+        run: |
+          for n in {1..100}; do
+            if gh run download "$GITHUB_RUN_ID" -n "key-$GITHUB_RUN_ATTEMPT" -D /tmp/key 2>/dev/null; then break; fi
+            sleep 5
+          done
+          mv /tmp/key/bench.pub /tmp/bench.pub
+          bash bench/grafana/start.sh
+          cat /proc/sys/kernel/random/boot_id > /tmp/tunnel-handoff/boot
+          docker exec grafana sh -c 'cd /usr/share/grafana && sha256sum public/build/*.js' > /tmp/tunnel-handoff/build.sha256
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64 -o /tmp/cloudflared
+          echo '758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2  /tmp/cloudflared' | sha256sum -c -
+          chmod +x /tmp/cloudflared
+          nohup /tmp/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:3000 </dev/null >/tmp/tunnel.log 2>&1 &
+          for n in {1..60}; do
+            if grep -Eo 'https://[a-z0-9.-]+\.trycloudflare\.com' /tmp/tunnel.log > /tmp/tunnel-handoff/url.txt; then break; fi
+            sleep 1
+          done
+          node bench/quick-tunnel.mjs /tmp/tunnel-handoff/url.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: grafana-${{ github.run_attempt }}
+          path: /tmp/tunnel-handoff
+      - name: Keep the SUT alive for the bench VM
+        run: |
+          for n in {1..190}; do
+            if gh run download "$GITHUB_RUN_ID" -n "done-$GITHUB_RUN_ATTEMPT" -D /tmp/done 2>/dev/null; then break; fi
+            sleep 15
+          done
+          docker rm -f grafana
+  bench-runner:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: |
+          openssl genpkey -algorithm RSA -out "$RUNNER_TEMP/bench.key" 2>/dev/null
+          openssl pkey -in "$RUNNER_TEMP/bench.key" -pubout -out /tmp/bench.pub
+      - uses: actions/upload-artifact@v4
+        with:
+          name: key-${{ github.run_attempt }}
+          path: /tmp/bench.pub
+      - name: Install stock Playwright and unmodified Grafana 11.4.0 test
+        run: |
+          mkdir -p "$RUNNER_TEMP/grafana"
+          cd "$RUNNER_TEMP/grafana"
+          npm init -y
+          npm install --no-fund --no-audit @playwright/test@1.62.1 @grafana/plugin-e2e@1.8.3
+          npx playwright install --with-deps chromium-headless-shell ffmpeg
+          base=e2e/plugin-e2e/plugin-e2e-api-tests
+          mkdir -p "$base/as-admin-user"
+          for f in errors.ts as-admin-user/datasourceConfigPage.spec.ts; do
+            curl --fail --retry 3 -LsS "https://raw.githubusercontent.com/grafana/grafana/b58701869e1a11b696010a6f28bd96b68a2cf0d0/$base/$f" -o "$base/$f"
+          done
+      - name: Build and verify stock parity
+        run: |
+          cargo build --locked --release -p millwright-engine
+          export MW_BIN="$PWD/target/release" NODE_PATH="$RUNNER_TEMP/grafana/node_modules"
+          export MW_REAL_CHROME="$HOME/.cache/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-linux64/chrome-headless-shell"
+          taskset -c 0,1 node crates/millwright-engine/smoke/run.cjs
+      - name: Verify separate hosts and run both arms
+        run: |
+          gh run download "$GITHUB_RUN_ID" -n "grafana-$GITHUB_RUN_ATTEMPT" -D /tmp/tunnel-handoff
+          bash crates/millwright-engine/bench/run.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: done-${{ github.run_attempt }}
+          path: /tmp/bench.pub
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mw-rust-engine-results-${{ github.run_attempt }}
+          path: /tmp/mw-results
+          if-no-files-found: error

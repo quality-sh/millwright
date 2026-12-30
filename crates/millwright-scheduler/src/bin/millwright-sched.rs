@@ -1,12 +1,3 @@
-//! Persistent zero-dependency Rust scheduler binary for Millwright (`millwright-sched`).
-//!
-//! Supports two modes in one small static binary:
-//! 1. Default (no args): stdin/stdout NDJSON coprocess running the live AIMD 3-gate admission
-//!    controller (`aimd::AimdController`) + 12-invariant shadow monitor.
-//! 2. `serve`: zero-dependency HTTP/1.1 JSON dynamic cross-runner work-stealing coordinator
-//!    (`work_steal::WorkStealCoordinator`) with LPT ordering, monotonic lease fencing,
-//!    automatic crash reclaim, global `max_failures` fast-stop, and optional Bearer auth.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -60,10 +51,18 @@ impl LiveMonitor {
         }
     }
 
-    fn on_dispatch(&mut self, slot: usize, job_id: String, worker_index: Option<u32>) -> Result<(), String> {
+    fn on_dispatch(
+        &mut self,
+        slot: usize,
+        job_id: String,
+        worker_index: Option<u32>,
+    ) -> Result<(), String> {
         self.dispatches += 1;
         if self.stopped {
-            let msg = format!("I10 live dispatch after stop on slot {} job {}", slot, job_id);
+            let msg = format!(
+                "I10 live dispatch after stop on slot {} job {}",
+                slot, job_id
+            );
             self.violations.push(msg.clone());
             return Err(msg);
         }
@@ -92,15 +91,18 @@ impl LiveMonitor {
     fn on_complete(&mut self, slot: usize, duration_ms: f64) {
         self.completions += 1;
         if self.active_slots.remove(&slot).is_some() && !self.warmed_slots.insert(slot) {
-            // A slot's first job includes worker and browser startup.
             self.aimd.record_latency_ms(duration_ms);
         }
     }
 
     fn on_sample(&mut self, cpu_ratio: f64, mem_ratio: f64) {
-        if self.stopped || self.active_slots.is_empty() { return; }
+        if self.stopped || self.active_slots.is_empty() {
+            return;
+        }
         let now = Instant::now();
-        let cooling = self.last_shed_at.is_some_and(|t| now.duration_since(t) < Duration::from_millis(1500));
+        let cooling = self
+            .last_shed_at
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(1500));
         if cooling && (cpu_ratio > 0.94 || mem_ratio >= 0.78 || self.aimd.latency_ratio() >= 2.5) {
             return;
         }
@@ -109,15 +111,15 @@ impl LiveMonitor {
             cpu_ratio,
             active_slots: self.active_slots.len(),
         });
-        if decision.action == AimdAction::Shed { self.last_shed_at = Some(now); }
+        if decision.action == AimdAction::Shed {
+            self.last_shed_at = Some(now);
+        }
     }
 
     fn on_stop(&mut self) {
         self.stopped = true;
     }
 }
-
-// ---------------- Minimal Zero-Dependency JSON Parser & Escaper ----------------
 
 #[derive(Debug, Clone)]
 enum JsonVal {
@@ -170,10 +172,16 @@ struct JsonParser<'a> {
 
 impl<'a> JsonParser<'a> {
     fn new(s: &'a str) -> Self {
-        Self { bytes: s.as_bytes(), pos: 0, flat: false }
+        Self {
+            bytes: s.as_bytes(),
+            pos: 0,
+            flat: false,
+        }
     }
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n') {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
             self.pos += 1;
         }
     }
@@ -182,7 +190,9 @@ impl<'a> JsonParser<'a> {
         self.bytes.get(self.pos).copied()
     }
     fn parse_obj_checked(&mut self) -> Result<JsonVal, String> {
-        if self.peek() != Some(b'{') { return Err("expected object".into()); }
+        if self.peek() != Some(b'{') {
+            return Err("expected object".into());
+        }
         self.parse_obj()
     }
     fn parse_val(&mut self) -> Result<JsonVal, String> {
@@ -229,7 +239,9 @@ impl<'a> JsonParser<'a> {
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             self.pos += 1;
-            if b < 32 { return Err("control character".into()); }
+            if b < 32 {
+                return Err("control character".into());
+            }
             if b == b'"' {
                 return Ok(out);
             }
@@ -254,7 +266,9 @@ impl<'a> JsonParser<'a> {
                         }
                         let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
                             .map_err(|_| "bad utf8")?;
-                        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("bad hex".into()); }
+                        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err("bad hex".into());
+                        }
                         let code = u32::from_str_radix(hex, 16).map_err(|_| "bad hex")?;
                         self.pos += 4;
                         if let Some(ch) = char::from_u32(code) {
@@ -266,7 +280,6 @@ impl<'a> JsonParser<'a> {
                     _ => return Err("invalid escape".into()),
                 }
             } else {
-                // Handle UTF-8 multi-byte characters cleanly
                 let start = self.pos - 1;
                 let s = std::str::from_utf8(&self.bytes[start..]).map_err(|_| "invalid utf8")?;
                 let ch = s.chars().next().ok_or("eof")?;
@@ -290,14 +303,21 @@ impl<'a> JsonParser<'a> {
         let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "bad num")?;
         let unsigned = s.strip_prefix('-').unwrap_or(s);
         let mantissa = unsigned.split(['e', 'E']).next().unwrap();
-        if mantissa.starts_with('.') || mantissa.ends_with('.')
-            || (mantissa.starts_with('0') && mantissa.as_bytes().get(1).is_some_and(u8::is_ascii_digit)) {
+        if mantissa.starts_with('.')
+            || mantissa.ends_with('.')
+            || (mantissa.starts_with('0')
+                && mantissa.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+        {
             return Err("invalid number".into());
         }
-        s.parse::<f64>().ok().filter(|n| n.is_finite()).map(JsonVal::Num).ok_or_else(|| "invalid number".into())
+        s.parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map(JsonVal::Num)
+            .ok_or_else(|| "invalid number".into())
     }
     fn parse_arr(&mut self) -> Result<JsonVal, String> {
-        self.pos += 1; // '['
+        self.pos += 1;
         let mut items = Vec::new();
         if self.peek() == Some(b']') {
             self.pos += 1;
@@ -316,7 +336,7 @@ impl<'a> JsonParser<'a> {
         }
     }
     fn parse_obj(&mut self) -> Result<JsonVal, String> {
-        self.pos += 1; // '{'
+        self.pos += 1;
         let mut map = BTreeMap::new();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -329,7 +349,9 @@ impl<'a> JsonParser<'a> {
             }
             self.pos += 1;
             let v = self.parse_val()?;
-            if map.insert(k, v).is_some() { return Err("duplicate key".into()); }
+            if map.insert(k, v).is_some() {
+                return Err("duplicate key".into());
+            }
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
@@ -377,8 +399,6 @@ fn now_epoch_ms() -> u64 {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
-
-// ---------------- Work-Stealing HTTP/1.1 Server (`millwright-sched serve`) ----------------
 
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -435,9 +455,14 @@ fn handle_http_connection(mut stream: TcpStream, state: Arc<ServerState>) {
     if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
         return;
     }
-    let parts: Vec<&str> = req_line.trim().split_whitespace().collect();
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
     if parts.len() < 2 {
-        write_http_response(&mut stream, 400, "Bad Request", "{\"error\":\"bad_request\"}");
+        write_http_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            "{\"error\":\"bad_request\"}",
+        );
         return;
     }
     let method = parts[0];
@@ -465,7 +490,12 @@ fn handle_http_connection(mut stream: TcpStream, state: Arc<ServerState>) {
     }
 
     if content_len > MAX_HTTP_BODY_BYTES {
-        write_http_response(&mut stream, 413, "Payload Too Large", "{\"error\":\"body_too_large\"}");
+        write_http_response(
+            &mut stream,
+            413,
+            "Payload Too Large",
+            "{\"error\":\"body_too_large\"}",
+        );
         return;
     }
 
@@ -476,14 +506,24 @@ fn handle_http_connection(mut stream: TcpStream, state: Arc<ServerState>) {
             .map(|h| constant_time_eq(h.as_bytes(), expected_hdr.as_bytes()))
             .unwrap_or(false);
         if !ok && raw_path != "/health" {
-            write_http_response(&mut stream, 401, "Unauthorized", "{\"error\":\"unauthorized\"}");
+            write_http_response(
+                &mut stream,
+                401,
+                "Unauthorized",
+                "{\"error\":\"unauthorized\"}",
+            );
             return;
         }
     }
 
     let mut body_buf = vec![0u8; content_len];
     if content_len > 0 && reader.read_exact(&mut body_buf).is_err() {
-        write_http_response(&mut stream, 400, "Bad Request", "{\"error\":\"incomplete_body\"}");
+        write_http_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            "{\"error\":\"incomplete_body\"}",
+        );
         return;
     }
     let body_str = String::from_utf8_lossy(&body_buf);
@@ -493,7 +533,6 @@ fn handle_http_connection(mut stream: TcpStream, state: Arc<ServerState>) {
         return;
     }
 
-    // Routes: /v1/runs/<run_id>/(register|claim|heartbeat|release|complete|status)
     let segs: Vec<&str> = raw_path.trim_start_matches('/').split('/').collect();
     if segs.len() != 4 || segs[0] != "v1" || segs[1] != "runs" || segs[2].is_empty() {
         write_http_response(&mut stream, 404, "Not Found", "{\"error\":\"not_found\"}");
@@ -538,7 +577,12 @@ fn handle_http_connection(mut stream: TcpStream, state: Arc<ServerState>) {
     }
 
     if method != "POST" {
-        write_http_response(&mut stream, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+        write_http_response(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            "{\"error\":\"method_not_allowed\"}",
+        );
         return;
     }
 
@@ -557,7 +601,10 @@ fn handle_http_connection(mut stream: TcpStream, state: Arc<ServerState>) {
 
     match action {
         "register" => {
-            let max_failures = parsed.get("max_failures").and_then(JsonVal::as_u64).unwrap_or(0);
+            let max_failures = parsed
+                .get("max_failures")
+                .and_then(JsonVal::as_u64)
+                .unwrap_or(0);
             let mut specs = Vec::new();
             if let Some(arr) = parsed.get("groups").and_then(JsonVal::as_arr) {
                 for item in arr {
@@ -579,11 +626,12 @@ fn handle_http_connection(mut stream: TcpStream, state: Arc<ServerState>) {
                     }
                 }
             }
-            let snap = state
-                .coord
-                .lock()
-                .unwrap()
-                .register_groups(run_id, &specs, max_failures, now_ms);
+            let snap =
+                state
+                    .coord
+                    .lock()
+                    .unwrap()
+                    .register_groups(run_id, &specs, max_failures, now_ms);
             let out = format!(
                 "{{\"ok\":true,\"total\":{},\"pending\":{},\"leased\":{},\"completed\":{}}}",
                 snap.total, snap.pending, snap.leased, snap.completed
@@ -600,18 +648,23 @@ fn handle_http_connection(mut stream: TcpStream, state: Arc<ServerState>) {
                 .and_then(JsonVal::as_bool)
                 .unwrap_or(false);
             let mut pref = Vec::new();
-            if let Some(arr) = parsed.get("preferred_worker_hashes").and_then(JsonVal::as_arr) {
+            if let Some(arr) = parsed
+                .get("preferred_worker_hashes")
+                .and_then(JsonVal::as_arr)
+            {
                 for item in arr {
                     if let Some(h) = item.as_str() {
                         pref.push(h.to_string());
                     }
                 }
             }
-            let decision = state
-                .coord
-                .lock()
-                .unwrap()
-                .claim(run_id, runner_id, &pref, wait_for_reclaim, now_ms);
+            let decision = state.coord.lock().unwrap().claim(
+                run_id,
+                runner_id,
+                &pref,
+                wait_for_reclaim,
+                now_ms,
+            );
             let out = match decision {
                 ClaimDecision::Run {
                     group_key,
@@ -665,16 +718,26 @@ fn handle_http_connection(mut stream: TcpStream, state: Arc<ServerState>) {
                 .get("runner_id")
                 .and_then(JsonVal::as_str)
                 .unwrap_or("runner");
-            let lease_id = parsed.get("lease_id").and_then(JsonVal::as_u64).unwrap_or(0);
+            let lease_id = parsed
+                .get("lease_id")
+                .and_then(JsonVal::as_u64)
+                .unwrap_or(0);
             let group_key = parsed
                 .get("group_key")
                 .and_then(JsonVal::as_str)
                 .unwrap_or("");
             if action == "release" {
-                let accepted = state.coord.lock().unwrap().release(
-                    run_id, runner_id, lease_id, group_key, now_ms,
+                let accepted = state
+                    .coord
+                    .lock()
+                    .unwrap()
+                    .release(run_id, runner_id, lease_id, group_key, now_ms);
+                write_http_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    &format!("{{\"accepted\":{accepted}}}"),
                 );
-                write_http_response(&mut stream, 200, "OK", &format!("{{\"accepted\":{accepted}}}"));
                 return;
             }
             let duration_ms = parsed
@@ -728,10 +791,11 @@ fn handle_http_connection(mut stream: TcpStream, state: Arc<ServerState>) {
 }
 
 fn run_serve_mode(args: &[String]) {
-    // Tier-1 Security: bind strictly to 127.0.0.1 by default
     let mut bind_addr = String::from("127.0.0.1:7700");
     let mut lease_ttl_ms: u64 = 30_000;
-    let mut auth_token = env::var("MILLWRIGHT_COORD_TOKEN").ok().filter(|s| !s.is_empty());
+    let mut auth_token = env::var("MILLWRIGHT_COORD_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty());
     let mut history_file: Option<String> = None;
 
     let mut i = 0;
@@ -758,7 +822,12 @@ fn run_serve_mode(args: &[String]) {
                 i += 1;
             }
             other if other.starts_with("--lease-ttl-ms=") => {
-                lease_ttl_ms = other.split_once('=').unwrap().1.parse::<u64>().unwrap_or(30_000);
+                lease_ttl_ms = other
+                    .split_once('=')
+                    .unwrap()
+                    .1
+                    .parse::<u64>()
+                    .unwrap_or(30_000);
                 i += 1;
             }
             other if other.starts_with("--auth-token=") => {
@@ -812,17 +881,22 @@ fn run_serve_mode(args: &[String]) {
     }
 }
 
-// ---------------- Default NDJSON AIMD + Shadow Invariant Coprocess ----------------
-
-// Commands are flat. Reject nested values, duplicate keys and trailing data
-// before applying any state transition to the monitor.
 fn parse_command(line: &str) -> Result<JsonVal, String> {
     let mut parser = JsonParser::new(line);
     parser.flat = true;
     let value = parser.parse_obj_checked()?;
-    if parser.peek().is_some() { return Err("trailing data".into()); }
-    let integer = |key| value.get(key).and_then(JsonVal::as_u64).filter(|n| *n <= u32::MAX as u64);
-    let Some(cmd) = value.get("cmd").and_then(JsonVal::as_str) else { return Err("missing cmd".into()); };
+    if parser.peek().is_some() {
+        return Err("trailing data".into());
+    }
+    let integer = |key| {
+        value
+            .get(key)
+            .and_then(JsonVal::as_u64)
+            .filter(|n| *n <= u32::MAX as u64)
+    };
+    let Some(cmd) = value.get("cmd").and_then(JsonVal::as_str) else {
+        return Err("missing cmd".into());
+    };
     let allowed: &[&str] = match cmd {
         "init" => &["workers"],
         "admit" => &["active"],
@@ -831,33 +905,43 @@ fn parse_command(line: &str) -> Result<JsonVal, String> {
         _ => &[],
     };
     if let JsonVal::Obj(fields) = &value {
-        if fields.keys().any(|k| k != "cmd" && !allowed.contains(&k.as_str())) {
+        if fields
+            .keys()
+            .any(|k| k != "cmd" && !allowed.contains(&k.as_str()))
+        {
             return Err("unknown field".into());
         }
     }
     let valid = match cmd {
         "init" => integer("workers").is_some_and(|n| n > 0),
         "admit" => value.get("active").is_none() || integer("active").is_some(),
-        "dispatch" => integer("slot").is_some()
-            && value.get("job").and_then(JsonVal::as_str).is_some_and(|s| !s.is_empty())
-            && (value.get("worker_index").is_none() || integer("worker_index").is_some()),
-        "complete" => integer("slot").is_some()
-            && matches!(value.get("duration_ms"), Some(JsonVal::Num(n)) if *n >= 0.0),
+        "dispatch" => {
+            integer("slot").is_some()
+                && value
+                    .get("job")
+                    .and_then(JsonVal::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                && (value.get("worker_index").is_none() || integer("worker_index").is_some())
+        }
+        "complete" => {
+            integer("slot").is_some()
+                && matches!(value.get("duration_ms"), Some(JsonVal::Num(n)) if *n >= 0.0)
+        }
         "sample" | "stats" | "stop" | "quit" => true,
         _ => false,
     };
-    if valid { Ok(value) } else { Err("invalid command".into()) }
+    if valid {
+        Ok(value)
+    } else {
+        Err("invalid command".into())
+    }
 }
 
 fn run_stdio_coprocess() {
     let trace_path = env::var("MILLWRIGHT_SCHED_TRACE").ok();
-    let mut trace_file = trace_path.as_ref().and_then(|p| {
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(p)
-            .ok()
-    });
+    let mut trace_file = trace_path
+        .as_ref()
+        .and_then(|p| OpenOptions::new().create(true).append(true).open(p).ok());
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -908,7 +992,11 @@ fn run_stdio_coprocess() {
             }
             "dispatch" => {
                 let slot = integer("slot").unwrap() as usize;
-                let job_id = command.get("job").and_then(JsonVal::as_str).unwrap().to_string();
+                let job_id = command
+                    .get("job")
+                    .and_then(JsonVal::as_str)
+                    .unwrap()
+                    .to_string();
                 let worker_index = integer("worker_index").map(|v| v as u32);
                 match monitor.on_dispatch(slot, job_id, worker_index) {
                     Ok(()) => {
@@ -919,13 +1007,16 @@ fn run_stdio_coprocess() {
                         );
                     }
                     Err(err) => {
-                        let _ = writeln!(out, "{{\"ok\":false,\"violation\":{}}}", json_escape(&err));
+                        let _ =
+                            writeln!(out, "{{\"ok\":false,\"violation\":{}}}", json_escape(&err));
                     }
                 }
             }
             "complete" => {
                 let slot = integer("slot").unwrap() as usize;
-                let Some(&JsonVal::Num(duration_ms)) = command.get("duration_ms") else { unreachable!() };
+                let Some(&JsonVal::Num(duration_ms)) = command.get("duration_ms") else {
+                    unreachable!()
+                };
                 monitor.on_complete(slot, duration_ms);
                 let _ = writeln!(out, "{{\"ok\":true}}");
             }
@@ -1003,10 +1094,17 @@ fn main() {
 
 #[test]
 fn strict_command_frames() {
-    for bad in [r#"{"cmd":"quit","extra":1}"#, r#"{"cmd":"init","workers":0}"#, r#"{"cmd":"init","workers":01}"#,
-        r#"{"cmd":"sample"} trailing"#, r#"{"cmd":"quit","cmd":"stats"}"#,
-        r#"{"nested":{"cmd":"quit"}}"#, r#"{"cmd":"dispatch","slot":1.5,"job":"x"}"#,
-        r#"{"cmd":"complete","duration_ms":1e999,"slot":0}"#, r#"{"cmd":"dispatch"}"#] {
+    for bad in [
+        r#"{"cmd":"quit","extra":1}"#,
+        r#"{"cmd":"init","workers":0}"#,
+        r#"{"cmd":"init","workers":01}"#,
+        r#"{"cmd":"sample"} trailing"#,
+        r#"{"cmd":"quit","cmd":"stats"}"#,
+        r#"{"nested":{"cmd":"quit"}}"#,
+        r#"{"cmd":"dispatch","slot":1.5,"job":"x"}"#,
+        r#"{"cmd":"complete","duration_ms":1e999,"slot":0}"#,
+        r#"{"cmd":"dispatch"}"#,
+    ] {
         assert!(parse_command(bad).is_err(), "{bad}");
     }
     assert!(parse_command(r#"{ "cmd" : "dispatch", "job":"a\"b", "slot":0 }"#).is_ok());

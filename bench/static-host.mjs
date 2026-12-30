@@ -108,8 +108,6 @@ server.on('request', (req, res) => {
     }
   } catch {}
 
-  // Only navigations can fall back to the SPA shell. Returning HTML
-  // for a missing script makes Chromium parse it as JavaScript.
   const dest = req.headers['sec-fetch-dest'];
   const document = dest ? ['document', 'iframe', 'frame'].includes(dest)
     : req.headers.accept?.includes('text/html');

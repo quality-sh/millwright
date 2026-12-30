@@ -5,7 +5,7 @@ stop and report the blocker before running the benchmark.
 
 - **Never run the System Under Test (SUT) on the same host or VM as the test
   runner, WebDriver server, or browsers.** Follow the two-VM split in
-  `.github/workflows/oss-two-runner-bench.yml`: put the application server,
+  `.github/workflows/zero-patch-two-vm-bench.yml`: put the application server,
   database, and application background services on a dedicated VM or host,
   and the runner, WebDriver server, and browsers on the other. Separate cgroups
   on one VM still share CPUs, kernel locks, and I/O. If a workload requires

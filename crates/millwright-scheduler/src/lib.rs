@@ -1,9 +1,3 @@
-//! Pure deterministic scheduler state machine for Millwright.
-//!
-//! Grounds the core scheduling, lease-ownership, retry, serial-suite, worker-recycling,
-//! `maxFailures`, teardown-exemption, and stale-completion invariants mined from
-//! Microsoft Playwright v1.62.1 (`26a9e470a7b3c7822084b09fb7f13902c5f37b51`).
-
 pub mod aimd;
 pub mod work_steal;
 
@@ -24,9 +18,8 @@ pub enum PhaseKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RetryStrategy {
-    /// Failed retriable tests append after remaining tests in the job (`dispatcher.ts:562`).
     Immediate,
-    /// Failed retriable tests defer to isolated jobs that run only when all slots are idle (`dispatcher.ts:61,161`).
+
     Isolated,
 }
 
@@ -48,15 +41,14 @@ pub enum AttemptOutcome {
 }
 
 impl AttemptOutcome {
-    /// Playwright `dispatcher.ts:358`: a result is a failure when status !== 'skipped' && status !== expectedStatus.
     pub fn is_unexpected_for(self, expected: ExpectedStatus) -> bool {
-        match (self, expected) {
-            (AttemptOutcome::Skipped, _) => false,
-            (AttemptOutcome::Passed, ExpectedStatus::Passed) => false,
-            (AttemptOutcome::Failed, ExpectedStatus::Failed) => false,
-            (AttemptOutcome::Interrupted, _) => false,
-            _ => true,
-        }
+        !matches!(
+            (self, expected),
+            (AttemptOutcome::Skipped, _)
+                | (AttemptOutcome::Passed, ExpectedStatus::Passed)
+                | (AttemptOutcome::Failed, ExpectedStatus::Failed)
+                | (AttemptOutcome::Interrupted, _)
+        )
     }
 }
 
@@ -80,11 +72,11 @@ pub struct TestSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LeaseToken {
     pub test_id: TestId,
-    /// Zero-based retry index matching Playwright `test.results.length` (`dispatcher.ts:593`).
+
     pub attempt: u32,
-    /// Monotonically increasing zero-based workerIndex (`workerHost.ts:29,48`).
+
     pub worker_index: WorkerIndex,
-    /// Slot-bounded zero-based parallelIndex in `[0, workers - 1]` (`dispatcher.ts:136,213`).
+
     pub slot: SlotId,
     pub isolated_retry: bool,
 }
@@ -123,7 +115,6 @@ impl TestRecord {
         self.results.len() as u32 > self.spec.retries
     }
 
-    /// Mirrors `teleReceiver.ts:854` (`computeTestCaseOutcome`).
     pub fn is_unexpected_outcome(&self) -> bool {
         let mut expected = 0u32;
         let mut unexpected = 0u32;
@@ -177,7 +168,7 @@ pub struct SchedulerState {
     pub stopped_reason: Option<StopReason>,
     pub failed_test_count: u32,
     pub non_retriable_serial_groups: BTreeSet<SerialGroupId>,
-    /// Tracks worker_index of every worker ever created so uniqueness can be asserted.
+
     pub created_workers: BTreeSet<WorkerIndex>,
 }
 
@@ -223,7 +214,7 @@ impl SchedulerState {
             retry_strategy,
             max_failures,
             phase_kind: PhaseKind::Normal,
-            next_worker_index: 0, // Zero-based workerIndex (workerHost.ts:29,48)
+            next_worker_index: 0,
             slots: vec![WorkerSlot::default(); workers],
             project_worker_limits,
             tests,
@@ -241,13 +232,16 @@ impl SchedulerState {
         match self.stopped_reason {
             None => false,
             Some(StopReason::Cancelled) => true,
-            // Teardown phases are exempt from maxFailures (`tasks.ts:400`).
+
             Some(StopReason::MaxFailures) => self.phase_kind == PhaseKind::Normal,
         }
     }
 
     pub fn active_count(&self) -> usize {
-        self.slots.iter().filter(|s| s.active_lease.is_some()).count()
+        self.slots
+            .iter()
+            .filter(|s| s.active_lease.is_some())
+            .count()
     }
 
     pub fn active_count_for_project(&self, project_id: ProjectId) -> usize {
@@ -274,10 +268,7 @@ impl SchedulerState {
         }
     }
 
-    /// Pick the best idle slot for a given `worker_hash`, preferring a live compatible worker
-    /// (`dispatcher.ts:92`).
     pub fn pick_slot_for_hash(&self, worker_hash: WorkerHash) -> Option<SlotId> {
-        // First pass: idle slot with healthy live worker matching worker_hash.
         for (idx, slot) in self.slots.iter().enumerate() {
             if slot.active_lease.is_none() {
                 if let Some(w) = slot.live_worker {
@@ -287,17 +278,15 @@ impl SchedulerState {
                 }
             }
         }
-        // Second pass: any idle slot.
+
         self.slots.iter().position(|s| s.active_lease.is_none())
     }
 
-    /// Dispatch the next eligible queued or isolated-retry test onto `preferred_slot` (or best slot if None).
     pub fn dispatch(&mut self, preferred_slot: Option<SlotId>, mutant: Mutant) -> TransitionEffect {
         if self.is_dispatch_blocked() && mutant != Mutant::DispatchAfterStop {
             return TransitionEffect::NoOp;
         }
 
-        // Mutant: attempt to double-lease an already running test onto an idle slot.
         if mutant == Mutant::DoubleLease {
             if let Some(running_lease) = self.slots.iter().find_map(|s| s.active_lease) {
                 if let Some(free_slot) = self.slots.iter().position(|s| s.active_lease.is_none()) {
@@ -322,7 +311,6 @@ impl SchedulerState {
             }
         }
 
-        // Find first eligible normal-queue entry.
         let mut chosen: Option<(bool, usize)> = None;
         for (idx, entry) in self.queue.iter().enumerate() {
             let rec = &self.tests[&entry.test_id];
@@ -334,7 +322,6 @@ impl SchedulerState {
             }
         }
 
-        // If none in normal queue, try isolated retries (only when all slots idle unless mutant breaks exclusivity).
         if chosen.is_none()
             && (self.active_count() == 0 || mutant == Mutant::BreakIsolatedRetryExclusivity)
         {
@@ -369,15 +356,12 @@ impl SchedulerState {
             },
         };
 
-        // Remove from queue now that slot is confirmed free.
         if from_isolated {
             self.isolated_queue.remove(q_idx);
         } else {
             self.queue.remove(q_idx);
         }
 
-        // Static whole-skip optimization (`dispatcher.ts:642`): no worker needed when statically skipped
-        // and not stopped by maxFailures.
         if spec.expected_status == ExpectedStatus::Skipped && !self.is_dispatch_blocked() {
             let rec = self.tests.get_mut(&entry.test_id).unwrap();
             let attempt = rec.attempts_started;
@@ -385,7 +369,7 @@ impl SchedulerState {
             let token = LeaseToken {
                 test_id: entry.test_id,
                 attempt,
-                worker_index: u32::MAX, // Sentinel: no worker spawned (mirroring workerIndex: -1)
+                worker_index: u32::MAX,
                 slot: slot_idx,
                 isolated_retry: entry.isolated_retry,
             };
@@ -395,7 +379,8 @@ impl SchedulerState {
             return TransitionEffect::Changed;
         }
 
-        let worker_index = self.allocate_worker(slot_idx, spec.worker_hash, spec.project_id, mutant);
+        let worker_index =
+            self.allocate_worker(slot_idx, spec.worker_hash, spec.project_id, mutant);
         let rec = self.tests.get_mut(&entry.test_id).unwrap();
         let attempt = rec.attempts_started;
         rec.attempts_started += 1;
@@ -423,7 +408,7 @@ impl SchedulerState {
                 return w.worker_index;
             }
         }
-        // Spawn fresh worker with monotonically increasing zero-based workerIndex.
+
         let worker_index = self.next_worker_index;
         self.next_worker_index += 1;
         self.created_workers.insert(worker_index);
@@ -436,7 +421,6 @@ impl SchedulerState {
         worker_index
     }
 
-    /// Deliver a completion event for `token`. Any stale, duplicate, or unknown token is a strict no-op.
     pub fn complete(
         &mut self,
         token: LeaseToken,
@@ -444,8 +428,8 @@ impl SchedulerState {
         non_retriable: bool,
         mutant: Mutant,
     ) -> TransitionEffect {
-        let is_live_lease = token.slot < self.workers
-            && self.slots[token.slot].active_lease == Some(token);
+        let is_live_lease =
+            token.slot < self.workers && self.slots[token.slot].active_lease == Some(token);
 
         if !is_live_lease {
             if mutant == Mutant::StaleCompletionMutatesState
@@ -463,10 +447,8 @@ impl SchedulerState {
             return TransitionEffect::NoOp;
         }
 
-        // Release slot lease.
         self.slots[token.slot].active_lease = None;
 
-        // If stopped by maxFailures during normal phase, rewrite finishing in-flight outcome to Interrupted (`dispatcher.ts:336`).
         let outcome = if self.stopped_reason == Some(StopReason::MaxFailures)
             && self.phase_kind == PhaseKind::Normal
         {
@@ -477,7 +459,8 @@ impl SchedulerState {
 
         let is_failure = {
             let rec = self.tests.get_mut(&token.test_id).unwrap();
-            rec.results.push((token.attempt, token.worker_index, outcome));
+            rec.results
+                .push((token.attempt, token.worker_index, outcome));
             if non_retriable {
                 rec.non_retriable = true;
             }
@@ -485,18 +468,16 @@ impl SchedulerState {
         };
         self.terminal_log.push((token, outcome));
 
-        // Failure or crash recycles the worker (`dispatcher.ts:155`, `workerMain.ts:480`).
         if is_failure || outcome == AttemptOutcome::Crashed {
             if mutant == Mutant::ReuseFailedWorker {
                 if let Some(w) = self.slots[token.slot].live_worker.as_mut() {
-                    w.did_fail = true; // Intentionally left in slot to be caught by invariant!
+                    w.did_fail = true;
                 }
             } else {
                 self.slots[token.slot].live_worker = None;
             }
         }
 
-        // Serial suite & retry handling.
         if is_failure {
             let serial_group = self.tests[&token.test_id].spec.serial_group;
             if non_retriable {
@@ -506,7 +487,6 @@ impl SchedulerState {
             }
 
             if let Some(sg) = serial_group {
-                // Skip remaining queued tests in the same serial group (`dispatcher.ts:540`).
                 let mut skipped_members = Vec::new();
                 self.queue.retain(|e| {
                     if self.tests[&e.test_id].spec.serial_group == Some(sg) {
@@ -532,7 +512,6 @@ impl SchedulerState {
                     self.terminal_log.push((sk_tok, AttemptOutcome::Skipped));
                 }
 
-                // If serial group is retriable and retries remain, requeue ALL tests in that serial group (`dispatcher.ts:549`).
                 if !self.non_retriable_serial_groups.contains(&sg) && !self.is_dispatch_blocked() {
                     let mut group_members: Vec<TestId> = self
                         .tests
@@ -551,18 +530,19 @@ impl SchedulerState {
                     }
                 }
             } else {
-                // Standalone test retry (`dispatcher.ts:556`).
                 let rec = &self.tests[&token.test_id];
                 let eligible = !rec.non_retriable
                     && ((rec.results.len() as u32) < rec.spec.retries + 1
                         || mutant == Mutant::RetryUnbounded);
-                if eligible && !self.is_dispatch_blocked() && !self.is_queued_or_active(token.test_id) {
+                if eligible
+                    && !self.is_dispatch_blocked()
+                    && !self.is_queued_or_active(token.test_id)
+                {
                     self.enqueue_retry(token.test_id);
                 }
             }
         }
 
-        // maxFailures accounting: count ONLY retry-exhausted unexpected outcomes (`dispatcher.ts:667`).
         let should_count_failure = {
             let rec = &self.tests[&token.test_id];
             !rec.counted_in_max_failures
@@ -570,7 +550,10 @@ impl SchedulerState {
                 && rec.has_exhausted_retries()
         };
         if should_count_failure {
-            self.tests.get_mut(&token.test_id).unwrap().counted_in_max_failures = true;
+            self.tests
+                .get_mut(&token.test_id)
+                .unwrap()
+                .counted_in_max_failures = true;
             self.failed_test_count += 1;
             if let Some(max_f) = self.max_failures {
                 if max_f > 0
@@ -580,7 +563,6 @@ impl SchedulerState {
                 {
                     self.stopped_reason = Some(StopReason::MaxFailures);
                     if mutant != Mutant::DispatchAfterStop {
-                        // Drop queued non-teardown work without emitting skipped events (`dispatcher.ts:82,649`).
                         self.queue.clear();
                         self.isolated_queue.clear();
                     }
@@ -599,12 +581,11 @@ impl SchedulerState {
 
     fn enqueue_retry(&mut self, test_id: TestId) {
         match self.retry_strategy {
-            // Immediate appends after remaining unexecuted tests (`dispatcher.ts:562`).
             RetryStrategy::Immediate => self.queue.push_back(QueuedEntry {
                 test_id,
                 isolated_retry: false,
             }),
-            // Isolated defers to isolated queue run only when all slots idle (`dispatcher.ts:161`).
+
             RetryStrategy::Isolated => self.isolated_queue.push_back(QueuedEntry {
                 test_id,
                 isolated_retry: true,
@@ -612,7 +593,6 @@ impl SchedulerState {
         }
     }
 
-    /// Crash the active worker on `slot` (if any).
     pub fn crash_worker(&mut self, slot: SlotId, mutant: Mutant) -> TransitionEffect {
         if slot >= self.workers {
             return TransitionEffect::NoOp;
@@ -627,7 +607,6 @@ impl SchedulerState {
         }
     }
 
-    /// Explicit cancellation (SIGINT / globalTimeout): stops all phases, interrupts active leases, drops queues.
     pub fn cancel(&mut self) -> TransitionEffect {
         if self.stopped_reason == Some(StopReason::Cancelled) && self.active_count() == 0 {
             return TransitionEffect::NoOp;
@@ -638,8 +617,11 @@ impl SchedulerState {
         for slot in &mut self.slots {
             if let Some(token) = slot.active_lease.take() {
                 let rec = self.tests.get_mut(&token.test_id).unwrap();
-                rec.results
-                    .push((token.attempt, token.worker_index, AttemptOutcome::Interrupted));
+                rec.results.push((
+                    token.attempt,
+                    token.worker_index,
+                    AttemptOutcome::Interrupted,
+                ));
                 self.terminal_log.push((token, AttemptOutcome::Interrupted));
             }
             slot.live_worker = None;
@@ -647,12 +629,12 @@ impl SchedulerState {
         TransitionEffect::Changed
     }
 
-    /// Enter teardown phase once normal phase has drained (exempt from maxFailures, still stopped by Cancelled).
     pub fn enter_teardown_phase(&mut self) -> TransitionEffect {
         if self.phase_kind == PhaseKind::Teardown || self.active_count() > 0 {
             return TransitionEffect::NoOp;
         }
-        if !self.is_dispatch_blocked() && (!self.queue.is_empty() || !self.isolated_queue.is_empty())
+        if !self.is_dispatch_blocked()
+            && (!self.queue.is_empty() || !self.isolated_queue.is_empty())
         {
             return TransitionEffect::NoOp;
         }
@@ -678,7 +660,6 @@ impl SchedulerState {
         TransitionEffect::Changed
     }
 
-    /// Verify all 12 formal safety invariants on the current state.
     // @provenance rule: rule_mw_sched_safety_invariants
     pub fn check_invariants(&self) -> Result<(), String> {
         let mut active_tests = BTreeSet::new();
@@ -729,7 +710,6 @@ impl SchedulerState {
             }
         }
 
-        // I3: zero-based contiguous monotonic worker indices.
         if self.created_workers.len() as u32 != self.next_worker_index {
             return Err(format!(
                 "I3 created_workers count {} != next_worker_index {}",
@@ -738,7 +718,6 @@ impl SchedulerState {
             ));
         }
 
-        // I7: per-project worker concurrency caps.
         for (&pid, &count) in &active_per_project {
             if let Some(&limit) = self.project_worker_limits.get(&pid) {
                 if count > limit {
@@ -750,7 +729,6 @@ impl SchedulerState {
             }
         }
 
-        // I8: isolated retry exclusivity.
         if has_isolated_active && active_keys.len() > 1 {
             return Err(format!(
                 "I8 isolated retry running alongside {} other active leases",
@@ -758,7 +736,6 @@ impl SchedulerState {
             ));
         }
 
-        // I4 & I5: at most one terminal outcome per (test_id, attempt), disjoint from active leases.
         let mut terminal_keys = BTreeSet::new();
         for (tok, _) in &self.terminal_log {
             let key = (tok.test_id, tok.attempt);
@@ -776,7 +753,6 @@ impl SchedulerState {
             }
         }
 
-        // I6, I9 (no retry on failed worker), I11, I12 per test.
         let mut expected_max_failures_count = 0u32;
         for (&tid, rec) in &self.tests {
             if rec.attempts_started > rec.spec.retries + 1 {
@@ -788,7 +764,6 @@ impl SchedulerState {
                 ));
             }
 
-            // I12: attempt accounting conserved.
             let active_for_test = active_keys.iter().filter(|(t, _)| *t == tid).count() as u32;
             let term_for_test = terminal_keys.iter().filter(|(t, _)| *t == tid).count() as u32;
             if active_for_test + term_for_test != rec.attempts_started {
@@ -806,7 +781,6 @@ impl SchedulerState {
                 ));
             }
 
-            // I9: retry never reuses worker_index of its failed previous attempt.
             for win in rec.results.windows(2) {
                 let (_, w_prev, out_prev) = win[0];
                 let (_, w_next, _) = win[1];
@@ -839,7 +813,6 @@ impl SchedulerState {
             ));
         }
 
-        // I10: after explicit cancellation, zero active leases remain.
         if self.stopped_reason == Some(StopReason::Cancelled) && self.active_count() > 0 {
             return Err("I10 active leases remain after explicit cancellation".to_string());
         }

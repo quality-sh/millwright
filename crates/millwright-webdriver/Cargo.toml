@@ -1,0 +1,21 @@
+[package]
+name = "millwright-webdriver"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+millwright-engine = { path = "../millwright-engine" }
+url = "2"
+axum = "0.8"
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }
+tempfile = "3"
+percent-encoding = "2"
+base64 = "0.22"
+zip = { version = "8.6", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tower = { version="0.5", features=["util"] }
+tokio = { version = "1", features = ["test-util"] }
+millwright-engine = { path = "../millwright-engine", features = ["simulation"] }

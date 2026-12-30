@@ -1,6 +1,5 @@
 #!/bin/sh
 set -eu
-# The PID separates concurrent browser roots. Chromium flushes at shutdown.
 exec "$BENCH_CHROMIUM" "$@" \
   '--trace-startup=-*,devtools.timeline,v8,v8.compile,disabled-by-default-v8.compile,blink,toplevel,cc' \
   --trace-startup-format=json --trace-startup-duration=300 \

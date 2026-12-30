@@ -3,8 +3,6 @@ import http from 'node:http';
 import path from 'node:path';
 import { test, expect, chromium } from '@playwright/test';
 
-// Verifies Millwright's ratified Tier-1 security protections
-// (res_adopt_security_hardening_tiers / req_security_hardening_tiers).
 
 test('security-T1-03 & T1-06: launchServer hides wsPath on GET /json and blocks cross-port WS Origin', async () => {
   const server = await chromium.launchServer({
@@ -17,7 +15,6 @@ test('security-T1-03 & T1-06: launchServer hides wsPath on GET /json and blocks 
     const wsUrl = new URL(server.wsEndpoint());
     const port = Number(wsUrl.port);
 
-    // T1-03: GET /json must NOT disclose wsEndpointPath
     const jsonBody = await new Promise((resolve, reject) => {
       http.get({ host: '127.0.0.1', port, path: '/json' }, res => {
         let data = '';
@@ -28,7 +25,6 @@ test('security-T1-03 & T1-06: launchServer hides wsPath on GET /json and blocks 
     expect(jsonBody).not.toContain('super-secret-millwright-token');
     expect(jsonBody).not.toContain('wsEndpointPath');
 
-    // T1-06: WebSocket upgrade from a different port on localhost (CSWSH) must be rejected with 403
     const statusCode = await new Promise((resolve, reject) => {
       const req = http.request({
         host: '127.0.0.1',
@@ -55,8 +51,6 @@ test('security-T1-03 & T1-06: launchServer hides wsPath on GET /json and blocks 
 
 test('security-T1-18: worker artifacts directory has owner-only 0700 permissions', async ({}, testInfo) => {
   const artifactsDir = path.dirname(testInfo.outputPath('probe.txt'));
-  // Ensure parent worker artifacts root exists (testInfo._outputDir is project outputDir; check its worker scratch sibling if present)
-  // Actually testInfo.outputPath creates the test output dir; inspect worker scratch dir via artifactsDir pattern
   const outputRoot = testInfo.config.projects[0].outputDir;
   const entries = fs.readdirSync(outputRoot).filter(n => n.startsWith('.playwright-artifacts-'));
   expect(entries.length).toBeGreaterThan(0);

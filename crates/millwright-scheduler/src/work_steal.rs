@@ -1,19 +1,3 @@
-//! Pure deterministic cross-runner dynamic work-stealing state machine.
-//!
-//! Eliminates static Playwright `--shard=k/N` straggler tails across parallel CI runners while
-//! enforcing formally testable distributed scheduling invariants:
-//! - WS-INV-1 (At-Most-Once Active Lease): Every test group is leased to at most one runner.
-//! - WS-INV-2 (Monotonic Lease Fencing): Every lease has a strictly increasing `lease_id`;
-//!   stale completions or heartbeats after expiry/reclaim are rejected cleanly.
-//! - WS-INV-3 (Partition Completeness / No Lost Work): Every registered group is in exactly one
-//!   of `{Pending, Leased, Completed}`, and expired leases return to `Pending` automatically.
-//! - WS-INV-4 (LPT Tail-Latency Ordering): Pending groups are dispatched longest-estimated-first
-//!   with warm `worker_hash` affinity when within 15% of the longest pending item.
-//! - WS-INV-5 (Idempotent Multi-Runner Registration): Any subset of runners may register the
-//!   discovered test-group catalog concurrently without duplicating or resetting state.
-//! - WS-INV-6 (Global `max_failures` Fast-Stop): Reaching global `max_failures` immediately
-//!   returns `Stop` to all runners so idle/healthy runners stop burning CI minutes.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,7 +143,6 @@ impl WorkStealCoordinator {
         }
     }
 
-    /// Idempotently registers a run's discovered test groups.
     pub fn register_groups(
         &mut self,
         run_id: &str,
@@ -211,7 +194,6 @@ impl WorkStealCoordinator {
         }
     }
 
-    /// Claims the highest-priority pending test group for `runner_id`.
     // @provenance rule: rule_mw_ws_lpt_claim
     pub fn claim(
         &mut self,
@@ -236,7 +218,6 @@ impl WorkStealCoordinator {
             };
         }
 
-        // Find max estimated_ms among pending groups (LPT scheduling)
         let mut max_est: u64 = 0;
         let mut has_pending = false;
         let mut has_leased = false;
@@ -270,7 +251,7 @@ impl WorkStealCoordinator {
         }
 
         let pref_set: BTreeSet<&str> = preferred_hashes.iter().map(String::as_str).collect();
-        // Allow warm worker-hash affinity when candidate is within 85% of the longest pending job
+
         let affinity_floor = max_est.saturating_mul(85) / 100;
 
         let mut best_key: Option<String> = None;
@@ -280,8 +261,8 @@ impl WorkStealCoordinator {
             if !matches!(entry.status, GroupStatus::Pending) {
                 continue;
             }
-            let is_preferred =
-                pref_set.contains(entry.worker_hash.as_str()) && entry.estimated_ms >= affinity_floor;
+            let is_preferred = pref_set.contains(entry.worker_hash.as_str())
+                && entry.estimated_ms >= affinity_floor;
             let score = (is_preferred, entry.estimated_ms);
             let replace = match &best_key {
                 None => true,
@@ -327,7 +308,6 @@ impl WorkStealCoordinator {
         }
     }
 
-    /// Renews active leases held by `runner_id`. Stale lease IDs are ignored.
     pub fn heartbeat(
         &mut self,
         run_id: &str,
@@ -359,7 +339,6 @@ impl WorkStealCoordinator {
         (renewed, run.stopped)
     }
 
-    /// Return an unexecuted group without recording a result or duration.
     pub fn release(
         &mut self,
         run_id: &str,
@@ -368,7 +347,9 @@ impl WorkStealCoordinator {
         group_key: &str,
         now_ms: u64,
     ) -> bool {
-        let Some(run) = self.runs.get_mut(run_id) else { return false };
+        let Some(run) = self.runs.get_mut(run_id) else {
+            return false;
+        };
         Self::reclaim_expired(run, now_ms);
         if let Some(entry) = run.groups.get_mut(group_key) {
             if matches!(&entry.status, GroupStatus::Leased { runner_id: holder, lease_id: id, .. }
@@ -382,8 +363,11 @@ impl WorkStealCoordinator {
         false
     }
 
-    /// Completes a leased group if and only if `(runner_id, lease_id)` matches the live lease.
     // @provenance rule: rule_mw_ws_lease_fencing
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "preserve the scheduler completion API"
+    )]
     pub fn complete(
         &mut self,
         run_id: &str,
@@ -426,7 +410,7 @@ impl WorkStealCoordinator {
                     duration_ms: dur,
                     failed_count,
                 };
-                // Update historical duration EMA (70% prior, 30% latest) for future LPT runs
+
                 let updated_hist = match self.history_ms.get(group_key).copied() {
                     Some(prev) => ((prev.saturating_mul(7) + dur.saturating_mul(3)) / 10).max(1),
                     None => dur,
@@ -497,7 +481,6 @@ impl WorkStealCoordinator {
         }
     }
 
-    /// Asserts all work-stealing safety invariants across every active run.
     pub fn check_invariants(&self) -> Result<(), String> {
         let mut active_lease_ids = BTreeSet::new();
         for (run_id, run) in &self.runs {
@@ -511,15 +494,21 @@ impl WorkStealCoordinator {
                     GroupStatus::Pending => {}
                     GroupStatus::Leased { lease_id, .. } => {
                         if *lease_id == 0 || *lease_id >= self.next_lease_id {
-                            return Err(format!("WS-INV-2 run {run_id}: invalid lease_id {lease_id}"));
+                            return Err(format!(
+                                "WS-INV-2 run {run_id}: invalid lease_id {lease_id}"
+                            ));
                         }
                         if !active_lease_ids.insert(*lease_id) {
-                            return Err(format!("WS-INV-1/2 run {run_id}: duplicate active lease_id {lease_id}"));
+                            return Err(format!(
+                                "WS-INV-1/2 run {run_id}: duplicate active lease_id {lease_id}"
+                            ));
                         }
                     }
                     GroupStatus::Completed { lease_id, .. } => {
                         if *lease_id == 0 || *lease_id >= self.next_lease_id {
-                            return Err(format!("WS-INV-2 run {run_id}: invalid completed lease_id {lease_id}"));
+                            return Err(format!(
+                                "WS-INV-2 run {run_id}: invalid completed lease_id {lease_id}"
+                            ));
                         }
                     }
                 }
@@ -556,16 +545,29 @@ mod tests {
     #[test]
     fn missing_local_group_is_released_not_completed() {
         let mut coord = WorkStealCoordinator::new(1000);
-        let specs = [GroupSpec { key: "missing".into(), worker_hash: "h".into(), estimated_ms: 500 }];
+        let specs = [GroupSpec {
+            key: "missing".into(),
+            worker_hash: "h".into(),
+            estimated_ms: 500,
+        }];
         coord.register_groups("run", &specs, 0, 0);
-        let ClaimDecision::Run { lease_id, .. } = coord.claim("run", "old", &[], false, 1) else { panic!() };
+        let ClaimDecision::Run { lease_id, .. } = coord.claim("run", "old", &[], false, 1) else {
+            panic!()
+        };
         assert!(!coord.release("run", "other", lease_id, "missing", 2));
         assert!(coord.release("run", "old", lease_id, "missing", 3));
         let snapshot = coord.snapshot_run("run", 4);
         assert_eq!((snapshot.pending, snapshot.completed), (1, 0));
-        assert!(matches!(coord.claim("run", "new", &[], false, 5), ClaimDecision::Run { .. }));
+        assert!(matches!(
+            coord.claim("run", "new", &[], false, 5),
+            ClaimDecision::Run { .. }
+        ));
         assert!(!coord.release("run", "old", lease_id, "missing", 6));
-        assert!(!coord.complete("run", "old", lease_id, "missing", 1, 0, 7).accepted);
+        assert!(
+            !coord
+                .complete("run", "old", lease_id, "missing", 1, 0, 7)
+                .accepted
+        );
     }
 
     // @provenance verification: examples
@@ -574,32 +576,46 @@ mod tests {
     fn lpt_ordering_and_affinity_and_idempotent_register() {
         let mut coord = WorkStealCoordinator::new(5_000);
         let specs = vec![
-            GroupSpec { key: "fast-a".into(), worker_hash: "h1".into(), estimated_ms: 500 },
-            GroupSpec { key: "slow-a".into(), worker_hash: "h2".into(), estimated_ms: 8_000 },
-            GroupSpec { key: "slow-b".into(), worker_hash: "h1".into(), estimated_ms: 7_500 },
+            GroupSpec {
+                key: "fast-a".into(),
+                worker_hash: "h1".into(),
+                estimated_ms: 500,
+            },
+            GroupSpec {
+                key: "slow-a".into(),
+                worker_hash: "h2".into(),
+                estimated_ms: 8_000,
+            },
+            GroupSpec {
+                key: "slow-b".into(),
+                worker_hash: "h1".into(),
+                estimated_ms: 7_500,
+            },
         ];
-        // Duplicate registrations from multiple runners must be idempotent
+
         let s1 = coord.register_groups("run-1", &specs, 0, 1000);
         let s2 = coord.register_groups("run-1", &specs, 0, 1005);
         assert_eq!(s1.total, 3);
         assert_eq!(s2.total, 3);
 
-        // Runner with h1 affinity gets slow-b (7500 >= 85% of 8000 = 6800)
         let d1 = coord.claim("run-1", "r1", &["h1".into()], false, 1010);
         assert!(matches!(d1, ClaimDecision::Run { ref group_key, .. } if group_key == "slow-b"));
 
-        // Runner with no affinity gets longest remaining (slow-a)
         let d2 = coord.claim("run-1", "r2", &[], false, 1011);
         assert!(matches!(d2, ClaimDecision::Run { ref group_key, .. } if group_key == "slow-a"));
 
-        // Final remaining job (fast-a)
         let d3 = coord.claim("run-1", "r3", &[], false, 1012);
         assert!(matches!(d3, ClaimDecision::Run { ref group_key, .. } if group_key == "fast-a"));
 
-        // No more pending work -> immediate Done when wait_for_reclaim=false
-        assert_eq!(coord.claim("run-1", "r4", &[], false, 1013), ClaimDecision::Done);
-        // With wait_for_reclaim=true -> Wait while leases are live
-        assert!(matches!(coord.claim("run-1", "r4", &[], true, 1013), ClaimDecision::Wait { .. }));
+        assert_eq!(
+            coord.claim("run-1", "r4", &[], false, 1013),
+            ClaimDecision::Done
+        );
+
+        assert!(matches!(
+            coord.claim("run-1", "r4", &[], true, 1013),
+            ClaimDecision::Wait { .. }
+        ));
         coord.check_invariants().unwrap();
     }
 
@@ -615,29 +631,33 @@ mod tests {
         }];
         coord.register_groups("run-x", &specs, 0, 0);
 
-        let ClaimDecision::Run { lease_id: l1, .. } = coord.claim("run-x", "r-crashed", &[], false, 100) else {
+        let ClaimDecision::Run { lease_id: l1, .. } =
+            coord.claim("run-x", "r-crashed", &[], false, 100)
+        else {
             panic!("expected claim");
         };
 
-        // Heartbeat extends lease before expiry
         let (renewed, _) = coord.heartbeat("run-x", "r-crashed", &[l1], 900);
         assert_eq!(renewed, 1);
-        assert_eq!(coord.claim("run-x", "r-healthy", &[], false, 1_500), ClaimDecision::Done);
+        assert_eq!(
+            coord.claim("run-x", "r-healthy", &[], false, 1_500),
+            ClaimDecision::Done
+        );
 
-        // After 1900ms, r-crashed's lease expires and r-healthy steals g1 with a newer lease_id
-        let ClaimDecision::Run { lease_id: l2, attempts, .. } =
-            coord.claim("run-x", "r-healthy", &[], false, 2_000)
+        let ClaimDecision::Run {
+            lease_id: l2,
+            attempts,
+            ..
+        } = coord.claim("run-x", "r-healthy", &[], false, 2_000)
         else {
             panic!("expected stolen claim after expiry");
         };
         assert!(l2 > l1);
         assert_eq!(attempts, 2);
 
-        // Stale completion from r-crashed with old lease_id MUST be rejected
         let stale = coord.complete("run-x", "r-crashed", l1, "g1", 500, 1, 2_100);
         assert!(!stale.accepted);
 
-        // Live completion from r-healthy succeeds and updates duration history
         let ok = coord.complete("run-x", "r-healthy", l2, "g1", 1_800, 0, 2_200);
         assert!(ok.accepted);
         assert_eq!(coord.history_ms.get("g1"), Some(&1_800));
@@ -677,12 +697,11 @@ mod tests {
                 .collect();
 
             let mut now = 1_000u64;
-            // Multiple runners register concurrently
+
             for _ in 0..n_runners {
                 coord.register_groups("dst", &specs, max_failures, now);
             }
 
-            // Track active leases held by runners (including stale leases from crashed runners)
             let mut inflight: Vec<(String, u64, String, u64, bool)> = Vec::new();
             let mut stale_queue: Vec<(String, u64, String)> = Vec::new();
 
@@ -691,11 +710,14 @@ mod tests {
                 let action = rng.range(10);
 
                 if action < 4 {
-                    // Random runner attempts to claim work
                     let r = format!("runner-{}", rng.range(n_runners));
                     let pref = vec![format!("h{}", rng.range(3))];
                     match coord.claim("dst", &r, &pref, true, now) {
-                        ClaimDecision::Run { group_key, lease_id, .. } => {
+                        ClaimDecision::Run {
+                            group_key,
+                            lease_id,
+                            ..
+                        } => {
                             let will_crash = rng.range(5) == 0;
                             let finish_at = now + 40 + (rng.range(300) as u64);
                             inflight.push((r, lease_id, group_key, finish_at, will_crash));
@@ -711,35 +733,42 @@ mod tests {
                     let idx = rng.range(inflight.len());
                     let (r, lid, key, finish_at, will_crash) = inflight[idx].clone();
                     if will_crash {
-                        // Crashed runner drops lease without heartbeating, maybe sends stale complete later
                         inflight.remove(idx);
                         stale_queue.push((r, lid, key));
                     } else if now >= finish_at {
                         inflight.remove(idx);
                         let failed = if rng.range(7) == 0 { 1 } else { 0 };
-                        let res = coord.complete("dst", &r, lid, &key, 100, failed, now);
-                        if !res.accepted {
-                            // Could happen if lease expired right before completion arrived
-                        }
+                        coord.complete("dst", &r, lid, &key, 100, failed, now);
                     } else {
                         coord.heartbeat("dst", &r, &[lid], now);
                     }
                 } else if !stale_queue.is_empty() {
                     let idx = rng.range(stale_queue.len());
                     let (r, lid, key) = stale_queue.remove(idx);
-                    // Advance past ttl occasionally so stale completions test fencing
+
                     let _ = coord.complete("dst", &r, lid, &key, 999, 1, now + ttl);
                 }
 
                 coord.check_invariants().unwrap();
             }
 
-            // Drain remaining work cleanly to prove liveness (no lost work)
             now += ttl * 2;
             for _ in 0..(n_groups * 3) {
                 match coord.claim("dst", "runner-drain", &[], false, now) {
-                    ClaimDecision::Run { group_key, lease_id, .. } => {
-                        let res = coord.complete("dst", "runner-drain", lease_id, &group_key, 50, 0, now + 10);
+                    ClaimDecision::Run {
+                        group_key,
+                        lease_id,
+                        ..
+                    } => {
+                        let res = coord.complete(
+                            "dst",
+                            "runner-drain",
+                            lease_id,
+                            &group_key,
+                            50,
+                            0,
+                            now + 10,
+                        );
                         assert!(res.accepted);
                     }
                     ClaimDecision::Done | ClaimDecision::Stop { .. } => break,
@@ -763,7 +792,13 @@ mod tests {
         }
 
         assert!(total_completed > 3_000);
-        assert!(total_reclaimed > 100, "DST must exercise real lease reclaims");
-        assert!(total_stale_rejected > 100, "DST must exercise stale completion fencing");
+        assert!(
+            total_reclaimed > 100,
+            "DST must exercise real lease reclaims"
+        );
+        assert!(
+            total_stale_rejected > 100,
+            "DST must exercise stale completion fencing"
+        );
     }
 }

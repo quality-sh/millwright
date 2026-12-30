@@ -1,0 +1,316 @@
+import {read} from './read.mjs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { spawnSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { Supervisor } from '../src/engine.ts';
+import Reporter from '../bench/reporter.cjs';
+
+function project(t, files) {
+  mkdirSync('evidence', { recursive: true });
+  const cwd = mkdtempSync(resolve('evidence/review-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  for (const [name, data] of Object.entries(files)) {
+    const path = resolve(cwd, name);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, data);
+  }
+  return {
+    read: (name) => readFileSync(resolve(cwd, name), 'utf8'),
+    run(...args) {
+      const p = spawnSync(process.execPath, [resolve('src/runner.ts'), ...args], {
+        cwd,
+        encoding: 'utf8',
+        timeout: 20000,
+      });
+      assert.ok(p.stdout, p.stderr + String(p.error));
+      return { ...read(p.stdout), code: p.status };
+    },
+  };
+}
+test('benchmark reporter pairs start, hooks and end across slot reuse', (t) => {
+  const prev = process.env.MW_RESULT;
+  const dir = mkdtempSync(resolve('reporter-'));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+    if (prev === undefined) {
+      delete process.env.MW_RESULT;
+    } else {
+      process.env.MW_RESULT = prev;
+    }
+  });
+  process.env.MW_RESULT = resolve(dir, 'result.json');
+  const reporter = new Reporter();
+  for (const repeatEachIndex of [0, 1]) {
+    const identity = { id: 'test', repeatEachIndex };
+    const result = { parallelIndex: 0, retry: 0, status: 'passed', duration: 3, startTime: new Date() };
+    reporter.onTestBegin(identity, result);
+    reporter.onStepEnd(identity, result, {
+      category: 'hook',
+      title: 'Before Hooks',
+      startTime: result.startTime,
+      duration: 1,
+    });
+    reporter.onStepBegin(identity, result, {
+      category: 'hook',
+      title: 'After Hooks',
+      startTime: result.startTime,
+    });
+    reporter.onTestEnd(identity, result);
+  }
+  const ids = readFileSync(process.env.MW_RESULT + '.events', 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line).attemptKey);
+  assert.ok(ids[0]);
+  assert.notEqual(ids[0], ids[4]);
+  assert.deepEqual(ids, [...Array(4).fill(ids[0]), ...Array(4).fill(ids[4])]);
+});
+test('supervisor survives a stats outage and kills a stuck proxy', { timeout: 6000 }, async (t) => {
+  const prev = process.env.MW_RESULT;
+  const child = spawn(process.execPath, [
+    '-e',
+    `process.on('SIGINT',()=>{});setInterval(()=>{},1000);console.log('ready')`,
+  ]);
+  t.after(() => {
+    child.kill('SIGKILL');
+    if (prev === undefined) {
+      delete process.env.MW_RESULT;
+    } else {
+      process.env.MW_RESULT = prev;
+    }
+  });
+  process.env.MW_RESULT = 'unused';
+  const fetch = t.mock.method(globalThis, 'fetch', async () => {
+    throw Error('offline');
+  });
+  await once(child.stdout, 'data');
+  const supervisor = new Supervisor();
+  supervisor.proxy = Promise.resolve({ child, server: 'http://localhost' });
+  await supervisor.close();
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(child.signalCode, 'SIGKILL');
+});
+test('CommonJS .js retries refresh relative dependencies on one host', (t) => {
+  const p = project(t, {
+    'package.json': '{}',
+    'counter.js': 'let n=0;module.exports=()=>++n',
+    'lazy.js': 'let n=0;module.exports=()=>++n',
+    'case.spec.js': `const {test,expect}=require('@playwright/test');
+    const next=require('./counter');
+    const {threadId}=require('node:worker_threads');
+    for(let i=0;i<4;i++)test(String(i),async({},info)=>{
+      expect(next()).toBe(1);
+      await info.attach(String(threadId),{body:'thread'});
+      await new Promise(r=>setTimeout(r,60));
+      expect(require('./lazy')()).toBe(1);
+      if(!info.retry)throw Error('retry');
+    })`,
+  });
+  const { code, results } = p.run('--workers=4', '--retries=1', '--fully-parallel', '--reporter=json');
+  assert.equal(code, 0, JSON.stringify(results));
+  assert.equal(results.length, 8);
+  assert.equal(new Set(results.map((r) => r.attachments[0].name)).size, 1);
+  assert.equal(new Set(results.map((r) => r.parallelIndex)).size, 4);
+});
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_exit_containment
+test('async throws and exits fail only their owning slots', (t) => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+  test('exit',()=>new Promise(()=>setTimeout(()=>process.exit(17),10)));
+  test('throw',()=>new Promise(()=>setTimeout(()=>{throw Error('owned')},20)));
+  test('healthy',()=>new Promise(r=>setTimeout(r,120)))`,
+  });
+  const { results } = p.run('--workers=3', '--fully-parallel', '--reporter=json', '--timeout=1000');
+  assert.deepEqual(results.map((r) => [r.title, r.errors[0]?.message ?? r.status]).sort(), [
+    ['exit', 'Worker exited unexpectedly (17)'],
+    ['healthy', 'passed'],
+    ['throw', 'owned'],
+  ]);
+});
+test('an unowned rejection fails the run without failing either slot', (t) => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';import {AsyncResource} from 'node:async_hooks';
+      const external=new AsyncResource('external');
+      test('one',async()=>{
+        external.runInAsyncScope(()=>{Promise.reject(Error('unowned'))});
+        await new Promise(r=>setTimeout(r,50));
+      });
+      test('two',()=>new Promise(r=>setTimeout(r,100)))`,
+  });
+  const r = p.run('--reporter=json', '--workers=2', '--fully-parallel');
+  assert.deepEqual(r.results.map((x) => x.status), ['passed', 'passed']);
+  assert.equal(r.status, 'failed');
+  assert.equal(r.code, 1);
+});
+test('strict entry points and launch server lifecycle', (t) => {
+  const p = project(t, {
+    'case.spec.ts': `import {test,expect,chromium,request,webkit,firefox} from '@playwright/test';
+    test('strict',async()=>{
+      for(const f of [()=>request.newContext({ignoreHTTPSErrors:true}),
+       ...[chromium,webkit,firefox].flatMap(b=>[()=>b.launchPersistentContext('',{ignoreHTTPSErrors:true}),
+       ()=>b.launch({args:['--allow-insecure-localhost']}),()=>b.launch({args:['--ignore-certificate-errors-spki-list=x']})])]){
+        await expect(async()=>await f()).rejects.toThrow(/Strict isolation/);
+      }
+    });
+    test('ws',async()=>{
+      const s=await chromium.launchServer({wsPath:'token'});
+      try{
+        const b=await chromium.connect(s.wsEndpoint()+'?probe=1',{slowMo:1});
+        await expect(async()=>await b.newContext({ignoreHTTPSErrors:true})).rejects.toThrow(/Strict isolation/);
+        await b.close();
+      }finally{await Promise.all([s.close(),s.close()])}
+    })`,
+  });
+  const r = p.run('--strict-isolation', '--reporter=json', '--timeout=4000');
+  assert.equal(r.code, 0, JSON.stringify(r.results));
+});
+test('relative selection, NodeNext, CJS reporter, setup and worker reuse', (t) => {
+  const spec = `import {test} from '../helper.js';test('live',({shared})=>{if(!shared)throw Error('missing')})`;
+  const p = project(t, {
+    'playwright.config.mjs': `export default {globalSetup:'./setup',reporter:[['custom'],['json']],projects:[{name:'a',testDir:'a',testMatch:'sub/*.ts',testIgnore:'sub/selected-bad.ts'},{name:'b',testDir:'b'}]}`,
+    'node_modules/custom/index.js': `exports.__esModule=true;exports.default=class {onEnd(){require('node:fs').appendFileSync('log','end')}}`,
+    'setup.ts': `import fs from 'node:fs';export default ()=>fs.appendFileSync('log','setup')`,
+    'a/helper.ts': `import {test as base} from '@playwright/test';import fs from 'node:fs';
+    export const test=base.extend({shared:[async({},use)=>{fs.appendFileSync('log','worker');await use(true)},{scope:'worker'}]})`,
+    'a/sub/selected1.ts': spec,
+    'a/sub/selected2.ts': spec,
+    'a/sub/selected-bad.ts': 'throw Error()',
+    'a/sub/no.ts': 'throw Error()',
+    'b/no.spec.ts': 'throw Error()',
+  });
+  const r = p.run(
+    'selected',
+    '--no-deps',
+    '--global-timeout=10000',
+    '--ignore-snapshots',
+    '--quiet',
+    '--browser=chromium',
+    '--workers=1',
+    '-x',
+    '--fail-on-flaky-tests',
+  );
+  assert.equal(r.results.length, 2);
+  assert.equal(p.read('log'), 'setupworkerend');
+});
+test('fixture graph, repeated overrides, metadata and negative ARIA polling', (t) => {
+  const p = project(t, {
+    'case.spec.ts': `import {test as base,expect} from '@playwright/test';
+    const test=base.extend({x:1}).extend({x:2}).extend({x:1,
+      baseURL:async({},use)=>use('http://site.test'),
+      storageState:async({baseURL},use)=>use({cookies:[],origins:[{origin:baseURL,localStorage:[{name:'k',value:'seed'}]}]})
+    });
+    test.skip('later',{tag:'@later'},()=>{});
+    test.fixme('todo',{annotation:{type:'todo'}});
+    test('live',async({page,x})=>{
+      expect(x).toBe(1);
+      await page.route('**/*',r=>r.fulfill({contentType:'text/html',body:'<main><button>Go</button><button>Next</button></main>'}));
+      await page.goto('/');
+      expect(await page.evaluate(()=>localStorage.k)).toBe('seed');
+      const body=page.locator('body');
+      await expect(body).toMatchAriaSnapshot('- button /next/i',{timeout:300});
+      await page.evaluate(()=>setTimeout(()=>document.body.innerHTML='',50));
+      await expect(body).not.toMatchAriaSnapshot('- button "Go"',{timeout:500});
+      expect(await page.locator('button').count()).toBe(0);
+      expect('text').toMatchSnapshot();
+    });
+    test('bound',function(){}.bind(null));`,
+  });
+  const r = p.run('--reporter=json', '-u');
+  assert.deepEqual(
+    r.results.map((x) => x.status),
+    ['skipped', 'skipped', 'passed', 'passed'],
+    JSON.stringify(r.results),
+  );
+  assert.deepEqual(r.results[0].tags, ['@later']);
+  assert.equal(r.results[1].annotations[0].type, 'todo');
+});
+test('host restart resumes without running global setup again', (t) => {
+  const p = project(t, {
+    'playwright.config.mjs': `export default {globalSetup:'./setup'}`,
+    'setup.ts': `import fs from 'node:fs';export default ()=>fs.appendFileSync('log','setup')`,
+    'case.spec.ts': `import {test} from '@playwright/test';import {AsyncResource} from 'node:async_hooks';
+    const external=new AsyncResource('external');
+    test('restart',({},info)=>{if(!info.retry)external.runInAsyncScope(()=>process.exit(17))});`,
+  });
+  const r = p.run('--reporter=json', '--retries=1');
+  assert.deepEqual(
+    r.results.map((x) => x.status),
+    ['failed', 'passed'],
+  );
+  assert.equal(p.read('log'), 'setup');
+});
+test('early abort closes still-open suites', (t) => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';import fs from 'node:fs';
+    test.describe.serial('open',()=>{
+      test.afterAll(()=>fs.appendFileSync('log','after'));
+      test('first',()=>new Promise(r=>setTimeout(r,150)));
+      test('second',()=>fs.appendFileSync('log','unexpected'));
+    });
+    test('failure',()=>{throw Error('abort')})`,
+  });
+  const r = p.run('--reporter=json', '--workers=2', '--fully-parallel', '-x');
+  assert.equal(r.results.length, 2);
+  assert.equal(p.read('log'), 'after');
+});
+// @provenance verification: examples
+// @provenance rule: rule_mw_pool_crash_respawn
+test('disconnected overridden browser invalidates worker dependencies', (t) => {
+  const p = project(t, {
+    'case.spec.ts': `import {test as base,expect} from '@playwright/test';
+    const test=base.extend({
+      browser:[async({browser},use)=>use(browser),{scope:'worker'}],
+      root:[async({browser},use)=>use(browser),{scope:'worker'}]
+    });
+    test('first',async({root})=>root.close());
+    test('second',({root})=>expect(root.isConnected()).toBe(true))`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code, 0, JSON.stringify(r.results));
+});
+test('negative screenshots wait for change and missing baseline fails immediately', (t) => {
+  const p = project(t, {
+    'case.spec.ts': `import {test,expect} from '@playwright/test';import {PNG} from 'pngjs';import fs from 'node:fs';
+    test('shots',async({},info)=>{
+      const image=new PNG({width:2,height:2});image.data.fill(255);
+      fs.writeFileSync(info.snapshotPath('white.png'),PNG.sync.write(image));
+      let calls=0;
+      const target={screenshot:async()=>{if(++calls>2)image.data[0]=0;return PNG.sync.write(image)}};
+      await expect(target).not.toHaveScreenshot('white.png',{timeout:1500,threshold:0});
+      expect(calls).toBeGreaterThan(2);
+      await expect(expect(target).toHaveScreenshot('absent.png')).rejects.toThrow(/Missing screenshot/);
+    })`,
+  });
+  const r = p.run('--reporter=json', '--timeout=2500');
+  assert.equal(r.code, 0, JSON.stringify(r.results));
+});
+test('popup and request callbacks keep owner and listener identity', (t) => {
+  const p = project(t, {
+    'case.spec.ts': `import {test,expect} from '@playwright/test';
+    test('events',async({page,context,browser},info)=>{
+      const seen=[];
+      const listener=()=>seen.push(test.info().title);
+      page.on('console',listener);page.on('load',listener);page.off('console',listener);
+      await page.evaluate(()=>console.log('ignored'));
+      expect(seen).toEqual([]);
+      const popup=page.waitForEvent('popup',p=>test.info()===info&&p.context()===context);
+      await page.evaluate(()=>window.open('about:blank'));
+      const child=await popup;
+      expect(context.pages().includes(child)).toBe(true);
+      expect(browser.contexts().includes(context)).toBe(true);
+      await child.exposeFunction('current',()=>test.info().title);
+      expect(await child.evaluate(()=>window.current())).toBe(info.title);
+      await child.route('**/*',r=>r.fulfill({body:'ok'}));
+      const request=child.waitForRequest(()=>test.info()===info);
+      const response=child.waitForResponse(()=>test.info()===info);
+      await child.goto('http://example.test/');
+      await Promise.all([request,response]);
+    })`,
+  });
+  const r = p.run('--reporter=json', '--timeout=3000');
+  assert.equal(r.code, 0, JSON.stringify(r.results));
+});

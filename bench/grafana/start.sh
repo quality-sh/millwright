@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# The public tunnel and artifacts must never carry a reusable admin password.
 password=$(openssl rand -hex 32)
 echo "::add-mask::$password"
 mkdir -p /tmp/tunnel-handoff

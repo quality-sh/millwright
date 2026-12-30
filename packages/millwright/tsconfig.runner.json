@@ -1,0 +1,11 @@
+{
+  "extends": "../millwright-runner/tsconfig.json",
+  "compilerOptions": {
+    "allowJs": true,
+    "noEmit": false,
+    "noEmitOnError": true,
+    "rewriteRelativeImportExtensions": true,
+    "outDir": "dist/runner",
+    "rootDir": "../millwright-runner/src"
+  }
+}

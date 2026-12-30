@@ -1,5 +1,3 @@
-// The playground helper uses an absolute http://localhost:4000 URL. Forward
-// bytes only: no local asset serving, redirects, response cache or retries.
 import http from 'node:http';
 import https from 'node:https';
 import { once } from 'node:events';
@@ -26,8 +24,6 @@ export function relay(origin) {
   });
 }
 
-// Check the bytes Chromium actually receives through the relay, outside
-// the timed runs. A successful GET of the tunnel root alone is insufficient.
 export async function verifyBuild(local, build) {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
   try {
@@ -37,7 +33,6 @@ export async function verifyBuild(local, build) {
     const missing = new Set();
     page.on('pageerror', error => errors.push(error.stack || error.message));
     page.on('requestfailed', req => {
-      // Chromium also reports ERR_ABORTED after a script's HTTP 404.
       if (!missing.has(req)) errors.push(`${req.url()} ${req.failure()?.errorText}`);
     });
     page.on('response', response => {

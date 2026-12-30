@@ -1,4 +1,3 @@
-// Curated against the official Miniflux image; not upstream tests.
 import { randomUUID } from 'node:crypto';
 import { test, expect } from '@playwright/test';
 

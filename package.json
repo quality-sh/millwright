@@ -9,20 +9,28 @@
   },
   "scripts": {
     "build": "npm --prefix packages/millwright run build",
-    "build:rust": "cargo build --release --bin millwright-sched",
+    "build:rust": "node scripts/build-rust.mjs",
     "stage:npm-binary": "node scripts/stage-npm-binary.mjs",
     "test:rust": "cargo test --release",
     "test:conformance": "node conformance/run-suite.mjs",
-    "bench:4arm": "python3 bench/run-4arm.py",
-    "bench:cuj": "python3 bench/cuj/run-cuj-bench.py",
-    "bench:spa": "python3 bench/spa-wait/run-spa-bench.py",
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "@playwright/test": "1.62.1"
+    "@playwright/test": "1.62.1",
+    "acorn": "^8.19.2",
+    "get-tsconfig": "^4.14.8",
+    "ignore": "^7.0.18",
+    "minimatch": "^11.0.31",
+    "pixelmatch": "^8.0.0",
+    "pngjs": "^7.0.0",
+    "playwright-core": "1.62.1"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",
-    "typescript": "5.9"
+    "typescript": "5.9",
+    "@types/pngjs": "^6.0.5"
+  },
+  "engines": {
+    "node": ">=22.22.0"
   }
 }

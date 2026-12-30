@@ -1,9 +1,6 @@
 import fs from 'node:fs';
 import { test, expect } from '@playwright/test';
 
-// Skewed 9-test suite (2 heavy 900ms specs + 7 fast 120ms specs) used to prove
-// Millwright's Rust dynamic cross-runner work-stealing eliminates static --shard tails
-// while guaranteeing exactly-once execution across N concurrent runners.
 
 test.describe.configure({ mode: 'parallel' });
 

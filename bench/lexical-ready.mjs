@@ -1,5 +1,3 @@
-// Observe process output or Actions job metadata only. Never retry an
-// HTTP health check, artifact download, build or test.
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { findTunnel } from './quick-tunnel.mjs';
@@ -28,8 +26,6 @@ if (mode === 'server' || mode === 'tunnel') {
   }
   check();
 } else {
-  // Neither runner can depend on the other's job completion. Observe the
-  // upload step and benchmark job state while both runners are live.
   const timer = setInterval(observe, 10000);
   function observe() {
     const jobs = api(`/attempts/${GITHUB_RUN_ATTEMPT}/jobs`).jobs;
