@@ -1,5 +1,58 @@
 # Rust WebDriver Classic
 
+## Classic prompt handling and frame readiness
+
+[Enterprise run 52651219679](https://github.com/quality-sh/millwright/actions/runs/52651219679)
+tested `0e458ce7e9f898e2d55abd0a4c388d228c0048ff` on `exp/rust-wd-enterprise`.
+All 20 shards completed the same 3,954 cases per arm at WPT
+`2c2e79b60e1c9448fe1bd76a8e851215fe6d038f` with ChromeDriver and Chrome
+Headless Shell `151.0.7922.34`. No shard recorded a restart or watchdog timeout.
+
+| Classic | Pass | Fail | Error | Skip |
+|---|---:|---:|---:|---:|
+| ChromeDriver | 3,654 | 300 | 0 | 0 |
+| Rust | 3,824 | 130 | 0 | 0 |
+
+Rust retained **3,653 of 3,654 ChromeDriver passes (99.97%)**. Rust alone
+passed 171 cases and neither driver passed 129. The exact-parity job failed
+on one ChromeDriver-only pass: `classic/new_session/websocket_url.py::test_bidi_upgrade`.
+
+Compared by ID with run 52647922549, Rust gained the `accept and notify`,
+`dismiss and notify` and `ignore` variants of the Classic `beforeunload` test
+and lost no passes. ChromeDriver regained `classic/send_alert_text/send.py::test_send_alert_text[]`,
+which accounts for the change in denominator.
+
+```sh
+gh run download 52651219679 -D /tmp/mw-rust-wpt-enterprise-v3
+python3 conformance/webdriver-wpt/score.py /tmp/mw-rust-wpt-enterprise-v3 10
+```
+
+The scorer writes the unmatched ID to `gaps.txt` and exits with status 1.
+
+### Local checks
+
+The release built and all 91 Rust tests passed, including ignored browser
+tests and the simulated early frame context. Formatting and Clippy with
+warnings denied passed. Selenium 4.36.0 passed 7/7 JavaScript and 5/5 Python
+tests. All 22 enterprise tests passed, including local HTTP proxy routing,
+CDP ping/pong, and Classic navigation across 15 prompt policies.
+
+The differential check uses ChromeDriver and Chrome Headless Shell
+`151.0.7922.34`, seed 151 and CPUs 4 and 5. Both drivers return `{}` for
+`new Date(0)`. There is no exception for Date in the comparison.
+Standard mode completed 60 sequences (1,820 steps) with zero divergences.
+
+Packed mode did not pass. With `--count 60`, sequence index 56 returned
+success for a click on both drivers, but only ChromeDriver updated the title
+to `clicked`. The default 50-sequence run also found a title mismatch at
+index 38, reduced to `get, shadow, detach, shadowFind, window, button, click:1`
+after the initial navigation. Other attempts hit the 15-second HTTP timeout
+on pointer actions. A Rust CDP trace ended at the second consecutive
+`Input.dispatchTouchEvent`. Restarting the packed process after 30 sequences
+did not prevent a timeout in the second batch.
+
+## Historical enterprise isolation run: 3,649 of 3,653 oracle passes retained (99.89%)
+
 [Enterprise isolation run 52647922549](https://github.com/quality-sh/millwright/actions/runs/52647922549)
 tested `734cde4b6527c8814cb9843d71cd7c093b02b289` on `exp/rust-wd-enterprise`.
 The matrix uses ten shards per arm at WPT `2c2e79b60e1c9448fe1bd76a8e851215fe6d038f`
@@ -39,7 +92,7 @@ python3 conformance/webdriver-wpt/score.py /tmp/mw-rust-wpt-enterprise-v2 10
 
 The scorer writes `gaps.txt` and returns 1 for the four unmatched IDs.
 
-## Local checks
+### Local checks
 
 The release built with the locked dependency graph. All 90 workspace tests
 passed with ignored browser cases enabled. Formatting and Clippy with warnings
