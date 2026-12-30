@@ -30,6 +30,54 @@ function project(t, files) {
     },
   };
 }
+test('server wait exports captures to setup and tests', (t) => {
+  const p = project(t, {
+    'playwright.config.ts': `module.exports={globalSetup:'./setup.ts', webServer:{command:'node server.cjs',timeout:2000,wait:{stdout:/ready (?<service_id>\\d+)/}}}`,
+    'server.cjs': `console.log('ready 123');setInterval(()=>{},1000)`,
+    'setup.ts': `import assert from 'node:assert'; module.exports=()=>assert.equal(process.env.SERVICE_ID,'123')`,
+    'a.spec.ts': `import {test,expect} from '@playwright/test';test('ready',()=>expect(process.env.SERVICE_ID).toBe('123'))`,
+  });
+  const result = p.run('--reporter=json');
+  assert.equal(result.code, 0, JSON.stringify(result.errors));
+});
+// @provenance verifies: rule_mw_virtual_artifact_scoping
+test('retains closed context evidence after a later failure', (t) => {
+  const p = project(t, {
+    'a.spec.ts': `import {test} from '@playwright/test';test.use({screenshot:'only-on-failure',trace:'retain-on-failure'});
+test('closed',async({browser})=>{const page=await browser.newPage();await page.setContent('<button>save</button>');await page.close();throw Error('late')})`,
+  });
+  assert.equal(p.run('--reporter=json').code, 1);
+  assert.match(p.read('test-results/a-closed/error-context.md'), /late/);
+  assert.ok(p.read('test-results/a-closed/test-failed-1.png').includes('PNG'));
+  assert.ok(p.read('test-results/a-closed/trace.zip').startsWith('PK'));
+});
+// @provenance verifies: rule_mw_virtual_artifact_scoping
+test('a manual stop cannot take the runner trace', (t) => {
+  const p = project(t, {
+    'a.spec.ts': `import {test,expect} from '@playwright/test';
+test.use({trace:'on'});
+test('managed',async({context})=>{await expect(context.tracing.stop()).rejects.toThrow(/test runner/)})`,
+  });
+  const result = p.run('--reporter=json');
+  assert.equal(result.code, 0, JSON.stringify(result.results));
+  assert.ok(p.read('test-results/a-managed/trace.zip').startsWith('PK'));
+});
+test('step reporters receive typescript source locations and skip reasons', (t) => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {reporter:[['./reporter.ts'],['json']]}`,
+    'reporter.ts': `import { Reporter, TestStep } from '@playwright/test/reporter';
+import { writeFileSync } from 'node:fs';
+export default class Custom implements Reporter {
+  onStepEnd(t,r,s:TestStep){if(s.title==='optional')writeFileSync('step',JSON.stringify([s.location.line,s.annotations[0].description]))}
+}`,
+    'a.spec.ts': `import {test} from '@playwright/test';
+test('step',async()=>{
+  await test.step('optional',async s=>s.skip(true,'not configured'))
+})`,
+  });
+  assert.equal(p.run().code, 0);
+  assert.deepEqual(JSON.parse(p.read('step')), [3, 'not configured']);
+});
 test('benchmark reporter pairs start, hooks and end across slot reuse', (t) => {
   const prev = process.env.MW_RESULT;
   const dir = mkdtempSync(resolve('reporter-'));

@@ -1,4 +1,17 @@
 import { pathToFileURL } from 'node:url';
+import { registerHooks } from 'node:module';
+import { readFileSync } from 'node:fs';
+registerHooks({
+  load(url, context, next) {
+    if (!url.startsWith('file:') || !url.endsWith('.ts') || url.includes('/node_modules/')) return next(url, context);
+    const text = readFileSync(new URL(url), 'utf8');
+    const source = text.replace(
+      /^(\s*import)\s+(?=\{[^}]*\}\s+from\s+['"](?:@playwright\/test|playwright\/test)\/reporter['"])/gm,
+      '$1 type ',
+    );
+    return source === text ? next(url, context) : { format: 'module-typescript', source, shortCircuit: true };
+  },
+});
 import { defaultTerminal } from './defaults.ts';
 import type { Identity } from './dsl.ts';
 import type { Case, Plan } from './plan.ts';
@@ -212,6 +225,7 @@ function events(reporters: Reporter[], slots: Map<number, Current>) {
       const step: Step = {
         title: event.title,
         category: event.category,
+        location: event.location,
         startTime: new Date(event.time),
         duration: -1,
         steps: [],
@@ -224,7 +238,8 @@ function events(reporters: Reporter[], slots: Map<number, Current>) {
     } else {
       const step = steps.get(event.id);
       if (step) {
-        step.error = event.error;
+        step.error = event.error && diagnostic(event.error);
+        step.annotations = event.annotations;
         step.duration = event.time - step.startTime.getTime();
         steps.delete(event.id);
         reporters.forEach((r) => r.onStepEnd?.(test, result, step));
@@ -273,6 +288,7 @@ export async function report(plan: Plan) {
   }
   let finished: Promise<number> | undefined;
   return {
+    suite,
     event: events(reporters, slots),
     error(raw: Diagnostic) {
       const error = diagnostic(raw);

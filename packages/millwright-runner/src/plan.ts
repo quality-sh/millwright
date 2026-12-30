@@ -35,6 +35,7 @@ export type Group = {
   dependencies: string[];
 };
 export type Plan = {
+  argv: string[];
   deferred?: boolean;
   rootDir: string;
   configDir: string;
@@ -77,6 +78,7 @@ type Project = Partial<Settings> & {
 };
 type Config = Project &
   Pick<Plan, 'webServer' | 'preserveOutput'> & {
+    tsconfig?: string;
     retryStrategy?: string;
     shard?: { current: number; total: number };
     workers?: string | number;
@@ -94,7 +96,7 @@ const str = { type: 'string' } as const;
 const bool = { type: 'boolean' } as const;
 const { values: v, positionals } = parseArgs({
   args: process.argv
-    .slice(2)
+    .slice(2, process.argv.includes('--') ? process.argv.indexOf('--') : undefined)
     .map((arg, i) =>
       flags[i] === '--only-changed' && !process.argv[i + 3]?.match(/^[^-]/) ? '--only-changed=HEAD' : arg,
     ),
@@ -153,6 +155,8 @@ function count(value: string | number) {
   return n;
 }
 function workers(value: string | number) {
+  if (!/^-?\d+%?$/.test(String(value))) throw Error(`Workers ${value} must be a number or percentage.`);
+  if (parseInt(String(value)) < 1) throw Error('Workers must be a positive number');
   const n = String(value).endsWith('%')
     ? Math.max(1, Math.floor((availableParallelism() * count(String(value).slice(0, -1))) / 100))
     : count(value);
@@ -304,7 +308,7 @@ function settings(spec: Spec, p: Project) {
 function retryCount(value: Settings['retries']) {
   if (v.retries !== undefined) return { retries: count(v.retries) };
   if (!Array.isArray(value)) return { retries: count(value) };
-  return { retries: Math.max(0, ...value.map(rule => count(rule.count))), rules: value };
+  return { retries: Math.max(0, ...value.map((rule) => count(rule.count))), rules: value };
 }
 function testCase(index: number, spec: Spec, data: ReturnType<typeof metadata>, config: Settings, serial: number) {
   return {
@@ -395,12 +399,18 @@ function order(config: Config) {
     }
   }
   const names = projects.map((p) => p.name ?? '');
+  const missing: string[] = [];
   for (const pattern of v.project ?? names) {
     const matched = names.filter((name) => name === pattern || minimatch(name, pattern, { nocase: true }));
     if (!matched.length) {
-      throw Error(`Project(s) "${pattern}" not found. Available projects: ${names.join(', ')}`);
+      if (!pattern.includes('*')) missing.push(pattern);
     }
     matched.forEach((name) => add(name, []));
+  }
+  const quote = (items: string[]) => items.map((name) => JSON.stringify(name)).join(', ');
+  if (missing.length || (!sorted.size && v.project)) {
+    const message = missing.length ? `Project(s) ${quote(missing)} not found` : 'No projects matched';
+    throw Error(`${message}. Available projects: ${quote(names)}`);
   }
   for (const name of teardown) {
     sorted.delete(name);
@@ -417,7 +427,7 @@ async function hook(root: string, path: string) {
   const module = await import(source(resolve(root, path)) ?? path);
   return module.default?.default ?? module.default;
 }
-async function setup(config: Config, root: string) {
+async function setup(config: object & Pick<Config, 'globalSetup' | 'globalTeardown'>, root: string) {
   if (v.list) {
     return;
   }
@@ -433,18 +443,37 @@ async function setup(config: Config, root: string) {
 }
 export let initialize: () => Promise<void>;
 async function configure() {
+  if (v.tsconfig && !existsSync(v.tsconfig)) throw Error(`--tsconfig "${v.tsconfig}" does not exist`);
   configurePaths(v.tsconfig);
   const file =
-    v.config ??
-    ['ts', 'js', 'mjs', 'cjs', 'mts'].map((ext) => `playwright.config.${ext}`).find((p) => existsSync(p));
+    v.config ?? ['ts', 'js', 'mjs', 'cjs', 'mts'].map((ext) => `playwright.config.${ext}`).find((p) => existsSync(p));
   const loaded = file ? (await import(pathToFileURL(file).href)).default : {};
   const config: Config = loaded?.default ?? loaded;
   const root = file ? dirname(resolve(file)) : process.cwd();
   if (v['fast-headless']) {
     process.env.MILLWRIGHT_FAST_HEADLESS = '1';
   }
-  initialize = () => setup(config, root);
+  configureOptions(config, root);
+  const full = {
+    ...config,
+    argv: process.argv,
+    webServer: Array.isArray(config.webServer) ? null : config.webServer,
+    projects: (config.projects ?? [{}]).map((p) => ({
+      ...projectInfo(root, config, p),
+      use: { ...config.use, ...p.use },
+    })),
+  };
+  initialize = () => setup(full, root);
   return { root, config: browserConfig(config) };
+}
+function configureOptions(config: Config, root: string) {
+  if (config.workers !== undefined && !/^\d+%?$/.test(String(config.workers)))
+    throw Error('config.workers must be a number or percentage');
+  if (config.tsconfig === undefined || v.tsconfig) return;
+  if (typeof config.tsconfig !== 'string') throw Error('config.tsconfig must be a string');
+  const path = resolve(root, config.tsconfig);
+  if (!existsSync(path)) throw Error('config.tsconfig does not exist');
+  configurePaths(path);
 }
 function browserConfig(config: Config): Config {
   if (!v.browser) {
@@ -663,6 +692,7 @@ function projectInfo(root: string, config: Config, p: Project) {
 }
 function buildPlan(groups: Group[], root: string, config: Config): Plan {
   return {
+    argv: process.argv,
     deferred: config.retryStrategy === 'deferred',
     rootDir: projectPaths(config, root).testDir,
     configDir: root,

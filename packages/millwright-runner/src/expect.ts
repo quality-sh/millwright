@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import type { Page, Locator } from 'playwright-core';
 import { PNG } from 'pngjs';
 import pixelmatch from 'pixelmatch';
-import { active, info, type ActiveTest } from './dsl.ts';
+import { active, info, step, type ActiveTest } from './dsl.ts';
 const update = flags.includes('--update-snapshots') || flags.includes('-u');
 
 type Matcher = { isNot: boolean };
@@ -33,11 +33,7 @@ async function atomic(path: string, data: string | Buffer) {
     await rm(tmp, { force: true });
   }
 }
-function snapshot(
-  this: Matcher,
-  value: string | Buffer,
-  name = autoName(typeof value === 'string' ? 'txt' : 'bin'),
-) {
+function snapshot(this: Matcher, value: string | Buffer, name = autoName(typeof value === 'string' ? 'txt' : 'bin')) {
   if (info().project.ignoreSnapshots) {
     return ignored(this);
   }
@@ -96,8 +92,7 @@ function compare(a: PNG, b: PNG, options: Shot) {
   const pixels = pixelmatch(a.data, b.data, null, width, height, { threshold: options.threshold ?? 0.2 });
   const ratio = options.maxDiffPixelRatio;
   return (
-    pixels <=
-    Math.min(options.maxDiffPixels ?? (ratio === undefined ? 0 : Infinity), (ratio ?? 1) * width * height)
+    pixels <= Math.min(options.maxDiffPixels ?? (ratio === undefined ? 0 : Infinity), (ratio ?? 1) * width * height)
   );
 }
 function shotOptions(input: string | Shot, opts: Shot) {
@@ -210,8 +205,7 @@ async function aria(
   if (info().project.ignoreSnapshots) {
     return ignored(this);
   }
-  const file =
-    typeof input === 'object' && !(input instanceof RegExp) ? info().snapshotPath(input.name) : undefined;
+  const file = typeof input === 'object' && !(input instanceof RegExp) ? info().snapshotPath(input.name) : undefined;
   if (file && update && !this.isNot) {
     await atomic(file, await target.ariaSnapshot());
   }
@@ -285,7 +279,8 @@ function matchers(target: object, subject: unknown, owner?: ActiveTest, check?: 
       }
       return (...args: unknown[]) => {
         try {
-          const result: unknown = Reflect.apply(value, receiver, args);
+          const title = `Expect "${owner ? 'soft ' : ''}${negated ? 'not.' : ''}${String(key)}"`;
+          const result: unknown = step(title, 'expect', () => Reflect.apply(value, receiver, args));
           return owner && result instanceof Promise ? result.catch((e) => owner.record(e)) : result;
         } catch (e) {
           if (!owner) {

@@ -16,10 +16,10 @@ import {
 } from './dsl.ts';
 import { install, collect, CommonJS } from './loader.ts';
 import { join } from 'node:path';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, rmdir } from 'node:fs/promises';
 import { isolateEnv, loadingEnv } from './isolation.ts';
 import { pool } from './client.ts';
-import { Fixtures, Scope, fixtureScope } from './fixtures.ts';
+import { Artifacts, Fixtures, Scope, fixtureScope } from './fixtures.ts';
 import { discover, initialize, finish, defaults, type Case, type Plan } from './plan.ts';
 
 export type Attempt = { id: Identity; test: Case; next: number };
@@ -40,13 +40,19 @@ export type Outcome = {
   bodyStart?: number;
   bodyEnd?: number;
 };
-export type Request = { kind: 'discover' | 'setup' | 'close' | 'resume' } | { kind: 'attempt'; attempt: Attempt };
+export type Request =
+  | { kind: 'discover' | 'close' | 'resume' }
+  | { kind: 'setup'; vars: NodeJS.ProcessEnv }
+  | { kind: 'attempt'; attempt: Attempt };
 export type Reply = { kind: 'plan'; plan: Plan } | { kind: 'result'; outcome: Outcome } | { kind: 'closed' };
 const bodies = new Set<ActiveTest>();
 let peakOverlap = 0;
 async function bounded(info: ActiveTest, task: () => Promise<void>) {
   const timeout = Promise.withResolvers<never>();
-  const timer = setTimeout(() => timeout.reject(new Deadline('Teardown timeout')), info.teardownBudget());
+  const timer = setTimeout(
+    () => timeout.reject(new Deadline(info.hook ? info.timeoutMessage() : 'Teardown timeout')),
+    info.teardownBudget(),
+  );
   try {
     await Promise.race([task(), timeout.promise]);
   } catch (e) {
@@ -56,6 +62,8 @@ async function bounded(info: ActiveTest, task: () => Promise<void>) {
   }
 }
 class Slot {
+  reported?: number;
+  artifacts = new Artifacts();
   env = { ...process.env };
   scratch?: string;
   async workspace(id: Identity) {
@@ -73,9 +81,13 @@ class Slot {
     if (fixtures) {
       const { info } = fixtures;
       await active.run(info, async () => {
-        await bounded(info, () => this.after(fixtures, [...this.opened].reverse(), 'afterAll'));
+        await this.after(fixtures, [...this.opened].reverse(), 'afterAll');
         this.opened.clear();
-        await bounded(info, () => this.scope.close(info));
+        await this.scope.close(info, true);
+        clearTimeout(info.timer);
+        if (this.reported !== undefined) {
+          for (const unowned of info.errors.slice(this.reported)) parentPort?.postMessage({ unowned });
+        }
       });
       this.previous = undefined;
     }
@@ -107,7 +119,7 @@ class Slot {
     for (const suite of spec.suites) {
       entered.unshift(suite);
       for (const fn of suite.beforeEach) {
-        await fixtures.invoke(fn);
+        await fixtures.invoke(fn, 'beforeEach');
       }
     }
   }
@@ -120,7 +132,7 @@ class Slot {
         this.opened.add(suite);
         try {
           for (const fn of suite.beforeAll) {
-            await fixtures.invoke(fn, true);
+            await fixtures.invoke(fn, 'beforeAll');
           }
         } catch (e) {
           if (e instanceof Skip) {
@@ -136,7 +148,7 @@ class Slot {
   async after(fixtures: Fixtures, hooks: Suite[], kind: 'afterAll' | 'afterEach') {
     for (const fn of hooks.flatMap((s) => s[kind])) {
       try {
-        await fixtures.invoke(fn, kind === 'afterAll');
+        await fixtures.invoke(fn, kind);
       } catch (e) {
         fixtures.info.record(e instanceof Skip ? Error(`Cannot skip in ${kind}`) : e);
       }
@@ -158,6 +170,7 @@ class Slot {
       this.scope = new Scope();
     }
     this.profile = profile;
+    this.reported = undefined;
     return (this.previous = new Fixtures(this.scope, info, spec.definitions, options, overrides));
   }
   async execute(info: ActiveTest, { test, next }: Attempt) {
@@ -167,6 +180,7 @@ class Slot {
     checkPath(info.outputDir);
     info.createdOutput = !!(await mkdir(info.outputDir, { recursive: true, mode: 0o700 }));
     const fixtures = await this.fixtures(info, spec);
+    const save = await this.artifacts.begin(info, fixtures.options);
     info.expectedStatus = test.fail ? 'failed' : 'passed';
     info.slowed = test.slowed;
     info.setTimeout(test.timeout);
@@ -201,20 +215,20 @@ class Slot {
       bodies.delete(info);
       clearTimeout(info.timer);
       info.teardownEnd = Date.now() + (info.timeout || 30000);
-      await step('After Hooks', 'hook', () => bounded(info, () => this.after(fixtures, entered, 'afterEach')));
+      await step('After Hooks', 'hook', async () => {
+        await bounded(info, () => this.after(fixtures, entered, 'afterEach'));
+        await fixtures.local.close(info);
+        await this.finishSuites(info, fixtures, next);
+      });
     }
     clearTimeout(info.timer);
-    await bounded(info, () => fixtures.local.close(info));
-    const following = info.status === info.expectedStatus || info.status === 'skipped' ? this.specs[next] : null;
-    const closing = [...this.opened].reverse().filter((s) => !following?.suites.includes(s));
-    info.teardownEnd = undefined;
-    await bounded(info, () => this.after(fixtures, closing, 'afterAll'));
-    for (const s of closing) {
-      this.opened.delete(s);
-    }
+    if (test.skip) await this.finishSuites(info, fixtures, next);
     if (info.status === 'passed' && info.expectedStatus === 'failed') {
       info.errors.push(Error('Expected to fail, but passed.'));
     }
+    if (info.status !== 'skipped' && info.status !== info.expectedStatus)
+      await step('Worker Cleanup', 'hook', () => this.close());
+    await bounded(info, save);
     if (info.status !== 'skipped' && info.status !== info.expectedStatus) {
       await this.dispose();
       slots.delete(info.parallelIndex);
@@ -233,6 +247,13 @@ class Slot {
       peakOverlap,
     };
   }
+  async finishSuites(info: ActiveTest, fixtures: Fixtures, next: number) {
+    const following = info.status === info.expectedStatus || info.status === 'skipped' ? this.specs[next] : null;
+    const closing = [...this.opened].reverse().filter((s) => !following?.suites.includes(s));
+    info.teardownEnd = undefined;
+    await this.after(fixtures, closing, 'afterAll');
+    for (const s of closing) this.opened.delete(s);
+  }
 }
 let plan: Plan;
 const slots = new Map<number, Slot>();
@@ -250,6 +271,7 @@ async function handle(request: Request): Promise<Reply> {
     return { kind: 'plan', plan };
   }
   if (request.kind === 'setup') {
+    Object.assign(process.env, request.vars);
     await initialize();
     return { kind: 'closed' };
   }
@@ -277,12 +299,17 @@ async function attempt(task: Attempt): Promise<Reply> {
   const info = new ActiveTest(id, plan, slot.env, await slot.workspace(id));
   const current = slot;
   const outcome = await active.run(info, () => current.execute(info, task));
+  current.reported = info.errors.length;
   if (
     info.createdOutput &&
     (plan.preserveOutput === 'never' ||
       (plan.preserveOutput === 'failures-only' && info.status === info.expectedStatus))
   ) {
     await rm(id.outputDir, { recursive: true, force: true });
+  } else if (info.createdOutput) {
+    await rmdir(id.outputDir).catch((e) => {
+      if (!['ENOENT', 'ENOTEMPTY'].includes(e.code)) throw e;
+    });
   }
   return { kind: 'result', outcome };
 }

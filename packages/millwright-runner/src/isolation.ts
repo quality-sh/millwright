@@ -30,10 +30,7 @@ export function isolateEnv() {
   );
 }
 export function validate(options?: BrowserContextOptions) {
-  if (
-    flags.includes('--strict-isolation') &&
-    (options?.ignoreHTTPSErrors || options?.clientCertificates?.length)
-  ) {
+  if (flags.includes('--strict-isolation') && (options?.ignoreHTTPSErrors || options?.clientCertificates?.length)) {
     throw Error('Strict isolation disallows ignoreHTTPSErrors and clientCertificates');
   }
 }
@@ -46,9 +43,7 @@ export function checkOptions(value: unknown) {
     flags.includes('--strict-isolation') &&
     'args' in value &&
     Array.isArray(value.args) &&
-    value.args.some((a) =>
-      /^--(?:ignore-certificate-errors(?:-spki-list)?|allow-insecure-localhost)(?:=|$)/.test(a),
-    )
+    value.args.some((a) => /^--(?:ignore-certificate-errors(?:-spki-list)?|allow-insecure-localhost)(?:=|$)/.test(a))
   ) {
     throw Error('Strict isolation disallows insecure browser arguments');
   }
@@ -84,16 +79,26 @@ function eventArgs(method: string, event: unknown, args: unknown[]) {
   return args;
 }
 const owners = new WeakMap<object, number>();
-function created(method: string, value: unknown) {
+export const observe = new WeakMap<object, (context: BrowserContext, owned?: Page) => Promise<void>>();
+function contextObject(value: object): value is BrowserContext {
+  return 'pages' in value && 'tracing' in value;
+}
+function pageObject(value: object): value is Page {
+  return 'context' in value && typeof value.context === 'function';
+}
+async function created(method: string, value: unknown) {
   if (!(value instanceof Object)) return value;
-  const owner = active.getStore()?.workerIndex;
-  if (owner !== undefined) {
-    if (method === 'newContext') owners.set(value, owner);
-    if (method === 'newPage' && 'context' in value && typeof value.context === 'function') {
-      owners.set(value.context(), owner);
-    }
+  const current = active.getStore();
+  const result = wrap(value);
+  if (current && method === 'newContext' && contextObject(value)) {
+    owners.set(value, current.workerIndex);
+    await observe.get(current)?.(wrap(value));
   }
-  return wrap(value);
+  if (current && method === 'newPage' && pageObject(value)) {
+    owners.set(value.context(), current.workerIndex);
+    await observe.get(current)?.(wrap(value.context()), wrap(value));
+  }
+  return result;
 }
 function output(method: string, event: unknown, result: unknown): unknown {
   if ((method === 'browser' || method === 'context') && result instanceof Object) {
@@ -104,11 +109,26 @@ function output(method: string, event: unknown, result: unknown): unknown {
   }
   if (['pages', 'contexts'].includes(method) && Array.isArray(result)) {
     const owner = active.getStore()?.workerIndex;
-    return result.filter(v => method === 'pages' || owners.get(v) === owner).map(wrap);
+    return result.filter((v) => method === 'pages' || owners.get(v) === owner).map(wrap);
   }
   return result instanceof Object ? (facades.get(result) ?? result) : result;
 }
 export const beforeClose = new WeakMap<object, () => Promise<void>>();
+export const tracingOwners = new WeakSet<object>();
+function managedTracing(tracing: object) {
+  return new Proxy(tracing, {
+    get(target, key) {
+      if (['start', 'stop', 'startChunk', 'stopChunk'].includes(String(key)))
+        return async () => {
+          throw Error(
+            'Tracing is already started by the test runner. Set trace to "off" to use context.tracing manually.',
+          );
+        };
+      const value = Reflect.get(target, key);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
 function wrap<T extends object>(target: T): T;
 function wrap(target: object): object {
   const existing = facades.get(target);
@@ -151,18 +171,14 @@ function wrap(target: object): object {
     const value = args[i];
     if (typeof value === 'function') {
       args[i] = handler(method, event, value);
-    } else if (
-      value &&
-      typeof value === 'object' &&
-      'predicate' in value &&
-      typeof value.predicate === 'function'
-    ) {
+    } else if (value && typeof value === 'object' && 'predicate' in value && typeof value.predicate === 'function') {
       args[i] = { ...value, predicate: handler(method, event, value.predicate) };
     }
   }
   const proxy = new Proxy(target, {
     get(obj, key) {
       const value: unknown = Reflect.get(obj, key);
+      if (key === 'tracing' && value instanceof Object && tracingOwners.has(proxy)) return managedTracing(value);
       if (typeof value !== 'function') {
         return value;
       }

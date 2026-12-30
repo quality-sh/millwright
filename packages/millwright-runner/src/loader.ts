@@ -75,29 +75,46 @@ function project(name: string, parent: string | undefined) {
 }
 function syntax(text: string) {
   try {
-    const tokens = Array.from(tokenizer(text, { ecmaVersion: 'latest', sourceType: 'module' }), (t) =>
-      t.type.label === 'name' ? text.slice(t.start, t.end) : t.type.label,
-    );
+    const raw = Array.from(tokenizer(text, { ecmaVersion: 'latest', sourceType: 'module' }));
+    const tokens = raw.map((t) => (t.type.label === 'name' ? text.slice(t.start, t.end) : t.type.label));
     const require =
       tokens.some((t, i) => t === 'require' && tokens[i + 1] === '(' && tokens[i - 1] !== '.') &&
       !tokens.some((t, i) => t === 'require' && ['const', 'let', 'var', 'import', 'as'].includes(tokens[i - 1]));
     const esm = tokens.some((t, i) => t === 'export' || (t === 'import' && tokens[i + 1] !== '('));
-    return { require, esm };
+    const index = tokens.findIndex((t, i) => t === 'module' && tokens.slice(i + 1, i + 4).join('') === '.exports=');
+    return {
+      require,
+      esm,
+      dirname: tokens.includes('__dirname'),
+      filename: tokens.includes('__filename'),
+      assignment: index < 0 ? undefined : [raw[index].start, raw[index + 3].end],
+    };
   } catch {
     return;
   }
 }
-function transform(file: string, text: string) {
-  const parsed = syntax(text);
-  if (!parsed?.esm && !file.endsWith('x')) {
-    return;
-  }
-  const prelude = parsed?.require
+function preamble(parsed: ReturnType<typeof syntax>) {
+  let prelude = parsed?.require
     ? `import {createRequire as mwCreateRequire} from 'node:module';const require=mwCreateRequire(import.meta.url);`
     : '';
+  if (parsed?.assignment) {
+    if (parsed.dirname) prelude += 'const __dirname=import.meta.dirname;';
+    if (parsed.filename) prelude += 'const __filename=import.meta.filename;';
+  }
+  return prelude;
+}
+function transform(file: string, text: string) {
+  const parsed = syntax(text);
+  if (!parsed?.esm && !file.endsWith('x') && !(file.endsWith('.ts') && parsed?.assignment)) {
+    return;
+  }
+  if (parsed?.assignment) {
+    const [start, end] = parsed.assignment;
+    text = text.slice(0, start) + 'export default ' + text.slice(end);
+  }
   return {
     format: /\.tsx?$/.test(file) ? 'module-typescript' : 'module',
-    source: prelude + text,
+    source: preamble(parsed) + text,
     shortCircuit: true,
   };
 }
