@@ -30,7 +30,9 @@ async function main() {
   delete env.ADMIN_PASSWORD;
   const args = invocation(env);
   args.push('datasourceConfigPage.spec.ts', `--workers=${W}`, '--retries=0', `--reporter=${join(__dirname, 'reporter.cjs')}`);
-  if (env.MW_SUITE !== 'full') {
+  if (env.MW_SUITE === 'joint') {
+    args.push('--repeat-each=43', '--timeout=90000');
+  } else if (env.MW_SUITE !== 'full') {
     args.push('--grep', '^.*invalid credentials should return an error$', `--repeat-each=${W}`);
   }
   const child = spawn(process.execPath, args, { env, stdio: ['ignore', 'ignore', 'pipe'] });
@@ -51,10 +53,11 @@ function invocation(env) {
     return [join(env.RUNNER_TEMP, 'patched-baseline/packages/millwright/bin/millwright.mjs'),
       'test', '--worker-isolation=virtual', '--browser-roots=1', '--lazy-paint', '--asset-cache'];
   }
-  assert.ok(['B', 'C'].includes(ARM));
+  assert.ok(['B', 'C'].includes(ARM) || (env.MW_SUITE === 'joint' && ['D', 'J'].includes(ARM)));
   Object.assign(env, { MW_SUT_ORIGIN: TARGET_URL, MW_ROOTS: '1', MW_RENDERER_LIMIT: '8', MW_REQUIRE_CBOR: '1' });
   const args = [join(__dirname, '../../millwright/bin/millwright.mjs'), 'test'];
-  if (ARM === 'C') { args.push('--pack-renderers'); }
+  if (ARM !== 'B') { args.push('--pack-renderers'); }
+  if (ARM === 'D') { args.push('--adaptive'); }
   return args;
 }
 main()

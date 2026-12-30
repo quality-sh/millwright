@@ -80,6 +80,21 @@ class Admission {
 }
 type Claim = { action: 'done' | 'wait' | 'stop' } | { action: 'run'; group_key: string; lease_id: number };
 type Acknowledgment = { accepted: boolean; stop: boolean };
+type BenchmarkPolicy = {
+  full(): boolean;
+  reserve(ready: Map<string, Group>): Group | undefined;
+  complete(group: Group): void;
+  sample(): void;
+  finish(): void;
+};
+async function benchmarkPolicy(plan: Plan): Promise<BenchmarkPolicy | undefined> {
+  if (env.MW_SUITE !== 'joint' || env.ARM !== 'J') return;
+  if (env.MILLWRIGHT_COORDINATOR_URL || flags.includes('--adaptive')) {
+    throw Error('Joint benchmark requires local scheduling without AIMD');
+  }
+  const adapter = new URL('../../../millwright-runner/bench/joint.mjs', import.meta.url);
+  return (await import(adapter.href)).createPolicy(plan, env);
+}
 class Queue {
   groups: Map<string, Group>;
   url = env.MILLWRIGHT_COORDINATOR_URL?.replace(/\/+$/, '');
@@ -117,9 +132,9 @@ class Queue {
     }));
     await this.post('register', { groups, max_failures });
   }
-  async claim() {
+  async claim(policy?: BenchmarkPolicy) {
     if (!this.url) {
-      const group = this.groups.values().next().value;
+      const group = policy ? policy.reserve(this.groups) : this.groups.values().next().value;
       if (group) {
         this.groups.delete(group.key);
         return { group, id: 0 };
@@ -203,6 +218,7 @@ export async function schedule(
   plan: Plan,
   run: (group: Group, slot: number, stop: () => boolean, defer: (retry: Group) => void) => Promise<number>,
 ) {
+  const policy = await benchmarkPolicy(plan);
   const queue = new Queue(plan.groups);
   await queue.register(plan.maxFailures);
   const adaptive = flags.includes('--adaptive');
@@ -215,13 +231,16 @@ export async function schedule(
     change.resolve();
     change = Promise.withResolvers<void>();
   }
+  function blocked(slot: number) {
+    return policy?.full() || (adaptive && gate && slot >= gate.target);
+  }
   async function loop(slot: number) {
     while (!stopping && !queue.stopped && !drained) {
-      if (adaptive && gate && slot >= gate.target) {
+      if (blocked(slot)) {
         await change.promise;
         continue;
       }
-      const lease = await queue.claim();
+      const lease = await queue.claim(policy);
       if (!lease) {
         if (!queue.url && active > 0) {
           await change.promise;
@@ -253,6 +272,7 @@ export async function schedule(
         }
       }).finally(() => {
         active--;
+        policy?.complete(group);
         wake();
       });
       failures += count;
@@ -262,20 +282,35 @@ export async function schedule(
       }
     }
   }
-  const timer = adaptive
-    ? setInterval(() => {
+  let timer: NodeJS.Timeout | undefined;
+  let sensorError: unknown;
+  try {
+    await gate?.send('init', { workers: plan.workers });
+    if (policy) {
+      timer = setInterval(() => {
+        try {
+          policy.sample();
+        } catch (error) {
+          sensorError = error;
+          queue.stopped = true;
+          clearInterval(timer);
+        }
+        wake();
+      }, 1000);
+    } else if (adaptive) {
+      timer = setInterval(() => {
         gate?.send('sample').then(wake, () => {
           queue.stopped = true;
           wake();
         });
-      }, 250)
-    : undefined;
-  try {
-    await gate?.send('init', { workers: plan.workers });
+      }, 250);
+    }
     await Promise.all(Array.from({ length: plan.workers }, (_, slot) => loop(slot)));
     clearInterval(timer);
+    if (sensorError) throw sensorError;
     await gate?.send('stats');
     await gate?.send('quit');
+    policy?.finish();
     return failures;
   } finally {
     queue.stopped = true;

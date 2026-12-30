@@ -1,6 +1,11 @@
 name: Strict two-VM four-arm Grafana showdown
 on:
   workflow_dispatch:
+    inputs:
+      joint:
+        description: Compare packed fixed, AIMD and frozen joint scheduling on matched Grafana queues
+        type: boolean
+        default: false
 concurrency: mw-bench-named-tunnel
 permissions:
   contents: read
@@ -88,7 +93,17 @@ jobs:
           export MW_BIN="$PWD/target/release" NODE_PATH="$RUNNER_TEMP/grafana/node_modules"
           export MW_REAL_CHROME="$HOME/.cache/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-linux64/chrome-headless-shell"
           test -x "$MW_BIN/mw-asset-proxy"
+      - name: Build and check the frozen scheduler adapter
+        if: inputs.joint
+        run: |
+          rustup target add wasm32-unknown-unknown
+          rustc --target=wasm32-unknown-unknown --edition=2021 --crate-type=cdylib -O \
+            packages/millwright-runner/bench/joint.rs -o target/release/joint.wasm
+          cd packages/millwright-runner
+          node --test bench/joint.test.mjs
+          python3 -B -m unittest discover -s test -p bench_test.py
       - name: Build the pinned patched baseline
+        if: ${{ !inputs.joint }}
         run: |
           baseline="$RUNNER_TEMP/patched-baseline"
           sha=5707a27cb8bc9095bc6f5d1691c9d9f56f4ade74
@@ -111,6 +126,7 @@ jobs:
       - name: Verify separate hosts and run the scaling and compatibility matrices
         env:
           CF_BENCH_AUTH: ${{ secrets.CF_BENCH_AUTH }}
+          MW_JOINT_MATRIX: ${{ inputs.joint && '1' || '0' }}
         run: |
           unset GH_TOKEN
           export MW_SHOWDOWN=1

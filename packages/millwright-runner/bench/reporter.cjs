@@ -16,7 +16,9 @@ module.exports = class Reporter {
     emit({ diagnostic: diagnostic(error) });
   }
   onBegin(config, suite) {
-    emit({ total: suite.allTests().length, workers: config.workers });
+    const tests = suite.allTests();
+    const keys = process.env.MW_SUITE === 'joint' ? tests.map(test => attemptKey(test, { retry: 0 })) : undefined;
+    emit({ total: tests.length, workers: config.workers, keys });
   }
   onTestBegin(test, result) {
     emit({

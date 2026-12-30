@@ -32,13 +32,25 @@ JS
 echo '+cpu +memory' | sudo tee /sys/fs/cgroup/cgroup.subtree_control
 arms='A B C'
 widths='16 32 64 128'
-if [[ ${MW_SHOWDOWN:-0} == 1 ]]; then
+if [[ ${MW_JOINT_MATRIX:-0} == 1 ]]; then
+  test -x "$MW_BIN/millwright-sched"
+  test -s "$MW_BIN/joint.wasm"
+  export MILLWRIGHT_SCHED="$MW_BIN/millwright-sched"
+  widths='32 64 128'
+elif [[ ${MW_SHOWDOWN:-0} == 1 ]]; then
   arms='A P B C'
   widths+=' 3'
 fi
 for W in $widths; do
   export MW_SUITE=scale
-  if [[ $W == 3 ]]; then
+  if [[ ${MW_JOINT_MATRIX:-0} == 1 ]]; then
+    export MW_SUITE=joint
+    case "$W" in
+      32) arms='C D J' ;;
+      64) arms='D J C' ;;
+      128) arms='J C D' ;;
+    esac
+  elif [[ $W == 3 ]]; then
     arms='A B C'
     export MW_SUITE=full
   fi
@@ -48,6 +60,7 @@ for W in $widths; do
     echo 8589934592 | sudo tee "$BENCH_CGROUP/memory.max"
     echo 0 | sudo tee "$BENCH_CGROUP/memory.swap.max"
     echo '400000 100000' | sudo tee "$BENCH_CGROUP/cpu.max"
+    if [[ $MW_SUITE == joint ]]; then grep -q '^some .*total=' "$BENCH_CGROUP/cpu.pressure"; fi
     python3 "$here/measure.py"
     rm -f auth.json
     sudo rmdir "$BENCH_CGROUP"
@@ -59,7 +72,11 @@ from pathlib import Path
 rows = [json.loads(p.read_text()) for p in Path('/tmp/mw-results').glob('*.json')]
 showdown = os.getenv('MW_SHOWDOWN') == '1'
 expected = {(w,a) for w in [16,32,64,128] for a in ('APBC' if showdown else 'ABC')}
-if showdown:
+if os.getenv('MW_JOINT_MATRIX') == '1':
+    expected = {(w,a) for w in (32,64,128) for a in 'CDJ'}
+    assert len({r['catalog_hash'] for r in rows}) == 1 and all(r['catalog'] == 129 for r in rows)
+    assert all(Path(f"/tmp/mw-results/{w}-J.json.joint").exists() for w in (32,64,128))
+elif showdown:
     expected.update((3,a) for a in 'ABC')
 assert {(r['W'],r['arm']) for r in rows} == expected
 assert any(r["catalog"] for r in rows), "No arm reached test discovery"
