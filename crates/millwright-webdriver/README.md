@@ -6,6 +6,23 @@ per session. `--roots=2` distributes sessions across two Chromium processes.
 Each root has its own temporary profile for its lifetime. A disconnected
 root is replaced when the next session requests its slot.
 
+The listener binds to `127.0.0.1`. Requests must omit `Origin` and send one
+`Host` header. The default hosts are `localhost`, `127.0.0.1` and `[::1]`.
+Use `--allowed-hosts=grid.example.org,driver.example.org` to allow additional
+host names. POST accepts JSON with or without a media type. Commands without
+parameters, such as Back, also accept an empty POST.
+
+Set `--download-root=/absolute/directory` to allow clients to select existing
+subdirectories with `goog:chromeOptions.prefs["download.default_directory"]`.
+The driver rejects parent components and resolves symlinks before checking the
+configured root. Without this option clients cannot set a download directory.
+
+In per-session contexts `se:cdp` is a bearer URL for a limited set of page
+commands. Keep the full URL private. Connect without an `Origin` header. The
+socket binds to the selected page at connection time; a later window switch
+does not retarget that socket. Packed mode omits this capability and rejects
+custom download paths, proxy settings and insecure certificate overrides.
+
 For a trusted, single-origin application:
 
 ```sh
@@ -19,7 +36,8 @@ options to retain per-session browser contexts. HTTPS uses an ephemeral
 loopback certificate pinned in Chromium; the upstream connection uses
 normal certificate validation.
 
-Packed mode shares a browser context and opts out of site isolation trials.
+Packed mode opens a new window on demand instead of warming tabs that could
+steal input focus. It shares a browser context and opts out of site isolation trials.
 It is intended for trusted test code. The renderer limit is a per-root
 Chromium hint, not a hard PID limit. Session hosts isolate origin storage,
 and attached pages allow requests to their session and the script cache.

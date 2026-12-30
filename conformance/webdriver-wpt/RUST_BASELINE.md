@@ -1,4 +1,81 @@
-# Rust WebDriver Classic: 3,652 of 3,654 oracle passes retained (99.95%)
+# Rust WebDriver Classic
+
+[Enterprise isolation run 52647922549](https://github.com/quality-sh/millwright/actions/runs/52647922549)
+tested `734cde4b6527c8814cb9843d71cd7c093b02b289` on `exp/rust-wd-enterprise`.
+The matrix uses ten shards per arm at WPT `2c2e79b60e1c9448fe1bd76a8e851215fe6d038f`
+with ChromeDriver and Chrome Headless Shell `151.0.7922.34`. The WPT client
+sends its own headers. The runner no longer patches `HTTPConnection.request`.
+
+All 20 shards passed. Both arms completed the same 3,954 cases with no errors,
+skips, restarts or watchdog timeouts. **The parity job failed** on four IDs.
+
+| Classic | Pass | Fail | Error | Skip |
+|---|---:|---:|---:|---:|
+| ChromeDriver | 3,653 | 301 | 0 | 0 |
+| Rust | 3,821 | 133 | 0 | 0 |
+
+Both passed 3,649 cases (99.89% of ChromeDriver passes). Rust alone passed
+172, ChromeDriver alone passed 4, and neither passed 129.
+
+Compared by case ID with [52625839900](https://github.com/quality-sh/millwright/actions/runs/52625839900),
+Rust gained nine passes and lost three (net +6). The gains cover five cookie
+commands in a removed frame, a modified array iterator, wheel and pointer
+interleaving, window closure on pointer down, and double-click reset. ChromeDriver
+lost `classic/send_alert_text/send.py::test_send_alert_text[]` between runs.
+
+The three Rust regressions are the `accept and notify`, `dismiss and notify`
+and `ignore` variants of
+`classic/new_session/unhandled_prompt_behavior.py::test_beforeunload_prompts_always_automatically_accepted`.
+The pinned tests require successful navigation and no remaining alert regardless
+of the requested handler. The driver instead reports `unexpected alert open`
+for notification policies and leaves an ignored prompt open. The fourth
+ChromeDriver-only pass is the existing `classic/new_session/websocket_url.py::test_bidi_upgrade`.
+The scoped CDP socket does not implement BiDi.
+
+```sh
+gh run download 52647922549 -D /tmp/mw-rust-wpt-enterprise-v2
+python3 conformance/webdriver-wpt/score.py /tmp/mw-rust-wpt-enterprise-v2 10
+```
+
+The scorer writes `gaps.txt` and returns 1 for the four unmatched IDs.
+
+## Local checks
+
+The release built with the locked dependency graph. All 90 workspace tests
+passed with ignored browser cases enabled. Formatting and Clippy with warnings
+denied passed. Both unmodified Selenium 4.36.0 clients passed (JS 7/7, Python
+5/5), as did `options.mjs` and the 21 tests in `enterprise.py`.
+
+The enterprise suite needs a writable `DOWNLOAD_ROOT` matching the driver's
+`--download-root`, plus `openssl` for the temporary self-signed TLS fixture.
+
+```sh
+export DOWNLOAD_ROOT=$(mktemp -d)
+PORT=4444 target/release/millwright-webdriver --download-root="$DOWNLOAD_ROOT"
+```
+
+From `conformance/webdriver-wpt`, with the driver and matching ChromeDriver
+started under `taskset -c 4,5`, `CHROME_BIN` and `ORACLE_BIN` pointing to the
+same Headless Shell, and `DRIVER` the absolute path to the release binary:
+
+```sh
+uv run --no-project --with selenium==4.36.0 python enterprise.py http://127.0.0.1:4444
+taskset -c 4,5 uv run --no-project --with selenium==4.36.0 python diff_pbt.py --seed 151 --count 60
+taskset -c 4,5 uv run --no-project --with selenium==4.36.0 python diff_pbt.py --seed 151 --count 60 --pack-renderers "$DRIVER"
+```
+
+Seed 151 completed 60 per-context sequences (1,820 steps) and 60 packed
+sequences (1,789 steps) pinned to CPUs 4 and 5. Each run recorded 46 Date
+serialization differences and no other differences in the generated steps.
+
+The differential check compares HTTP status, WebDriver errors, selected command
+results and DOM/cookie observations after each step. It counts one explicit
+serialization difference separately: ChromeDriver returns `{}` for `new Date(0)`;
+Rust calls the inherited `toJSON` and returns `1970-01-01T00:00:00.000Z`.
+Packed sequences use the single-origin fixture. Cross-site frames run in the
+per-context sequences.
+
+## Historical enterprise run: 3,652 of 3,654 oracle passes retained (99.95%)
 
 [Enterprise run 52625839900](https://github.com/quality-sh/millwright/actions/runs/52625839900)
 tested `471e00bcb811baa62a7a287ea1e6d6799ce1fbc0` on `exp/rust-wd-enterprise`.
@@ -23,16 +100,16 @@ regression. The original ten groups below account for 190 recoveries:
 19 cookies, 10 pen/touch, 9 click scrolling, 9 collections, 9 permissions,
 8 Send Keys and 8 frame validation. Rust recovered 69 of the other 71.
 
-## Two remaining ChromeDriver-only passes
+### Two ChromeDriver-only passes in the historical run
 
 - `classic/new_session/websocket_url.py::test_bidi_upgrade`: no BiDi `webSocketUrl`.
-  The session's `se:cdp` URL connects to the initial page's CDP endpoint.
+  At that revision, the session exposed the initial page CDP endpoint.
 - `classic/release_actions/sequence_tentative.py::test_release_mouse_sequence_resets_dblclick_state[without release actions]`:
   Rust emits an extra `dblclick` across consecutive action sequences.
 
-## Verification and reproduction
+### Historical verification and reproduction
 
-The pinned WPT client omits the JSON media type. `run.py` supplies
+The pinned WPT client omits the JSON media type. That revision of `run.py` supplied
 `Content-Type: application/json` on WebDriver POSTs missing that header on
 both arms. The upstream tests, request bodies and response scoring are
 unchanged. The initial [transport failure](https://github.com/quality-sh/millwright/actions/runs/52622267120)
