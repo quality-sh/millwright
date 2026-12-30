@@ -1,4 +1,4 @@
-use crate::{bidi::script, Session};
+use crate::{bidi::script, chrome_options::ChromeOptions};
 use millwright_engine::{
     browser::{LoadStrategy, Page},
     invalid, text, Fault, Result,
@@ -19,7 +19,12 @@ fn info(tree: &Value, depth: u64) -> Value {
     json!({"context":frame["id"],"url":frame["url"],"children":children,"userContext":"default","clientWindow":frame["id"],"originalOpener":null})
 }
 
-pub async fn tree(page: &mut Page, p: &Value) -> Result {
+pub async fn target(page: &Page, options: &ChromeOptions, handle: &str) -> Result<Page> {
+    let target = page.target(handle).await?;
+    options.apply(&target).await?;
+    Ok(target)
+}
+pub async fn tree(page: &Page, options: &ChromeOptions, p: &Value) -> Result {
     let depth = p
         .get("maxDepth")
         .map(|d| d.as_u64().ok_or_else(invalid))
@@ -31,7 +36,7 @@ pub async fn tree(page: &mut Page, p: &Value) -> Result {
     };
     let mut contexts = Vec::new();
     for handle in handles {
-        let target = page.target(&handle).await?;
+        let target = target(page, options, &handle).await?;
         let tree = target.call("Page.getFrameTree", json!({})).await?;
         let mut root = info(&tree["frameTree"], depth);
         root["parent"] = Value::Null;
@@ -40,24 +45,19 @@ pub async fn tree(page: &mut Page, p: &Value) -> Result {
     Ok(json!({"contexts":contexts}))
 }
 
-pub async fn create(session: &mut Session, p: &Value) -> Result {
+pub async fn create(page: &Page, options: &ChromeOptions, p: &Value) -> Result {
     let window = match text(&p["type"])? {
         "tab" => false,
         "window" => true,
         _ => return Err(invalid()),
     };
     if let Some(reference) = p.get("referenceContext") {
-        if !session
-            .page
-            .handles()
-            .contains(&text(reference)?.to_owned())
-        {
+        if !page.handles().contains(&text(reference)?.to_owned()) {
             return Err(Fault::new("no such window"));
         }
     }
-    let id = session.page.create(window).await?;
-    let page = session.page.target(&id).await?;
-    session.options.apply(&page).await?;
+    let id = page.create(window).await?;
+    target(page, options, &id).await?;
     Ok(json!({"context":id}))
 }
 
@@ -90,10 +90,30 @@ pub async fn command(mut page: Page, method: Operation, p: &Value) -> Result {
                     .await?;
                 json!(page.loader())
             };
+            let tree = page.call("Page.getFrameTree", json!({})).await?;
+            let frame = &tree["frameTree"]["frame"];
+            let url = if navigation.is_null() || navigation == frame["loaderId"] {
+                format!(
+                    "{}{}",
+                    text(&frame["url"])?,
+                    frame["urlFragment"].as_str().unwrap_or_default()
+                )
+            } else {
+                url.to_owned()
+            };
             Ok(json!({"navigation":navigation,"url":url}))
         }
         Operation::CaptureScreenshot => {
-            let format = match p["format"]["type"].as_str().unwrap_or("image/png") {
+            let origin = p.get("origin").map(text).transpose()?.unwrap_or("viewport");
+            if !matches!(origin, "document" | "viewport") {
+                return Err(invalid());
+            }
+            let format = match p
+                .get("format")
+                .map(|f| text(&f["type"]))
+                .transpose()?
+                .unwrap_or("image/png")
+            {
                 "image/png" => "png",
                 "image/jpeg" => "jpeg",
                 "image/webp" => "webp",
@@ -107,7 +127,37 @@ pub async fn command(mut page: Page, method: Operation, p: &Value) -> Result {
                     .ok_or_else(invalid)?;
                 options["quality"] = json!((100.0 * q).round() as u32);
             }
-            if p["origin"] == "document" {
+            if let Some(clip) = p.get("clip") {
+                match text(&clip["type"])? {
+                    "box" => {
+                        let mut rect = json!({"scale":1});
+                        for key in ["x", "y", "width", "height"] {
+                            let n = clip[key].as_f64().ok_or_else(invalid)?;
+                            if matches!(key, "width" | "height") && n <= 0.0 {
+                                return Err(invalid());
+                            }
+                            rect[key] = json!(n);
+                        }
+                        if origin == "viewport" {
+                            let metrics = page.call("Page.getLayoutMetrics", json!({})).await?;
+                            for (key, offset) in [("x", "pageX"), ("y", "pageY")] {
+                                rect[key] = json!(
+                                    rect[key].as_f64().unwrap()
+                                        + metrics["cssVisualViewport"][offset]
+                                            .as_f64()
+                                            .unwrap_or_default()
+                                );
+                            }
+                        }
+                        options["clip"] = rect;
+                        options["captureBeyondViewport"] = json!(origin == "document");
+                    }
+                    "element" if clip["element"]["sharedId"].is_string() => {
+                        return Err(Fault::new("unsupported operation"))
+                    }
+                    _ => return Err(invalid()),
+                }
+            } else if origin == "document" {
                 let metrics = page.call("Page.getLayoutMetrics", json!({})).await?;
                 options["clip"] = metrics["cssContentSize"].clone();
                 options["clip"]["scale"] = json!(1);
@@ -126,7 +176,8 @@ pub async fn command(mut page: Page, method: Operation, p: &Value) -> Result {
             let expression=match text(&locator["type"])?{
                 "css"=>format!("Array.from(document.querySelectorAll({selector})).slice(0,{max})"),
                 "xpath"=>format!("(()=>{{const s=document.evaluate({selector},document,null,7);return Array.from({{length:Math.min(s.snapshotLength,{max})}},(_,i)=>s.snapshotItem(i))}})()"),
-                _=>return Err(Fault::new("unsupported operation"))
+                "innerText"|"accessibility"|"context"=>return Err(Fault::new("unsupported operation")),
+                _=>return Err(invalid())
             };
             let result = script::execute(
                 &page,

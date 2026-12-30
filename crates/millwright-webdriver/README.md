@@ -14,7 +14,10 @@ parameters, such as Back, also accept an empty POST.
 
 Request `webSocketUrl: true` in New Session for a session-scoped BiDi
 socket. Connect to the returned URL without `Origin`. The session ID in
-the URL grants access. Deleting the session closes all its sockets.
+the URL grants access. Packed mode rejects `webSocketUrl: true`.
+Deleting the session closes all its sockets. Each isolated session allows
+eight sockets, each with up to 16 commands in flight and 128 subscriptions.
+Match replies by command ID. A slow reader can miss events during bursts.
 Subscriptions belong to one connection and support `log.entryAdded`,
 `network.beforeRequestSent` and `network.responseCompleted`.
 
@@ -23,7 +26,8 @@ The core subset includes `session.status`, `session.subscribe`,
 navigation, tree inspection, screenshots and CSS/XPath lookup. Use a
 top-level context ID as `target.context` for `script.evaluate` and
 `script.callFunction`. A node's `sharedId` works as a function argument
-in its originating context. Run the live Selenium test with:
+in its originating document. Named script sandboxes are unsupported.
+Run the live Selenium test with:
 
 ```sh
 uv run --no-project --with selenium==4.36.0 python conformance/webdriver-wpt/bidi.py http://127.0.0.1:4444

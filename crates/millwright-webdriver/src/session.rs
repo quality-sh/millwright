@@ -569,11 +569,8 @@ impl Session {
             ("GET", ["window", "handles"]) => return Ok(json!(self.page.handles())),
             ("POST", ["window"]) => {
                 let handle = text(&b["handle"])?;
-                let fresh = !self.page.attached(handle);
                 self.page.switch(handle).await?;
-                if fresh {
-                    self.options.apply(&self.page).await?;
-                }
+                self.options.apply(&self.page).await?;
                 self.loader = self.page.loader();
                 self.prompt_text = None;
                 self.frames.clear();

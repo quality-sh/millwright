@@ -41,6 +41,7 @@ impl FaultResponse for Fault {
             | E::NoSuchAlert
             | E::NoSuchCookie
             | E::NoSuchElement
+            | E::NoSuchNode
             | E::NoSuchFrame
             | E::NoSuchShadowRoot
             | E::NoSuchWindow => StatusCode::NOT_FOUND,
@@ -86,6 +87,30 @@ struct Server {
     config: Config,
     pool: browser::Pool,
     sessions: Sessions,
+}
+impl Server {
+    async fn register(self: &Arc<Self>, id: String, mut s: Session) {
+        let disconnected = s.page.on_disconnect();
+        let (done, closed) = tokio::sync::oneshot::channel();
+        s.session_end = Some(done);
+        let weak = Arc::downgrade(self);
+        let session_id = id.clone();
+        self.sessions
+            .0
+            .lock()
+            .await
+            .insert(id, Arc::new(AsyncMutex::new(Some(s))));
+        tokio::spawn(async move {
+            tokio::select! {
+                _=closed=>(),
+                _=disconnected=>{
+                    if let Some(server)=weak.upgrade(){
+                        server.sessions.0.lock().await.remove(&session_id);
+                    }
+                }
+            }
+        });
+    }
 }
 async fn route(
     State(server): State<Arc<Server>>,
@@ -161,7 +186,7 @@ async fn route(
                 let port = host.port_u16().unwrap_or(server.config.port);
                 result["capabilities"]["webSocketUrl"] =
                     json!(format!("ws://{}:{port}/session/{id}", host.host()));
-                s.bidi = Some(bidi::Endpoint::new(&s.page));
+                s.bidi = Some(bidi::Endpoint::new());
             }
             if !packed {
                 result["capabilities"]["se:cdp"] = json!(format!(
@@ -170,27 +195,7 @@ async fn route(
                     s.ticket.encoded()
                 ));
             }
-            let disconnected = s.page.on_disconnect();
-            let (done, closed) = tokio::sync::oneshot::channel();
-            s.session_end = Some(done);
-            let weak = Arc::downgrade(&server);
-            let session_id = id.clone();
-            server
-                .sessions
-                .0
-                .lock()
-                .await
-                .insert(id, Arc::new(AsyncMutex::new(Some(s))));
-            tokio::spawn(async move {
-                tokio::select! {
-                    _=closed=>(),
-                    _=disconnected=>{
-                        if let Some(server)=weak.upgrade(){
-                            server.sessions.0.lock().await.remove(&session_id);
-                        }
-                    }
-                }
-            });
+            server.register(id, s).await;
             result
         }
         (verb, ["session", id, path @ ..]) => {
@@ -250,6 +255,14 @@ async fn gateway(
     s.ticket.upgrade(&token, &s.page, req)
 }
 fn application(pool: browser::Pool, config: Config) -> Router {
+    routes(Arc::new(Server {
+        pool,
+        config,
+        sessions: Sessions::default(),
+    }))
+}
+fn routes(server: Arc<Server>) -> Router {
+    let config = server.config.clone();
     let classic = |state, method, uri, headers, body| async move {
         route(state, method, uri, headers, body)
             .await
@@ -262,11 +275,7 @@ fn application(pool: browser::Pool, config: Config) -> Router {
             axum::routing::get(bidi::upgrade).fallback(classic),
         )
         .fallback(classic)
-        .with_state(Arc::new(Server {
-            pool,
-            config: config.clone(),
-            sessions: Sessions::default(),
-        }))
+        .with_state(server)
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(axum::middleware::from_fn_with_state(config, guard))
 }

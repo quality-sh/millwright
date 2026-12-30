@@ -46,25 +46,55 @@ fn events(p: &Value) -> Result<HashSet<Event>> {
     }
     Ok(selected)
 }
-struct Subscription {
-    contexts: Option<HashSet<String>>,
-    events: HashSet<Event>,
-}
-#[derive(Default)]
-pub struct Subscriptions {
-    active: HashMap<String, Subscription>,
-    pending: HashMap<(String, String), Value>,
-}
-impl Subscriptions {
-    pub fn subscribe(&mut self, p: &Value, handles: &[String]) -> Result {
+pub struct Subscription(HashMap<Event, Option<HashSet<String>>>);
+impl Subscription {
+    pub fn parse(p: &Value, handles: &[String]) -> Result<Self> {
         let events = events(p)?;
         let contexts = p.get("contexts").map(strings).transpose()?;
         if contexts.iter().flatten().any(|id| !handles.contains(id)) {
             return Err(Fault::new("no such window"));
         }
+        Ok(Self(
+            events
+                .into_iter()
+                .map(|event| (event, contexts.clone()))
+                .collect(),
+        ))
+    }
+    pub fn includes(&self, target: &str) -> bool {
+        self.0.keys().any(|&e| self.matches(target, e))
+    }
+    fn matches(&self, target: &str, event: Event) -> bool {
+        self.0
+            .get(&event)
+            .is_some_and(|scope| scope.as_ref().is_none_or(|ids| ids.contains(target)))
+    }
+}
+#[derive(Default)]
+pub struct Subscriptions {
+    active: HashMap<String, Subscription>,
+    pending: indexmap::IndexMap<(String, String), Value>,
+}
+impl Subscriptions {
+    pub fn accepts(&self, target: &str, method: &str) -> bool {
+        self.active.values().any(|s| match method {
+            "Runtime.consoleAPICalled" | "Runtime.exceptionThrown" => s.matches(target, Event::Log),
+            "Network.requestWillBeSent" => {
+                s.matches(target, Event::Before) || s.matches(target, Event::Completed)
+            }
+            _ => s.matches(target, Event::Completed),
+        })
+    }
+    #[cfg(test)]
+    fn subscribe(&mut self, p: &Value, handles: &[String]) -> Result {
+        self.insert(Subscription::parse(p, handles)?)
+    }
+    pub fn insert(&mut self, sub: Subscription) -> Result {
+        if self.active.len() >= 128 {
+            return Err(Fault::internal("Too many subscriptions"));
+        }
         let id = Uuid::new_v4().to_string();
-        self.active
-            .insert(id.clone(), Subscription { contexts, events });
+        self.active.insert(id.clone(), sub);
         Ok(json!({"subscription":id}))
     }
     pub fn unsubscribe(&mut self, p: &Value) -> Result {
@@ -77,19 +107,33 @@ impl Subscriptions {
         } else {
             let remove = events(p)?;
             let contexts = p.get("contexts").map(strings).transpose()?;
-            if remove.iter().any(|e| {
-                !self
-                    .active
-                    .values()
-                    .any(|s| s.contexts == contexts && s.events.contains(e))
-            }) {
-                return Err(invalid());
+            for e in &remove {
+                let mut scopes = self.active.values().filter_map(|s| s.0.get(e));
+                let covered = match &contexts {
+                    None => scopes.any(Option::is_none),
+                    Some(ids) => ids
+                        .iter()
+                        .all(|id| scopes.clone().flatten().any(|set| set.contains(id))),
+                };
+                if !covered {
+                    return Err(invalid());
+                }
             }
             self.active.retain(|_, s| {
-                if s.contexts == contexts {
-                    s.events.retain(|e| !remove.contains(e))
-                }
-                !s.events.is_empty()
+                s.0.retain(|event, scope| {
+                    if !remove.contains(event) {
+                        return true;
+                    }
+                    match (scope, &contexts) {
+                        (None, None) => false,
+                        (Some(set), Some(ids)) => {
+                            set.retain(|id| !ids.contains(id));
+                            !set.is_empty()
+                        }
+                        _ => true,
+                    }
+                });
+                !s.0.is_empty()
             });
         }
         self.pending.retain(|(target, _), _| {
@@ -113,8 +157,9 @@ impl Subscriptions {
                     "Network.requestWillBeSent" => {
                         let params = request(target, p);
                         if wants(Event::Completed) {
+                            self.pending.shift_remove(&key);
                             if self.pending.len() >= 4096 {
-                                self.pending.clear()
+                                self.pending.shift_remove_index(0);
                             }
                             self.pending.insert(key, params.clone());
                         }
@@ -126,7 +171,7 @@ impl Subscriptions {
                         return None;
                     }
                     "Network.loadingFinished" => {
-                        let mut params = self.pending.remove(&key)?;
+                        let mut params = self.pending.shift_remove(&key)?;
                         if params["response"].is_null() {
                             return None;
                         }
@@ -135,7 +180,7 @@ impl Subscriptions {
                         (Event::Completed, params)
                     }
                     "Network.loadingFailed" => {
-                        self.pending.remove(&key);
+                        self.pending.shift_remove(&key);
                         return None;
                     }
                     _ => return None,
@@ -146,20 +191,41 @@ impl Subscriptions {
         wants(kind).then(|| json!({"type":"event","method":kind.name(),"params":params}))
     }
 }
-impl Subscription {
-    fn matches(&self, target: &str, event: Event) -> bool {
-        self.events.contains(&event)
-            && self
-                .contexts
-                .as_ref()
-                .is_none_or(|contexts| contexts.contains(target))
-    }
-}
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+pub fn display(arg: &Value) -> String {
+    if let Some(v) = arg.get("value") {
+        return v
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| v.to_string());
+    }
+    arg["description"]
+        .as_str()
+        .or(arg["unserializableValue"].as_str())
+        .or(arg["subtype"].as_str())
+        .or(arg["type"].as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+pub fn primitive(arg: &Value) -> Value {
+    let mut v = json!({"type":arg.get("subtype").unwrap_or(&arg["type"])});
+    if let Some(value) = arg
+        .get("value")
+        .or(arg.get("unserializableValue"))
+        .filter(|v| !v.is_null())
+    {
+        v["value"] = if v["type"] == "bigint" {
+            json!(value.as_str().unwrap_or_default().trim_end_matches('n'))
+        } else {
+            value.clone()
+        };
+    }
+    v
 }
 fn log(target: &str, p: &Value) -> Value {
     let mut entry = json!({"source":{"context":target,"realm":target},"timestamp":p["timestamp"].as_f64().unwrap_or_default() as u64});
@@ -180,33 +246,8 @@ fn log(target: &str, p: &Value) -> Value {
             "debug" => "debug",
             _ => "info",
         });
-        entry["text"] = json!(args
-            .clone()
-            .map(|arg| arg["value"]
-                .as_str()
-                .or(arg["description"].as_str())
-                .unwrap_or_else(|| if arg["type"] == "undefined" {
-                    "undefined"
-                } else {
-                    ""
-                })
-                .to_owned())
-            .collect::<Vec<_>>()
-            .join(" "));
-        entry["args"] = Value::Array(
-            args.map(|arg| {
-                let mut v = json!({"type":arg.get("subtype").unwrap_or(&arg["type"])});
-                if let Some(value) = arg
-                    .get("value")
-                    .or(arg.get("unserializableValue"))
-                    .filter(|v| !v.is_null())
-                {
-                    v["value"] = value.clone()
-                }
-                v
-            })
-            .collect(),
-        );
+        entry["text"] = json!(args.clone().map(display).collect::<Vec<_>>().join(" "));
+        entry["args"] = Value::Array(args.map(primitive).collect());
     }
     entry
 }
@@ -223,7 +264,7 @@ fn request(target: &str, p: &Value) -> Value {
     let navigation = (p["type"] == "Document").then_some(&p["loaderId"]);
     json!({"context":target,"timestamp":time,"navigation":navigation,"isBlocked":false,"redirectCount":0,
         "initiator":{"type":p["initiator"]["type"]},"request":{"request":p["requestId"],"url":r["url"],"method":r["method"],
-        "headers":headers(&r["headers"]),"cookies":[],"headersSize":0,"bodySize":r["postData"].as_str().map(str::len),
+        "headers":headers(&r["headers"]),"cookies":[],"headersSize":0,"bodySize":r["postData"].as_str().map_or(0,str::len),
         "destination":"","initiatorType":p["initiator"]["type"],"timings":{"timeOrigin":time,"requestTime":0,
         "redirectStart":0,"redirectEnd":0,"fetchStart":0,"dnsStart":0,"dnsEnd":0,"connectStart":0,"connectEnd":0,
         "tlsStart":0,"requestStart":0,"responseStart":0,"responseEnd":0}}})
@@ -231,5 +272,71 @@ fn request(target: &str, p: &Value) -> Value {
 fn response(r: &Value) -> Value {
     json!({"url":r["url"],"status":r["status"],"statusText":r["statusText"],"protocol":r["protocol"],"mimeType":r["mimeType"],
         "fromCache":r["fromDiskCache"]==true||r["fromPrefetchCache"]==true,"headers":headers(&r["headers"]),
-        "headersSize":null,"bodySize":null,"content":{"size":0}})
+        "headersSize":0,"bodySize":0,"content":{"size":0}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{log, request, response, Event, Subscriptions};
+    use serde_json::json;
+
+    #[test]
+    fn console_and_network_wire_values() {
+        let entry = log(
+            "a",
+            &json!({"args":[{"type":"boolean","value":false},{"type":"object","subtype":"null","value":null},{"type":"bigint","unserializableValue":"42n","description":"42n"}]}),
+        );
+        assert_eq!(entry["text"], "false null 42n");
+        assert_eq!(entry["args"][2], json!({"type":"bigint","value":"42"}));
+        assert_eq!(request("a", &json!({}))["request"]["bodySize"], 0);
+        for field in ["headersSize", "bodySize"] {
+            assert_eq!(response(&json!({}))[field], 0);
+        }
+    }
+
+    #[test]
+    fn remove_one_context_for_one_event() {
+        let mut s = Subscriptions::default();
+        s.subscribe(
+            &json!({"contexts":["a","b"],"events":["network"]}),
+            &["a".into(), "b".into()],
+        )
+        .unwrap();
+        let remove = json!({"contexts":["a"],"events":["network.beforeRequestSent"]});
+        s.unsubscribe(&remove).unwrap();
+        assert!(s.unsubscribe(&remove).is_err());
+        let sub = s.active.values().next().unwrap();
+        assert!(!sub.matches("a", Event::Before));
+        assert!(sub.matches("a", Event::Completed));
+        assert!(sub.matches("b", Event::Before));
+    }
+
+    #[test]
+    fn pending_overflow_evicts_only_the_oldest_request() {
+        let mut s = Subscriptions::default();
+        s.subscribe(&json!({"events":["network.responseCompleted"]}), &[])
+            .unwrap();
+        for i in 0..4096 {
+            s.pending.insert(("a".into(), i.to_string()), json!({}));
+        }
+        s.event(&super::Observation {
+            target: "a".into(),
+            method: "Network.requestWillBeSent".into(),
+            params: json!({"requestId":"new"}),
+        });
+        assert_eq!(s.pending.len(), 4096);
+        assert!(!s.pending.contains_key(&("a".into(), "0".into())));
+        assert!(s.pending.contains_key(&("a".into(), "1".into())));
+        assert!(s.pending.contains_key(&("a".into(), "new".into())));
+    }
+
+    #[test]
+    fn bounded_subscriptions() {
+        let mut s = Subscriptions::default();
+        let p = json!({"events":["log"]});
+        for _ in 0..128 {
+            s.subscribe(&p, &[]).unwrap();
+        }
+        assert!(s.subscribe(&p, &[]).is_err());
+    }
 }

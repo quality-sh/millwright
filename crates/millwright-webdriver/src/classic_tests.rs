@@ -420,6 +420,22 @@ fn options_fallback() {
 }
 
 #[test]
+// @provenance verification: examples
+// @provenance rule: rule_mw_webdriver_context
+fn packed_rejects_bidi_before_allocation() {
+    let caps = json!({"alwaysMatch":{"webSocketUrl":true}});
+    assert!(capabilities::select_for(&caps, "151", None, true).is_err());
+    assert!(capabilities::select_for(&caps, "151", None, false).is_ok());
+    let fallback = json!({"firstMatch":[{"webSocketUrl":true},{"webSocketUrl":false}]});
+    assert_eq!(
+        capabilities::select_for(&fallback, "151", None, true)
+            .unwrap()
+            .0["webSocketUrl"],
+        false
+    );
+}
+
+#[test]
 fn packed_options_fail_before_allocation() {
     let temp = tempfile::tempdir().unwrap();
     for request in [

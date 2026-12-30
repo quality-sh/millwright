@@ -140,6 +140,9 @@ pub fn select_for(
 ) -> Result<(Value, ChromeOptions, ContextOptions)> {
     let caps = caps.as_object().ok_or_else(invalid)?;
     let always = validate(caps.get("alwaysMatch").unwrap_or(&json!({})), root, packed)?;
+    if packed && always["webSocketUrl"] == true {
+        return Err(invalid());
+    }
     let default = json!([{}]);
     let choices = caps
         .get("firstMatch")

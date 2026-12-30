@@ -523,7 +523,7 @@ impl WorkStealCoordinator {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ClaimDecision, GroupSpec, WorkStealCoordinator};
 
     struct XorShift64(u64);
     impl XorShift64 {
