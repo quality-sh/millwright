@@ -25,6 +25,20 @@ struct Motion<'a> {
     target: (f64, f64),
     duration: u64,
 }
+#[derive(Default)]
+struct Uploads(Vec<tempfile::TempDir>);
+
+impl Drop for Uploads {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let dirs = std::mem::take(&mut self.0);
+                handle.spawn_blocking(move || drop(dirs));
+            }
+        }
+    }
+}
+
 pub struct Session {
     pub ticket: browser::Ticket,
     loader: Option<String>,
@@ -40,7 +54,7 @@ pub struct Session {
     input: input::Input,
     pub prompt: Value,
     prompt_text: Option<String>,
-    uploads: Vec<tempfile::TempDir>,
+    uploads: Uploads,
 }
 impl Session {
     pub fn new(page: Page) -> Self {
@@ -59,7 +73,7 @@ impl Session {
             input: Default::default(),
             prompt: Value::Null,
             prompt_text: None,
-            uploads: vec![],
+            uploads: Uploads::default(),
         }
     }
     pub fn set_timeouts(&mut self, b: &Value) -> Result {
@@ -226,10 +240,7 @@ impl Session {
     }
     async fn resolve_prompt(&mut self, d: Value) -> Result<()> {
         let action = if d["type"] == "beforeunload" {
-            self.prompt["beforeUnload"]
-                .as_str()
-                .or_else(|| self.prompt["default"].as_str())
-                .unwrap_or("accept")
+            "accept"
         } else {
             self.prompt
                 .as_str()
@@ -254,7 +265,7 @@ impl Session {
         Ok(Value::Null)
     }
     async fn upload(&mut self, b: Value) -> Result {
-        if self.uploads.len() >= 128 {
+        if self.uploads.0.len() >= 128 {
             return Err(invalid());
         }
         let (dir, path, size) = tokio::task::spawn_blocking(move || Self::extract(&b))
@@ -264,7 +275,7 @@ impl Session {
             return Err(invalid());
         }
         self.upload_bytes += size;
-        self.uploads.push(dir);
+        self.uploads.0.push(dir);
         Ok(path)
     }
     fn extract(b: &Value) -> Result<(tempfile::TempDir, Value, u64)> {

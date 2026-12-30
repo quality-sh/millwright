@@ -72,7 +72,7 @@
       if (Array.isArray(v) || v instanceof NodeList || v instanceof HTMLCollection ||
           v instanceof DOMTokenList || v instanceof FileList || Object.prototype.toString.call(v) === '[object Arguments]')
         return apply(arrayMap, v, [x => clone(x, input, ancestors)]);
-      if (!input && typeof v.toJSON === 'function') return clone(v.toJSON(), false, ancestors);
+      if (!input && Object.prototype.hasOwnProperty.call(v, 'toJSON') && typeof v.toJSON === 'function') return clone(v.toJSON(), false, ancestors);
       const result = {}, keys = ownKeys(v);
       for (let i = 0; i < keys.length; ++i) {
         const k = keys[i];

@@ -331,6 +331,41 @@ async fn burst_close_crash_and_timeout() {
     assert_eq!(peer.await.unwrap(), 64);
 }
 
+pub fn frame_initialized(state: &mut state::State, sid: &str) {
+    state.initialized.insert(sid.into());
+}
+
+#[tokio::test(start_paused = true)]
+async fn early_frame_world_waits_for_injection() {
+    let (page, mut requests, state, events) = closing_page();
+    {
+        let mut state = state.lock().unwrap();
+        state.event(
+            "Target.attachedToTarget",
+            "s",
+            &json!({"sessionId":"child","targetInfo":{"targetId":"iframe","type":"iframe"}}),
+        );
+        state.event("Runtime.executionContextCreated", "child", &json!({"context":{"uniqueId":"world","auxData":{"frameId":"iframe","isDefault":true}}}));
+    }
+    let call = tokio::spawn(async move {
+        page.frame_call(&["iframe".into()], "Runtime.evaluate", json!({}))
+            .await
+    });
+    let (msg, reply) = requests.recv().await.unwrap();
+    assert_eq!(msg["method"], "DOM.getFrameOwner");
+    reply.send(Ok(json!({}))).unwrap();
+    events.send("child", CdpEvent::Ready);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(requests.is_empty());
+    frame_initialized(&mut state.lock().unwrap(), "child");
+    events.send("child", CdpEvent::Ready);
+    let (msg, reply) = requests.recv().await.unwrap();
+    assert_eq!(msg["method"], "Runtime.evaluate");
+    assert_eq!(msg["params"]["uniqueContextId"], "world");
+    reply.send(Ok(json!(42))).unwrap();
+    assert_eq!(call.await.unwrap().unwrap(), json!(42));
+}
+
 #[tokio::test(start_paused = true)]
 async fn packed_frame_is_configured_before_resume() {
     let (page, mut requests, state, _) = closing_page();
@@ -353,8 +388,8 @@ async fn packed_frame_is_configured_before_resume() {
         "Network.enable",
         "Network.setBlockedURLs",
         "Page.enable",
-        "Runtime.enable",
         "Page.addScriptToEvaluateOnNewDocument",
+        "Runtime.enable",
         "Target.setAutoAttach",
         "Runtime.runIfWaitingForDebugger",
     ] {

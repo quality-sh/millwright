@@ -47,7 +47,15 @@ impl Ticket {
             loop {
                 tokio::select! {
                     msg=client.next()=>{
-                        let Some(Ok(Message::Text(body)))=msg else{break};
+                        let body = match msg {
+                            Some(Ok(Message::Text(body))) => body,
+                            Some(Ok(Message::Ping(data))) => {
+                                if client.send(Message::Pong(data)).await.is_err() { break }
+                                continue
+                            }
+                            Some(Ok(Message::Pong(_))) => continue,
+                            _ => break,
+                        };
                         let Ok(v)=serde_json::from_str::<Value>(&body) else{break};
                         if !allowed(&v){
                             let error=json!({"id":v["id"],"error":{"code":-32601,"message":"Command not available"}});
@@ -55,7 +63,15 @@ impl Ticket {
                         }else if chrome.send(Message::Text(v.to_string().into())).await.is_err(){break}
                     }
                     msg=chrome.next()=>{
-                        let Some(Ok(Message::Text(body)))=msg else{break};
+                        let body = match msg {
+                            Some(Ok(Message::Text(body))) => body,
+                            Some(Ok(Message::Ping(data))) => {
+                                if chrome.send(Message::Pong(data)).await.is_err() { break }
+                                continue
+                            }
+                            Some(Ok(Message::Pong(_))) => continue,
+                            _ => break,
+                        };
                         if client.send(Message::Text(body)).await.is_err(){break}
                     }
                 }

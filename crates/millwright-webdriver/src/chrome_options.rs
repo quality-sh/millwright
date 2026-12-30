@@ -219,6 +219,9 @@ impl ChromeOptions {
                 json!({"behavior":"allow","downloadPath":dir}),
             )
             .await?;
+        } else if !page.packed() {
+            page.context_command("Browser.setDownloadBehavior", json!({"behavior":"deny"}))
+                .await?;
         }
         Ok(())
     }

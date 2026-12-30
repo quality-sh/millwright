@@ -158,6 +158,7 @@ async fn detached_child_interrupts_pending_evaluation() {
             "child",
             &json!({"context":{"uniqueId":"realm","auxData":{"isDefault":true,"frameId":"f"}}}),
         );
+        browser::simulation::frame_initialized(&mut registry, "child");
     }
     let peer = tokio::spawn(async move {
         let (request, mut reply) = requests.recv().await.unwrap();

@@ -121,7 +121,8 @@ impl Cdp {
                             .as_str()
                             .filter(|child| {
                                 (source.is_some() || waiting)
-                                    && state.initialized.insert((*child).to_owned())
+                                    && !state.initialized.contains(*child)
+                                    && state.attaching.insert((*child).to_owned())
                             })
                             .map(|child| (child.to_owned(), source, rules, waiting))
                     } else {
@@ -221,19 +222,20 @@ impl Cdp {
                 .await?;
         }
         self.send("Page.enable", json!({}), Some(sid)).await?;
-        self.send("Runtime.enable", json!({}), Some(sid)).await?;
         self.send(
             "Page.addScriptToEvaluateOnNewDocument",
             json!({"source":source,"runImmediately":true}),
             Some(sid),
         )
         .await?;
+        self.send("Runtime.enable", json!({}), Some(sid)).await?;
         self.send("Target.setAutoAttach",json!({"autoAttach":true,"waitForDebuggerOnStart":packed,"flatten":true,"filter":[{"type":"iframe"}]}),Some(sid)).await?;
         {
             let mut state = self.state.lock().unwrap();
             if !state.top.contains_key(sid) {
                 return Err(Fault::new("no such window"));
             }
+            state.attaching.remove(sid);
             state.initialized.insert(sid.into());
         }
         self.loads.send(sid, CdpEvent::Ready);
@@ -689,7 +691,11 @@ impl Page {
             let events = self.cdp.loads.subscribe(&sid);
             let world = {
                 let state = self.cdp.state.lock().unwrap();
-                state.worlds.get(&(sid.clone(), frame.clone())).cloned()
+                if state.initialized.contains(&sid) {
+                    state.worlds.get(&(sid.clone(), frame.clone())).cloned()
+                } else {
+                    None
+                }
             };
             if let Some(world) = world {
                 params["uniqueContextId"] = json!(world);

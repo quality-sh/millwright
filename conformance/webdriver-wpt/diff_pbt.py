@@ -39,7 +39,6 @@ class Driver:
         assert caps["browserVersion"] == VERSION, caps
         if oracle:
             assert caps["chrome"]["chromedriverVersion"].split()[0] == VERSION
-        self.tabs = [self.call("GET", "window")[1]]
         self.elements = []
         self.shadow = "missing"
         self.caps = caps
@@ -214,14 +213,6 @@ def compare(args, url, sequence):
             assert "se:cdp" not in drivers[1].caps
         for index, op in enumerate(["navigate", *sequence]):
             observations = [(d.step(op, url), d.snapshot()) for d in drivers]
-            if (
-                op == "date"
-                and observations[0][1] == observations[1][1]
-                and [item[0] for item in observations]
-                == [[(200, None), {}], [(200, None), "1970-01-01T00:00:00.000Z"]]
-            ):
-                args.date_differences += 1
-                continue
             if observations[0] != observations[1]:
                 return index, observations
     return None
@@ -326,7 +317,6 @@ def main():
     parser.add_argument("--count", type=int, default=50)
     parser.add_argument("--pack-renderers", metavar="WEBDRIVER_BINARY")
     args = parser.parse_args()
-    args.date_differences = 0
     rng = random.Random(args.seed)
     url = fixture(packed=bool(args.pack_renderers))
     coverage = Counter()
@@ -352,7 +342,7 @@ def main():
                 )
             coverage.update(op.split(":")[0] for op in ["navigate", *sequence])
     print(
-        f"{args.count} sequences, {coverage.total()} steps, seed {args.seed}, ChromeDriver {VERSION}: {args.date_differences} expected Date differences, no other differences",
+        f"{args.count} sequences, {coverage.total()} steps, seed {args.seed}, ChromeDriver {VERSION}: 0 total divergences",
         coverage,
     )
 

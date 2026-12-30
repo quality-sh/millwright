@@ -80,6 +80,11 @@ class Enterprise(unittest.TestCase):
                 )
         socket = websocket.create_connection(ws, suppress_origin=True, timeout=2)
         self.addCleanup(socket.close)
+        socket.ping(b"alive")
+        self.assertEqual(
+            socket.recv_data(control_frame=True), (websocket.ABNF.OPCODE_PONG, b"alive")
+        )
+        socket.pong(b"alive")
         for method in [
             "Runtime.evaluate",
             "Target.getTargets",
@@ -198,16 +203,53 @@ class Enterprise(unittest.TestCase):
         d.switch_to.window(d.current_window_handle)
         self.assertEqual(d.get_window_rect()["width"], 650)
 
-    def test_beforeunload_dismiss(self):
-        options = webdriver.ChromeOptions()
-        options.set_capability("unhandledPromptBehavior", {"beforeUnload": "dismiss"})
-        d = webdriver.Remote(endpoint, options=options)
-        self.addCleanup(d.quit)
-        d.set_page_load_timeout(3)
-        d.get(url + "before")
-        d.find_element(By.TAG_NAME, "input").send_keys("active")
-        d.get(url + "after")
-        self.assertEqual(d.current_url, url + "before")
+    def test_beforeunload_auto_accept(self):
+        for action in (
+            "accept",
+            "dismiss",
+            "ignore",
+            "accept and notify",
+            "dismiss and notify",
+        ):
+            for policy in (action, {"beforeUnload": action}, {"default": action}):
+                with self.subTest(policy=policy):
+                    options = webdriver.ChromeOptions()
+                    options.set_capability("unhandledPromptBehavior", policy)
+                    with webdriver.Remote(endpoint, options=options) as d:
+                        d.set_page_load_timeout(3)
+                        d.get(url + "before")
+                        d.find_element(By.TAG_NAME, "input").send_keys("active")
+                        d.get(url + "after")
+                        self.assertEqual(d.current_url, url + "after")
+
+    def test_http_proxy(self):
+        target = "http://proxy-test.invalid/probe"
+
+        class Proxy(Fixture):
+            def do_GET(self):
+                if self.path != target:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<title>via local proxy</title>")
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as proxy:
+            threading.Thread(target=proxy.serve_forever, daemon=True).start()
+            try:
+                options = webdriver.ChromeOptions()
+                options.set_capability(
+                    "proxy",
+                    dict(
+                        proxyType="manual", httpProxy=f"127.0.0.1:{proxy.server_port}"
+                    ),
+                )
+                with webdriver.Remote(endpoint, options=options) as d:
+                    d.get(target)
+                    self.assertEqual(d.title, "via local proxy")
+            finally:
+                proxy.shutdown()
 
     def test_navigation_strategy(self):
         for strategy, path in [("none", "stall"), ("eager", "eager")]:
@@ -308,8 +350,12 @@ class Enterprise(unittest.TestCase):
 
     def test_serialization(self):
         d = self.start()
+        self.assertEqual(d.execute_script("return new Date(0)"), {})
         self.assertEqual(
-            d.execute_script("return new Date(0)"), "1970-01-01T00:00:00.000Z"
+            d.execute_script("return {toJSON(){return 'custom'}}"), "custom"
+        )
+        self.assertEqual(
+            d.execute_script("return Object.create({toJSON(){return 42}})"), {}
         )
         self.assertEqual(
             d.execute_script("return {window:self,self:self}").keys(),

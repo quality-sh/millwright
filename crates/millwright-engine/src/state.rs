@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub struct State {
+    pub(crate) attaching: HashSet<String>,
     pub(crate) initialized: HashSet<String>,
     pub(crate) sources: HashMap<String, String>,
     pub(crate) loaders: HashMap<String, String>,
@@ -56,6 +57,7 @@ impl State {
             self.dialogs.remove(&s);
             self.finish(&s);
             self.top.remove(&s);
+            self.attaching.remove(&s);
             self.initialized.remove(&s);
             self.sources.remove(&s);
             self.loaders.remove(&s);
