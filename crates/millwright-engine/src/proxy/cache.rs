@@ -124,9 +124,9 @@ pub(super) struct Stats {
     pub bytes_saved: AtomicU64,
     upstream: UpstreamStats,
 }
-const BUCKETS: usize = 2011;
+const WINDOW: usize = 128;
 struct UpstreamStats {
-    times: [AtomicU64; BUCKETS],
+    times: [AtomicU64; WINDOW],
     count: AtomicU64,
     throttled: AtomicU64,
     server_errors: AtomicU64,
@@ -135,7 +135,7 @@ struct UpstreamStats {
 impl Default for UpstreamStats {
     fn default() -> Self {
         Self {
-            times: [const { AtomicU64::new(0) }; BUCKETS],
+            times: [const { AtomicU64::new(0) }; WINDOW],
             count: AtomicU64::default(),
             throttled: AtomicU64::default(),
             server_errors: AtomicU64::default(),
@@ -147,55 +147,66 @@ fn increment(counter: &AtomicU64) {
     let _ = counter.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_add(1)));
 }
 impl UpstreamStats {
-    fn bucket(ms: u64) -> usize {
-        match ms {
-            0..=1000 => ms as usize,
-            1001..=10000 => 900 + ms.div_ceil(10) as usize,
-            _ => 1890 + ms.min(120000).div_ceil(1000) as usize,
+    fn percentiles(&self) -> (u64, u64) {
+        let mut samples = self.times.each_ref().map(|slot| slot.load(Relaxed));
+        samples.sort_unstable();
+        let recent = &samples[samples.partition_point(|&v| v == 0)..];
+        if recent.is_empty() {
+            return (0, 0);
         }
-    }
-    fn percentile(&self, count: u64, p: u64) -> u64 {
-        if count == 0 {
-            return 0;
-        }
-        let rank = (u128::from(count) * u128::from(p)).div_ceil(100) as u64;
-        let mut total = 0u64;
-        for (index, n) in self.times.iter().enumerate() {
-            total = total.saturating_add(n.load(Relaxed));
-            if total >= rank {
-                return match index as u64 {
-                    i @ 0..=1000 => i,
-                    i @ 1001..=1900 => (i - 900) * 10,
-                    i => (i - 1890) * 1000,
-                };
-            }
-        }
-        0
+        let percentile = |p: usize| recent[(recent.len() * p).div_ceil(100) - 1] - 1;
+        (percentile(50), percentile(95))
     }
 }
 impl Stats {
     pub fn observe(&self, ms: u64, code: Option<u16>) {
         let s = &self.upstream;
-        increment(&s.times[UpstreamStats::bucket(ms)]);
+        let index = s.count.fetch_add(1, Relaxed) as usize % WINDOW;
+        s.times[index].store(ms.saturating_add(1), Relaxed);
         match code {
             Some(429) => increment(&s.throttled),
             Some(500..=599) => increment(&s.server_errors),
             None => increment(&s.errors),
             _ => {}
         }
-        increment(&s.count);
     }
     pub fn snapshot(&self) -> Value {
         let s = &self.upstream;
         let count = s.count.load(Relaxed);
+        let (p50, p95) = s.percentiles();
         json!({
             "hit":self.hit.load(Relaxed),"miss":self.miss.load(Relaxed),
             "bypass":self.bypass.load(Relaxed),"bytes_saved":self.bytes_saved.load(Relaxed),
             "upstream_requests":count, "upstream_errors":s.errors.load(Relaxed),
-            "upstream_ttfb_p50_ms":s.percentile(count,50),"upstream_ttfb_p95_ms":s.percentile(count,95),
+            "upstream_ttfb_p50_ms":p50,"upstream_ttfb_p95_ms":p95,
             "status_429":s.throttled.load(Relaxed),"status_5xx":s.server_errors.load(Relaxed)
         })
     }
+}
+#[test]
+fn upstream_detects_late_brownout() {
+    let stats = Stats::default();
+    for _ in 0..10000 {
+        stats.observe(20, Some(200));
+    }
+    for _ in 0..16 {
+        stats.observe(600, Some(200));
+    }
+    let snapshot = stats.snapshot();
+    assert!(snapshot["upstream_ttfb_p95_ms"].as_u64().unwrap() >= 500);
+    assert_eq!(snapshot["upstream_requests"], 10016);
+}
+#[test]
+fn upstream_recovers_after_spike() {
+    let stats = Stats::default();
+    for _ in 0..32 {
+        stats.observe(500, Some(200));
+    }
+    assert_eq!(stats.snapshot()["upstream_ttfb_p95_ms"], 500);
+    for _ in 0..256 {
+        stats.observe(20, Some(200));
+    }
+    assert!(stats.snapshot()["upstream_ttfb_p95_ms"].as_u64().unwrap() <= 50);
 }
 #[test]
 fn upstream_percentiles_and_status_classes() {

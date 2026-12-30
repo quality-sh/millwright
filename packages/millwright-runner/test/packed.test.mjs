@@ -6,6 +6,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { chromium } from 'playwright-core';
 import { launchProfile } from '../src/engine.ts';
 import { packedContext, navigate } from '../src/packed.ts';
 import { beforeClose } from '../src/isolation.ts';
@@ -146,6 +147,52 @@ async function run(t, source, workers = 1, flags = []) {
 }
 
 // @provenance verifies: rule_mw_packed_facade
+test('shared handles and event sources never return the underlying context', native, async (t) => {
+  await run(
+    t,
+    `test('handles',async({page,context})=>{
+    for(const key of ['request','clock'])assert.throws(()=>page[key],/packed/i);
+    function check(p){
+      assert.ok(p.context()===context);
+      assert.throws(()=>p.context().newCDPSession(p),/packed/i);
+      assert.deepEqual(p.context().pages(),[page]);
+    }
+    const load=page.waitForEvent('load');
+    const request=page.waitForEvent('request');
+    const response=await page.goto('/');
+    check(await load);
+    check(response.frame().page());
+    check((await request).frame().page());
+    check(response.request().frame().page());
+    check(page.frameLocator('iframe').locator('body').page());
+    check(page.locator('iframe').contentFrame().owner().page());
+    check(page.locator('iframe').contentFrame().locator('body').page());
+    check((await page.locator('body').all())[0].page());
+    check((await (await page.$('body')).ownerFrame()).page());
+    check((await (await page.locator('iframe').elementHandle()).contentFrame()).page());
+    check((await (await page.frames()[1].frameElement()).ownerFrame()).page());
+    check((await page.requests())[0].frame().page());
+    const msg=page.waitForEvent('console');
+    await page.evaluate(()=>console.log('hello'));
+    check((await msg).page());
+    check((await page.consoleMessages()).at(-1).page());
+    await page.exposeBinding('verify',source=>{
+      assert.ok(source.context===context);
+      check(source.page);check(source.frame.page());
+    });
+    await page.evaluate(()=>window.verify());
+    await page.route('**/probe',(route,req)=>{
+      check(route.request().frame().page());check(req.frame().page());
+      return route.fulfill({body:'ok'});
+    });
+    const probe=page.waitForResponse(r=>{check(r.frame().page());return r.url().endsWith('/probe')});
+    assert.equal(await page.evaluate(()=>fetch('/probe').then(r=>r.text())),'ok');
+    check((await probe).frame().page());
+    check((await page.reload()).frame().page());
+  });`,
+  );
+});
+// @provenance verifies: rule_mw_packed_facade
 test('frame traversal, fluent page methods and popup callbacks stay scoped', native, async (t) => {
   await run(
     t,
@@ -171,6 +218,59 @@ test('frame traversal, fluent page methods and popup callbacks stay scoped', nat
  });`,
   );
 });
+test('blank popup subresources cannot race the origin guard', native, async (t) => {
+  await run(
+    t,
+    `test('subresources',async({page})=>{
+    await page.goto('/');
+    const results=await page.evaluate(url=>{
+      const w=window.open('about:blank');
+      const fetch=w.fetch(url,{mode:'no-cors'}).then(()=>true,()=>false);
+      const image=new Promise(resolve=>{
+        const img=w.document.createElement('img');
+        img.onload=()=>resolve(true);img.onerror=()=>resolve(false);
+        w.document.body.append(img);img.src=url;
+      });
+      return Promise.all([fetch,image]);
+    },baseURL+'/blocked');
+    assert.deepEqual(results,[false,false]);
+  });`,
+  );
+});
+test('noopener links, child frames and immediately closed popups', native, async (t) => {
+  await run(
+    t,
+    `test('children',async({page})=>{
+    await page.goto('/');
+    await page.evaluate(()=>document.querySelector('iframe').removeAttribute('srcdoc'));
+    await page.evaluate(()=>document.querySelector('iframe').src='/allowed');
+    await page.frameLocator('iframe').locator('iframe').waitFor({state:'attached'});
+    await page.evaluate(()=>document.body.innerHTML='<a href="/allowed" target="_blank">open</a>');
+    const child=page.waitForEvent('popup');
+    await page.getByText('open').click();
+    await (await child).locator('iframe').waitFor({state:'attached'});
+    const second=page.waitForEvent('popup');
+    await page.evaluate(()=>{window.open('/allowed','_blank','noopener')});
+    await (await second).locator('iframe').waitFor({state:'attached'});
+    page.on('popup',()=>{});
+    await page.evaluate(()=>window.open('about:blank').close());
+    await page.reload();
+  });`,
+  );
+});
+test('ordinary pooled contexts retain network access', native, async (t) => {
+  const server = createServer((_, res) => res.end('ordinary')).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const packed = await packedContext(browser, { ...options, locale: 'en' }, origin);
+  await packed.newPage();
+  const ordinary = await browser.newPage();
+  const response = await ordinary.goto(`http://127.0.0.1:${server.address().port}`);
+  assert.equal(await response.text(), 'ordinary');
+  await packed.close();
+});
 test('popup first request cannot reach an outside origin', native, async (t) => {
   await run(
     t,
@@ -182,6 +282,7 @@ test('concurrent packed traces each attach a real zip, including early close', n
     t,
     `test.use({trace:'on'});
     for(const i of [0,1])test('trace '+i,async({page,context})=>{
+      assert.ok(page.clock);assert.ok(page.request);
       await page.goto('/');await page.evaluate(()=>fetch('/barrier'));
       if(i===0)await context.close();
     });`,
@@ -270,7 +371,12 @@ test('adaptive proxy samples send deltas and shed on fast errors', native, async
   const source = `process.argv.push('runner','--adaptive');
  const {schedule,proxyTelemetry}=await import('./src/scheduler.ts');
  const done=Promise.withResolvers();let n=0;
- await schedule({workers:8,groups:[{key:'job'}],maxFailures:0},async()=>{await done.promise;return 0},proxyTelemetry(async()=>{if(++n===2)done.resolve();return 'http://127.0.0.1:${server.address().port}'}));`;
+  const sample=proxyTelemetry(async()=>'http://127.0.0.1:${server.address().port}');
+  await schedule({workers:2,groups:[{key:'job'}],maxFailures:0},async()=>{await done.promise;return 0},async()=>{
+    const data=await sample();
+    if(++n===2)setImmediate(done.resolve);
+    return data;
+  });`;
   await promisify(execFile)(process.execPath, ['--input-type=module', '-e', source], {
     timeout: 6000,
     env: { ...process.env, MW_RESULT: cwd + '/result', MILLWRIGHT_SCHED_TRACE: cwd + '/commands' },
@@ -280,7 +386,9 @@ test('adaptive proxy samples send deltas and shed on fast errors', native, async
       .trim()
       .split('\n')
       .map((line) => JSON.parse(line));
-  const samples = (await lines('commands')).filter((c) => c.cmd === 'sample');
+  const commands = await lines('commands');
+  const samples = commands.filter((c) => c.cmd === 'sample');
+  assert.ok(commands.indexOf(samples[1]) < commands.findIndex((c) => c.cmd === 'complete'));
   assert.deepEqual(
     samples.map((s) => [s.status_429, s.status_5xx, s.upstream_errors, s.upstream_ttfb_p95_ms]),
     [
@@ -288,7 +396,8 @@ test('adaptive proxy samples send deltas and shed on fast errors', native, async
       [0, 0, 0, 100],
     ],
   );
-  const [init, sample, second] = await lines('result.aimd');
+  const [init, sample, second, stats] = await lines('result.aimd');
+  assert.ok(stats.shed_events > 0);
   assert.equal(sample.target_workers, Math.max(1, Math.floor(init.target_workers / 2)));
   assert.equal(second.target_workers, sample.target_workers);
 });
