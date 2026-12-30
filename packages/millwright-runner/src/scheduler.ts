@@ -208,6 +208,7 @@ export async function schedule(
   const adaptive = flags.includes('--adaptive');
   const gate = (scheduler = adaptive || env.MILLWRIGHT_SCHED ? new Admission(plan.workers) : undefined);
   let failures = 0;
+  let active = 0;
   let drained = false;
   let change = Promise.withResolvers<void>();
   function wake() {
@@ -222,11 +223,16 @@ export async function schedule(
       }
       const lease = await queue.claim();
       if (!lease) {
+        if (!queue.url && active > 0) {
+          await change.promise;
+          continue;
+        }
         drained = true;
         wake();
         return;
       }
       const { group, id } = lease;
+      active++;
       const count = await queue.execute(group, id, async () => {
         const start = performance.now();
         await gate?.send('dispatch', { slot, job: group.key });
@@ -234,15 +240,20 @@ export async function schedule(
           const pending = [group];
           const defer = (retry: Group) => {
             if (queue.url) pending.push(retry);
-            else { drained = false; queue.groups.set(retry.key, retry); }
+            else {
+              queue.groups.set(retry.key, retry);
+              wake();
+            }
           };
           let failed = 0;
           for (const job of pending) failed += await run(job, slot, () => stopping || (!!queue.url && queue.stopped), defer);
           return failed;
         } finally {
           await gate?.send('complete', { slot, duration_ms: performance.now() - start });
-          wake();
         }
+      }).finally(() => {
+        active--;
+        wake();
       });
       failures += count;
       if (plan.maxFailures && failures >= plan.maxFailures) {

@@ -4,6 +4,7 @@ import { startServers, stopServers } from './server.ts';
 import { spawnSync } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
 import { join } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import { report } from './report.ts';
 import { label, catalog, testId, type Event } from './results.ts';
 import { packed, Supervisor, type Launch } from './engine.ts';
@@ -150,7 +151,7 @@ async function attemptResult(blocked: boolean, attempt: Attempt): Promise<Outcom
 }
 function retries(test: Group['tests'][number], result: Outcome) {
   if (!test.rules) return test.retries;
-  const matches = (re?: RegExp) => !re || result.errors.some(e => new RegExp(re).test(e.message));
+  const matches = (re?: RegExp) => !re || result.errors.some(e => new RegExp(re).test(stripVTControlCharacters(e.message)));
   return Math.max(0, ...test.rules.filter(r => matches(r.condition)).map(r => r.count));
 }
 function unexpected(result: Outcome) {

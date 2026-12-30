@@ -284,6 +284,41 @@ test('deferred retries use the highest matching count on the latest failure', (t
   assert.equal(readFileSync(join(cwd,'order'),'utf8'),'aba');
 });
 
+test('an idle worker picks up a deferred retry before the active lease ends', async () => {
+  const slots = [];
+  await schedule({ groups: [{ key: 'first' }], workers: 2, maxFailures: 0 }, async (job, slot, stop, defer) => {
+    slots.push(slot);
+    if (job.key === 'first') {
+      defer({ key: 'retry' });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(slots, [0, 1]);
+    }
+    return 0;
+  });
+  assert.deepEqual(slots, [0, 1]);
+});
+
+test('two workers run every deferred retry even after the local queue empties', (t) => {
+  const { cwd, run } = project(t, `
+    base('retry', ({}, info) => {
+      if (info.retry < 2) throw Error('temporary');
+    });
+  `);
+  writeFileSync(join(cwd, 'playwright.config.mjs'), `export default {retryStrategy:'deferred', retries:2}`);
+  const { code, results } = run('--workers=2');
+  assert.deepEqual(results.map(r => r.status), ['failed', 'failed', 'passed']);
+  assert.equal(code, 0);
+});
+
+test('conditional retries ignore ANSI colors in assertion messages', (t) => {
+  const { cwd, run } = project(t, `
+    base('colored', ({}, info) => expect(info.retry, 'expected: \\x1b[31mready\\x1b[0m').toBe(1));
+  `);
+  writeFileSync(join(cwd, 'playwright.config.mjs'), `export default {retries:[{condition:/expected: ready/,count:1}]}`);
+  const { results } = run();
+  assert.deepEqual(results.map(r => r.status), ['failed', 'passed']);
+});
+
 test('pooled browser lists only the calling worker’s contexts', (t) => {
   const { run } = project(t, `
     import {writeFileSync,existsSync} from 'node:fs';

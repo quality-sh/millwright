@@ -53,7 +53,7 @@ jobs:
       - name: Run Rust verifier tests on host
         run: cargo test --release ${{ runner.os == 'Windows' && '-p millwright-scheduler' || '--workspace' }}
       - name: Build release millwright-sched binary
-        run: npm run build:rust -- --target ${{ matrix.rust_target }}
+        run: node scripts/build-rust.mjs --target ${{ matrix.rust_target }}
       - name: Stage npm optionalDependency package
         run: |
           node scripts/stage-npm-binary.mjs ${{ matrix.target_key }} target/${{ matrix.rust_target }}/release/${{ matrix.bin_name }}

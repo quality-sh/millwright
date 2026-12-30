@@ -69,7 +69,7 @@ function directories(env: NodeJS.ProcessEnv) {
   dirs.push(...(env.PATH ?? '').split(delimiter).filter(Boolean));
   if (existsSync(join(root, 'crates/millwright-scheduler/Cargo.toml'))) {
     dirs.push(join(root, 'target/release'));
-    if (!existsSync(join(root, 'target/release/millwright-sched'))) {
+    if (!existsSync(join(root, `target/release/millwright-sched${process.platform === 'win32' ? '.exe' : ''}`))) {
       const meta = spawnSync('cargo', ['metadata', '--format-version=1', '--no-deps'], { cwd: root, encoding: 'utf8' });
       if (meta.status === 0) dirs.push(join(JSON.parse(meta.stdout).target_directory, 'release'));
     }
