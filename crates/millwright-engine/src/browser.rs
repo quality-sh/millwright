@@ -660,6 +660,7 @@ impl Page {
         }
         let changes = self.cdp.loads.subscribe(&self.sid);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut checked_owner = false;
         loop {
             let sid = self.frame_session(frames);
             let events = self.cdp.loads.subscribe(&sid);
@@ -673,6 +674,16 @@ impl Page {
                     Err(e) if e.1.contains("uniqueContextId not found") => (),
                     result => return result,
                 }
+            }
+            if !checked_owner && !self.cdp.tx.is_closed() {
+                let parent = self.frame_session(&frames[..frames.len() - 1]);
+                let owner = self
+                    .call_session(&parent, "DOM.getFrameOwner", json!({"frameId":frame}))
+                    .await;
+                if owner.is_err() {
+                    return Err(Fault::new("no such window"));
+                }
+                checked_owner = true;
             }
             tokio::select! {
                 _=changes.recv()=>(),_=events.recv()=>(),

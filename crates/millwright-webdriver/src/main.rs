@@ -92,7 +92,22 @@ async fn route(
     uri: Uri,
     body: Bytes,
 ) -> Result<Response> {
-    let b: Value = if body.is_empty() {
+    let parts: Vec<_> = uri.path().trim_matches('/').split('/').collect();
+    let path = parts.strip_prefix(&["wd", "hub"]).unwrap_or(&parts);
+    let optional_body = matches!(
+        path,
+        ["session", _, "back" | "forward" | "refresh"]
+            | ["session", _, "frame", "parent"]
+            | ["session", _, "alert", "accept" | "dismiss"]
+            | [
+                "session",
+                _,
+                "window",
+                "maximize" | "minimize" | "fullscreen"
+            ]
+            | ["session", _, "element", _, "click" | "clear"]
+    );
+    let b: Value = if body.is_empty() && (method != Method::POST || optional_body) {
         json!({})
     } else {
         serde_json::from_slice(&body).map_err(|_| invalid())?
@@ -100,11 +115,7 @@ async fn route(
     if !b.is_object() {
         return Err(invalid());
     }
-    let parts: Vec<_> = uri.path().trim_matches('/').split('/').collect();
-    let value = match (
-        method.as_str(),
-        parts.strip_prefix(&["wd", "hub"]).unwrap_or(&parts),
-    ) {
+    let value = match (method.as_str(), path) {
         ("GET", ["status"]) => json!({"ready":true,"message":"Millwright"}),
         ("POST", ["session"]) => {
             let root = server.config.root.clone();

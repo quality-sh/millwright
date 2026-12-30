@@ -107,6 +107,56 @@ class Enterprise(unittest.TestCase):
                 with self.assertRaises(InvalidArgumentException):
                     self.start(prefs={"download.default_directory": path})
 
+    def test_padded_frame_clip(self):
+        d = self.start()
+        d.execute_script(
+            "document.documentElement.style.scrollBehavior='smooth';document.querySelector('iframe').style.cssText='display:block;margin-top:1600px;padding:31px 49px;border:6px solid black;width:320px;height:170px'"
+        )
+        d.switch_to.frame(0)
+        d.execute_script(
+            "document.body.style.height='2000px';const b=document.querySelector('button');b.textContent='';b.style.cssText='margin-top:1100px;display:block;background:#00ff00;border:0;width:34px;height:26px'"
+        )
+        button = d.find_element(By.TAG_NAME, "button")
+        button.click()
+        self.assertEqual(d.execute_script("return document.title"), "clicked")
+        pixel = d.execute_async_script(
+            "const img=new Image(),done=arguments[1];img.onload=()=>{const c=document.createElement('canvas').getContext('2d');c.drawImage(img,0,0);done([...c.getImageData(15,10,1,1).data])};img.onerror=()=>done([]);img.src='data:image/png;base64,'+arguments[0]",
+            button.screenshot_as_base64,
+        )
+        self.assertEqual(pixel, [0, 255, 0, 255])
+
+    def test_modified_array(self):
+        d = self.start()
+        d.execute_script(
+            "Array.prototype.toJSON=()=>42;Array.prototype[Symbol.iterator]=function*(){}"
+        )
+        self.assertEqual(d.execute_script("return [1,2]"), [1, 2])
+
+    def test_lost_pending_window(self):
+        d = self.start()
+        with self.assertRaises(JavascriptException):
+            d.execute_script("const a=[window.open()];a.push(a);return a")
+        self.assertEqual(d.execute_script("return 1"), 1)
+        self.assertEqual(
+            d.execute_script("return [function(){},Symbol(),1n]"), [{}, None, None]
+        )
+
+    def test_multiple_files(self):
+        d = self.start()
+        d.execute_script(
+            "document.querySelector('input').type='file';document.querySelector('input').multiple=true"
+        )
+        field = d.find_element(By.TAG_NAME, "input")
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ["first", "second", "third"]:
+                path = Path(folder) / name
+                path.write_text(name)
+                field.send_keys(str(path))
+        self.assertEqual(
+            d.execute_script("return Array.from(arguments[0].files,f=>f.name)", field),
+            ["first", "second", "third"],
+        )
+
     def test_preset(self):
         d = self.start(mobileEmulation={"deviceName": "iPhone 12 Pro"})
         self.assertEqual(

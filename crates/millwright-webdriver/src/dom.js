@@ -3,6 +3,8 @@
   const frameKey = 'frame-075b-4da1-b6ba-e579c2d3230a';
   const windows = new Map([[handle, top]]);
   const NativePromise = Promise;
+  const parse = JSON.parse;
+  const AsyncFunction = (async function(){}).constructor;
   const apply = Reflect.apply;
   const arrayMap = Array.prototype.map;
   const arrayPush = Array.prototype.push;
@@ -67,10 +69,10 @@
     if (ancestors.has(v)) throw new Error('cyclic script result');
     ancestors.add(v);
     try {
-      if (!input && typeof v.toJSON === 'function') return clone(v.toJSON(), false, ancestors);
       if (Array.isArray(v) || v instanceof NodeList || v instanceof HTMLCollection ||
           v instanceof DOMTokenList || v instanceof FileList || Object.prototype.toString.call(v) === '[object Arguments]')
         return apply(arrayMap, v, [x => clone(x, input, ancestors)]);
+      if (!input && typeof v.toJSON === 'function') return clone(v.toJSON(), false, ancestors);
       const result = {}, keys = ownKeys(v);
       for (let i = 0; i < keys.length; ++i) {
         const k = keys[i];
@@ -273,6 +275,11 @@
     } catch (e) {
       return {error:e?.error ?? 'javascript error',missing:e?.missing,message:String(e?.message ?? e?.error ?? e)};
     } finally { issued = []; pending.clear(); }
+  };
+  dispatch.command = (op, body, id, name) => {
+    const params = parse(body);
+    const script = op === 'sync' || op === 'async' ? new AsyncFunction(params.script) : undefined;
+    return dispatch(op, params, id, name, script);
   };
   dispatch.context = token => windows.get(token);
   dispatch.bindContext = (token,id) => {

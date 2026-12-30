@@ -9,6 +9,22 @@ mod cookies;
 mod frames;
 mod nodes;
 
+enum MotionKind {
+    Move {
+        from: (f64, f64),
+        device: input::Pointer,
+    },
+    Scroll {
+        delta: (f64, f64),
+    },
+}
+struct Motion<'a> {
+    source: &'a str,
+    action: &'a Value,
+    kind: MotionKind,
+    target: (f64, f64),
+    duration: u64,
+}
 pub struct Session {
     pub ticket: browser::Ticket,
     loader: Option<String>,
@@ -104,14 +120,28 @@ impl Session {
         } else {
             &self.frames[..]
         };
-        let args = json!([op, b, id, name]);
-        let function = if matches!(op, "sync" | "async") {
-            format!(",async function(){{\n{}\n}}", text(&b["script"])?)
-        } else {
-            String::new()
-        };
-        let expression = format!("window['{}'](...{args}{function})", self.page.slot);
-        let reply=self.page.frame_call(frames,"Runtime.evaluate",json!({"expression":expression,"returnByValue":true,"awaitPromise":true,"userGesture":true})).await?;
+        let expression = format!(
+            "window['{}'].command({},{},{},{})",
+            self.page.slot,
+            json!(op),
+            json!(b.to_string()),
+            json!(id),
+            json!(name)
+        );
+        let reply = self
+            .page
+            .frame_call(
+                frames,
+                "Runtime.evaluate",
+                json!({
+                    "expression":expression,
+                    "returnByValue":true,
+                    "awaitPromise":true,
+                    "userGesture":true,
+                    "allowUnsafeEvalBlockedByCSP":true
+                }),
+            )
+            .await?;
         if !reply["exceptionDetails"].is_null() {
             return Err(Fault::detail(
                 "javascript error",
@@ -353,12 +383,65 @@ impl Session {
         }
         Ok(end)
     }
+    async fn dispatch_motions(&mut self, motions: &[Motion<'_>], start: Instant) -> Result<()> {
+        let steps = motions
+            .iter()
+            .map(|m| m.duration.div_ceil(16).max(1))
+            .max()
+            .unwrap_or(0);
+        for tick in 1..=steps {
+            for m in motions {
+                let count = m.duration.div_ceil(16).max(1);
+                if tick > count {
+                    continue;
+                }
+                let progress = tick as f64 / count as f64;
+                match m.kind {
+                    MotionKind::Scroll { delta: (dx, dy) } => {
+                        let step = |d: f64| {
+                            (d * progress).round() - (d * (tick - 1) as f64 / count as f64).round()
+                        };
+                        let delta = (step(dx), step(dy));
+                        if delta == (0., 0.) && tick != count {
+                            continue;
+                        }
+                        self.input
+                            .pointer(Some(m.source), input::Pointer::Mouse, m.action);
+                        let old = std::mem::replace(&mut self.input.current.position, m.target);
+                        let reply = self
+                            .input
+                            .mouse(&self.page, "mouseWheel", 0, Some(delta))
+                            .await;
+                        self.input.current.position = old;
+                        reply?;
+                    }
+                    MotionKind::Move {
+                        from: (x, y),
+                        device,
+                    } => {
+                        self.input.pointer(Some(m.source), device, m.action);
+                        self.input.current.position = (
+                            x + (m.target.0 - x) * progress,
+                            y + (m.target.1 - y) * progress,
+                        );
+                        self.input.mouse(&self.page, "mouseMoved", 0, None).await?;
+                    }
+                }
+            }
+            if tick < steps {
+                tokio::time::sleep_until(start + Duration::from_millis(16 * tick)).await;
+            }
+        }
+        Ok(())
+    }
     async fn actions(&mut self, b: &Value) -> Result {
         let sources = b["actions"].as_array().ok_or_else(invalid)?;
         actions::validate(sources, &mut self.sources)?;
+        self.input.begin_sequence();
         let mut released = false;
         let mut tick = 0usize;
         loop {
+            let mut motions = Vec::new();
             let mut any = false;
             let mut pause = 0;
             let start = Instant::now();
@@ -367,12 +450,12 @@ impl Session {
                     continue;
                 };
                 any = true;
+                let device = match s["parameters"]["pointerType"].as_str() {
+                    Some("pen") => input::Pointer::Pen,
+                    Some("touch") => input::Pointer::Touch,
+                    _ => input::Pointer::Mouse,
+                };
                 if s["type"] == "pointer" || s["type"] == "wheel" {
-                    let device = match s["parameters"]["pointerType"].as_str() {
-                        Some("pen") => input::Pointer::Pen,
-                        Some("touch") => input::Pointer::Touch,
-                        _ => input::Pointer::Mouse,
-                    };
                     self.input.pointer(Some(text(&s["id"])?), device, a);
                 }
                 let duration =
@@ -399,20 +482,26 @@ impl Session {
                     }
                     "pointerMove" | "scroll" => {
                         let end = self.target_position(a).await?;
-                        if a["type"] == "scroll" {
-                            let delta = (
-                                a["deltaX"].as_f64().ok_or_else(invalid)?,
-                                a["deltaY"].as_f64().ok_or_else(invalid)?,
-                            );
-                            let old = self.input.current.position;
-                            self.input.current.position = end;
-                            self.input
-                                .mouse(&self.page, "mouseWheel", 0, Some(delta))
-                                .await?;
-                            self.input.current.position = old;
+                        let kind = if a["type"] == "scroll" {
+                            MotionKind::Scroll {
+                                delta: (
+                                    a["deltaX"].as_f64().ok_or_else(invalid)?,
+                                    a["deltaY"].as_f64().ok_or_else(invalid)?,
+                                ),
+                            }
                         } else {
-                            self.input.move_to(&self.page, end, duration).await?;
-                        }
+                            MotionKind::Move {
+                                from: self.input.current.position,
+                                device,
+                            }
+                        };
+                        motions.push(Motion {
+                            source: text(&s["id"])?,
+                            action: a,
+                            kind,
+                            target: end,
+                            duration,
+                        });
                     }
                     "pointerDown" | "pointerUp" => {
                         released |= a["type"] == "pointerUp";
@@ -436,6 +525,7 @@ impl Session {
             if !any {
                 break;
             }
+            self.dispatch_motions(&motions, start).await?;
             if pause > 0 {
                 sleep(Duration::from_millis(pause).saturating_sub(start.elapsed())).await
             }

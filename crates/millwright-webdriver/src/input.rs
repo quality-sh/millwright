@@ -12,6 +12,7 @@ pub enum Pointer {
 
 #[derive(Default)]
 pub struct Input {
+    next_touch: u32,
     active: Option<String>,
     pointers: std::collections::HashMap<Option<String>, PointerState>,
     pub current: PointerState,
@@ -22,6 +23,7 @@ pub struct Input {
 pub struct PointerState {
     device: Pointer,
     properties: PointerProps,
+    touch_id: u32,
     touch_target: Option<String>,
     pub position: (f64, f64),
     buttons: u8,
@@ -256,6 +258,17 @@ impl Input {
         }
         self.release_keys(p).await
     }
+    pub fn begin_sequence(&mut self) {
+        for pointer in self
+            .pointers
+            .values_mut()
+            .chain(std::iter::once(&mut self.current))
+        {
+            if pointer.buttons == 0 {
+                pointer.click = None;
+            }
+        }
+    }
     fn select(&mut self, id: Option<String>) {
         if self.active != id {
             let next = self.pointers.remove(&id).unwrap_or_default();
@@ -280,19 +293,38 @@ impl Input {
             _ => return Ok(Value::Null),
         };
         let active = matches!(event, "touchStart" | "touchMove");
+        if event == "touchStart" {
+            self.next_touch += 1;
+            self.current.touch_id = self.next_touch;
+        }
         let mut points = Vec::new();
         if active {
-            let mut point = json!({"radiusX":self.current.properties.radii[0],"radiusY":self.current.properties.radii[1]});
-            self.current.properties.apply(&mut point);
-            point["x"] = json!(self.current.position.0);
-            point["y"] = json!(self.current.position.1);
-            points.push(point);
+            for pointer in self
+                .pointers
+                .values()
+                .filter(|s| s.touch_target.as_deref() == Some(&p.handle))
+                .chain(std::iter::once(&self.current))
+            {
+                let mut point = json!({"id":pointer.touch_id,"radiusX":pointer.properties.radii[0],"radiusY":pointer.properties.radii[1],"x":pointer.position.0,"y":pointer.position.1});
+                pointer.properties.apply(&mut point);
+                points.push(point);
+            }
+            points.sort_by_key(|pt| pt["id"].as_u64());
         }
         p.call(
             "Input.dispatchTouchEvent",
             json!({"type":event,"touchPoints":points,"modifiers":self.modifiers}),
         )
         .await?;
+        if !active {
+            for pointer in self
+                .pointers
+                .values_mut()
+                .filter(|s| s.touch_target.as_deref() == Some(&p.handle))
+            {
+                pointer.touch_target = None;
+            }
+        }
         self.current.touch_target = active.then(|| p.handle.clone());
         Ok(Value::Null)
     }
