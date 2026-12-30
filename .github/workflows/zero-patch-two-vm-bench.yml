@@ -50,7 +50,6 @@ jobs:
           openssl genpkey -algorithm RSA -out "$RUNNER_TEMP/bench.key" 2>/dev/null
           mkdir /tmp/public
           openssl pkey -in "$RUNNER_TEMP/bench.key" -pubout -out /tmp/public/bench.pub
-          openssl req -newkey rsa:2048 -nodes -x509 -days 1 -subj /CN=runner -keyout "$RUNNER_TEMP/client.key" -out /tmp/public/client.crt 2>/dev/null
       - uses: actions/upload-artifact@v4
         with:
           name: key-${{ github.run_attempt }}
