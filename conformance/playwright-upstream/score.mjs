@@ -8,7 +8,7 @@ export function decode(events, side, incomplete = 'crashed') {
   assert.equal(suites.length, 1, `${side}: invalid collection`);
   const ids = suites[0][1];
   assert(ids.length && new Set(ids).size === ids.length, `${side}: empty or duplicate ids`);
-  const cases = Object.fromEntries(ids.map(id => [id, 'crashed']));
+  const cases = Object.fromEntries(ids.map(id => [id, 'notRun']));
   let active;
   let launches = [];
   for (const [type,id,status] of events) {
@@ -41,7 +41,7 @@ export function summarize(oracle, candidate) {
   return {
     total:ids.length, oracle:o, candidate:c, shared, only:c-shared, missing:o-shared,
     errors:count('failed'), timeouts:count('timedOut'), crashes:count('crashed'),
-    skipped:count('skipped'), unexercised:count('unexercised')
+    notRun:count('notRun'), skipped:count('skipped'), unexercised:count('unexercised')
   };
 }
 
@@ -123,10 +123,10 @@ function report(dir,link) {
     }
   }
   const table = (title,entries) => {
-    console.log(`\n## ${title}\n\n| Scope | Cases | Oracle | Candidate | Shared | Parity | Candidate only | Gaps | Errors | Timeouts | Crashes | Skips | Unexercised |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|`);
+    console.log(`\n## ${title}\n\n| Scope | Cases | Oracle | Candidate | Shared | Parity | Candidate only | Gaps | Errors | Timeouts | Crashes | Not run | Skips | Unexercised |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|`);
     for (const [name,s] of entries) {
       const parity = s.oracle ? `${(100*s.shared/s.oracle).toFixed(2)}%` : '—';
-      console.log(`| ${name} | ${s.total} | ${s.oracle} | ${s.candidate} | ${s.shared} | ${parity} | ${s.only} | ${s.missing} | ${[s.errors,s.timeouts,s.crashes,s.skipped,s.unexercised].map(pair => pair.join('/')).join(' | ')} |`);
+      console.log(`| ${name} | ${s.total} | ${s.oracle} | ${s.candidate} | ${s.shared} | ${parity} | ${s.only} | ${s.missing} | ${[s.errors,s.timeouts,s.crashes,s.notRun,s.skipped,s.unexercised].map(pair => pair.join('/')).join(' | ')} |`);
     }
   };
   console.log(`# Playwright upstream ${link ? 'baseline' : 'comparison'}\n\n${link ? `[Actions run](${link}) · ` : ''}Playwright 1.62.1 (\`${manifest.sha}\`) · Chromium 151.0.7922.34 · Node 22\n\n${selected.length} of ${files.length} eligible files measured; ${Object.keys(manifest.excluded).length} excluded by [manifest](manifest.json). Paired counts are oracle/candidate. Parity = shared passes / oracle passes. See [method](README.md) for status definitions.`);

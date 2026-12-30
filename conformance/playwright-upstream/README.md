@@ -12,7 +12,8 @@ taskset -c 2,3 node score.mjs results
 Omit the stems for all files. Use `xvfb-run -a` for headed cases. Use a fresh working directory per shard; `SHARD` is zero-based and `SHARDS` defaults to 1. The workflow uses 20 shards. To reproduce a complete report:
 
 ```sh
-gh run download "$RUN" --pattern 'pw-*' --dir /tmp/mw-pw-upstream-baseline --merge
+gh run download "$RUN" --pattern 'pw-*' --dir /tmp/mw-pw-upstream-baseline
+cp -n /tmp/mw-pw-upstream-baseline/pw-*/* /tmp/mw-pw-upstream-baseline/
 taskset -c 2,3 node score.mjs /tmp/mw-pw-upstream-baseline "https://github.com/quality-sh/millwright/actions/runs/$RUN" > BASELINE.md
 ```
 
@@ -24,6 +25,8 @@ Both sides run the official config, `playwright-test` project, one outer worker,
 
 ## Reading the results
 
-The reporter writes a suite inventory, per-case events, and bounded failure evidence to JSONL. Upstream test IDs are joined within each file. Only literal outer passes with observed side-specific launches count. Skips, unexercised passes and failures stay in the total. A pass measures exactly the upstream assertions; a weak exit-code assertion does not prove a feature works. Errors are failed outer cases, including assertions on child failures. The 30 s outer timeout allows upstream slow modifiers, with a 120 s watchdog and 15 minute file cap per side. Crashes include interrupted or unreported cases after collection; the active case at a deadline counts as timed out. File incidents are listed separately. Missing inventories, empty collection and differing case sets invalidate a full report.
+The reporter writes a suite inventory, per-case events, and bounded failure evidence to JSONL. Upstream test IDs are joined within each file. Only literal outer passes with observed side-specific launches count. Skips, unexercised passes and failures stay in the total. A pass measures exactly the upstream assertions; a weak exit-code assertion does not prove a feature works. Errors are failed outer cases, including assertions on child failures. The 30 s outer timeout allows upstream slow modifiers, with a 120 s watchdog and 15 minute file cap per side. Interrupted cases count as crashes unless a deadline stopped them. The active case at a deadline counts as timed out; cases never started count as not run and remain in the parity denominator if the oracle passed. File incidents are listed separately. Missing inventories, empty collection and differing case sets invalidate a full report.
+
+In [run 52669438585](https://github.com/quality-sh/millwright/actions/runs/52669438585), the candidate hit the `reporter-html` deadline with 64 cases unstarted. The original Actions summary grouped these with crashes. The checked-in baseline separates them using the same raw events. Two stock cases failed: `playwright` launched WebKit on the Chromium-only image, and `reporter-blob` expected the stable and tested versions to differ. Neither contributes to the parity denominator.
 
 Gap counts exhaust the oracle-only passes. The scorer first uses visible diagnostics, then falls back to the feature under test. In particular the official fixture parses text summaries and reads `PW_TEST_REPORTER=json` output. A missing summary can mask successful inner execution across many features. Inspect the corresponding `end` event and `suite` title map before attributing a failure to runner semantics.
