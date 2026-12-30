@@ -213,7 +213,7 @@ impl WorkStealCoordinator {
         )
     }
 
-    pub fn claim_with<P: crate::Policy<crate::GroupPriority>>(
+    pub fn claim_with<P, Score: Ord>(
         &mut self,
         run_id: &str,
         runner_id: &str,
@@ -223,7 +223,7 @@ impl WorkStealCoordinator {
         policy: &mut P,
     ) -> ClaimDecision
     where
-        P::Output: Ord,
+        P: for<'a> crate::Policy<crate::GroupPriority<'a>, Output = Score>,
     {
         let Some(run) = self.runs.get_mut(run_id) else {
             return ClaimDecision::Done;
@@ -281,6 +281,10 @@ impl WorkStealCoordinator {
             .map(|e| {
                 (
                     policy.decide(crate::GroupPriority {
+                        group_key: &e.key,
+                        worker_hash: &e.worker_hash,
+                        runner_id,
+                        attempts: e.attempts,
                         estimated_ms: e.estimated_ms,
                         longest_ms: max_est,
                         preferred: pref_set.contains(e.worker_hash.as_str()),
@@ -388,6 +392,35 @@ impl WorkStealCoordinator {
         failed_count: u64,
         now_ms: u64,
     ) -> CompleteResult {
+        self.complete_with(
+            run_id,
+            runner_id,
+            lease_id,
+            group_key,
+            duration_ms,
+            failed_count,
+            now_ms,
+            &mut crate::Lpt,
+        )
+    }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "preserve the scheduler completion API"
+    )]
+    pub fn complete_with<P>(
+        &mut self,
+        run_id: &str,
+        runner_id: &str,
+        lease_id: u64,
+        group_key: &str,
+        duration_ms: u64,
+        failed_count: u64,
+        now_ms: u64,
+        policy: &mut P,
+    ) -> CompleteResult
+    where
+        P: for<'a> crate::Policy<crate::GroupPriority<'a>, Feedback = crate::GroupFeedback<'a>>,
+    {
         let Some(run) = self.runs.get_mut(run_id) else {
             return CompleteResult {
                 accepted: false,
@@ -421,11 +454,17 @@ impl WorkStealCoordinator {
                     failed_count,
                 };
 
-                let updated_hist = match self.history_ms.get(group_key).copied() {
-                    Some(prev) => ((prev.saturating_mul(7) + dur.saturating_mul(3)) / 10).max(1),
-                    None => dur,
-                };
-                self.history_ms.insert(group_key.to_string(), updated_hist);
+                let mut estimate = dur;
+                policy.observe(crate::GroupFeedback {
+                    group_key,
+                    runner_id,
+                    duration_ms: dur,
+                    failed_count,
+                    previous_ms: self.history_ms.get(group_key).copied(),
+                    estimate_ms: &mut estimate,
+                });
+                self.history_ms
+                    .insert(group_key.to_string(), estimate.max(1));
 
                 run.record_failures_and_check_stop(failed_count);
                 let stats = run.runners.entry(runner_id.to_string()).or_default();

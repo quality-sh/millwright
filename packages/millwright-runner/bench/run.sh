@@ -21,6 +21,7 @@ mkdir -p /tmp/mw-results
 echo "$GITHUB_SHA" > /tmp/mw-results/commit
 test -x "$MW_BIN/mw-cdp-shim"
 test -x "$MW_BIN/mw-asset-proxy"
+test -x "$MW_BIN/millwright-sched"
 cp /tmp/tunnel-handoff/{boot,image.txt} /tmp/mw-results/
 cat /proc/sys/kernel/random/boot_id > /tmp/mw-results/bench-boot
 cd "$RUNNER_TEMP/grafana"
@@ -30,14 +31,12 @@ module.exports = {fullyParallel:true,timeout:30000,testDir:'e2e/plugin-e2e/plugi
     storageState:'auth.json',provisioningRootDir:require('node:path').resolve('conf/provisioning')}};
 JS
 echo '+cpu +memory' | sudo tee /sys/fs/cgroup/cgroup.subtree_control
-for W in 16 32 64 128 8; do
+for W in 16 32 64 128; do
   arms='A B C'
-  export MW_SUITE=scale
-  if [[ $W == 8 ]]; then
-    arms=D
-    export MW_SUITE=adaptive
-  fi
+  if [[ $W != 16 ]]; then arms+=' D'; fi
   for ARM in $arms; do
+    export MW_SUITE=scale
+    if [[ $ARM == D ]]; then export MW_SUITE=adaptive; fi
     export W ARM BENCH_CGROUP="/sys/fs/cgroup/mw-$GITHUB_RUN_ID-$W-$ARM" MW_RESULT="/tmp/mw-results/$W-$ARM.json"
     sudo mkdir "$BENCH_CGROUP"
     echo 8589934592 | sudo tee "$BENCH_CGROUP/memory.max"
@@ -52,7 +51,7 @@ python3 - <<'PY'
 import json
 from pathlib import Path
 rows = [json.loads(p.read_text()) for p in Path('/tmp/mw-results').glob('*.json')]
-expected = {(w,a) for w in [16,32,64,128] for a in 'ABC'} | {(8,'D')}
+expected = {(w,a) for w in [16,32,64,128] for a in 'ABC'} | {(w,'D') for w in [32,64,128]}
 assert {(r['W'],r['arm']) for r in rows} == expected
 assert any(r["catalog"] for r in rows), "No arm reached test discovery"
 for row in rows:

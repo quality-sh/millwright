@@ -431,12 +431,12 @@ async fn fetch(s: &Shared, builder: reqwest::RequestBuilder) -> FetchResult {
     #[cfg(any(test, feature = "simulation"))]
     s.requests.fetch_add(1, Relaxed);
     let start = std::time::Instant::now();
-    let response = s.upstream.fetch(builder).await?;
+    let response = s.upstream.fetch(builder).await;
     s.stats.observe(
         start.elapsed().as_millis() as u64,
-        response.status().as_u16(),
+        response.as_ref().ok().map(|r| r.status().as_u16()),
     );
-    Ok(response)
+    response
 }
 
 enum Payload {
@@ -483,6 +483,31 @@ async fn private_response(
     *response.headers_mut() = headers;
     Ok(downstream(response, real, local))
 }
+fn registered(s: &Shared, local: &str) -> bool {
+    let hosts = s.hosts.lock().unwrap();
+    if hosts.contains(local) {
+        return true;
+    }
+    let Some(label) = local
+        .strip_prefix(&format!("{}://", s.origin.scheme()))
+        .and_then(|v| v.strip_suffix(&format!(".localhost:{}", s.port)))
+    else {
+        return false;
+    };
+    let Some((uuid, seed)) = label.rsplit_once('-') else {
+        return false;
+    };
+    let Ok(seed) = u128::from_str_radix(seed, 36) else {
+        return false;
+    };
+    Uuid::parse_str(uuid).is_ok()
+        && hosts.contains(&format!(
+            "{}://{}.localhost:{}",
+            s.origin.scheme(),
+            Uuid::from_u128(seed),
+            s.port
+        ))
+}
 async fn forward(
     State(s): State<Arc<Shared>>,
     req: Request<Body>,
@@ -496,10 +521,7 @@ async fn forward(
     let local = tunnel::origin(s.origin.scheme(), host)?;
     let shared = format!("{}://assets.localhost:{}", s.origin.scheme(), s.port);
     let asset = local == shared;
-    if local != s.origin.origin().ascii_serialization()
-        && !asset
-        && !s.hosts.lock().unwrap().contains(&local)
-    {
+    if local != s.origin.origin().ascii_serialization() && !asset && !registered(&s, &local) {
         return Err(StatusCode::FORBIDDEN);
     }
     let real = s.origin.origin().ascii_serialization();
@@ -746,6 +768,25 @@ fn document(
     let base = &request.url;
     let real = base.origin().ascii_serialization();
     let has_base = html.to_ascii_lowercase().contains("<base");
+    let mut root_base = None;
+    if has_base && !s.manifest.is_empty() {
+        rewrite_str(
+            html,
+            RewriteStrSettings {
+                element_content_handlers: vec![element!("base[href]", |el| {
+                    root_base.get_or_insert(el.get_attribute("href").as_deref() == Some("/"));
+                    Ok(())
+                })],
+                ..RewriteStrSettings::default()
+            },
+        )
+        .ok()?;
+    }
+    let document_base = if root_base == Some(true) {
+        base.join("/").ok()?
+    } else {
+        base.clone()
+    };
     let rewritten = rewrite_str(
         html,
         RewriteStrSettings {
@@ -754,7 +795,9 @@ fn document(
                     let Some(v) = el.get_attribute(attr) else {
                         continue;
                     };
-                    let Ok(target) = base.join(&v) else { continue };
+                    let Ok(target) = document_base.join(&v) else {
+                        continue;
+                    };
                     if target.origin() != base.origin() {
                         continue;
                     }
@@ -762,8 +805,10 @@ fn document(
                         && el.tag_name() == "script"
                         && !el.has_attribute("crossorigin")
                         && !el.has_attribute("integrity")
-                        && !el.has_attribute("type")
-                        && !has_base
+                        && el
+                            .get_attribute("type")
+                            .is_none_or(|v| v.eq_ignore_ascii_case("text/javascript"))
+                        && (!has_base || root_base == Some(true))
                     {
                         let key = CacheKey {
                             method: Method::GET,
@@ -984,6 +1029,30 @@ async fn default_ports_blocked() {
     assert_eq!(rules["urlPatterns"][2]["urlPattern"], "*://*");
 }
 #[tokio::test]
+async fn failed_fetch_counts_as_transport_error_not_upstream_502() {
+    let proxy = Proxy::simulated(
+        "https://fixture.invalid".parse().unwrap(),
+        Some(1),
+        CacheMode::Shared,
+    )
+    .await
+    .unwrap();
+    let request = Request::get("/transport-error")
+        .header("host", "fixture.invalid")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        forward(State(proxy.state.clone()), request)
+            .await
+            .unwrap_err(),
+        StatusCode::BAD_GATEWAY
+    );
+    let stats = proxy.state.stats.snapshot();
+    assert_eq!(stats["upstream_requests"], 1);
+    assert_eq!(stats["upstream_errors"], 1);
+    assert_eq!(stats["status_5xx"], 0);
+}
+#[tokio::test]
 async fn chunked_script_and_html_share_normalized_key() {
     let bytes = "window.loaded=true;".repeat(2048);
     let hash = format!("{:x}", Sha256::digest(bytes));
@@ -1007,6 +1076,21 @@ async fn chunked_script_and_html_share_normalized_key() {
         forward(State(p.state.clone()), req).await.unwrap();
     }
     assert_eq!(p.state.stats.snapshot()["hit"], 1);
+    let markup = forward(
+        State(p.state.clone()),
+        Request::get("/root-base")
+            .header("host", "fixture.invalid")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let markup = axum::body::to_bytes(markup.into_body(), 1024)
+        .await
+        .unwrap();
+    let markup = std::str::from_utf8(&markup).unwrap();
+    assert_eq!(markup.matches("https://assets.localhost:").count(), 1);
+    assert_eq!(markup.matches("src=\"bundle.js\"").count(), 2);
     let html = forward(
         State(p.state.clone()),
         Request::get("/")

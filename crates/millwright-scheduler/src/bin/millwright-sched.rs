@@ -8,14 +8,14 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use millwright_scheduler::aimd::{
-    allowed_cpu_count, read_linux_memory_ratio, AimdAction, AimdConfig, AimdController,
-    LinuxCpuSampler, ResourceSample,
+    allowed_cpu_count, read_linux_memory_ratio, Aimd, AimdAction, AimdConfig, AimdController,
+    LinuxCpuSampler, ResourceSample, SafetyEnvelope,
 };
 use millwright_scheduler::work_steal::{ClaimDecision, GroupSpec, WorkStealCoordinator};
 
 struct LiveMonitor {
     max_workers: usize,
-    aimd: AimdController,
+    aimd: SafetyEnvelope<Aimd>,
     cpu_sampler: LinuxCpuSampler,
     last_shed_at: Option<Instant>,
     warmed_slots: BTreeSet<usize>,
@@ -110,6 +110,7 @@ impl LiveMonitor {
             mem_ratio,
             cpu_ratio,
             active_slots: self.active_slots.len(),
+            ..Default::default()
         });
         if decision.action == AimdAction::Shed {
             self.last_shed_at = Some(now);
@@ -1028,8 +1029,8 @@ fn run_stdio_coprocess() {
                 let lat_ratio = monitor.aimd.latency_ratio();
                 let _ = writeln!(
                     out,
-                    "{{\"ok\":true,\"target_workers\":{},\"mem_ratio\":{:.4},\"cpu_ratio\":{:.4},\"latency_ratio\":{:.3}}}",
-                    target, mem, cpu, lat_ratio
+                    "{{\"ok\":true,\"target_workers\":{},\"mem_ratio\":{:.4},\"cpu_ratio\":{:.4},\"latency_ratio\":{:.3},\"active\":{}}}",
+                    target, mem, cpu, lat_ratio,monitor.active_slots.len()
                 );
             }
             "stop" => {

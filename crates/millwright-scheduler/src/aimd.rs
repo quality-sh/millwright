@@ -35,8 +35,13 @@ impl AimdConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ResourceSample {
+    pub upstream_ttfb_p95_ms: Option<u64>,
+    pub status_429: Option<u64>,
+    pub status_5xx: Option<u64>,
+    pub target_workers: usize,
+    pub latency_ratio: f64,
     pub mem_ratio: f64,
 
     pub cpu_ratio: f64,
@@ -61,7 +66,8 @@ pub struct AimdDecision {
 }
 
 #[derive(Debug, Clone)]
-pub struct AimdController {
+pub struct SafetyEnvelope<P> {
+    policy: P,
     cfg: AimdConfig,
     target_workers: usize,
     baseline_p95_ms: Option<f64>,
@@ -71,12 +77,21 @@ pub struct AimdController {
     pub hold_events: u64,
 }
 
-impl AimdController {
-    pub fn new(mut cfg: AimdConfig) -> Self {
-        cfg.min_workers = cfg.min_workers.max(1);
-        cfg.max_workers = cfg.max_workers.max(cfg.min_workers);
+pub type AimdController = SafetyEnvelope<Aimd>;
+#[derive(Debug, Clone)]
+pub struct Aimd(AimdConfig);
+impl SafetyEnvelope<Aimd> {
+    pub fn new(cfg: AimdConfig) -> Self {
+        Self::with_policy(cfg, Aimd(cfg))
+    }
+}
+impl<P: crate::Policy<ResourceSample, Output = usize, Feedback = f64>> SafetyEnvelope<P> {
+    pub fn with_policy(mut cfg: AimdConfig, policy: P) -> Self {
+        cfg.max_workers = cfg.max_workers.max(1);
+        cfg.min_workers = cfg.min_workers.clamp(1, cfg.max_workers);
         let target = cfg.initial_workers.clamp(cfg.min_workers, cfg.max_workers);
         Self {
+            policy,
             cfg,
             target_workers: target,
             baseline_p95_ms: None,
@@ -95,6 +110,7 @@ impl AimdController {
         if !duration_ms.is_finite() || duration_ms <= 0.0 {
             return;
         }
+        self.policy.observe(duration_ms);
         if self.latencies_ms.len() >= self.cfg.window_size {
             self.latencies_ms.pop_front();
         }
@@ -126,36 +142,21 @@ impl AimdController {
     }
 
     // @provenance rule: rule_mw_aimd_three_gate
-    pub fn step(&mut self, sample: ResourceSample) -> AimdDecision {
-        crate::Policy::decide(self, sample)
-    }
-}
-
-impl crate::Policy<ResourceSample> for AimdController {
-    type Output = AimdDecision;
-    fn decide(&mut self, sample: ResourceSample) -> AimdDecision {
+    pub fn step(&mut self, mut sample: ResourceSample) -> AimdDecision {
         let lat_ratio = self.latency_ratio();
-        let emergency = sample.mem_ratio >= self.cfg.mem_shed || lat_ratio >= self.cfg.lat_shed;
-        let must_hold = sample.mem_ratio >= self.cfg.mem_hold
-            || sample.cpu_ratio >= self.cfg.cpu_hold
-            || lat_ratio >= self.cfg.lat_hold;
-
-        let action = if emergency || sample.cpu_ratio > self.cfg.cpu_shed {
-            let reduced = if emergency {
-                self.target_workers / 2
-            } else {
-                self.target_workers - 1
-            };
-            self.target_workers = reduced.max(self.cfg.min_workers);
+        sample.target_workers = self.target_workers;
+        sample.latency_ratio = lat_ratio;
+        let emergency = sample.mem_ratio >= self.cfg.mem_shed || !sample.mem_ratio.is_finite();
+        let proposal = if emergency {
+            self.target_workers / 2
+        } else {
+            self.policy.decide(sample)
+        };
+        self.target_workers = proposal.clamp(self.cfg.min_workers, self.cfg.max_workers);
+        let action = if emergency || proposal < sample.target_workers {
             self.shed_events += 1;
             AimdAction::Shed
-        } else if must_hold {
-            self.hold_events += 1;
-            AimdAction::Hold
-        } else if sample.active_slots >= self.target_workers
-            && self.target_workers < self.cfg.max_workers
-        {
-            self.target_workers = (self.target_workers + 1).min(self.cfg.max_workers);
+        } else if self.target_workers > sample.target_workers {
             self.increase_events += 1;
             AimdAction::Increase
         } else {
@@ -169,6 +170,29 @@ impl crate::Policy<ResourceSample> for AimdController {
             mem_ratio: sample.mem_ratio,
             cpu_ratio: sample.cpu_ratio,
             latency_ratio: lat_ratio,
+        }
+    }
+}
+
+impl crate::Policy<ResourceSample> for Aimd {
+    type Output = usize;
+    type Feedback = f64;
+    fn observe(&mut self, _: f64) {}
+    fn decide(&mut self, s: ResourceSample) -> usize {
+        let cfg = self.0;
+        let target = s.target_workers;
+        if s.latency_ratio >= cfg.lat_shed {
+            target / 2
+        } else if s.cpu_ratio > cfg.cpu_shed {
+            target.saturating_sub(1)
+        } else if s.mem_ratio >= cfg.mem_hold
+            || s.cpu_ratio >= cfg.cpu_hold
+            || s.latency_ratio >= cfg.lat_hold
+            || s.active_slots < target
+        {
+            target
+        } else {
+            target.saturating_add(1)
         }
     }
 }
@@ -319,19 +343,29 @@ impl LinuxCpuSampler {
     }
 }
 
-pub fn read_linux_memory_ratio() -> f64 {
-    if let (Ok(cur_s), Ok(max_s)) = (
-        fs::read_to_string("/sys/fs/cgroup/memory.current"),
-        fs::read_to_string("/sys/fs/cgroup/memory.max"),
-    ) {
-        let max_t = max_s.trim();
-        if max_t != "max" {
-            if let (Ok(cur), Ok(max)) = (cur_s.trim().parse::<f64>(), max_t.parse::<f64>()) {
-                if max > 0.0 {
-                    return (cur / max).clamp(0.0, 2.0);
-                }
-            }
+fn memory_ratio(root: &std::path::Path, membership: &str) -> Option<f64> {
+    let group = membership.lines().find_map(|l| l.strip_prefix("0::/"))?;
+    let dir = root.join(group);
+    for path in dir.ancestors().take_while(|p| p.starts_with(root)) {
+        let read = |name: &str| {
+            fs::read_to_string(path.join(name))
+                .ok()?
+                .trim()
+                .parse::<u64>()
+                .ok()
+        };
+        if let (Some(current), Some(max @ 1..)) = (read("memory.current"), read("memory.max")) {
+            return Some((current as f64 / max as f64).min(2.0));
         }
+    }
+    None
+}
+pub fn read_linux_memory_ratio() -> f64 {
+    if let Some(ratio) = fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|group| memory_ratio(std::path::Path::new("/sys/fs/cgroup"), &group))
+    {
+        return ratio;
     }
     if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
         let mut total_kb = 0.0;
@@ -359,6 +393,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn envelope_bounds_hostile_policy() {
+        struct Fixed(usize);
+        impl crate::Policy<ResourceSample> for Fixed {
+            type Output = usize;
+            type Feedback = f64;
+            fn observe(&mut self, _: f64) {
+                self.0 = 0;
+            }
+            fn decide(&mut self, _: ResourceSample) -> usize {
+                self.0
+            }
+        }
+        let mut ctrl =
+            SafetyEnvelope::with_policy(AimdConfig::for_max_workers(8), Fixed(usize::MAX));
+        assert_eq!(ctrl.step(ResourceSample::default()).target_workers, 8);
+        assert_eq!(
+            ctrl.step(ResourceSample {
+                mem_ratio: 0.9,
+                ..Default::default()
+            })
+            .target_workers,
+            4
+        );
+        ctrl.record_latency_ms(10.);
+        assert_eq!(ctrl.step(ResourceSample::default()).target_workers, 1);
+    }
+
+    #[test]
+    fn nested_memory_limit_takes_precedence_over_host() {
+        let dir = std::env::temp_dir().join(format!("mw-mem-{}", std::process::id()));
+        let group = dir.join("bench");
+        fs::create_dir_all(&group).unwrap();
+        fs::write(group.join("memory.max"), "8589934592\n").unwrap();
+        fs::write(group.join("memory.current"), "6442450944\n").unwrap();
+        assert_eq!(memory_ratio(&dir, "0::/bench\n"), Some(0.75));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn cpu_knee_holds_inclusive_band_and_sheds_one() {
         let mut ctrl = AimdController::new(AimdConfig::for_max_workers(8));
         for (cpu_ratio, expected) in [(0.86, 8), (0.94, 8), (0.941, 7), (1.0, 6), (0.859, 7)] {
@@ -366,6 +439,7 @@ mod tests {
                 cpu_ratio,
                 mem_ratio: 0.2,
                 active_slots: 8,
+                ..Default::default()
             });
             assert_eq!(d.target_workers, expected);
         }
@@ -385,6 +459,7 @@ mod tests {
             mem_ratio: 0.80,
             cpu_ratio: 0.50,
             active_slots: 16,
+            ..Default::default()
         });
         assert_eq!(d1.action, AimdAction::Shed);
         assert_eq!(d1.target_workers, 8);
@@ -393,6 +468,7 @@ mod tests {
             mem_ratio: 0.70,
             cpu_ratio: 0.50,
             active_slots: 8,
+            ..Default::default()
         });
         assert_eq!(d2.action, AimdAction::Hold);
         assert_eq!(d2.target_workers, 8);
@@ -401,6 +477,7 @@ mod tests {
             mem_ratio: 0.50,
             cpu_ratio: 0.60,
             active_slots: 8,
+            ..Default::default()
         });
         assert_eq!(d3.action, AimdAction::Increase);
         assert_eq!(d3.target_workers, 9);
@@ -409,6 +486,7 @@ mod tests {
             mem_ratio: 0.40,
             cpu_ratio: 0.30,
             active_slots: 3,
+            ..Default::default()
         });
         assert_eq!(d4.action, AimdAction::Hold);
         assert_eq!(d4.target_workers, 9);
@@ -432,6 +510,7 @@ mod tests {
             mem_ratio: 0.30,
             cpu_ratio: 0.40,
             active_slots: 4,
+            ..Default::default()
         });
         assert_eq!(d1.action, AimdAction::Shed);
         assert_eq!(d1.target_workers, 2);
@@ -440,12 +519,14 @@ mod tests {
             mem_ratio: 0.90,
             cpu_ratio: 0.95,
             active_slots: 2,
+            ..Default::default()
         });
         assert_eq!(d2.target_workers, 1);
         let d3 = ctrl.step(ResourceSample {
             mem_ratio: 0.95,
             cpu_ratio: 0.99,
             active_slots: 1,
+            ..Default::default()
         });
         assert_eq!(d3.target_workers, 1);
     }
@@ -470,6 +551,7 @@ mod tests {
                 mem_ratio: 0.99,
                 cpu_ratio: 0.99,
                 active_slots: 1,
+                ..Default::default()
             });
             assert!(d.target_workers >= 1);
         }
