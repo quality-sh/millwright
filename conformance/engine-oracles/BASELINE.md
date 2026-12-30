@@ -1,5 +1,22 @@
 # Engine upstream oracles
 
+## Before and after
+
+[Run 52692501323](https://github.com/quality-sh/millwright/actions/runs/52692501323) tested `895225b79d318117d669d758a13e54f4dcfe414e` with the pinned versions below. All 15 jobs succeeded. The 2,687 stock pass IDs were identical in both runs. The shim recovered all 67 lost passes.
+
+| Run | Page shared / stock | Library shared / stock | Combined shared / stock | Parity | Lost |
+|---|---:|---:|---:|---:|---:|
+| [Before](https://github.com/quality-sh/millwright/actions/runs/52688936055) | 2436 / 2480 | 184 / 207 | 2620 / 2687 | 97.51% | 67 |
+| [After](https://github.com/quality-sh/millwright/actions/runs/52692501323) | 2480 / 2480 | 207 / 207 | 2687 / 2687 | 100.00% | 0 |
+
+Of 2,716 paired cases, both arms skipped 22 and failed seven: six expected page failures and the same unexpected OOPIF reconnect failure at `library/chromium/oopif.spec.ts:372`. The shared-cache counts below were unchanged, including 13/13 asset controls and 18 required misses.
+
+The screenshot trace showed an unacknowledged `noDisplayUpdates` frame during navigation. After the scheduler deadline, Chromium rejected subsequent frames with `Another frame is pending`. Scheduled bursts now allow presentation and stop when idle. Navigation retains outstanding command IDs until reply or detach. Explicit site isolation uses Chromium's own compositor without injected frames. CBOR conversion now returns a session-scoped error for excessively deep results and skips invalid UTF-8 in text while preserving tagged binary data.
+
+Local checks on CPUs 2,3: fresh-page grid captures completed 4/4 in each transport. The paired selection matched all 30 stock passes, including 23 OOPIF cases, both CBOR regressions and the sticky-header click. The click also passed before the change, so its original timeout remains unexplained. A separate candidate screenshot sweep passed 85/86; `elementhandle-screenshot.spec.ts:273` timed out waiting for stability. Lines 255 and 273 and the sticky-header case subsequently passed three times each on both arms. The Actions result measures one run, not a flake rate.
+
+## Original run and divergence details
+
 Engine `d407f07e869cd9356bcbf5c1e9b7eee8a41e89c9`, locked debug binaries. [Actions evidence](https://github.com/quality-sh/millwright/actions/runs/52688936055) at `3e0315ac628f8d4928d9ab43c4cf152b8b2010ea`. The branch push started the workflow. Local checks inherited CPU affinity 2,3.
 
 ## Browser
@@ -163,4 +180,6 @@ Categories overlap. Cache-Control covers `cc-*`, ETag is `conditional-inm`, Cook
 ```sh
 gh run download 52688936055 --pattern 'evidence-*' -D /tmp/mw-engine-oracles/gha
 node conformance/engine-oracles/score.mjs /tmp/mw-engine-oracles/gha
+gh run download 52692501323 --pattern 'evidence-*' -D /tmp/mw-engine-oracles/v2
+node conformance/engine-oracles/score.mjs /tmp/mw-engine-oracles/v2
 ```
