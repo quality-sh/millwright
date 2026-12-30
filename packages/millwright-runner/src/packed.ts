@@ -5,6 +5,7 @@ import {
   type BrowserContext,
   type BrowserContextOptions,
   type Page,
+  type Frame,
   type CDPSession,
 } from 'playwright-core';
 import { limit, launchProfile } from './engine.ts';
@@ -56,14 +57,17 @@ async function traceProfile(context: BrowserContext, session: CDPSession, path: 
   };
 }
 const traces = new WeakMap<Warmup, Awaited<ReturnType<typeof traceProfile>>>();
-async function navigate(
+function waitsForLoad(opts?: Parameters<Page['goto']>[1]) {
+  return (opts?.waitUntil ?? 'load') === 'load';
+}
+export async function navigate(
   page: Page,
   site: string,
   pool: Warmup | undefined,
   url: string,
   opts?: Parameters<Page['goto']>[1],
 ) {
-  if (!pool || !url.startsWith(site + '/') || url.startsWith(site + '/api/')) return page.goto(url, opts);
+  if (!pool || !url.startsWith(site + '/')) return page.goto(url, opts);
   const previous = pool.ready;
   const gate = Promise.withResolvers<void>();
   const stage = pool.remaining;
@@ -76,7 +80,9 @@ async function navigate(
     const trace = traces.get(pool);
     const load = () => page.goto(url, opts);
     const response = await (trace ? trace(site, load) : load());
-    if (stage && response?.ok()) await page.waitForLoadState('load');
+    if (stage && waitsForLoad(opts) && response?.headers()['content-type']?.match(/^text\/html(?:;|$)/i)) {
+      await page.waitForLoadState('load', { timeout: opts?.timeout });
+    }
     return response;
   } finally {
     gate.resolve();
@@ -112,18 +118,24 @@ async function acquire(browser: Browser, options: BrowserContextOptions, pin: st
   shared.set(browser, cache);
   const key = JSON.stringify(options);
   const compatible = Object.keys(options).every((k) => k === 'extraHTTPHeaders');
-  const pending =
-    cache.get(key) ?? (compatible ? profile(browser, options, pin) : browser.newContext(options));
+  const existing = cache.get(key);
+  if (existing) return existing;
+  const pending = compatible ? profile(browser, options, pin) : browser.newContext(options);
   cache.set(key, pending);
+  const forget = () => {
+    if (cache.get(key) === pending) cache.delete(key);
+  };
   try {
-    return await pending;
-  } catch (e) {
-    if (cache.get(key) === pending) {
-      cache.delete(key);
-    }
-    throw e;
+    const context = await pending;
+    evict.set(context, forget);
+    context.once('close', forget);
+    return context;
+  } catch (error) {
+    forget();
+    throw error;
   }
 }
+const evict = new WeakMap<BrowserContext, () => void>();
 function address(path: string, from: string, to: string) {
   const url = new URL(path, from);
   return url.origin === from ? to + url.pathname + url.search + url.hash : url.href;
@@ -194,51 +206,117 @@ function scopedStorage(context: BrowserContext, site: string, sut: string) {
     },
   };
 }
+function frameTree(page: Page, track: (p: Page) => Page) {
+  const frames = new WeakMap<Frame, Frame>();
+  function scoped(value: unknown): unknown {
+    if (!value || typeof value !== 'object' || !('page' in value) || !('locator' in value)) return value;
+    if ('childFrames' in value || typeof value.page !== 'function') return value;
+    return new Proxy(value, {
+      get(target, key) {
+        if (key === 'page') return () => track(page);
+        const member = Reflect.get(target, key);
+        return typeof member === 'function'
+          ? (...args: unknown[]) => scoped(member.apply(target, args))
+          : member;
+      },
+    });
+  }
+  function wrap(frame: Frame): Frame {
+    const known = frames.get(frame);
+    if (known) return known;
+    const wrapped = new Proxy(frame, {
+      get(target, key) {
+        if (key === 'valueOf') return () => wrap(target);
+        if (key === 'page') return () => track(protect(target.page()));
+        if (key === 'childFrames') return () => target.childFrames().map(wrap);
+        if (key === 'parentFrame')
+          return () => {
+            const parent = target.parentFrame();
+            return parent ? wrap(parent) : null;
+          };
+        const value = Reflect.get(target, key);
+        return typeof value === 'function'
+          ? (...args: unknown[]) => scoped(value.apply(target, args))
+          : value;
+      },
+    });
+    frames.set(frame, wrapped);
+    return wrapped;
+  }
+  return { wrap, scoped };
+}
+function eventHandlers<T>(map: (value: T) => unknown) {
+  const handlers = new WeakMap<Function, Function>();
+  return (key: PropertyKey, args: unknown[]) => {
+    const fn = args[1];
+    function handler(callback: Function) {
+      return (value: T) => {
+        const result = map(value);
+        if (result instanceof Promise) return result.then((v) => callback(v));
+        return callback(result);
+      };
+    }
+    if (key === 'waitForEvent') {
+      if (typeof fn === 'function') args[1] = handler(fn);
+      else if (fn && typeof fn === 'object' && 'predicate' in fn && typeof fn.predicate === 'function') {
+        args[1] = { ...fn, predicate: handler(fn.predicate) };
+      }
+    } else if (typeof fn === 'function') {
+      const listener = handlers.get(fn) ?? handler(fn);
+      handlers.set(fn, listener);
+      args[1] = listener;
+    }
+    return map;
+  };
+}
 function pageFor(
   page: Page,
   sut: string,
   site: string,
   context: BrowserContext,
   track: (p: Page) => Page,
+  ready: (p: Page) => Promise<Page>,
   pool?: Warmup,
   base = sut,
 ) {
-  const handlers = new WeakMap<Function, Function>();
+  const { wrap: frame, scoped } = frameTree(page, track);
+  const popup = eventHandlers(ready);
+  const frameEvent = eventHandlers(frame);
+  function event(key: PropertyKey, args: unknown[]) {
+    if (typeof args[0] !== 'string') return;
+    if (args[0] === 'popup') return popup(key, args);
+    if (['frameattached', 'framedetached', 'framenavigated'].includes(args[0]))
+      return frameEvent(key, args);
+  }
+  const handles = {
+    context: () => context,
+    url: () => address(page.url(), site, sut),
+    goto: (path: string, opts?: Parameters<Page['goto']>[1]) =>
+      navigate(page, site, pool, address(new URL(path, base).href, sut, site), opts),
+    opener: () => page.opener().then((p) => (p ? track(p) : null)),
+    mainFrame: () => frame(page.mainFrame()),
+    frames: () => page.frames().map(frame),
+    frame: (selector: Parameters<Page['frame']>[0]) => {
+      const found = page.frame(selector);
+      return found ? frame(found) : null;
+    },
+  };
   return new Proxy(page, {
     get(target, key) {
-      if (key === 'context') {
-        return () => context;
-      }
-      if (key === 'url') {
-        return () => address(target.url(), site, sut);
-      }
-      if (key === 'goto') {
-        return (path: string, opts?: Parameters<Page['goto']>[1]) =>
-          navigate(target, site, pool, address(new URL(path, base).href, sut, site), opts);
-      }
+      if (Object.hasOwn(handles, key)) return Reflect.get(handles, key);
       const value = Reflect.get(target, key);
-      if (typeof value !== 'function') {
-        return value;
-      }
+      if (typeof value !== 'function') return value;
       return (...args: unknown[]) => {
         if (
           ['route', 'unroute', 'routeWebSocket', 'waitForRequest', 'waitForResponse', 'waitForURL'].includes(
             String(key),
           )
-        ) {
+        )
           args[0] = route(args[0], sut, site);
-        }
-        const fn = args[1];
-        if (args[0] === 'popup' && typeof fn === 'function') {
-          const listener = handlers.get(fn) ?? ((p: Page) => fn(track(p)));
-          handlers.set(fn, listener);
-          args[1] = listener;
-        }
+        const transform = event(key, args);
         const result = value.apply(target, args);
-        if (key === 'waitForEvent' && args[0] === 'popup') {
-          return result.then(track);
-        }
-        return result;
+        if (key === 'waitForEvent' && transform) return result.then(transform);
+        return result === target ? track(target) : scoped(result);
       };
     },
   });
@@ -249,10 +327,58 @@ function fresh(origin: string) {
   url.hostname = `${crypto.randomUUID()}-${seed}.localhost`;
   return url.origin;
 }
+const guards = new WeakMap<Browser, Promise<Map<string, string>>>();
+async function installGuard(browser: Browser) {
+  const session = await browser.newBrowserCDPSession();
+  const sites = new Map<string, string>();
+  async function allowed(id: string, url: string) {
+    let site = sites.get(id);
+    if (!site) {
+      const { targetInfo } = await session.send('Target.getTargetInfo', { targetId: id });
+      site = targetInfo.openerId && sites.get(targetInfo.openerId);
+    }
+    return site === new URL(url).origin;
+  }
+  session.on('Fetch.requestPaused', ({ requestId, frameId, request }) => {
+    void allowed(frameId, request.url)
+      .catch(() => false)
+      .then((ok) =>
+        ok
+          ? session.send('Fetch.continueRequest', { requestId })
+          : session.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }),
+      )
+      .catch(() => {});
+  });
+  await session.send('Fetch.enable', { patterns: [{ resourceType: 'Document' }] });
+  return sites;
+}
+async function guard(context: BrowserContext, session: CDPSession, page: Page, site: string) {
+  const browser = context.browser();
+  if (!browser) throw Error('Missing packed browser');
+  const pending = guards.get(browser) ?? installGuard(browser);
+  guards.set(browser, pending);
+  const sites = await pending;
+  const { targetInfo } = await session.send('Target.getTargetInfo');
+  const frames = new Set([targetInfo.targetId]);
+  sites.set(targetInfo.targetId, site);
+  session.on('Page.frameAttached', ({ frameId }) => {
+    frames.add(frameId);
+    sites.set(frameId, site);
+  });
+  session.on('Page.frameDetached', ({ frameId }) => {
+    frames.delete(frameId);
+    sites.delete(frameId);
+  });
+  page.once('close', () => {
+    for (const frame of frames) sites.delete(frame);
+  });
+  await session.send('Page.enable');
+}
 async function restrict(context: BrowserContext, page: Page, site: string) {
   const url = new URL(site);
   url.hostname = 'assets.localhost';
   const session = await context.newCDPSession(page);
+  await guard(context, session, page, site);
   await session.send('Network.enable');
   await session.send('Network.setBlockedURLs', {
     urlPatterns: [
@@ -297,25 +423,42 @@ export async function packedContext(
   const storage = scopedStorage(context, site, sut);
   const events = new EventEmitter();
   const timeouts = new Map<'setDefaultTimeout' | 'setDefaultNavigationTimeout', number>();
+  const pending = new WeakMap<Page, Promise<Page>>();
+  function ready(page: Page) {
+    const known = pending.get(page);
+    if (known) return known;
+    const result = preparePage(page);
+    pending.set(page, result);
+    return result;
+  }
   function track(page: Page): Page {
     const known = pages.get(page);
     if (known) {
       return known;
     }
-    const wrapped = pageFor(page, sut, site, facade, track, warmups.get(context), baseURL);
+    const wrapped = pageFor(page, sut, site, facade, track, ready, warmups.get(context), baseURL);
     pages.set(page, wrapped);
     for (const [key, ms] of timeouts) {
       page[key](ms);
     }
     page.once('close', () => pages.delete(page));
     page.on('popup', (p) => {
-      track(p);
-      void restrict(context, p, site).catch(() => p.close().catch(() => {}));
+      void ready(p).catch(() => {});
     });
     events.emit('page', wrapped);
     return wrapped;
   }
   async function close() {
+    const hook = beforeClose.get(facade);
+    beforeClose.delete(facade);
+    try {
+      await hook?.();
+    } finally {
+      events.removeAllListeners();
+      await release();
+    }
+  }
+  async function release() {
     if (dedicated) {
       await context.close();
       return;
@@ -324,16 +467,17 @@ export async function packedContext(
       await Promise.all([...pages.keys()].map((page) => page.close()));
       await reset(context, site);
     } catch (error) {
+      evict.get(context)?.();
       await (warmups.get(context)?.close() ?? context.close()).catch(() => {});
       throw error;
-    } finally {
-      events.removeAllListeners();
     }
   }
   let closing: Promise<void> | undefined;
   async function newPage() {
     if (closing) throw Error('Closed packed context');
-    const page = await context.newPage();
+    return ready(await context.newPage());
+  }
+  async function preparePage(page: Page) {
     try {
       await restrict(context, page, site);
       if (closing) throw Error('Closed packed context');

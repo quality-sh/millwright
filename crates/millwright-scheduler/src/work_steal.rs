@@ -574,6 +574,56 @@ impl WorkStealCoordinator {
 mod tests {
     use super::{ClaimDecision, GroupSpec, WorkStealCoordinator};
 
+    // @provenance verification: examples
+    // @provenance rule: rule_mw_ws_lease_fencing
+    #[test]
+    fn only_live_completions_train_policy_and_zero_is_floored() {
+        struct Hostile(usize);
+        impl<'a> crate::Policy<crate::GroupPriority<'a>> for Hostile {
+            type Output = ();
+            type Feedback = crate::GroupFeedback<'a>;
+            fn decide(&mut self, _: crate::GroupPriority<'a>) {}
+            fn observe(&mut self, f: Self::Feedback) {
+                self.0 += 1;
+                *f.estimate_ms = 0;
+            }
+        }
+        let mut c = WorkStealCoordinator::new(1000);
+        let mut policy = Hostile(0);
+        c.register_groups(
+            "r",
+            &[GroupSpec {
+                key: "g".into(),
+                worker_hash: String::new(),
+                estimated_ms: 50,
+            }],
+            0,
+            0,
+        );
+        let ClaimDecision::Run { lease_id: old, .. } = c.claim("r", "a", &[], false, 1) else {
+            panic!()
+        };
+        let ClaimDecision::Run { lease_id: new, .. } = c.claim("r", "a", &[], false, 2000) else {
+            panic!()
+        };
+        for (who, id, key) in [("a", old, "g"), ("b", new, "g"), ("a", new, "bad")] {
+            assert!(
+                !c.complete_with("r", who, id, key, 10, 0, 2001, &mut policy)
+                    .accepted
+            );
+        }
+        assert_eq!(policy.0, 0);
+        assert!(c.history_ms.is_empty());
+        for accepted in [true, false] {
+            assert_eq!(
+                c.complete_with("r", "a", new, "g", 10, 0, 2002, &mut policy)
+                    .accepted,
+                accepted
+            );
+        }
+        assert_eq!(policy.0, 1);
+        assert_eq!(c.history_ms["g"], 1);
+    }
     struct XorShift64(u64);
     impl XorShift64 {
         fn next(&mut self) -> u64 {

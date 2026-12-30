@@ -207,9 +207,37 @@ export function stopScheduler() {
   stopping = true;
   scheduler?.child.kill('SIGKILL');
 }
+type ProxyStats = Record<
+  'status_429' | 'status_5xx' | 'upstream_errors' | 'upstream_ttfb_p95_ms' | 'upstream_requests',
+  number
+>;
+export function proxyTelemetry(server: () => Promise<string | undefined>) {
+  let previous: ProxyStats | undefined;
+  let lastServer: string | undefined;
+  return async () => {
+    const url = await server();
+    if (!url) return {};
+    const response = await fetch(url + '/__mw/stats', { signal: AbortSignal.timeout(500) });
+    if (!response.ok) return {};
+    const stats: ProxyStats = await response.json();
+    const prior = lastServer === url ? previous : undefined;
+    const delta = (key: keyof ProxyStats) =>
+      stats[key] - (prior && prior[key] <= stats[key] ? prior[key] : 0);
+    const sample = {
+      status_429: delta('status_429'),
+      status_5xx: delta('status_5xx'),
+      upstream_errors: delta('upstream_errors'),
+      upstream_ttfb_p95_ms: delta('upstream_requests') > 0 ? stats.upstream_ttfb_p95_ms : undefined,
+    };
+    previous = stats;
+    lastServer = url;
+    return sample;
+  };
+}
 export async function schedule(
   plan: Plan,
   run: (group: Group, slot: number, stop: () => boolean, defer: (retry: Group) => void) => Promise<number>,
+  telemetry?: () => Promise<object>,
 ) {
   const queue = new Queue(plan.groups);
   await queue.register(plan.maxFailures);
@@ -287,8 +315,8 @@ export async function schedule(
   function sample() {
     if (!gate || sampling) return;
     const target = gate.target;
-    sampling = gate
-      .send('sample')
+    sampling = (telemetry?.().catch(() => ({})) ?? Promise.resolve({}))
+      .then((data) => gate.send('sample', data))
       .then(
         () => {
           if (gate.target > target && (queue.url || queue.groups.size)) wake();

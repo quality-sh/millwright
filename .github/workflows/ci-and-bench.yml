@@ -82,6 +82,7 @@ jobs:
         run: |
           # Use Playwright's matching headless shell, not the image's system Chrome.
           unset CHROME_BIN
+          test -x "$MW_CDP_SHIM" && test -x "$MW_PACKED_PROXY"
           npm test
           python3 -B -m unittest discover -s test -p '*_test.py'
       - run: env -u CHROME_BIN npm run test:conformance
@@ -108,4 +109,11 @@ jobs:
       - run: npm run build
       - run: npm run build:rust
       - run: env -u CHROME_BIN npm run test:conformance
+      - name: Verify packed V8 cache and isolation with matrix Playwright
+        run: |
+          export PATH="$PWD/target/release:$PATH"
+          export MW_CDP_SHIM="$PWD/target/release/mw-cdp-shim"
+          export MW_PACKED_PROXY="$PWD/target/release/mw-asset-proxy"
+          cd packages/millwright-runner
+          env -u CHROME_BIN node --test bench/v8cc.test.mjs test/packed.test.mjs
       - run: node conformance/grid.mjs

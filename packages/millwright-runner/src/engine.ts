@@ -153,12 +153,13 @@ function prepare(options: Options, proxy?: Pick<ProxyInfo, 'pin' | 'server'>) {
       '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4,imagesEnabled=false',
     );
   }
-  if (proxy?.pin) {
-    args.push(`--ignore-certificate-errors-spki-list=${proxy.pin}`);
+  if (proxy) {
+    if (proxy.pin) args.push(`--ignore-certificate-errors-spki-list=${proxy.pin}`);
+    if (!packed && proxy.server) options.proxy = { server: proxy.server };
   }
-  if (proxy && !packed) {
-    options.proxy = { server: proxy.server };
-  }
+  return withShim(options, args);
+}
+function withShim(options: Options, args: string[]) {
   if (env.MW_CDP_SHIM && canShim(options)) {
     const chrome = shell();
     if (chrome) {
@@ -172,6 +173,8 @@ export async function launchProfile(options: LaunchOptions, pin: string, headers
   const launch = prepare({ ...options }, { pin, server: '' });
   if (
     !env.MW_CDP_SHIM ||
+    !canShim(options) ||
+    (env.MW_PIPE_FORMAT !== undefined && env.MW_PIPE_FORMAT !== 'cbor') ||
     launch.executablePath !== env.MW_CDP_SHIM ||
     launch.env?.MW_PIPE_FORMAT !== 'cbor'
   ) {

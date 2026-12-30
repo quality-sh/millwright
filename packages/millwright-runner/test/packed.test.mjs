@@ -1,0 +1,314 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { EventEmitter, once } from 'node:events';
+import { createServer } from 'node:http';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { launchProfile } from '../src/engine.ts';
+import { packedContext, navigate } from '../src/packed.ts';
+import { beforeClose } from '../src/isolation.ts';
+import { read } from './read.mjs';
+
+const native = { skip: !process.env.MW_CDP_SHIM && !process.env.MW_PACKED_PROXY, timeout: 45000 };
+const options = { baseURL: 'http://127.0.0.1' };
+const origin = 'https://abcd.localhost';
+
+test('profile requires the headless CBOR shim', async (t) => {
+  const { MW_CDP_SHIM, MW_PIPE_FORMAT } = process.env;
+  t.after(() => {
+    for (const [k, v] of Object.entries({ MW_CDP_SHIM, MW_PIPE_FORMAT }))
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+  });
+  delete process.env.MW_CDP_SHIM;
+  await assert.rejects(launchProfile({}, ''), /CBOR shim/);
+  process.env.MW_CDP_SHIM = MW_CDP_SHIM ?? '/missing';
+  await assert.rejects(launchProfile({ headless: false }, ''), /CBOR shim/);
+  process.env.MW_PIPE_FORMAT = 'json';
+  await assert.rejects(
+    launchProfile({}, '').then(async (p) => {
+      await p.close();
+    }),
+    /CBOR shim/,
+  );
+});
+
+test('a closed persistent profile is replaced on the same browser', native, async (t) => {
+  const browser = Object.assign(new EventEmitter(), { isConnected: () => true });
+  t.after(() => beforeClose.get(browser)?.());
+  const first = await packedContext(browser, options, origin);
+  const page = await first.newPage();
+  await beforeClose.get(browser)();
+  assert.ok(page.isClosed());
+  const next = await packedContext(browser, options, origin);
+  assert.equal(await (await next.newPage()).evaluate(() => 42), 42);
+  await next.close();
+});
+
+test('reset failure evicts even before a delayed close event', async () => {
+  const contexts = [];
+  const browser = {
+    async newContext() {
+      const context = Object.assign(new EventEmitter(), {
+        async addCookies() {},
+        async close() {},
+        async newPage() {
+          return { async close() {} };
+        },
+        async newCDPSession() {
+          return {
+            async send() {
+              if (context === contexts[0]) throw Error('reset failure');
+            },
+          };
+        },
+      });
+      contexts.push(context);
+      return context;
+    },
+  };
+  const acquire = () => packedContext(browser, { ...options, locale: 'en' }, origin);
+  await assert.rejects((await acquire()).close(), /reset failure/);
+  const second = await acquire();
+  assert.equal(contexts.length, 2);
+  contexts[0].emit('close');
+  await second.close();
+  await (await acquire()).close();
+  assert.equal(contexts.length, 2);
+});
+
+async function run(t, source, workers = 1, flags = []) {
+  const blocked = [];
+  const barrier = [];
+  const server = createServer((req, res) => {
+    if (req.url === '/blocked') blocked.push(req.url);
+    if (req.url === '/hang') return;
+    if (req.url === '/busy') return res.writeHead(429).end();
+    if (req.url === '/barrier') {
+      barrier.push(res);
+      if (barrier.length === 2) for (const r of barrier) r.end();
+      return;
+    }
+    if (req.url === '/private')
+      return res
+        .writeHead(200, { 'cache-control': 'private,max-age=3600' })
+        .end(req.headers.cookie + ':' + req.headers['x-test']);
+    res
+      .writeHead(200, { 'content-type': 'text/html' })
+      .end(req.url === '/slow' ? '<img src="/hang">' : '<iframe srcdoc="ok"></iframe>');
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const baseURL = `http://127.0.0.1:${server.address().port}`;
+  const cwd = await mkdtemp(resolve('mw-packed-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await writeFile(
+    cwd + '/case.spec.ts',
+    `import {test} from '@playwright/test';import assert from 'node:assert/strict';const baseURL='${baseURL}';test.use({baseURL});${source}`,
+  );
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    [
+      resolve('src/runner.ts'),
+      '--pack-renderers',
+      ...flags,
+      '--renderer-limit=2',
+      '--roots=1',
+      `--workers=${workers}`,
+      '--fully-parallel',
+      '--timeout=10000',
+      '--reporter=json',
+      'case.spec.ts',
+    ],
+    {
+      cwd,
+      timeout: 35000,
+      env: {
+        ...process.env,
+        MW_SUT_ORIGIN: baseURL,
+        TMPDIR: cwd,
+        MILLWRIGHT_SCHED_TRACE: cwd + '/commands',
+        MW_RESULT: cwd + '/result',
+      },
+    },
+  ).catch((e) => {
+    throw Error(e.stdout + e.stderr);
+  });
+  assert.deepEqual(blocked, []);
+  const report = read(stdout);
+  assert.equal(report.stats.expected, workers);
+  return { ...report, cwd };
+}
+
+// @provenance verifies: rule_mw_packed_facade
+test('frame traversal, fluent page methods and popup callbacks stay scoped', native, async (t) => {
+  await run(
+    t,
+    `test('handles',async({page,context})=>{
+ const navigated=page.waitForEvent('framenavigated');
+ const attached=Promise.withResolvers();
+ page.once('frameattached',f=>attached.resolve(f));
+ await page.goto('/');
+ const event=Promise.withResolvers();
+ const fluent=page.once('popup',p=>event.resolve(p));
+ const popup=page.waitForEvent('popup',{predicate:p=>{assert.ok(p.context()===context);return true}});
+ await page.evaluate(()=>{window.open('about:blank')});const child=await popup;
+ assert.ok(await event.promise===child);
+ const frame=page.mainFrame();
+ for(const p of [child,await child.opener(),(await navigated).page(),(await attached.promise).page(),frame.valueOf().page(),frame.locator('body').first().page(),frame.page(),page.frames()[0].page(),frame.childFrames()[0].parentFrame().page(),fluent]){
+ assert.ok(p.context()===context);for(const key of ['newCDPSession','addInitScript','browser'])assert.throws(()=>p.context()[key],/packed/i);
+ }
+ assert.equal(await page.opener(),null);assert.equal(frame.parentFrame(),null);
+ assert.equal(context.pages().length,2);
+ await assert.rejects(child.goto(baseURL.replace('127.0.0.1','localhost')+'/blocked'));
+ const allowed=page.waitForEvent('popup');await page.evaluate(()=>{window.open('/allowed')});
+ assert.equal(await (await allowed).locator('iframe').count(),1);
+ });`,
+  );
+});
+test('popup first request cannot reach an outside origin', native, async (t) => {
+  await run(
+    t,
+    `test('blocked',async({page})=>{await page.goto('/');const popup=page.waitForEvent('popup');await page.evaluate(url=>{window.open(url)},baseURL+'/blocked');await (await popup).waitForLoadState();});`,
+  );
+});
+test('concurrent packed traces each attach a real zip, including early close', native, async (t) => {
+  const { results } = await run(
+    t,
+    `test.use({trace:'on'});
+    for(const i of [0,1])test('trace '+i,async({page,context})=>{
+      await page.goto('/');await page.evaluate(()=>fetch('/barrier'));
+      if(i===0)await context.close();
+    });`,
+    2,
+  );
+  const paths = new Set();
+  for (const result of results) {
+    const trace = result.attachments.find((a) => a.name === 'trace');
+    assert.equal(trace.contentType, 'application/zip');
+    paths.add(trace.path);
+    const data = await readFile(trace.path);
+    assert.ok(data.length > 100);
+    assert.equal(data.toString('ascii', 0, 2), 'PK');
+    assert.ok(data.includes('trace.trace'));
+  }
+  assert.equal(paths.size, 2);
+});
+test('warmup uses HTML content type, not path, and forwards the timeout', async () => {
+  const waits = [];
+  const page = {
+    async goto(path) {
+      return {
+        headers: () => ({
+          'content-type': path.endsWith('html') ? 'text/html; charset=utf-8' : 'application/json',
+        }),
+      };
+    },
+    async waitForLoadState(...args) {
+      waits.push(args);
+    },
+  };
+  const pool = { ready: Promise.resolve(), remaining: 5 };
+  for (const [path, waitUntil] of [
+    ['/api/html', undefined],
+    ['/html', 'load'],
+    ['/data', 'load'],
+    ['/html', 'commit'],
+    ['/html', 'domcontentloaded'],
+  ])
+    await navigate(page, origin, pool, origin + path, { waitUntil, timeout: 177 });
+  assert.deepEqual(waits, [
+    ['load', { timeout: 177 }],
+    ['load', { timeout: 177 }],
+  ]);
+});
+test('warmup honors domcontentloaded and explicit load timeout', native, async (t) => {
+  await run(
+    t,
+    `test('hung',async({page})=>{page.setDefaultTimeout(1500);await page.goto('/slow',{waitUntil:'domcontentloaded',timeout:3000});assert.equal(await page.evaluate(()=>document.readyState),'interactive');await assert.rejects(page.goto('/slow',{waitUntil:'load',timeout:500}),/Timeout/);});`,
+  );
+});
+// @provenance verifies: rule_mw_pack_renderers_origin_isolation
+test('concurrent persistent slots isolate cookie seeds, storage and private responses', native, async (t) => {
+  const report = await run(
+    t,
+    `import {readdirSync} from 'node:fs';for(const i of [0,1])test.describe('slot '+i,()=>{
+ test.use({extraHTTPHeaders:{'x-test':'shared'},storageState:{cookies:[{name:'slot',value:String(i),domain:'127.0.0.1',path:'/',expires:-1,secure:false,httpOnly:false,sameSite:'Lax'}],origins:[]}});
+ test('private',async({page,context})=>{await page.goto('/');await page.evaluate(async n=>{localStorage.slot=n;await fetch('/barrier')},i);
+ assert.equal(readdirSync(process.env.TMPDIR).filter(n=>n.startsWith('mw-cache-')).length,1);
+ assert.deepEqual((await context.cookies()).map(c=>c.value),[String(i)]);assert.equal(context.pages().length,1);
+ assert.deepEqual(await page.evaluate(async()=>[localStorage.slot,document.cookie,await fetch('/private').then(r=>r.text())]),[String(i),'slot='+i,'slot='+i+':shared']);});});`,
+    2,
+  );
+  assert.equal(report.peakOverlap, 2);
+});
+
+test('adaptive proxy samples send deltas and shed on fast errors', native, async (t) => {
+  const cwd = await mkdtemp(resolve('mw-stats-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  let requests = 0;
+  const server = createServer((req, res) => {
+    assert.equal(req.url, '/__mw/stats');
+    requests++;
+    res.end(
+      JSON.stringify({
+        upstream_requests: requests * 10,
+        status_429: 2,
+        status_5xx: 3,
+        upstream_errors: 4,
+        upstream_ttfb_p95_ms: 100,
+      }),
+    );
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const source = `process.argv.push('runner','--adaptive');
+ const {schedule,proxyTelemetry}=await import('./src/scheduler.ts');
+ const done=Promise.withResolvers();let n=0;
+ await schedule({workers:8,groups:[{key:'job'}],maxFailures:0},async()=>{await done.promise;return 0},proxyTelemetry(async()=>{if(++n===2)done.resolve();return 'http://127.0.0.1:${server.address().port}'}));`;
+  await promisify(execFile)(process.execPath, ['--input-type=module', '-e', source], {
+    timeout: 6000,
+    env: { ...process.env, MW_RESULT: cwd + '/result', MILLWRIGHT_SCHED_TRACE: cwd + '/commands' },
+  });
+  const lines = async (path) =>
+    (await readFile(cwd + '/' + path, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+  const samples = (await lines('commands')).filter((c) => c.cmd === 'sample');
+  assert.deepEqual(
+    samples.map((s) => [s.status_429, s.status_5xx, s.upstream_errors, s.upstream_ttfb_p95_ms]),
+    [
+      [2, 3, 4, 100],
+      [0, 0, 0, 100],
+    ],
+  );
+  const [init, sample, second] = await lines('result.aimd');
+  assert.equal(sample.target_workers, Math.max(1, Math.floor(init.target_workers / 2)));
+  assert.equal(second.target_workers, sample.target_workers);
+});
+
+test('real packed proxy throttling reaches the adaptive coprocess', native, async (t) => {
+  const { cwd } = await run(
+    t,
+    `import {expect} from '@playwright/test';
+    import {readFileSync} from 'node:fs';
+    test('busy',async({page})=>{
+      await page.goto('/');
+      assert.equal(await page.evaluate(()=>fetch('/busy').then(r=>r.status)),429);
+      await expect.poll(()=>readFileSync(process.env.MILLWRIGHT_SCHED_TRACE,'utf8')).toContain('"status_429":1');
+    });`,
+    1,
+    ['--adaptive'],
+  );
+  const curve = (await readFile(cwd + '/result.aimd', 'utf8'))
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  assert.ok(curve.at(-1).shed_events > 0);
+});
