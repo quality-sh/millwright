@@ -40,6 +40,7 @@ impl Drop for Uploads {
 }
 
 pub struct Session {
+    pub bidi: Option<crate::bidi::Endpoint>,
     pub ticket: browser::Ticket,
     loader: Option<String>,
     upload_bytes: u64,
@@ -59,6 +60,7 @@ pub struct Session {
 impl Session {
     pub fn new(page: Page) -> Self {
         Self {
+            bidi: None,
             ticket: Default::default(),
             loader: page.loader(),
             upload_bytes: 0,

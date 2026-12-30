@@ -1,10 +1,16 @@
 mod child;
+pub mod websocket {
+    pub use futures_util::{SinkExt, StreamExt};
+    pub use hyper::upgrade;
+    pub use hyper_util::rt::TokioIo;
+    pub use tokio_tungstenite::{tungstenite, WebSocketStream};
+}
 mod gateway;
 pub use gateway::Ticket;
 mod events;
 use crate::{invalid, process, proxy, state, text, Fault, Result};
 use child::Chrome;
-use events::{CdpEvent, Events};
+use events::CdpEvent;
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::Mutex as AsyncMutex;
@@ -20,6 +26,39 @@ use tokio::{
     time::timeout,
 };
 use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
+
+pub struct Observation {
+    pub target: String,
+    pub method: String,
+    pub params: Value,
+}
+
+type Listener = tokio::sync::broadcast::Sender<Arc<Observation>>;
+type Observers = Arc<SyncMutex<HashMap<String, Listener>>>;
+#[derive(Clone, Default)]
+pub struct Events {
+    loads: events::Events,
+    observers: Observers,
+}
+impl std::ops::Deref for Events {
+    type Target = events::Events;
+    fn deref(&self) -> &Self::Target {
+        &self.loads
+    }
+}
+pub struct Observer(String, Observers);
+
+impl Drop for Observer {
+    fn drop(&mut self) {
+        self.1.lock().unwrap().remove(&self.0);
+    }
+}
+
+impl Observer {
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Arc<Observation>> {
+        self.1.lock().unwrap()[&self.0].subscribe()
+    }
+}
 
 #[derive(Clone)]
 struct Cdp {
@@ -101,6 +140,31 @@ impl Cdp {
                     let finished = loading && !state.loading.contains_key(sid);
                     let is_top = state.is_top(sid, p);
                     let owner = state.root(sid).to_owned();
+                    if matches!(
+                        method,
+                        "Runtime.consoleAPICalled"
+                            | "Runtime.exceptionThrown"
+                            | "Network.requestWillBeSent"
+                            | "Network.responseReceived"
+                            | "Network.loadingFinished"
+                            | "Network.loadingFailed"
+                    ) {
+                        if let Some(target) = state.top.get(&owner) {
+                            let observers = events.observers.lock().unwrap();
+                            for (context, tx) in observers.iter() {
+                                if tx.receiver_count() > 0
+                                    && state.handles(context).contains(target)
+                                {
+                                    let _ = tx.send(Arc::new(Observation {
+                                        target: target.clone(),
+                                        method: method.into(),
+                                        params: p.clone(),
+                                    }));
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     let closed = std::mem::take(&mut state.closed);
                     let attach = if method == "Target.attachedToTarget" {
                         let info = &p["targetInfo"];
@@ -360,6 +424,28 @@ impl Drop for Page {
     }
 }
 impl Page {
+    pub fn observe(&self) -> Observer {
+        let observers = self.cdp.loads.observers.clone();
+        observers
+            .lock()
+            .unwrap()
+            .insert(self.context.clone(), tokio::sync::broadcast::channel(512).0);
+        Observer(self.context.clone(), observers)
+    }
+
+    pub async fn target(&mut self, handle: &str) -> Result<Page> {
+        let sid = self.attach_session(handle).await?;
+        Ok(Page {
+            strategy: self.strategy,
+            site: None,
+            attached: HashMap::new(),
+            cdp: self.cdp.clone(),
+            context: String::new(),
+            handle: handle.into(),
+            sid,
+            slot: self.slot.clone(),
+        })
+    }
     pub fn packed(&self) -> bool {
         self.site.as_ref().is_some_and(|s| s.packed)
     }
@@ -451,6 +537,11 @@ impl Page {
         Ok(Value::Null)
     }
     async fn attach(&mut self, handle: &str) -> Result {
+        self.sid = self.attach_session(handle).await?;
+        self.handle = handle.into();
+        Ok(Value::Null)
+    }
+    async fn attach_session(&mut self, handle: &str) -> Result<String> {
         let handles = self.handles();
         if !handles.iter().any(|h| h == handle) {
             return Err(Fault::new("no such window"));
@@ -503,22 +594,26 @@ impl Page {
             self.attached.insert(handle.into(), sid.into());
             sid.to_owned()
         };
-        self.handle = handle.into();
-        self.sid = sid;
-        Ok(Value::Null)
+        Ok(sid)
     }
     pub async fn close_window(&self) -> Result {
-        let events = self.cdp.loads.subscribe(&self.handle);
+        self.close_target(&self.handle).await
+    }
+    pub async fn close_target(&self, handle: &str) -> Result {
+        if !self.handles().iter().any(|h| h == handle) {
+            return Err(Fault::new("no such window"));
+        }
+        let events = self.cdp.loads.subscribe(handle);
         self.cdp
-            .send("Target.closeTarget", json!({"targetId":self.handle}), None)
+            .send("Target.closeTarget", json!({"targetId":handle}), None)
             .await?;
         timeout(Duration::from_secs(10), async {
             loop {
                 let handles = self.handles();
-                if !handles.contains(&self.handle) {
+                if !handles.iter().any(|h| h == handle) {
                     return Ok(json!(handles));
                 }
-                tokio::select!{_=events.recv()=>(),_=self.cdp.tx.closed()=>if self.handles().contains(&self.handle){return Err(Fault::new("no such window"))}}
+                tokio::select!{_=events.recv()=>(),_=self.cdp.tx.closed()=>if self.handles().iter().any(|h| h == handle){return Err(Fault::new("no such window"))}}
             }
         })
         .await

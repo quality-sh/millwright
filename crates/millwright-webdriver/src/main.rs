@@ -1,4 +1,5 @@
 mod actions;
+mod bidi;
 use millwright_engine::{browser, invalid, text, Fault, Result};
 mod state;
 const DOM: &str = include_str!("dom.js");
@@ -90,6 +91,7 @@ async fn route(
     State(server): State<Arc<Server>>,
     method: Method,
     uri: Uri,
+    headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Result<Response> {
     let parts: Vec<_> = uri.path().trim_matches('/').split('/').collect();
@@ -148,6 +150,19 @@ async fn route(
             }
             s.prompt = state::behavior(&caps["unhandledPromptBehavior"])?;
             let mut result = json!({"sessionId":id,"capabilities":{"browserName":"chrome","browserVersion":server.pool.version,"platformName":std::env::consts::OS,"setWindowRect":true,"timeouts":s.timeouts,"pageLoadStrategy":caps["pageLoadStrategy"].as_str().unwrap_or("normal"),"unhandledPromptBehavior":s.prompt,"strictFileInteractability":caps["strictFileInteractability"].as_bool().unwrap_or(false),"acceptInsecureCerts":caps["acceptInsecureCerts"].as_bool().unwrap_or(false),"proxy":caps.get("proxy").cloned().unwrap_or(json!({}))}});
+            if caps["webSocketUrl"] == true {
+                let authority = headers
+                    .get("host")
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(invalid)?;
+                let host = authority
+                    .parse::<axum::http::uri::Authority>()
+                    .map_err(|_| invalid())?;
+                let port = host.port_u16().unwrap_or(server.config.port);
+                result["capabilities"]["webSocketUrl"] =
+                    json!(format!("ws://{}:{port}/session/{id}", host.host()));
+                s.bidi = Some(bidi::Endpoint::new(&s.page));
+            }
             if !packed {
                 result["capabilities"]["se:cdp"] = json!(format!(
                     "ws://127.0.0.1:{}/session/{id}/cdp/{}",
@@ -206,7 +221,9 @@ async fn route(
             if verb == "DELETE" && (path.is_empty() || (path == ["window"] && result == json!([])))
             {
                 server.sessions.0.lock().await.remove(*id);
-                guard.take().ok_or_else(missing)?.page.close().await?;
+                let mut session = guard.take().ok_or_else(missing)?;
+                session.bidi.take();
+                session.page.close().await?;
             }
             result
         }
@@ -233,13 +250,18 @@ async fn gateway(
     s.ticket.upgrade(&token, &s.page, req)
 }
 fn application(pool: browser::Pool, config: Config) -> Router {
+    let classic = |state, method, uri, headers, body| async move {
+        route(state, method, uri, headers, body)
+            .await
+            .unwrap_or_else(FaultResponse::into_response)
+    };
     Router::new()
         .route("/session/{id}/cdp/{token}", axum::routing::get(gateway))
-        .fallback(|state, method, uri, body| async move {
-            route(state, method, uri, body)
-                .await
-                .unwrap_or_else(FaultResponse::into_response)
-        })
+        .route(
+            "/session/{id}",
+            axum::routing::get(bidi::upgrade).fallback(classic),
+        )
+        .fallback(classic)
         .with_state(Arc::new(Server {
             pool,
             config: config.clone(),

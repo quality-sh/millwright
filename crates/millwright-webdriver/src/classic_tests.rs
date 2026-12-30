@@ -7,6 +7,7 @@ use crate::{
 fn capability_candidates_are_validated_before_matching() {
     for caps in [
         json!({"firstMatch":[]}),
+        json!({"alwaysMatch":{"webSocketUrl":"true"}}),
         json!({"alwaysMatch":{"browserName":"chrome"},"firstMatch":[{},{"browserName":"chrome"}]}),
         json!({"alwaysMatch":{"timeouts":{"script":1.5}}}),
         json!({"firstMatch":[{},{"unexpected":true}]}),
@@ -135,6 +136,7 @@ async fn validate_before_dispatch() {
         State(server.clone()),
         Method::POST,
         "/session".parse().unwrap(),
+        Default::default(),
         Bytes::from_static(br#"{"capabilities":{"firstMatch":[{},{"proxy":false}]}}"#),
     )
     .await
