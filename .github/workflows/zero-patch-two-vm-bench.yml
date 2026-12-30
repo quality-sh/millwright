@@ -1,4 +1,4 @@
-name: Zero-patch Playwright strict two-VM Grafana benchmark
+name: Strict two-VM four-arm Grafana showdown
 on:
   workflow_dispatch:
 concurrency: mw-bench-named-tunnel
@@ -11,7 +11,7 @@ env:
 jobs:
   app-host:
     runs-on: ubuntu-24.04
-    timeout-minutes: 85
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - name: Start Grafana and publish the encrypted handoff
@@ -35,7 +35,7 @@ jobs:
           path: /tmp/tunnel-handoff
       - name: Keep the SUT alive for the bench VM
         run: |
-          for n in {1..300}; do
+          for n in {1..440}; do
             if gh run download "$GITHUB_RUN_ID" -n "done-$GITHUB_RUN_ATTEMPT" -D /tmp/done 2>/dev/null; then exit 0; fi
             kill -0 "$(cat /tmp/tunnel.pid)"
             sleep 15
@@ -52,7 +52,7 @@ jobs:
           docker rm -f grafana
   bench-runner:
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 105
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -88,6 +88,19 @@ jobs:
           export MW_BIN="$PWD/target/release" NODE_PATH="$RUNNER_TEMP/grafana/node_modules"
           export MW_REAL_CHROME="$HOME/.cache/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-linux64/chrome-headless-shell"
           test -x "$MW_BIN/mw-asset-proxy"
+      - name: Build the pinned patched baseline
+        run: |
+          baseline="$RUNNER_TEMP/patched-baseline"
+          sha=5707a27cb8bc9095bc6f5d1691c9d9f56f4ade74
+          git fetch --depth=1 origin "$sha"
+          git worktree add --detach "$baseline" "$sha"
+          cd "$baseline"
+          test "$(git rev-parse HEAD)" = "$sha"
+          npm ci
+          npm run build
+          git diff --exit-code HEAD
+          mv node_modules "$RUNNER_TEMP/baseline-build-deps"
+          ln -s "$RUNNER_TEMP/grafana/node_modules" node_modules
       - name: Download Grafana handoff
         run: |
           for n in {1..100}; do
@@ -95,11 +108,12 @@ jobs:
             if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" --jq '.jobs[] | select(.name=="app-host") | .status' | grep -qx completed; then exit 1; fi
             sleep 5
           done
-      - name: Verify separate hosts and run all three arms
+      - name: Verify separate hosts and run the scaling and compatibility matrices
         env:
           CF_BENCH_AUTH: ${{ secrets.CF_BENCH_AUTH }}
         run: |
           unset GH_TOKEN
+          export MW_SHOWDOWN=1
           bash packages/millwright-runner/bench/run.sh
       - uses: actions/upload-artifact@v4
         if: always()
@@ -109,6 +123,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: mw-zero-patch-2vm-results-${{ github.run_attempt }}
+          name: mw-zero-patch-3way-results-${{ github.run_attempt }}
           path: /tmp/mw-results
           if-no-files-found: error
