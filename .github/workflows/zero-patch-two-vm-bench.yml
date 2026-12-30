@@ -1,74 +1,60 @@
-name: Full-stack OSS two-VM proof
+name: Strict two-VM four-arm Grafana showdown
 on:
   workflow_dispatch:
-concurrency: { group: mw-bench-named-tunnel, cancel-in-progress: false }
+concurrency: mw-bench-named-tunnel
 permissions:
   contents: read
   actions: read
 env:
-  GRAFANA_IMAGE: grafana/grafana:12.4.0@sha256:b0ae311af06228bcfd4a620504b653db80f5b91e94dc3dc2a5b7dab202bcde20
-  GRAFANA_SHA: d1729c53a7f44e2e58947eb44eb896c2fb1c30b3
-  CART_SHA: e51bdda746d6440dd6092f321c0d219a9bf380a7
-  SELENIUM_SHA: 5d6a42f373ed5860ff89811d0e0a039ae3aacd24
-  MARIA_IMAGE: mariadb:11.4.5@sha256:49117dcc565cf51aa57ac5fca59ab31213402ff0eae6ffc13c46a37b938f7e4b
-  CFT: 151.0.7922.34
-  RELAY: http://127.0.0.1:8765
+  GH_TOKEN: ${{ github.token }}
+  GRAFANA_IMAGE: grafana/grafana-oss:11.4.0
 jobs:
   app-host:
     runs-on: ubuntu-24.04
-    timeout-minutes: 165
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Start Grafana and publish the encrypted handoff
         run: |
           for n in {1..100}; do
             if gh run download "$GITHUB_RUN_ID" -n "key-$GITHUB_RUN_ATTEMPT" -D /tmp/key 2>/dev/null; then break; fi
             sleep 5
           done
-          test -s /tmp/key/bench.pub
-      - run: bash bench/fullstack/app.sh
-      - env:
+          mv /tmp/key/bench.pub /tmp/bench.pub
+          bash bench/grafana/start.sh
+          cat /proc/sys/kernel/random/boot_id > /tmp/tunnel-handoff/boot
+          docker exec grafana sh -c 'cd /usr/share/grafana && sha256sum public/build/*.js' > /tmp/tunnel-handoff/build.sha256
+      - name: Start named tunnel and verify edge authentication
+        env:
           TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
           CF_BENCH_AUTH: ${{ secrets.CF_BENCH_AUTH }}
-        shell: bash
-        run: |
-          echo "::add-mask::$TUNNEL_TOKEN"
-          echo "::add-mask::$CF_BENCH_AUTH"
-          bash packages/millwright-runner/bench/tunnel.sh
-          unset TUNNEL_TOKEN
-          bash packages/millwright-runner/bench/health.sh https://mw-bench.quality.sh 45 | tee /tmp/tunnel-handoff/app-health
+        run: bash packages/millwright-runner/bench/tunnel.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: sut-${{ github.run_attempt }}
+          name: grafana-${{ github.run_attempt }}
           path: /tmp/tunnel-handoff
-      - env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Keep the SUT alive for the bench VM
         run: |
-          for n in {1..600}; do
+          for n in {1..440}; do
             if gh run download "$GITHUB_RUN_ID" -n "done-$GITHUB_RUN_ATTEMPT" -D /tmp/done 2>/dev/null; then exit 0; fi
             kill -0 "$(cat /tmp/tunnel.pid)"
             sleep 15
           done
           exit 1
-      - if: always()
+      - name: Stop tunnel and Grafana
+        if: always()
         run: |
           if test -s /tmp/tunnel.pid; then
             pid=$(cat /tmp/tunnel.pid)
-            kill -TERM "$pid" || true
-            timeout 35 tail --pid="$pid" -f /dev/null || kill -KILL "$pid" || true
+            kill -TERM "$pid" 2>/dev/null || true
+            timeout 35 tail --pid="$pid" -f /dev/null || kill -KILL "$pid" 2>/dev/null || true
           fi
-          docker rm -f grafana maria
+          docker rm -f grafana
   bench-runner:
     runs-on: ubuntu-24.04
-    timeout-minutes: 145
+    timeout-minutes: 105
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22.22.0
@@ -80,18 +66,55 @@ jobs:
         with:
           name: key-${{ github.run_attempt }}
           path: /tmp/public
-      - run: bash bench/fullstack/setup.sh
-      - env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Install stock Playwright and unmodified Grafana 11.4.0 test
+        run: |
+          mkdir -p "$RUNNER_TEMP/grafana"
+          cd "$RUNNER_TEMP/grafana"
+          npm init -y
+          npm pkg set type=module
+          npm install --no-fund --no-audit @playwright/test@1.62.1 @grafana/plugin-e2e@1.8.3
+          npx playwright install --with-deps chromium-headless-shell ffmpeg
+          base=e2e/plugin-e2e/plugin-e2e-api-tests
+          mkdir -p "$base/as-admin-user"
+          for f in errors.ts as-admin-user/datasourceConfigPage.spec.ts; do
+            curl --fail --retry 3 -LsS "https://raw.githubusercontent.com/grafana/grafana/b58701869e1a11b696010a6f28bd96b68a2cf0d0/$base/$f" -o "$base/$f"
+          done
+      - name: Build runner and Track 1
+        run: |
+          npm ci --prefix packages/millwright-runner
+          npm ci
+          npm run build
+          cargo build --locked --release -p millwright-engine -p millwright-scheduler
+          export MW_BIN="$PWD/target/release" NODE_PATH="$RUNNER_TEMP/grafana/node_modules"
+          export MW_REAL_CHROME="$HOME/.cache/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-linux64/chrome-headless-shell"
+          test -x "$MW_BIN/mw-asset-proxy"
+      - name: Build the pinned patched baseline
+        run: |
+          baseline="$RUNNER_TEMP/patched-baseline"
+          sha=5707a27cb8bc9095bc6f5d1691c9d9f56f4ade74
+          git fetch --depth=1 origin "$sha"
+          git worktree add --detach "$baseline" "$sha"
+          cd "$baseline"
+          test "$(git rev-parse HEAD)" = "$sha"
+          npm ci
+          npm run build
+          git diff --exit-code HEAD
+          mv node_modules "$RUNNER_TEMP/baseline-build-deps"
+          ln -s "$RUNNER_TEMP/grafana/node_modules" node_modules
+      - name: Download Grafana handoff
         run: |
           for n in {1..100}; do
-            if gh run download "$GITHUB_RUN_ID" -n "sut-$GITHUB_RUN_ATTEMPT" -D /tmp/tunnel-handoff 2>/dev/null; then exit 0; fi
+            if gh run download "$GITHUB_RUN_ID" -n "grafana-$GITHUB_RUN_ATTEMPT" -D /tmp/tunnel-handoff 2>/dev/null; then break; fi
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" --jq '.jobs[] | select(.name=="app-host") | .status' | grep -qx completed; then exit 1; fi
             sleep 5
           done
-          exit 1
-      - env:
+      - name: Verify separate hosts and run the scaling and compatibility matrices
+        env:
           CF_BENCH_AUTH: ${{ secrets.CF_BENCH_AUTH }}
-        run: bash bench/fullstack/run.sh
+        run: |
+          unset GH_TOKEN
+          export MW_SHOWDOWN=1
+          bash packages/millwright-runner/bench/run.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -100,6 +123,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: fullstack-${{ github.run_attempt }}
+          name: mw-zero-patch-3way-results-${{ github.run_attempt }}
           path: /tmp/mw-results
           if-no-files-found: error
