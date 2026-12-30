@@ -139,7 +139,6 @@ impl BrowserBeginFrameScheduler {
             }
             "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
                 a.network.clear();
-                a.pending.clear();
                 a.animations.clear();
                 a.burst = 4;
             }
@@ -185,8 +184,6 @@ impl BrowserBeginFrameScheduler {
         } else if sid.is_empty() {
             ticks = 0;
         }
-        // An external frame can depend on a different renderer being resumed.
-        // Only the requesting session's paint barrier may delay ordinary CDP.
         if matches!(
             method,
             "Page.handleJavaScriptDialog"
@@ -212,6 +209,7 @@ impl BrowserBeginFrameScheduler {
         });
         None
     }
+    // @provenance rule: rule_mw_render_capture
     pub fn next(&mut self) -> Option<Value> {
         if self.flight.is_some() {
             return None;
@@ -220,11 +218,6 @@ impl BrowserBeginFrameScheduler {
         let q = self.queues.get_mut(&sid)?;
         let job = q.front_mut()?;
         let frame = job.ticks > 0;
-        let display = job.command.is_some()
-            || self
-                .pages
-                .get(&sid)
-                .is_some_and(|a| a.cast || !a.pending.is_empty());
         let cmd = if frame {
             job.ticks -= 1;
             if job.command.is_none() {
@@ -241,7 +234,7 @@ impl BrowserBeginFrameScheduler {
         } else {
             self.ready.push_back(sid.clone());
         }
-        let message=cmd.unwrap_or_else(||json!({"id":self.id(),"method":"HeadlessExperimental.beginFrame","sessionId":sid,"params":{"noDisplayUpdates":!display}}));
+        let message=cmd.unwrap_or_else(||json!({"id":self.id(),"method":"HeadlessExperimental.beginFrame","sessionId":sid,"params":{"noDisplayUpdates":false}}));
         if message["method"] == "HeadlessExperimental.beginFrame" {
             self.flight = Some(Flight {
                 id: message["id"].as_i64()?,

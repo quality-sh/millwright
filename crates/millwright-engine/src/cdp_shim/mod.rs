@@ -93,6 +93,68 @@ mod regression {
         json!({"sessionId":s,"method":method,"id":id})
     }
     #[test]
+    fn binary_post_preserves_tagged_bytes_and_skips_invalid_text() {
+        let mut wire = vec![0x9f, 0x79, 1, 0];
+        wire.extend(0..=255);
+        wire.extend([0xd6, 0x43, 0, 128, 255, 0xff]);
+        assert_eq!(
+            decode(&wire).unwrap(),
+            json!([(0..128).map(char::from).collect::<String>(), "AID/"])
+        );
+    }
+    #[test]
+    fn deep_result_returns_session_error() {
+        let mut wire = b"\xbf\x62id\x01\x66result\xd8\x18\x5a".to_vec();
+        wire.extend(641u32.to_be_bytes());
+        wire.extend([0x9f; 320]);
+        wire.push(0);
+        wire.extend([0xff; 320]);
+        wire.extend(b"\x69sessionId\x61a\xff");
+        let reply = decode(&wire).unwrap();
+        assert_eq!(reply["id"], 1);
+        assert_eq!(reply["sessionId"], "a");
+        assert_eq!(reply["error"]["code"], -32000);
+        assert!(reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("CBOR: stack limit exceeded"));
+        assert!(reply.get("result").is_none());
+    }
+    // @provenance verifies: rule_mw_render_capture
+    #[test]
+    fn navigation_burst_can_present_before_capture() {
+        let mut q = Scheduler::default();
+        for sid in ["a", "b", "c", "d"] {
+            q.event(&json!({"method":"Target.attachedToTarget","params":{"sessionId":sid,"targetInfo":{"type":"page"}}}));
+            q.queue(cmd(sid, "Page.navigate", 1));
+            q.tick();
+            let burst = q.next().unwrap();
+            assert_eq!(burst["params"]["noDisplayUpdates"], false);
+            q.queue(cmd(sid, "Page.captureScreenshot", 2));
+            q.event(&json!({"id":burst["id"],"result":{"hasDamage":false}}));
+            let barrier = q.next().unwrap();
+            assert_eq!(barrier["params"]["noDisplayUpdates"], false);
+            q.event(&json!({"id":barrier["id"],"result":{"hasDamage":true}}));
+            assert_eq!(q.next().unwrap()["id"], 2);
+            q.detach(sid);
+        }
+    }
+    // @provenance verifies: rule_mw_render_input
+    #[test]
+    fn navigation_does_not_cancel_pending_stability_check() {
+        let mut q = Scheduler::default();
+        q.event(&json!({"method":"Target.attachedToTarget","params":{"sessionId":"a","targetInfo":{"type":"page"}}}));
+        q.queue(cmd("a", "Runtime.callFunctionOn", 7));
+        q.event(&cmd("a", "Page.frameNavigated", 8));
+        for _ in 0..5 {
+            q.tick();
+            let frame = q.next().unwrap();
+            q.complete(frame["id"].as_i64().unwrap());
+        }
+        q.complete(7);
+        assert!(!q.active());
+    }
+    #[test]
     fn string16_keys() {
         assert_eq!(
             decode(&[

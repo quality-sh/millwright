@@ -8,7 +8,6 @@ pub fn encode(v: &Value) -> Result<Vec<u8>> {
     Ok(out)
 }
 fn write(v: &Value, out: &mut Vec<u8>) -> Result<()> {
-    // CRDTP requires sized envelopes around indefinite-length maps and arrays.
     if v.is_object() || v.is_array() {
         out.extend([0xd8, 24, 0x5a]);
         let pos = out.len();
@@ -39,8 +38,14 @@ fn write(v: &Value, out: &mut Vec<u8>) -> Result<()> {
     }
     Ok(())
 }
-// CRDTP uses tag 24 for length-delimited containers. Advance a borrowed
-// cursor through each envelope rather than allocating a nested CBOR tree.
+#[derive(Debug)]
+struct StackLimit;
+impl std::fmt::Display for StackLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CBOR: stack limit exceeded")
+    }
+}
+impl std::error::Error for StackLimit {}
 struct Cursor<'a>(&'a [u8]);
 impl<'a> Cursor<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
@@ -66,7 +71,13 @@ impl<'a> Cursor<'a> {
     fn string(&mut self, b: u8, n: usize, out: &mut Vec<u8>) -> Result<()> {
         let data = self.take(n)?;
         match b >> 5 {
-            3 => serde_json::to_writer(out, std::str::from_utf8(data)?)?,
+            3 => match std::str::from_utf8(data) {
+                Ok(text) => serde_json::to_writer(out, text)?,
+                Err(_) => {
+                    let text: String = data.utf8_chunks().map(|chunk| chunk.valid()).collect();
+                    serde_json::to_writer(out, &text)?;
+                }
+            },
             2 if n.is_multiple_of(2) => {
                 out.push(b'"');
                 for pair in data.as_chunks::<2>().0 {
@@ -86,8 +97,8 @@ impl<'a> Cursor<'a> {
             0x20..=0x3b => serde_json::to_writer(out, &(-1 - n as i128))?,
             0x40..=0x7b => self.string(b, n, out)?,
             0x80..=0xbf => {
-                if depth >= 128 {
-                    bail!("CDP nesting limit")
+                if depth > 300 {
+                    return Err(StackLimit.into());
                 };
                 let map = b >= 0xa0;
                 out.push(if map { b'{' } else { b'[' });
@@ -99,12 +110,23 @@ impl<'a> Cursor<'a> {
                     if i > 0 {
                         out.push(b',');
                     }
+                    let key_start = out.len();
                     if map {
                         let (k, len) = self.head()?;
                         self.string(k, len, out)?;
                         out.push(b':');
                     }
-                    self.value(out, depth + 1)?;
+                    let result = depth == 0
+                        && map
+                        && &out[key_start..] == br#""result":"#
+                        && self.0.starts_with(&[0xd8, 24]);
+                    if let Err(error) = self.value(out, depth + 1) {
+                        if !result || !error.is::<StackLimit>() {
+                            return Err(error);
+                        }
+                        out.truncate(key_start);
+                        out.extend(br#""error":{"code":-32000,"message":"Failed to convert response to JSON: CBOR: stack limit exceeded"}"#);
+                    }
                 }
                 out.push(if map { b'}' } else { b']' });
             }

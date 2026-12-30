@@ -22,11 +22,38 @@ enum Format {
     Cbor,
 }
 
+fn frame_control(args: &[String]) -> bool {
+    !args.iter().any(|arg| {
+        let (name, value) = arg.split_once('=').unwrap_or((arg, ""));
+        matches!(
+            name,
+            "--site-per-process" | "--isolate-origins" | "--strict-origin-isolation"
+        ) || (name == "--enable-features"
+            && value.split(',').any(|feature| {
+                matches!(
+                    feature.split(['<', ':']).next(),
+                    Some("SitePerProcess" | "IsolateOrigins" | "StrictOriginIsolation")
+                )
+            }))
+    })
+}
 fn flags(args: impl IntoIterator<Item = String>, format: Format) -> Vec<String> {
     let mut args: Vec<_> = args
         .into_iter()
         .filter(|a| a.split('=').next() != Some("--remote-debugging-pipe"))
         .collect();
+    args.retain(|a| a.split('=').next() != Some("--enable-begin-frame-control"));
+    if frame_control(&args) {
+        args.push("--enable-begin-frame-control".into());
+        for flag in [
+            "--run-all-compositor-stages-before-draw",
+            "--disable-threaded-animation",
+        ] {
+            if !args.iter().any(|s| s == flag) {
+                args.push(flag.into());
+            }
+        }
+    }
     for (name, sep) in [
         ("--disable-features=", ","),
         ("--js-flags=", " "),
@@ -50,19 +77,10 @@ fn flags(args: impl IntoIterator<Item = String>, format: Format) -> Vec<String> 
             ))
         }
     }
-    for flag in [
-        "--enable-begin-frame-control",
-        "--run-all-compositor-stages-before-draw",
-        "--disable-threaded-animation",
-        match format {
-            Format::Cbor => "--remote-debugging-pipe=cbor",
-            Format::Json => "--remote-debugging-pipe",
-        },
-    ] {
-        if !args.iter().any(|s| s == flag) {
-            args.push(flag.into());
-        }
-    }
+    args.push(match format {
+        Format::Cbor => "--remote-debugging-pipe=cbor".into(),
+        Format::Json => "--remote-debugging-pipe".into(),
+    });
     args
 }
 fn spawn(format: Format) -> Result<(Child, UnixStream)> {
@@ -73,7 +91,6 @@ fn spawn(format: Format) -> Result<(Child, UnixStream)> {
     cmd.args(flags(env::args().skip(1), format))
         .kill_on_drop(true);
     process::isolate(&mut cmd);
-    // The pair stays alive through spawn, including the fd == dest case.
     unsafe {
         cmd.pre_exec(move || {
             for dest in [3, 4] {
@@ -190,7 +207,6 @@ pub async fn run() -> Result<()> {
         Ok("cbor") | Err(_) => Format::Cbor,
         _ => bail!("expected cbor or json"),
     };
-    // Playwright transfers ownership of both pipe endpoints to the executable.
     for fd in [3, 4] {
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         ensure!(flags >= 0, "missing Playwright pipe");
@@ -199,7 +215,6 @@ pub async fn run() -> Result<()> {
             "cannot enable nonblocking I/O"
         );
     }
-    // Node may pass a socket pair rather than FIFO descriptors.
     let input = pipe::Receiver::from_owned_fd_unchecked(unsafe { OwnedFd::from_raw_fd(3) })?;
     let out = pipe::Sender::from_owned_fd_unchecked(unsafe { OwnedFd::from_raw_fd(4) })?;
     let (mut child, io) = match connect(format).await {
@@ -270,6 +285,7 @@ async fn relay(
     let mut from_pw = frames(BufReader::new(input), Format::Json);
     let exit = child.wait();
     tokio::pin!(exit);
+    let controlled = frame_control(&env::args().skip(1).collect::<Vec<_>>());
     let mut scheduler = BrowserBeginFrameScheduler::default();
     let mut clock = time::interval(Duration::from_millis(16));
     clock.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -286,7 +302,8 @@ async fn relay(
                     enqueue(&w,bytes).await?;
                     continue;
                 }
-                if let Some(cmd) = scheduler.queue(serde_json::from_slice(&bytes)?) {
+                let cmd = serde_json::from_slice(&bytes)?;
+                if let Some(cmd) = if controlled { scheduler.queue(cmd) } else { Some(cmd) } {
                     if format==Format::Json { bytes.push(0); enqueue(&w,bytes).await?; } else {command(&w,format,&cmd).await?;}
                 }
             }
@@ -295,7 +312,7 @@ async fn relay(
                 if format == Format::Cbor {
                     bytes = transcode(&bytes)?;
                 }
-                if forward_reply(&mut scheduler, &bytes, &w, format, factor).await? {
+                if !controlled || forward_reply(&mut scheduler, &bytes, &w, format, factor).await? {
                     bytes.push(0);
                     enqueue(&out,bytes).await?;
                 }
@@ -335,6 +352,23 @@ async fn forward_reply(
     Ok(true)
 }
 #[test]
+fn isolation_keeps_native_pipe_without_frame_control() {
+    for flag in [
+        "--site-per-process",
+        "--isolate-origins=https://example.org",
+        "--enable-features=SitePerProcess",
+    ] {
+        let args = flags(
+            [flag, "--enable-begin-frame-control"].map(String::from),
+            Format::Cbor,
+        );
+        assert!(args.iter().any(|a| a == flag));
+        assert!(args.iter().any(|a| a == "--remote-debugging-pipe=cbor"));
+        assert!(!args.iter().any(|a| a == "--enable-begin-frame-control"));
+        assert!(!args.iter().any(|a| a == "--disable-threaded-animation"));
+    }
+}
+#[test]
 fn merge_keeps_distinct_switches_and_last_setting() {
     let args = flags(
         [
@@ -357,7 +391,6 @@ fn merge_keeps_distinct_switches_and_last_setting() {
     }
 }
 
-// Chrome serializes the reply ID first. Never scan a screenshot for CDP keys.
 fn reply_id(bytes: &[u8]) -> Option<i64> {
     let rest = bytes.strip_prefix(br#"{"id":"#)?;
     let end = memchr::memchr2(b',', b'}', rest)?;
