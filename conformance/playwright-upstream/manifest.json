@@ -1,0 +1,26 @@
+{
+  "sha": "26a9e470a7b3c7822084b09fb7f13902c5f37b51",
+  "excluded": {
+    "fit-to-width": "Private coreBundle.utils.fitToWidth unit tests; no runner process",
+    "types": "runTSC checks declarations through npx tsc only",
+    "types-2": "runTSC checks declarations through npx tsc only",
+    "test-server": "IDE test-server protocol, not CLI test execution",
+    "ui-mode-metadata": "Interactive UI metadata panel",
+    "ui-mode-test-annotations": "Interactive UI annotations panel",
+    "ui-mode-test-attachments": "Interactive UI attachments panel",
+    "ui-mode-test-ct": "Interactive UI component testing",
+    "ui-mode-test-filters": "Interactive UI filters",
+    "ui-mode-test-network-tab": "Interactive UI network tab",
+    "ui-mode-test-output": "Interactive UI output panel",
+    "ui-mode-test-progress": "Interactive UI progress display",
+    "ui-mode-test-run": "Interactive UI run controls",
+    "ui-mode-test-screencast": "Interactive UI screencast",
+    "ui-mode-test-setup": "Interactive UI setup controls",
+    "ui-mode-test-shortcut": "Interactive UI keyboard shortcuts",
+    "ui-mode-test-source": "Interactive UI source panel",
+    "ui-mode-test-tree": "Interactive UI test tree",
+    "ui-mode-test-update": "Interactive UI update controls",
+    "ui-mode-test-watch": "Interactive UI watch controls",
+    "ui-mode-trace": "Interactive UI trace viewer"
+  }
+}

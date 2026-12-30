@@ -1,0 +1,55 @@
+name: Playwright upstream conformance
+on:
+  workflow_dispatch:
+  push:
+    branches: [exp/playwright-upstream-matrix]
+    paths:
+      - .github/workflows/playwright-upstream-conformance.yml
+      - conformance/playwright-upstream/**
+      - '!conformance/playwright-upstream/BASELINE.md'
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 130
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    defaults:
+      run:
+        working-directory: conformance/playwright-upstream
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.0'
+      - run: node --test score.test.mjs
+      - run: bash setup.sh --with-deps
+      - run: xvfb-run -a node run.mjs
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: '20'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pw-${{ matrix.shard }}
+          path: conformance/playwright-upstream/results/
+          if-no-files-found: error
+  score:
+    needs: compare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.0'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pw-*
+          merge-multiple: true
+          path: results
+      - run: node conformance/playwright-upstream/score.mjs results "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >> "$GITHUB_STEP_SUMMARY"
