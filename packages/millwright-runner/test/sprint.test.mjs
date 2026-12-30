@@ -310,12 +310,20 @@ test('member and nested module assignments survive loader', (t) => {
   );
   assert.equal(p.run().code, 0);
 });
-test('mixed config respects declared path bindings', (t) => {
+test('TypeScript configs respect declared and CommonJS path bindings', (t) => {
   const p = project(t);
   p.write(
     'playwright.config.ts',
     `import path from 'node:path';const __dirname='.',__filename='a';module.exports={testDir:path.resolve(__dirname)}`,
   );
+  assert.equal(p.run().code, 0);
+  p.write('playwright.config.ts', `
+    const path = require('node:path');
+    require('node:assert/strict').equal(__filename, path.join(__dirname, 'playwright.config.ts'));
+    module.exports = { testDir: __dirname };
+  `);
+  assert.equal(p.run().code, 0);
+  p.write('package.json', '{}');
   assert.equal(p.run().code, 0);
 });
 function service(t, script, options = '') {

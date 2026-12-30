@@ -113,12 +113,14 @@ function preamble(parsed: ReturnType<typeof syntax>) {
   }
   return prelude;
 }
+function modulePackage(file: string) {
+  const pkg = findPackageJSON(pathToFileURL(file));
+  return !!pkg && JSON.parse(readFileSync(pkg, 'utf8')).type === 'module';
+}
 function transform(file: string, text: string) {
   const parsed = syntax(text);
-  if (!parsed?.esm && file.endsWith('.ts') && parsed?.assignment)
-    return { format: 'commonjs-typescript', source: text, shortCircuit: true };
   if (!parsed?.esm && !file.endsWith('x')) {
-    return;
+    if (!parsed?.assignment || !file.endsWith('.ts') || !modulePackage(file)) return;
   }
   if (parsed?.assignment) {
     const [start, end] = parsed.assignment;
@@ -173,7 +175,6 @@ function commonJS(file: string) {
   if (!file.endsWith('.js')) {
     return file.endsWith('.cjs');
   }
-  const pkg = findPackageJSON(pathToFileURL(file));
   const text = readFileSync(file, 'utf8');
   const parsed = syntax(text);
   if (parsed?.esm) {
@@ -189,7 +190,7 @@ function commonJS(file: string) {
   if (parsed?.require) {
     return true;
   }
-  return !pkg || JSON.parse(readFileSync(pkg, 'utf8')).type !== 'module';
+  return !modulePackage(file);
 }
 export class CommonJS {
   modules = new Map<string, Module>();
