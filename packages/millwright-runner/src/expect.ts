@@ -267,19 +267,37 @@ function method(
   }
   return Reflect.get(receiver, key);
 }
-function matchers(target: object, subject: unknown, owner?: ActiveTest, check?: Probe, negated = false): object {
+function matcherTitle(key: PropertyKey, subject: unknown, message: unknown, modifiers: string) {
+  const label = typeof message === 'object' && message && 'message' in message ? message.message : message;
+  const title = typeof label === 'string' ? label : `Expect "${modifiers}${String(key)}"`;
+  if (subject instanceof Object && 'elementHandle' in subject && 'locator' in subject) return `${title} ${subject}`;
+  return title;
+}
+function matchers(
+  target: object,
+  subject: unknown,
+  owner?: ActiveTest,
+  check?: Probe,
+  negated = false,
+  message?: unknown,
+): object {
   return new Proxy(target, {
     get(receiver, key) {
       const value = method(receiver, key, subject, check, negated);
       if (typeof value === 'object' && value) {
-        return matchers(value, subject, owner, check, negated || key === 'not');
+        return matchers(value, subject, owner, check, negated || key === 'not', message);
       }
       if (typeof value !== 'function') {
         return value;
       }
       return (...args: unknown[]) => {
         try {
-          const title = `Expect "${owner ? 'soft ' : ''}${negated ? 'not.' : ''}${String(key)}"`;
+          const title = matcherTitle(
+            key,
+            subject,
+            message,
+            `${owner ? 'soft ' : ''}${check ? 'poll ' : ''}${negated ? 'not ' : ''}`,
+          );
           const result: unknown = step(title, 'expect', () => Reflect.apply(value, receiver, args));
           return owner && result instanceof Promise ? result.catch((e) => owner.record(e)) : result;
         } catch (e) {
@@ -309,7 +327,14 @@ function wrapped<T extends Function>(target: T, soft = false, timeout?: number):
     const ms = timeout ?? active.getStore()?.expectTimeout;
     const configured = ms ? call(target, 'configure', [{ timeout: ms }]) : target;
     const receiver = polling ? Reflect.get(configured, 'poll') : configured;
-    return matchers(Reflect.apply(receiver, configured, args), args[0], owner, polling ? probe(args) : undefined);
+    return matchers(
+      Reflect.apply(receiver, configured, args),
+      args[0],
+      owner,
+      polling ? probe(args) : undefined,
+      false,
+      args[1],
+    );
   }
   return new Proxy(target, {
     apply: (_, __, args) => invoke(args),

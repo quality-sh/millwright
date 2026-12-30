@@ -274,11 +274,12 @@ export async function report(plan: Plan) {
     const { test, result, steps } = current;
     for (const step of [...steps.values()].reverse()) {
       step.duration = Date.now() - step.startTime.getTime();
-      step.error = outcome.errors[0];
       reporters.forEach((r) => r.onStepEnd?.(test, result, step));
     }
     steps.clear();
-    const errors = outcome.errors.map(diagnostic);
+    const errors = outcome.errors.map((e) =>
+      diagnostic({ ...e, message: e.stack?.split('\n    at ')[0] ?? e.message }),
+    );
     Object.assign(result, outcome, { errors, error: errors[0] });
     test.expectedStatus = result.expectedStatus;
     test.annotations = result.annotations;

@@ -1,7 +1,7 @@
 import { flags } from './flags.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { BrowserContextOptions, Browser, Page, BrowserContext } from 'playwright-core';
-import { active } from './dsl.ts';
+import { active, step, caller } from './dsl.ts';
 export const loadingEnv = new AsyncLocalStorage<NodeJS.ProcessEnv>();
 export function isolateEnv() {
   const exit = process.exit;
@@ -129,6 +129,14 @@ function managedTracing(tracing: object) {
     },
   });
 }
+function apiTitle(method: string, arg: unknown, obj: object) {
+  if (method === 'newPage' && !contextObject(obj)) return 'Create page';
+  if (method === 'goto') return `Navigate to "${arg}"`;
+  if (method === 'click') return `Click locator('${arg}')`;
+  if (method === 'waitForEvent') return `Wait for event "${arg}"`;
+  if (method === 'setContent') return 'Set content';
+  if (method === 'close' && pageObject(obj)) return 'Close page';
+}
 function wrap<T extends object>(target: T): T;
 function wrap(target: object): object {
   const existing = facades.get(target);
@@ -186,12 +194,15 @@ function wrap(target: object): object {
         if (key === 'newContext' || key === 'newPage') {
           checkOptions(args[0]);
         }
-        if (key === 'close' && beforeClose.has(proxy)) {
-          return beforeClose.get(proxy)!().finally(() => Reflect.apply(value, obj, args));
-        }
-        bind(String(key), args);
-        const result = Reflect.apply(value, obj, args);
-        return output(String(key), args[0], result);
+        const invoke = () => {
+          if (key === 'close' && beforeClose.has(proxy)) {
+            return beforeClose.get(proxy)!().finally(() => Reflect.apply(value, obj, args));
+          }
+          bind(String(key), args);
+          return output(String(key), args[0], Reflect.apply(value, obj, args));
+        };
+        const title = active.getStore() && apiTitle(String(key), args[0], obj);
+        return title ? step(title, 'pw:api', invoke, caller()) : invoke();
       };
     },
   });

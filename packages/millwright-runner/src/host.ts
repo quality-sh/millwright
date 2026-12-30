@@ -187,6 +187,7 @@ class Slot {
     let bodyStart: number | undefined;
     let bodyEnd: number | undefined;
     const run = async () => {
+      if (typeof fixtures.options.trace === 'function') throw Error('"trace" option cannot be a function');
       const args = await step('Before Hooks', 'hook', async () => {
         return Promise.race([
           this.before(spec, fixtures, entered).then(() => fixtures.args(spec.body, [], false)),
@@ -226,9 +227,7 @@ class Slot {
     if (info.status === 'passed' && info.expectedStatus === 'failed') {
       info.errors.push(Error('Expected to fail, but passed.'));
     }
-    if (info.status !== 'skipped' && info.status !== info.expectedStatus)
-      await step('Worker Cleanup', 'hook', () => this.close());
-    await bounded(info, save);
+    await save(() => step('Worker Cleanup', 'hook', () => this.close())).catch(e => info.record(e));
     if (info.status !== 'skipped' && info.status !== info.expectedStatus) {
       await this.dispose();
       slots.delete(info.parallelIndex);

@@ -11,8 +11,10 @@ import { parse } from 'acorn';
 import { resolve, relative } from 'node:path';
 import {
   active,
+  caller,
   step,
   hookInfo,
+  stepContext,
   fixtureLocations,
   Deadline,
   errorOf,
@@ -71,13 +73,30 @@ with zipfile.ZipFile(target,'w',compression=zipfile.ZIP_DEFLATED) as out:
             if key not in out.NameToInfo:
                 out.writestr(key,data)
     out.writestr('test.trace',''.join(json.dumps(e)+'\\n' for e in trace))
+    ends={e['callId']:e['endTime'] for e in trace if e['type']=='after'}
+    calls=[e for e in trace if e.get('method')=='pw:api']
+    titles={'newPage':'Create page','goto':'Navigate to ','setContent':'Set content','click':'Click ','waitForEvent':'Wait for event '}
+    def link(line):
+        event=json.loads(line)
+        title=titles.get(event.get('method'))
+        if event['type']=='before' and title:
+            matches=[e for e in calls if e['title'].startswith(title) and e['startTime']<=event['startTime']<=ends.get(e['callId'],0)]
+            if len(matches)==1:
+                event['stepId']=matches[0]['stepId']
+                calls.remove(matches[0])
+                return (json.dumps(event)+'\\n').encode()
+        return line
     for i,path in enumerate(inputs):
         with zipfile.ZipFile(path) as src:
             for name in src.namelist():
                 key=name if name.startswith('resources/') else f'{i}-{name}'
                 if key not in out.NameToInfo:
                     with src.open(name) as data,out.open(key,'w') as dest:
-                        shutil.copyfileobj(data,dest)
+                        if name.endswith('.trace'):
+                            for line in data:
+                                dest.write(link(line))
+                        else:
+                            shutil.copyfileobj(data,dest)
 `;
 async function archive(info: ActiveTest, paths: string[]) {
   const events = resolve(info.scratch, `${info.attemptId}.trace`);
@@ -168,11 +187,12 @@ export class Artifacts {
       if (page) beforeClose.set(page, owned ? watched.get(context)! : () => photograph(page));
     });
     for (const context of this.contexts) await watch(context);
-    return async () => {
+    return async (cleanup: () => Promise<void>) => {
       observe.delete(info);
       for (const stop of watched.values()) await stop();
       const failed = info.status !== 'skipped' && info.status !== info.expectedStatus;
       await saveImages(info, failed, captureShot(shot?.mode, failed, info.retry) ? photos : new Map());
+      if (failed) await cleanup();
       if (trace.capture && (!trace.retain || failed) && info.status !== 'skipped') await archive(info, paths);
       await Promise.all(paths.map((path) => rm(path, { force: true })));
     };
@@ -189,11 +209,13 @@ async function saveImages(info: ActiveTest, failed: boolean, photos: Map<Page, B
   if (!failed) return;
   const path = info.outputPath('error-context.md');
   const location = `${relative(info.config.rootDir, info.file)}:${info.line}:${info.column}`;
-  await writeFile(
-    path,
-    `# Test info\n\n- Name: ${info.titlePath.slice(2).join(' › ')}\n- Location: ${location}\n\n# Errors\n\n${info.errors.map((e) => e.stack ?? e.message).join('\n')}\n`,
-  );
-  if (photos.size) info.attachments.push({ name: 'error-context', path, contentType: 'text/markdown' });
+  await step('Attach "error-context"', 'attach', async () => {
+    await writeFile(
+      path,
+      `# Test info\n\n- Name: ${info.titlePath.slice(2).join(' › ')}\n- Location: ${location}\n\n# Errors\n\n${info.errors.map((e) => e.stack ?? e.message).join('\n')}\n`,
+    );
+    if (photos.size) info.attachments.push({ name: 'error-context', path, contentType: 'text/markdown' });
+  });
 }
 type Provide<T> = (value: T) => Promise<void>;
 async function withContext(options: Use, browser: Browser, use: Provide<BrowserContext>, info: ActiveTest) {
@@ -279,7 +301,14 @@ function captureShot(mode: string | undefined, failed: boolean, retry: number) {
   return mode === 'on' || (failed && (mode === 'only-on-failure' || (mode === 'on-first-failure' && !retry)));
 }
 function browserAPI() {
-  const api = { ...playwright };
+  const api = {
+    ...playwright,
+    request: new Proxy(playwright.request, {
+      get(target, key) {
+        return key === 'newContext' ? requestContext : Reflect.get(target, key);
+      },
+    }),
+  };
   for (const key of ['chromium', 'firefox', 'webkit'] as const) {
     api[key] = new Proxy(playwright[key], {
       get(target, method) {
@@ -294,6 +323,24 @@ function browserAPI() {
     });
   }
   return api;
+}
+async function requestContext(options?: Parameters<typeof request.newContext>[0]) {
+  const client = await step('Create request context', 'pw:api', () => playwright.request.newContext(options));
+  return new Proxy(client, {
+    get(target, key) {
+      const fn = Reflect.get(target, key);
+      if (!['get', 'put', 'delete', 'patch', 'post', 'head'].includes(String(key))) return fn;
+      return (url: string, ...args: unknown[]) => {
+        const path = new URL(url, options?.baseURL ?? 'http://localhost').pathname;
+        return step(
+          `${String(key).toUpperCase()} "${path}"`,
+          'pw:api',
+          () => Reflect.apply(fn, target, [url, ...args]),
+          caller(),
+        );
+      };
+    },
+  });
 }
 const api = browserAPI();
 function builtins(options: Use): Values {
@@ -326,7 +373,7 @@ function builtins(options: Use): Values {
       await use(page);
     },
     request: async (resolved: Use, use: Provide<unknown>) => {
-      const client = await request.newContext(contextOptions({ ...options, ...resolved }, true));
+      const client = await requestContext(contextOptions({ ...options, ...resolved }, true));
       try {
         await use(client);
       } finally {
@@ -415,6 +462,7 @@ export class Scope {
     const ready = Promise.withResolvers<unknown>();
     const release = Promise.withResolvers<void>();
     let called = false;
+    const setupStep = stepContext.getStore();
     const done = fixtureScope.run(this, () =>
       Promise.resolve().then(() =>
         fn(
@@ -434,6 +482,7 @@ export class Scope {
     done.then(() => ready.reject(Error(`use() was not called in fixture "${name.split(':')[0]}"`)), ready.reject);
     const value = await ready.promise;
     const dispose = async () => {
+      if (setupStep && !flags.box) Object.assign(setupStep, stepContext.getStore());
       release.resolve();
       await done;
     };

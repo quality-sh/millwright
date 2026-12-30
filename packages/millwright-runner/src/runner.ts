@@ -97,12 +97,17 @@ function launchService(server: Server, cwd: string, vars: NodeJS.ProcessEnv) {
 }
 function standard(server: Server, vars: NodeJS.ProcessEnv) {
   return (
-    !server.wait && !server.gracefulShutdown && !server.ignoreHTTPSErrors && !debugServers && !Object.keys(vars).length
+    server.command &&
+    !server.wait &&
+    !server.gracefulShutdown &&
+    !server.ignoreHTTPSErrors &&
+    !debugServers &&
+    !Object.keys(vars).length
   );
 }
 async function service(server: Server, plan: Plan, vars: NodeJS.ProcessEnv) {
   const { port, url, timeout = 60000 } = server;
-  if (!server.command.trim()) throw Error('config.webServer.command cannot be empty');
+  if (server.command?.trim() === '') throw Error('config.webServer.command cannot be empty');
   if (port && url) throw Error("Exactly one of 'port' or 'url' is required in config.webServer.");
   if (standard(server, vars)) return startServers({ ...plan, webServer: server });
   const end = Date.now() + timeout;
@@ -112,6 +117,7 @@ async function service(server: Server, plan: Plan, vars: NodeJS.ProcessEnv) {
       `${url ?? `http://localhost:${port}`} is already used, make sure that nothing is running on the port/url`,
     );
   }
+  if (!server.command) throw Error('config.webServer.command is required to start a server');
   const ready = launchService(server, resolve(plan.configDir, server.cwd ?? '.'), vars);
   return waitForService(server, ready, end, timeout);
 }

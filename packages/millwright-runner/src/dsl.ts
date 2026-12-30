@@ -238,7 +238,7 @@ export class ActiveTest {
   }
 }
 export const active = new AsyncLocalStorage<ActiveTest>();
-const stepContext = new AsyncLocalStorage<{ id: number; titles: string[] }>();
+export const stepContext = new AsyncLocalStorage<{ id: number; titles: string[] }>();
 export const fixtureLocations = new WeakMap<object, ReturnType<typeof caller>>();
 function extend(definitions: Definitions, extra: Values) {
   const site = collection.getStore() && caller();
@@ -252,7 +252,7 @@ function stepLocation(category: string) {
   return ['test.step', 'expect'].includes(category) ? caller() : undefined;
 }
 export const hookInfo = new WeakMap<Body, { title: string; location: ReturnType<typeof caller> }>();
-function caller() {
+export function caller() {
   const file = active.getStore()?.file ?? catalog().file;
   return { file, ...location(file) };
 }
@@ -528,7 +528,7 @@ function define(definitions: Definitions) {
     step: Object.assign(
       async <T>(
         title: string,
-        fn: (step: Pick<ActiveTest, 'skip' | 'attach'>) => Promise<T>,
+        fn: (step: Pick<ActiveTest, 'skip' | 'attach' | 'titlePath'>) => Promise<T>,
         options?: { box?: boolean; location?: ReturnType<typeof caller>; timeout?: number },
       ) => {
         const box = options?.box ? new Error().stack : undefined;
@@ -538,6 +538,7 @@ function define(definitions: Definitions) {
             'test.step',
             async () => {
               const work = fn({
+                titlePath: [...info().titlePath.slice(1), ...stepContext.getStore()!.titles],
                 skip: (condition = true, reason?: string) => {
                   if (condition) {
                     throw new StepSkip(reason);

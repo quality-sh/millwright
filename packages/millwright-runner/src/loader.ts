@@ -105,7 +105,9 @@ function preamble(parsed: ReturnType<typeof syntax>) {
 }
 function transform(file: string, text: string) {
   const parsed = syntax(text);
-  if (!parsed?.esm && !file.endsWith('x') && !(file.endsWith('.ts') && parsed?.assignment)) {
+  if (!parsed?.esm && file.endsWith('.ts') && parsed?.assignment)
+    return { format: 'commonjs-typescript', source: text, shortCircuit: true };
+  if (!parsed?.esm && !file.endsWith('x')) {
     return;
   }
   if (parsed?.assignment) {
