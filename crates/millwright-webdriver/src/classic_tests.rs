@@ -7,6 +7,7 @@ use crate::{
 fn capability_candidates_are_validated_before_matching() {
     for caps in [
         json!({"firstMatch":[]}),
+        json!({"alwaysMatch":{"webSocketUrl":"true"}}),
         json!({"alwaysMatch":{"browserName":"chrome"},"firstMatch":[{},{"browserName":"chrome"}]}),
         json!({"alwaysMatch":{"timeouts":{"script":1.5}}}),
         json!({"firstMatch":[{},{"unexpected":true}]}),
@@ -135,6 +136,7 @@ async fn validate_before_dispatch() {
         State(server.clone()),
         Method::POST,
         "/session".parse().unwrap(),
+        Default::default(),
         Bytes::from_static(br#"{"capabilities":{"firstMatch":[{},{"proxy":false}]}}"#),
     )
     .await
@@ -415,6 +417,22 @@ fn unsafe_options_rejected_before_matching() {
 fn options_fallback() {
     let result=capabilities::select(&json!({"firstMatch":[{"goog:chromeOptions":{"args":["--unsupported"]}},{"browserName":"chrome"}]}),"151").unwrap();
     assert_eq!(result["browserName"], "chrome");
+}
+
+#[test]
+// @provenance verification: examples
+// @provenance rule: rule_mw_webdriver_context
+fn packed_rejects_bidi_before_allocation() {
+    let caps = json!({"alwaysMatch":{"webSocketUrl":true}});
+    assert!(capabilities::select_for(&caps, "151", None, true).is_err());
+    assert!(capabilities::select_for(&caps, "151", None, false).is_ok());
+    let fallback = json!({"firstMatch":[{"webSocketUrl":true},{"webSocketUrl":false}]});
+    assert_eq!(
+        capabilities::select_for(&fallback, "151", None, true)
+            .unwrap()
+            .0["webSocketUrl"],
+        false
+    );
 }
 
 #[test]

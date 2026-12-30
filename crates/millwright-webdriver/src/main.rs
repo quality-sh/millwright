@@ -1,4 +1,5 @@
 mod actions;
+mod bidi;
 use millwright_engine::{browser, invalid, text, Fault, Result};
 mod state;
 const DOM: &str = include_str!("dom.js");
@@ -40,6 +41,7 @@ impl FaultResponse for Fault {
             | E::NoSuchAlert
             | E::NoSuchCookie
             | E::NoSuchElement
+            | E::NoSuchNode
             | E::NoSuchFrame
             | E::NoSuchShadowRoot
             | E::NoSuchWindow => StatusCode::NOT_FOUND,
@@ -86,10 +88,35 @@ struct Server {
     pool: browser::Pool,
     sessions: Sessions,
 }
+impl Server {
+    async fn register(self: &Arc<Self>, id: String, mut s: Session) {
+        let disconnected = s.page.on_disconnect();
+        let (done, closed) = tokio::sync::oneshot::channel();
+        s.session_end = Some(done);
+        let weak = Arc::downgrade(self);
+        let session_id = id.clone();
+        self.sessions
+            .0
+            .lock()
+            .await
+            .insert(id, Arc::new(AsyncMutex::new(Some(s))));
+        tokio::spawn(async move {
+            tokio::select! {
+                _=closed=>(),
+                _=disconnected=>{
+                    if let Some(server)=weak.upgrade(){
+                        server.sessions.0.lock().await.remove(&session_id);
+                    }
+                }
+            }
+        });
+    }
+}
 async fn route(
     State(server): State<Arc<Server>>,
     method: Method,
     uri: Uri,
+    headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Result<Response> {
     let parts: Vec<_> = uri.path().trim_matches('/').split('/').collect();
@@ -148,6 +175,19 @@ async fn route(
             }
             s.prompt = state::behavior(&caps["unhandledPromptBehavior"])?;
             let mut result = json!({"sessionId":id,"capabilities":{"browserName":"chrome","browserVersion":server.pool.version,"platformName":std::env::consts::OS,"setWindowRect":true,"timeouts":s.timeouts,"pageLoadStrategy":caps["pageLoadStrategy"].as_str().unwrap_or("normal"),"unhandledPromptBehavior":s.prompt,"strictFileInteractability":caps["strictFileInteractability"].as_bool().unwrap_or(false),"acceptInsecureCerts":caps["acceptInsecureCerts"].as_bool().unwrap_or(false),"proxy":caps.get("proxy").cloned().unwrap_or(json!({}))}});
+            if caps["webSocketUrl"] == true {
+                let authority = headers
+                    .get("host")
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(invalid)?;
+                let host = authority
+                    .parse::<axum::http::uri::Authority>()
+                    .map_err(|_| invalid())?;
+                let port = host.port_u16().unwrap_or(server.config.port);
+                result["capabilities"]["webSocketUrl"] =
+                    json!(format!("ws://{}:{port}/session/{id}", host.host()));
+                s.bidi = Some(bidi::Endpoint::new());
+            }
             if !packed {
                 result["capabilities"]["se:cdp"] = json!(format!(
                     "ws://127.0.0.1:{}/session/{id}/cdp/{}",
@@ -155,27 +195,7 @@ async fn route(
                     s.ticket.encoded()
                 ));
             }
-            let disconnected = s.page.on_disconnect();
-            let (done, closed) = tokio::sync::oneshot::channel();
-            s.session_end = Some(done);
-            let weak = Arc::downgrade(&server);
-            let session_id = id.clone();
-            server
-                .sessions
-                .0
-                .lock()
-                .await
-                .insert(id, Arc::new(AsyncMutex::new(Some(s))));
-            tokio::spawn(async move {
-                tokio::select! {
-                    _=closed=>(),
-                    _=disconnected=>{
-                        if let Some(server)=weak.upgrade(){
-                            server.sessions.0.lock().await.remove(&session_id);
-                        }
-                    }
-                }
-            });
+            server.register(id, s).await;
             result
         }
         (verb, ["session", id, path @ ..]) => {
@@ -206,7 +226,9 @@ async fn route(
             if verb == "DELETE" && (path.is_empty() || (path == ["window"] && result == json!([])))
             {
                 server.sessions.0.lock().await.remove(*id);
-                guard.take().ok_or_else(missing)?.page.close().await?;
+                let mut session = guard.take().ok_or_else(missing)?;
+                session.bidi.take();
+                session.page.close().await?;
             }
             result
         }
@@ -233,18 +255,27 @@ async fn gateway(
     s.ticket.upgrade(&token, &s.page, req)
 }
 fn application(pool: browser::Pool, config: Config) -> Router {
+    routes(Arc::new(Server {
+        pool,
+        config,
+        sessions: Sessions::default(),
+    }))
+}
+fn routes(server: Arc<Server>) -> Router {
+    let config = server.config.clone();
+    let classic = |state, method, uri, headers, body| async move {
+        route(state, method, uri, headers, body)
+            .await
+            .unwrap_or_else(FaultResponse::into_response)
+    };
     Router::new()
         .route("/session/{id}/cdp/{token}", axum::routing::get(gateway))
-        .fallback(|state, method, uri, body| async move {
-            route(state, method, uri, body)
-                .await
-                .unwrap_or_else(FaultResponse::into_response)
-        })
-        .with_state(Arc::new(Server {
-            pool,
-            config: config.clone(),
-            sessions: Sessions::default(),
-        }))
+        .route(
+            "/session/{id}",
+            axum::routing::get(bidi::upgrade).fallback(classic),
+        )
+        .fallback(classic)
+        .with_state(server)
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(axum::middleware::from_fn_with_state(config, guard))
 }

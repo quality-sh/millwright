@@ -1,5 +1,87 @@
 # Rust WebDriver Classic
 
+## BiDi isolation and concurrent commands: 3,655/3,655 (100.00%)
+
+The [push run](https://github.com/quality-sh/millwright/actions/runs/52745279830)
+and [manual dispatch](https://github.com/quality-sh/millwright/actions/runs/52745299844)
+each passed 21/21 jobs, including the new Rust and Selenium BiDi step.
+Both arms completed the same 3,954 Classic case IDs, with no errors or skips.
+
+| Run | ChromeDriver pass/fail | Rust pass/fail | Oracle passes retained |
+|---|---:|---:|---:|
+| Push | 3,655/299 | 3,825/129 | 3,655/3,655 |
+| Dispatch | 3,654/300 | 3,825/129 | 3,654/3,654 |
+
+Scoring both artifact sets produced empty `gaps.txt` files. Compared by ID
+with run 52731657641, both Rust runs retained **all 3,655 prior oracle passes**
+and the exact same 3,825 Rust passes. ChromeDriver gained `test_get_confirm_text`
+in both runs. It lost `test_interspersed_wheel_pointermove` on push, and
+`test_accept_confirm` and `test_spin_event_loop` on dispatch.
+
+`dd9d37b280b4329ee17af880b047f4c8d5a1170a` rejects BiDi in packed mode.
+The pool's first CI shard runs the Rust regression suite and Selenium BiDi.
+The socket tests use a simulated CDP transport and real loopback WebSockets.
+One test holds `Page.getFrameTree` open, injects 700 console events, checks
+that the connection still answers commands and delivers a later event,
+then deletes the session and checks that the socket task releases its slot.
+
+### Local verification
+
+The locked release built on CPUs 4 and 5. The default Rust suite passed
+107 tests; all 119 passed with the 12 Chromium tests enabled. Clippy with
+warnings denied, `cargo fmt --check` and `scripts/check-zero-patch.py` passed.
+Selenium Python 4.36.0 passed Classic 5/5, `enterprise.py` 22/22 and `bidi.py`
+4/4. With ChromeDriver and Chrome Headless Shell `151.0.7922.34`, seed 151
+of `diff_pbt.py --count 60` recorded zero divergences in 1,820 standard and
+1,789 packed steps on CPUs 4 and 5.
+
+## BiDi upgrade: 3,655 of 3,655 oracle passes retained (100.00%)
+
+[Classic run 52731657641](https://github.com/quality-sh/millwright/actions/runs/52731657641)
+tested `dd134b6647bf995c9541a244f4fb966ee18d685d` on `exp/rust-wd-bidi`.
+All 20 shards and the exact-parity job passed. Both arms ran the same 3,954
+Classic cases at WPT `2c2e79b60e1c9448fe1bd76a8e851215fe6d038f` with
+ChromeDriver and Chrome Headless Shell `151.0.7922.34`.
+
+| Classic | Pass | Fail | Error | Skip |
+|---|---:|---:|---:|---:|
+| ChromeDriver | 3,655 | 299 | 0 | 0 |
+| Rust | 3,825 | 129 | 0 | 0 |
+
+Both passed 3,655 cases. Rust alone passed 170, ChromeDriver alone passed
+zero, and neither passed 129. Scoring the downloaded artifacts produced
+an empty `gaps.txt`. The gate measures retention of ChromeDriver passes.
+
+Compared by ID with run 52651219679, Rust retained **3,654/3,654** previous
+oracle passes and all 3,824 previous Rust passes. Its only gain was
+`classic/new_session/websocket_url.py::test_bidi_upgrade`. ChromeDriver
+gained `test_interspersed_wheel_pointermove` and `test_spin_event_loop`
+and lost `test_get_confirm_text`. The score above uses only the new run.
+
+```sh
+gh run download 52731657641 -D /tmp/mw-rust-wpt-100
+python3 conformance/webdriver-wpt/score.py /tmp/mw-rust-wpt-100 10
+```
+
+### Local verification
+
+On CPUs 4 and 5, the locked release built and all 105 Rust tests passed
+with ignored browser tests enabled. Clippy with warnings denied, formatting
+and the zero-patch check passed. Seed 151 of `diff_pbt.py --count 60` had
+zero divergences in 1,820 standard and 1,789 packed steps.
+
+Selenium 4.36.0 passed Python Classic 5/5, `enterprise.py` 22/22 and
+`bidi.py` 4/4. The latter exercises Selenium's console callback and context
+tree, socket authorization, cross-session isolation, deletion during a
+pending script, context commands, remote values and subscribed events.
+This is local coverage of a core BiDi subset. The official run tests Classic.
+
+The pinned Selenium JS suite passed 7/7 using the previous enterprise
+adapter and its Node proxy. With the current `bench/adapter.mjs` it passed
+6/7: the HTTPS fixture installs its self-signed certificate in Node's trust
+store, which the Rust upstream client does not use. Both official Selenium
+client smoke steps passed.
+
 ## Classic prompt handling and frame readiness
 
 [Enterprise run 52651219679](https://github.com/quality-sh/millwright/actions/runs/52651219679)

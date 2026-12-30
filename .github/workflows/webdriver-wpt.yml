@@ -1,7 +1,7 @@
 name: WebDriver Classic WPT
 on:
   push:
-    branches: [exp/rust-wd-wpt-scorecard, exp/rust-wd-wpt-burndown, exp/rust-wd-enterprise]
+    branches: [exp/rust-wd-wpt-scorecard, exp/rust-wd-wpt-burndown, exp/rust-wd-enterprise, exp/rust-wd-bidi]
     paths: ['conformance/webdriver-wpt/*.py', '.github/workflows/webdriver-wpt.yml', 'crates/millwright-webdriver/src/**', 'crates/millwright-engine/src/**']
   workflow_dispatch:
 permissions:
@@ -45,6 +45,14 @@ jobs:
             echo "ORACLE_BIN=$bin" >> "$GITHUB_ENV"
             echo "SERVER=$RUNNER_TEMP/chromedriver-linux64/chromedriver --port=4444" >> "$GITHUB_ENV"
           fi
+      - name: Rust regression tests and Selenium BiDi
+        if: matrix.arm == 'pool' && matrix.shard == 0
+        run: |
+          cargo test --locked
+          "$SERVER" &
+          trap 'kill $!' EXIT
+          curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:4444/status
+          uv run --no-project --with selenium==4.36.0 python conformance/webdriver-wpt/bidi.py http://127.0.0.1:4444
       - name: Configure WPT DNS and certificate trust
         working-directory: conformance/webdriver-wpt
         run: |

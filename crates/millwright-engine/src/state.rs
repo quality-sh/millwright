@@ -2,6 +2,7 @@
 use serde_json::json;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Default)]
 pub struct State {
@@ -17,22 +18,25 @@ pub struct State {
     pub(crate) children: HashMap<(String, String), String>,
     pub(crate) worlds: HashMap<(String, String), String>,
     documents: HashMap<String, String>,
-    targets: Vec<(String, String)>,
+    targets: indexmap::IndexMap<Arc<str>, Arc<str>>,
     pub dialogs: HashMap<String, Value>,
     pub loading: HashMap<String, String>,
 }
 
 impl State {
     pub fn claim(&mut self, id: &str, slot: &str) {
-        if let Some((owner, _)) = self.targets.iter_mut().find(|(_, h)| h == id) {
-            *owner = slot.to_owned();
-        } else {
-            self.targets.push((slot.into(), id.into()));
-        }
+        self.targets.insert(id.into(), slot.into());
+    }
+    pub fn owner(&self, target: &str) -> Option<&str> {
+        self.targets.get(target).map(AsRef::as_ref)
+    }
+    pub(crate) fn event_route(&self, target: &str) -> Option<(Arc<str>, Arc<str>)> {
+        self.targets
+            .get_key_value(target)
+            .map(|(id, owner)| (id.clone(), owner.clone()))
     }
     pub(crate) fn popup_rules(&self, opener: &str) -> Option<Value> {
-        let (owner, _) = self.targets.iter().find(|(_, id)| id == opener)?;
-        self.rules.get(owner).cloned()
+        self.rules.get(self.owner(opener)?).cloned()
     }
     pub(crate) fn root<'a>(&'a self, mut sid: &'a str) -> &'a str {
         while let Some(((parent, _), _)) = self
@@ -107,20 +111,21 @@ impl State {
                     if let (Some(c), Some(h)) =
                         (t["browserContextId"].as_str(), t["targetId"].as_str())
                     {
-                        if self.targets.iter().any(|(_, id)| id == h) {
-                            return;
+                        if self.owner(h).is_none() {
+                            let owner = t["openerId"]
+                                .as_str()
+                                .and_then(|id| self.owner(id))
+                                .unwrap_or(c)
+                                .into();
+                            self.targets.insert(h.into(), owner);
                         }
-                        let owner = self
-                            .targets
-                            .iter()
-                            .find(|(_, id)| t["openerId"] == *id)
-                            .map_or(c, |(owner, _)| owner);
-                        self.targets.push((owner.into(), h.into()));
                     }
                 }
             }
             "Target.targetDestroyed" | "Target.targetCrashed" => {
-                self.targets.retain(|(_, h)| p["targetId"] != *h);
+                if let Some(id) = p["targetId"].as_str() {
+                    self.targets.shift_remove(id);
+                }
                 let sessions: Vec<_> = self
                     .top
                     .iter()
@@ -196,8 +201,8 @@ impl State {
     pub fn handles(&self, context: &str) -> Vec<String> {
         self.targets
             .iter()
-            .filter(|(c, _)| c == context)
-            .map(|(_, h)| h.clone())
+            .filter(|(_, c)| c.as_ref() == context)
+            .map(|(h, _)| h.to_string())
             .collect()
     }
 }

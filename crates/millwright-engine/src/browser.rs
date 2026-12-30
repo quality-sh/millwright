@@ -1,10 +1,16 @@
 mod child;
+pub mod websocket {
+    pub use futures_util::{SinkExt, StreamExt};
+    pub use hyper::upgrade;
+    pub use hyper_util::rt::TokioIo;
+    pub use tokio_tungstenite::{client_async, tungstenite, tungstenite::Message, WebSocketStream};
+}
 mod gateway;
 pub use gateway::Ticket;
 mod events;
 use crate::{invalid, process, proxy, state, text, Fault, Result};
 use child::Chrome;
-use events::{CdpEvent, Events};
+use events::CdpEvent;
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::Mutex as AsyncMutex;
@@ -12,7 +18,11 @@ use uuid::Uuid;
 type Request = (Value, oneshot::Sender<Result>);
 use futures_util::{SinkExt, StreamExt};
 use std::process::Stdio;
-use std::sync::Mutex as SyncMutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex as SyncMutex, PoisonError,
+};
+use tokio::sync::{broadcast, OnceCell};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Command,
@@ -20,6 +30,87 @@ use tokio::{
     time::timeout,
 };
 use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
+
+pub struct Observation {
+    pub target: String,
+    pub method: String,
+    pub params: Value,
+}
+
+type Filter = dyn Fn(&str, &str) -> bool + Send + Sync;
+struct Listener {
+    tx: broadcast::Sender<Arc<Observation>>,
+    accepts: Box<Filter>,
+}
+#[derive(Default)]
+struct Observers {
+    active: AtomicBool,
+    by_owner: SyncMutex<HashMap<String, Arc<Vec<Arc<Listener>>>>>,
+}
+#[derive(Clone, Default)]
+pub struct Events {
+    loads: events::Events,
+    observers: Arc<Observers>,
+}
+impl std::ops::Deref for Events {
+    type Target = events::Events;
+    fn deref(&self) -> &Self::Target {
+        &self.loads
+    }
+}
+impl Events {
+    fn publish(&self, owner: &str, target: &str, method: &str, params: &Value) {
+        let listeners = self
+            .observers
+            .by_owner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(owner)
+            .cloned();
+        let Some(listeners) = listeners else { return };
+        let mut event = None;
+        for listener in listeners.iter() {
+            if listener.tx.receiver_count() > 0 && (listener.accepts)(target, method) {
+                let observation = event.get_or_insert_with(|| {
+                    Arc::new(Observation {
+                        target: target.into(),
+                        method: method.into(),
+                        params: params.clone(),
+                    })
+                });
+                let _ = listener.tx.send(observation.clone());
+            }
+        }
+    }
+}
+pub struct Observer {
+    context: String,
+    observers: Arc<Observers>,
+    listener: Arc<Listener>,
+}
+impl Drop for Observer {
+    fn drop(&mut self) {
+        let mut map = self
+            .observers
+            .by_owner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(list) = map.get_mut(&self.context) {
+            Arc::make_mut(list).retain(|l| !Arc::ptr_eq(l, &self.listener));
+            if list.is_empty() {
+                map.remove(&self.context);
+            }
+        }
+        self.observers
+            .active
+            .store(!map.is_empty(), Ordering::Release);
+    }
+}
+impl Observer {
+    pub fn subscribe(&self) -> broadcast::Receiver<Arc<Observation>> {
+        self.listener.tx.subscribe()
+    }
+}
 
 #[derive(Clone)]
 struct Cdp {
@@ -101,6 +192,23 @@ impl Cdp {
                     let finished = loading && !state.loading.contains_key(sid);
                     let is_top = state.is_top(sid, p);
                     let owner = state.root(sid).to_owned();
+                    let route = if events.observers.active.load(Ordering::Acquire)
+                        && matches!(
+                            method,
+                            "Runtime.consoleAPICalled"
+                                | "Runtime.exceptionThrown"
+                                | "Network.requestWillBeSent"
+                                | "Network.responseReceived"
+                                | "Network.loadingFinished"
+                                | "Network.loadingFailed"
+                        ) {
+                        state
+                            .top
+                            .get(&owner)
+                            .and_then(|target| state.event_route(target))
+                    } else {
+                        None
+                    };
                     let closed = std::mem::take(&mut state.closed);
                     let attach = if method == "Target.attachedToTarget" {
                         let info = &p["targetInfo"];
@@ -129,6 +237,9 @@ impl Cdp {
                         None
                     };
                     drop(state);
+                    if let Some((target, context)) = route {
+                        events.publish(&context, &target, method, p);
+                    }
                     for id in closed {
                         events.send(&id, CdpEvent::Closed);
                     }
@@ -311,10 +422,16 @@ pub struct ContextOptions {
     pub proxy_server: Option<String>,
     pub bypass: String,
 }
+#[derive(Default)]
+struct Attachment {
+    sid: OnceCell<String>,
+    configured: OnceCell<()>,
+}
 pub struct Page {
+    owns_context: bool,
     pub strategy: LoadStrategy,
     pub site: Option<proxy::Site>,
-    attached: HashMap<String, String>,
+    attached: Arc<SyncMutex<HashMap<String, Arc<Attachment>>>>,
     cdp: Cdp,
     context: String,
     sid: String,
@@ -323,6 +440,9 @@ pub struct Page {
 }
 impl Drop for Page {
     fn drop(&mut self) {
+        if !self.owns_context {
+            return;
+        }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -360,6 +480,64 @@ impl Drop for Page {
     }
 }
 impl Page {
+    pub fn observe(
+        &self,
+        accepts: impl Fn(&str, &str) -> bool + Send + Sync + 'static,
+    ) -> Observer {
+        let observers = self.cdp.loads.observers.clone();
+        let listener = Arc::new(Listener {
+            tx: broadcast::channel(512).0,
+            accepts: Box::new(accepts),
+        });
+        {
+            let mut map = observers
+                .by_owner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Arc::make_mut(map.entry(self.context.clone()).or_default()).push(listener.clone());
+            observers.active.store(true, Ordering::Release);
+        }
+        Observer {
+            context: self.context.clone(),
+            observers,
+            listener,
+        }
+    }
+    pub fn isolated_view(&self) -> Result<Page> {
+        if self.packed() {
+            return Err(invalid());
+        }
+        Ok(Page {
+            owns_context: false,
+            strategy: self.strategy,
+            site: None,
+            attached: self.attached.clone(),
+            cdp: self.cdp.clone(),
+            context: self.context.clone(),
+            handle: self.handle.clone(),
+            sid: self.sid.clone(),
+            slot: self.slot.clone(),
+        })
+    }
+    pub async fn target(&self, handle: &str) -> Result<Page> {
+        let mut page = self.isolated_view()?;
+        page.attach(handle).await?;
+        Ok(page)
+    }
+    pub async fn configure(&self, apply: impl AsyncFnOnce(&Page) -> Result<()>) -> Result<()> {
+        let attachment = self
+            .attached
+            .lock()
+            .unwrap()
+            .get(&self.handle)
+            .cloned()
+            .ok_or_else(|| Fault::new("no such window"))?;
+        attachment
+            .configured
+            .get_or_try_init(|| apply(self))
+            .await
+            .copied()
+    }
     pub fn packed(&self) -> bool {
         self.site.as_ref().is_some_and(|s| s.packed)
     }
@@ -394,7 +572,8 @@ impl Page {
         let mut page = Self {
             strategy: LoadStrategy::Normal,
             site,
-            attached: HashMap::new(),
+            owns_context: true,
+            attached: Default::default(),
             context,
             handle: String::new(),
             sid: String::new(),
@@ -451,74 +630,91 @@ impl Page {
         Ok(Value::Null)
     }
     async fn attach(&mut self, handle: &str) -> Result {
-        let handles = self.handles();
-        if !handles.iter().any(|h| h == handle) {
-            return Err(Fault::new("no such window"));
-        }
-        self.attached.retain(|h, _| handles.contains(h));
-        let sid = if let Some(s) = self.attached.get(handle) {
-            s.clone()
-        } else {
-            let attach = self
-                .cdp
-                .send(
-                    "Target.attachToTarget",
-                    json!({"targetId":handle,"flatten":true}),
-                    None,
-                )
-                .await?;
-            let sid = text(&attach["sessionId"])?;
-            self.cdp
-                .state
-                .lock()
-                .unwrap()
-                .top
-                .insert(sid.into(), handle.into());
-            let source = format!("{}('{}','{}')", self.cdp.script, self.slot, handle);
-            self.cdp
-                .state
-                .lock()
-                .unwrap()
-                .sources
-                .insert(sid.into(), source.clone());
-            self.cdp
-                .initialize(
-                    sid,
-                    source,
-                    self.site
-                        .as_ref()
-                        .filter(|s| s.packed)
-                        .map(proxy::Site::network_rules),
-                )
-                .await?;
-            if self.packed() {
-                self.cdp
-                    .send(
-                        "Emulation.setFocusEmulationEnabled",
-                        json!({"enabled":true}),
-                        Some(sid),
-                    )
-                    .await?;
-            }
-            self.attached.insert(handle.into(), sid.into());
-            sid.to_owned()
-        };
+        self.sid = self.attach_session(handle).await?;
         self.handle = handle.into();
-        self.sid = sid;
         Ok(Value::Null)
     }
+    async fn attach_session(&mut self, handle: &str) -> Result<String> {
+        let attachment = {
+            let state = self.cdp.state.lock().unwrap();
+            if state.owner(handle) != Some(&self.context) {
+                return Err(Fault::new("no such window"));
+            }
+            let mut attached = self.attached.lock().unwrap();
+            if let Some(entry) = attached.get(handle) {
+                entry.clone()
+            } else {
+                attached.retain(|h, _| state.owner(h) == Some(&self.context));
+                attached.entry(handle.into()).or_default().clone()
+            }
+        };
+        attachment
+            .sid
+            .get_or_try_init(|| async {
+                let attach = self
+                    .cdp
+                    .send(
+                        "Target.attachToTarget",
+                        json!({"targetId":handle,"flatten":true}),
+                        None,
+                    )
+                    .await?;
+                let sid = text(&attach["sessionId"])?;
+                self.cdp
+                    .state
+                    .lock()
+                    .unwrap()
+                    .top
+                    .insert(sid.into(), handle.into());
+                let source = format!("{}('{}','{}')", self.cdp.script, self.slot, handle);
+                self.cdp
+                    .state
+                    .lock()
+                    .unwrap()
+                    .sources
+                    .insert(sid.into(), source.clone());
+                self.cdp
+                    .initialize(
+                        sid,
+                        source,
+                        self.site
+                            .as_ref()
+                            .filter(|s| s.packed)
+                            .map(proxy::Site::network_rules),
+                    )
+                    .await?;
+                if self.packed() {
+                    self.cdp
+                        .send(
+                            "Emulation.setFocusEmulationEnabled",
+                            json!({"enabled":true}),
+                            Some(sid),
+                        )
+                        .await?;
+                }
+                Ok(sid.to_owned())
+            })
+            .await
+            .cloned()
+    }
     pub async fn close_window(&self) -> Result {
-        let events = self.cdp.loads.subscribe(&self.handle);
+        self.close_target(&self.handle).await
+    }
+    pub async fn close_target(&self, handle: &str) -> Result {
+        if !self.handles().iter().any(|h| h == handle) {
+            return Err(Fault::new("no such window"));
+        }
+        let events = self.cdp.loads.subscribe(handle);
         self.cdp
-            .send("Target.closeTarget", json!({"targetId":self.handle}), None)
+            .send("Target.closeTarget", json!({"targetId":handle}), None)
             .await?;
         timeout(Duration::from_secs(10), async {
             loop {
                 let handles = self.handles();
-                if !handles.contains(&self.handle) {
+                if !handles.iter().any(|h| h == handle) {
                     return Ok(json!(handles));
                 }
-                tokio::select!{_=events.recv()=>(),_=self.cdp.tx.closed()=>if self.handles().contains(&self.handle){return Err(Fault::new("no such window"))}}
+                tokio::select!{_=events.recv()=>(),_=self.cdp.tx.closed()=>if self.handles().iter().any(|h| h == handle){return Err(Fault::new("no such window"))}}
             }
         })
         .await
@@ -674,9 +870,6 @@ impl Page {
             .loaders
             .get(&self.sid)
             .cloned()
-    }
-    pub fn attached(&self, handle: &str) -> bool {
-        self.attached.contains_key(handle)
     }
     pub async fn context_command(&self, method: &str, mut params: Value) -> Result {
         if self.packed() {

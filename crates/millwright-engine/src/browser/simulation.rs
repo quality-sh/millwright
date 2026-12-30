@@ -2,12 +2,79 @@
 use super::healthy;
 use super::{
     json, mpsc, oneshot, proxy, state, timeout, Arc, AsyncMutex, Cdp, CdpEvent, Duration, Events,
-    HashMap, Page, Pool, Request, Result, Root, SyncMutex, Value,
+    Page, Pool, Request, Result, Root, SyncMutex, Value,
 };
 #[cfg(test)]
 use std::collections::HashSet;
 
 pub type Requests = mpsc::Receiver<(Value, oneshot::Sender<Result>)>;
+pub fn empty_pool() -> Pool {
+    Pool {
+        script: "",
+        roots: vec![],
+        next: 0.into(),
+        proxy: None,
+        version: String::new(),
+    }
+}
+pub fn observer_count(events: &Events) -> usize {
+    events
+        .observers
+        .by_owner
+        .lock()
+        .unwrap()
+        .values()
+        .map(|v| v.len())
+        .sum()
+}
+pub fn console(events: &Events, state: &SyncMutex<state::State>, target: &str, n: u32) {
+    let (target, owner) = state.lock().unwrap().event_route(target).unwrap();
+    events.publish(
+        &owner,
+        &target,
+        "Runtime.consoleAPICalled",
+        &json!({"args":[{"type":"number","value":n}]}),
+    );
+}
+pub fn attached_page() -> (Page, Requests, Arc<SyncMutex<state::State>>, Events) {
+    let fixture = closing_page();
+    let attachment = super::Attachment::default();
+    attachment.sid.set("s".into()).unwrap();
+    fixture
+        .0
+        .attached
+        .lock()
+        .unwrap()
+        .insert("a".into(), Arc::new(attachment));
+    fixture
+}
+#[tokio::test]
+// @provenance verification: examples
+// @provenance rule: rule_mw_webdriver_windows
+async fn observers_are_scoped_to_the_owner_and_matching_method() {
+    let (page, _requests, state, events) = closing_page();
+    let mut other = page.isolated_view().unwrap();
+    other.context = "other".into();
+    state.lock().unwrap().claim("b", "other");
+    let one = page.observe(|_, method| method == "Runtime.consoleAPICalled");
+    let two = other.observe(|_, _| true);
+    let muted = other.observe(|_, _| false);
+    let mut a = one.subscribe();
+    let mut b = two.subscribe();
+    let mut ignored = muted.subscribe();
+    console(&events, &state, "a", 1);
+    console(&events, &state, "b", 2);
+    assert_eq!(a.try_recv().unwrap().target, "a");
+    assert_eq!(b.try_recv().unwrap().target, "b");
+    for receiver in [&mut a, &mut b, &mut ignored] {
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+    }
+    drop((one, two, muted));
+    assert_eq!(observer_count(&events), 0);
+}
 pub fn closing_page() -> (Page, Requests, Arc<SyncMutex<state::State>>, Events) {
     let (tx, requests) = mpsc::channel::<Request>(128);
     let loads = Events::default();
@@ -34,7 +101,8 @@ pub fn closing_page() -> (Page, Requests, Arc<SyncMutex<state::State>>, Events) 
         context: "c".into(),
         sid: "s".into(),
         slot: "test".into(),
-        attached: HashMap::new(),
+        owns_context: true,
+        attached: Default::default(),
         site: None,
     };
     (page, requests, state, loads)
@@ -72,7 +140,8 @@ pub fn dialog_page() -> (Page, Requests) {
         context: "c".into(),
         sid: "s".into(),
         slot: "test".into(),
-        attached: HashMap::new(),
+        owns_context: true,
+        attached: Default::default(),
     };
     (page, requests)
 }
@@ -206,7 +275,8 @@ async fn screenshot_recovers_when_navigation_replaces_surface() {
         context: "c".into(),
         sid: "s".into(),
         slot: "test".into(),
-        attached: HashMap::new(),
+        owns_context: true,
+        attached: Default::default(),
     };
     let peer = tokio::spawn(async move {
         let (first, pending) = requests.recv().await.unwrap();

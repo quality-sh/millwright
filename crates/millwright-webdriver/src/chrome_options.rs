@@ -17,7 +17,7 @@ fn keys(v: &Value, allowed: &[&str]) -> Result<()> {
     Ok(())
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ChromeOptions {
     metrics: Option<Metrics>,
     window: Option<(u32, u32)>,
@@ -28,6 +28,7 @@ pub struct ChromeOptions {
     downloads: Option<PathBuf>,
     language: Option<String>,
 }
+#[derive(Clone)]
 struct Metrics {
     width: u32,
     height: u32,
@@ -48,7 +49,9 @@ impl ChromeOptions {
             insecure: caps["acceptInsecureCerts"] == true,
             ..Self::default()
         };
-        if packed && (options.insecure || caps.get("proxy").is_some()) {
+        if packed
+            && (caps["webSocketUrl"] == true || options.insecure || caps.get("proxy").is_some())
+        {
             return Err(invalid());
         }
         let Some(raw) = caps.get("goog:chromeOptions") else {
@@ -174,6 +177,10 @@ impl ChromeOptions {
         Ok(options)
     }
     pub async fn apply(&self, page: &Page) -> Result<()> {
+        page.configure(async |target| self.configure(target).await)
+            .await
+    }
+    async fn configure(&self, page: &Page) -> Result<()> {
         if self.insecure {
             page.call(
                 "Security.setIgnoreCertificateErrors",

@@ -349,7 +349,7 @@ pub fn read_linux_memory_ratio() -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{parse_cpu_list, AimdAction, AimdConfig, AimdController, ResourceSample};
 
     #[test]
     fn cpu_knee_holds_inclusive_band_and_sheds_one() {
