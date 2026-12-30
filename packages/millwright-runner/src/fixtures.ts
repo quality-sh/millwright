@@ -1,20 +1,33 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { rm } from 'node:fs/promises';
+import { rm, writeFile, readFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { Zip } from './zip.ts';
+import { createHash } from 'node:crypto';
+import playwright from './browser.ts';
 import type { Video } from 'playwright-core';
-import {
-  request,
-  type Browser,
-  type BrowserContext,
-  type Page,
-  type BrowserContextOptions,
-} from 'playwright-core';
+import { request, type Browser, type BrowserContext, type Page, type BrowserContextOptions } from 'playwright-core';
 import { parse } from 'acorn';
-import { resolve } from 'node:path';
-import { Deadline, errorOf, type ActiveTest, type Body, type Use, type Values, type Definitions } from './dsl.ts';
+import { resolve, relative } from 'node:path';
+import {
+  active,
+  caller,
+  tracking,
+  step,
+  hookInfo,
+  stepContext,
+  fixtureLocations,
+  Deadline,
+  errorOf,
+  type ActiveTest,
+  type Body,
+  type Use,
+  type Values,
+  type Definitions,
+} from './dsl.ts';
 import { pool, firefox, webkit } from './client.ts';
 import { packed } from './engine.ts';
 import { packedContext } from './packed.ts';
-import { validate, beforeClose } from './isolation.ts';
+import { validate, beforeClose, observe, tracingOwners } from './isolation.ts';
 const env = process.env;
 const common =
   'baseURL extraHTTPHeaders httpCredentials ignoreHTTPSErrors proxy storageState userAgent clientCertificates'.split(
@@ -38,33 +51,183 @@ function contextOptions(options: Use, api = false): BrowserContextOptions {
 function recording(option: Use['trace'], retry: number) {
   const mode = typeof option === 'string' ? option : (option?.mode ?? 'off');
   const capture =
-    ['on', 'retain-on-failure'].includes(mode) ||
+    ['on', 'retain-on-failure', 'retain-on-failure-and-retries'].includes(mode) ||
     (mode === 'on-first-retry' && retry === 1) ||
     (mode === 'on-all-retries' && retry > 0) ||
     (['retain-on-first-failure', 'on-first-failure'].includes(mode) && !retry);
-  return { capture, retain: mode.startsWith('retain-') || mode === 'on-first-failure' };
+  return { capture, retain: retain(mode, retry) };
+}
+function retain(mode: string, retry: number) {
+  return (mode.startsWith('retain-') && !(retry && mode.endsWith('-and-retries'))) || mode === 'on-first-failure';
+}
+async function archive(info: ActiveTest, paths: string[]) {
+  const events = info.traceEvents ?? [], zip = new Zip(events);
+  const header = {
+    type: 'context-options',
+    version: 8,
+    origin: 'testRunner',
+    browserName: '',
+    options: {},
+    platform: process.platform,
+    wallTime: info.started,
+    monotonicTime: performance.now() - info.duration,
+    sdkLanguage: 'javascript',
+    testTimeout: info.timeout,
+  };
+  await resources(info, zip);
+  zip.text('test.trace', [header, ...events].map(e => JSON.stringify(e)).join('\n') + '\n');
+  for (const [i, path] of paths.filter(existsSync).entries()) zip.merge(await readFile(path), i);
+  const path = info.outputPath('trace.zip');
+  await writeFile(path, zip.finish());
+  info.attachments.push({ name: 'trace', path, contentType: 'application/zip' });
+}
+async function resources(info: ActiveTest, zip: Zip) {
+  const options = info.project.use?.trace;
+  if (typeof options !== 'object' || options.attachments !== false) {
+    for (const event of info.traceEvents ?? []) {
+      if (typeof event.attachment !== 'number') continue;
+      const a = info.attachments[event.attachment];
+      delete event.attachment;
+      if (!a) continue;
+      const data = a.body ? Buffer.from(a.body) : await readFile(a.path!).catch(() => undefined);
+      if (!data) continue;
+      const sha1 = createHash('sha1').update(data).digest('hex');
+      zip.add('resources/' + sha1, data);
+      event.attachments = [{ name: a.name, contentType: a.contentType, sha1 }];
+    }
+  }
+}
+// @provenance rule: rule_mw_virtual_artifact_scoping
+export class Artifacts {
+  contexts = new Set<BrowserContext>();
+  owned = new WeakSet<Page>();
+  async begin(info: ActiveTest, options: Use) {
+    const trace = recording(options.trace, info.retry);
+    if (trace.capture) info.traceEvents = [];
+    const paths: string[] = [], complete = new Set<string>();
+    const shot = typeof options.screenshot === 'string' ? { mode: options.screenshot } : options.screenshot;
+    const photos = new Map<Page, Buffer>(), pending = new Map<Page, Promise<void>>();
+    const deferred: (() => Promise<void>)[] = [];
+    const watched = new Map<BrowserContext, { start: Promise<void>; stop: () => Promise<void> }>();
+    const failed = () => info.status !== 'skipped' && info.status !== info.expectedStatus;
+    let snapshot = '';
+    let saving = false;
+    const fullPage = shot?.fullPage, mode = shot?.mode;
+    const photograph = async (page: Page) => {
+      if (page.isClosed()) return;
+      const closing = !saving && this.owned.has(page);
+      if (failed() || closing) snapshot ||= await snapshotOf(page);
+      if (captureShot(mode, failed(), info.retry)) {
+        const image = await page.screenshot({ fullPage, timeout: 5000 }).catch(() => undefined);
+        if (image) photos.set(page, image);
+      } else if (closing && captureShot(mode, true, info.retry)) {
+        const browser = page.context().browser(), html = await page.content(), viewport = page.viewportSize();
+        if (browser) deferred.push(async () => {
+          const copy = await browser.newPage({ javaScriptEnabled: false, offline: true, viewport });
+          try {
+            await copy.route('**/*', route => route.abort());
+            await copy.setContent(html, { timeout: 2000, waitUntil: 'domcontentloaded' });
+            await photograph(copy);
+          } finally { await copy.close(); }
+        });
+      }
+    };
+    const capture = (page: Page) => {
+      if (!pending.has(page)) pending.set(page, photograph(page).catch(() => {}));
+      return pending.get(page)!;
+    };
+    const watch = (context: BrowserContext) => {
+      const known = watched.get(context);
+      if (known) return known;
+      if (!this.contexts.has(context)) {
+        this.contexts.add(context);
+        context.once('close', () => this.contexts.delete(context));
+      }
+      const path = resolve(info.scratch, `${info.attemptId}-${watched.size}.zip`), tracing = context.tracing;
+      const start = Promise.resolve().then(async () => {
+        if (!trace.capture) return;
+        paths.push(path);
+        await tracing.start({ screenshots: true, snapshots: true, sources: true, ...(typeof options.trace === 'object' ? options.trace : {}) });
+        tracingOwners.add(context);
+      });
+      const finish = async () => {
+        await start;
+        try {
+          if (trace.capture) {
+            await tracing.stop({ path });
+            complete.add(path);
+          }
+        } finally {
+          tracingOwners.delete(context);
+          await Promise.allSettled(context.pages().map(capture));
+        }
+      };
+      let stopping: Promise<void> | undefined;
+      const stop = () => stopping ??= finish();
+      const state = { start, stop };
+      watched.set(context, state);
+      beforeClose.set(context, stop);
+      for (const page of context.pages()) beforeClose.set(page, this.owned.has(page) ? stop : () => capture(page));
+      return state;
+    };
+    observe.set(info, async (context, page, owned) => {
+      if (page && (owned ?? !watched.has(context))) this.owned.add(page);
+      const { start, stop } = watch(context);
+      if (page) beforeClose.set(page, this.owned.has(page) ? stop : () => capture(page));
+      await start;
+    });
+    await Promise.allSettled([...this.contexts].map(context => watch(context).start));
+    return async (cleanup: () => Promise<void>) => {
+      saving = true;
+      observe.delete(info);
+      try {
+        await Promise.allSettled([...watched.values()].map(state => state.stop()));
+        await Promise.allSettled(pending.values());
+        if (failed()) await Promise.allSettled(deferred.map(render => render()));
+        await saveImages(info, failed(), photos, snapshot);
+        if (failed()) await cleanup();
+        if (trace.capture && (!trace.retain || failed()) && info.status !== 'skipped') await archive(info, paths.filter(path => complete.has(path)));
+      } finally {
+        for (const context of watched.keys()) beforeClose.delete(context);
+        for (const page of pending.keys()) beforeClose.delete(page);
+        await Promise.allSettled(paths.map(path => rm(path, { force: true })));
+      }
+    };
+  }
+}
+async function snapshotOf(page: Page) {
+  return page.locator('body').ariaSnapshot({ timeout: 1000 }).then(text => text || '[]', () => '');
+}
+async function saveImages(info: ActiveTest, failed: boolean, photos: Map<Page, Buffer>, snapshot: string) {
+  if (info.status === 'skipped') return;
+  let i = 0;
+  for (const image of photos.values()) {
+    const path = info.outputPath(`test-${failed ? 'failed' : 'finished'}-${++i}.png`);
+    await writeFile(path, image);
+    info.attachments.push({ name: 'screenshot', path, contentType: 'image/png' });
+  }
+  if (!failed || (!snapshot && !info.traceEvents)) return;
+  const path = info.outputPath('error-context.md');
+  const location = `${relative(info.config.rootDir, info.file)}:${info.line}:${info.column}`;
+  await step('Attach "error-context"', 'attach', async () => {
+    await writeFile(
+      path,
+      `# Test info\n\n- Name: ${info.titlePath.slice(2).join(' › ')}\n- Location: ${location}\n\n# Errors\n\n${info.errors.map((e) => e.stack ?? e.message).join('\n')}\n` +
+      (snapshot ? `\n# Page snapshot\n\n${snapshot}\n` : ''),
+    );
+    info.addAttachment({ name: 'error-context', path, contentType: 'text/markdown' });
+  });
 }
 type Provide<T> = (value: T) => Promise<void>;
 async function withContext(options: Use, browser: Browser, use: Provide<BrowserContext>, info: ActiveTest) {
-  const { config, context, trace, video } = await openContext(options, browser, info);
+  const { config, context, video } = await openContext(options, browser, info);
   const videos: Video[] = [];
-  const path = info.outputPath('trace.zip');
-  let stopping: Promise<void> | undefined;
-  const stop = () => (stopping ??= context.tracing.stop({ path }));
   try {
     if (options.actionTimeout !== undefined) {
       context.setDefaultTimeout(options.actionTimeout);
     }
     if (options.navigationTimeout !== undefined) {
       context.setDefaultNavigationTimeout(options.navigationTimeout);
-    }
-    if (trace.capture) {
-      await context.tracing.start({
-        screenshots: true,
-        snapshots: true,
-        ...(typeof options.trace === 'object' ? options.trace : {}),
-      });
-      beforeClose.set(context, stop);
     }
     if (config.recordVideo) {
       context.on('page', (page) => {
@@ -76,19 +239,12 @@ async function withContext(options: Use, browser: Browser, use: Provide<BrowserC
     }
     await use(context);
   } finally {
-    await context.close();
+    await step('Close context', 'pw:api', () => context.close());
   }
   const keep = (retain?: boolean) => info.status !== 'skipped' && (!retain || info.status !== info.expectedStatus);
-  if (trace.capture) {
-    if (keep(trace.retain)) {
-      info.attachments.push({ name: 'trace', path, contentType: 'application/zip' });
-    } else {
-      await rm(path, { force: true });
-    }
-  }
   for (const [index, v] of videos.entries()) {
     if (keep(video.retain)) {
-      const path = info.outputPath('video-' + index + '.webm');
+      const path = info.outputPath(index ? `video-${index}.webm` : 'video.webm');
       await v.saveAs(path);
       info.attachments.push({ name: 'video', path, contentType: 'video/webm' });
     } else {
@@ -98,6 +254,10 @@ async function withContext(options: Use, browser: Browser, use: Provide<BrowserC
   if (config.recordHar) {
     info.attachments.push({ name: 'har', path: resolve(config.recordHar.path), contentType: 'application/json' });
   }
+}
+function screenshotEnabled({ screenshot }: Use) {
+  const mode = typeof screenshot === 'string' ? screenshot : screenshot?.mode;
+  return !!mode && mode !== 'off';
 }
 async function openContext(options: Use, browser: Browser, info: ActiveTest) {
   const config = contextOptions(options);
@@ -114,9 +274,9 @@ async function openContext(options: Use, browser: Browser, info: ActiveTest) {
         browser,
         config,
         pool.origins?.[info.parallelIndex],
-        trace.capture || video.capture || !!config.recordHar,
+      trace.capture || video.capture || !!config.recordHar || screenshotEnabled(options),
       )
-    : await browser.newContext(config);
+    : await step('Create context', 'pw:api', () => browser.newContext(config));
   return { config, context, trace, video };
 }
 async function exposeClock(page: Page) {
@@ -145,15 +305,59 @@ async function browserFor(options: Use) {
 function captureShot(mode: string | undefined, failed: boolean, retry: number) {
   return mode === 'on' || (failed && (mode === 'only-on-failure' || (mode === 'on-first-failure' && !retry)));
 }
+function browserAPI() {
+  const api = {
+    ...playwright,
+    request: new Proxy(playwright.request, {
+      get(target, key) {
+        return key === 'newContext' ? requestContext : Reflect.get(target, key);
+      },
+    }),
+  };
+  for (const key of ['chromium', 'firefox', 'webkit'] as const) {
+    api[key] = new Proxy(playwright[key], {
+      get(target, method) {
+        if (method !== 'launchPersistentContext') return Reflect.get(target, method);
+        return async (...args: Parameters<typeof target.launchPersistentContext>) => {
+          const context = await target.launchPersistentContext(...args);
+          const owner = active.getStore();
+          if (owner) await observe.get(owner)?.(context);
+          return context;
+        };
+      },
+    });
+  }
+  return api;
+}
+async function requestContext(options?: Parameters<typeof request.newContext>[0]) {
+  const client = await step('Create request context', 'pw:api', () => playwright.request.newContext(options));
+  return new Proxy(client, {
+    get(target, key) {
+      const fn = Reflect.get(target, key);
+      if (!['get', 'put', 'delete', 'patch', 'post', 'head'].includes(String(key))) return fn;
+      return (url: string, ...args: unknown[]) => {
+        const path = URL.parse(url, options?.baseURL ?? 'http://localhost')?.pathname ?? url;
+        return step(
+          `${String(key).toUpperCase()} "${path}"`,
+          'pw:api',
+          () => Reflect.apply(fn, target, [url, ...args]),
+          tracking() ? caller() : undefined,
+        );
+      };
+    },
+  });
+}
+const api = browserAPI();
 function builtins(options: Use): Values {
   return {
     browserName: 'chromium',
+    playwright: api,
     ...Object.fromEntries(contextKeys.map((key) => [key, undefined])),
     contextOptions: undefined,
     ...options,
     browser: [
       async ({}, use: Provide<Browser>) => {
-        const browser = await browserFor(options);
+        const browser = await step('Launch browser', 'pw:api', () => browserFor(options));
         try {
           await use(browser);
         } finally {
@@ -164,33 +368,17 @@ function builtins(options: Use): Values {
       },
       { scope: 'worker' },
     ],
-    context: async (
-      { browser, ...resolved }: { browser: Browser },
-      use: Provide<BrowserContext>,
-      info: ActiveTest,
-    ) => withContext({ ...options, ...resolved }, browser, use, info),
-    page: async ({ context }: { context: BrowserContext }, use: Provide<unknown>, info: ActiveTest) => {
-      const page = await context.newPage();
+    context: async ({ browser, ...resolved }: { browser: Browser }, use: Provide<BrowserContext>, info: ActiveTest) =>
+      withContext({ ...options, ...resolved }, browser, use, info),
+    page: async ({ context }: { context: BrowserContext }, use: Provide<unknown>) => {
+      const page = await step('Create page', 'pw:api', () => context.newPage());
       if (options.exposeClock !== false && env.MW_EXPOSE_CLOCK !== '0') {
         await exposeClock(page);
       }
       await use(page);
-      const shot = typeof options.screenshot === 'string' ? { mode: options.screenshot } : options.screenshot;
-      const failed = info.status !== info.expectedStatus;
-      if (info.status !== 'skipped' && !page.isClosed() && captureShot(shot?.mode, failed, info.retry)) {
-        const path = info.outputPath(failed ? 'test-failed-1.png' : 'test-finished-1.png');
-        await page.screenshot({ path, fullPage: shot?.fullPage });
-        info.attachments.push({ name: 'screenshot', path, contentType: 'image/png' });
-        if (failed) {
-          await info.attach('error-context', {
-            body: await page.locator('body').ariaSnapshot(),
-            contentType: 'text/markdown',
-          });
-        }
-      }
     },
     request: async (resolved: Use, use: Provide<unknown>) => {
-      const client = await request.newContext(contextOptions({ ...options, ...resolved }, true));
+      const client = await requestContext(contextOptions({ ...options, ...resolved }, true));
       try {
         await use(client);
       } finally {
@@ -218,7 +406,7 @@ function expression(fn: Function) {
   const prop = expr.type === 'ObjectExpression' ? expr.properties[0] : undefined;
   return prop?.type === 'Property' ? prop.value : expr;
 }
-function dependencies(fn: Function) {
+function dependencies(fn: Function, builtin: boolean) {
   const value = expression(fn);
   if (!value || (value.type !== 'FunctionExpression' && value.type !== 'ArrowFunctionExpression')) {
     return [];
@@ -226,10 +414,16 @@ function dependencies(fn: Function) {
   const first = value.params[0];
   const param = first?.type === 'AssignmentPattern' ? first.left : first;
   if (param?.type !== 'ObjectPattern') {
+    if (!builtin && param?.type === 'Identifier')
+      throw Error(`First argument must use the object destructuring pattern: ${param.name}`);
     return [];
   }
   return param.properties.flatMap((p) => {
     if (p.type === 'RestElement') {
+      if (!builtin && first.type === 'ObjectPattern' && p.argument.type === 'Identifier')
+        throw Error(
+          `Rest property "...${p.argument.name}" is not supported. List all used fixtures explicitly, separated by comma.`,
+        );
       return [];
     }
     if (p.key.type === 'Identifier') {
@@ -245,14 +439,15 @@ type Factory = (args: Values, use: Provide<unknown>, info: ActiveTest) => unknow
 function factory(value: unknown): value is Factory {
   return typeof value === 'function';
 }
-function tuple(value: unknown): value is [unknown, { scope?: string; auto?: boolean; option?: boolean }] {
+type Flags = { scope?: string; auto?: boolean; option?: boolean; timeout?: number; title?: string; box?: boolean };
+function tuple(value: unknown): value is [unknown, Flags] {
   return Array.isArray(value) && value.length === 2 && value[1] !== null && typeof value[1] === 'object';
 }
 export const fixtureScope = new AsyncLocalStorage<Scope>();
 export class Scope {
   closed = false;
   cache = new Map<string, unknown>();
-  cleanup: (() => Promise<void>)[] = [];
+  cleanup: { name: string; timeout?: number; dispose: () => Promise<void> }[] = [];
   disconnected() {
     for (const [key, value] of this.cache) {
       if (
@@ -268,10 +463,11 @@ export class Scope {
     }
     return false;
   }
-  async start(name: string, fn: Factory, args: Values, info: ActiveTest) {
+  async start(name: string, fn: Factory, args: Values, info: ActiveTest, flags: Flags) {
     const ready = Promise.withResolvers<unknown>();
     const release = Promise.withResolvers<void>();
     let called = false;
+    const setupStep = stepContext.getStore();
     const done = fixtureScope.run(this, () =>
       Promise.resolve().then(() =>
         fn(
@@ -291,6 +487,7 @@ export class Scope {
     done.then(() => ready.reject(Error(`use() was not called in fixture "${name.split(':')[0]}"`)), ready.reject);
     const value = await ready.promise;
     const dispose = async () => {
+      if (setupStep && !flags.box) Object.assign(setupStep, stepContext.getStore());
       release.resolve();
       await done;
     };
@@ -298,19 +495,26 @@ export class Scope {
       await dispose();
       throw Error('Scope closed');
     }
-    this.cleanup.push(dispose);
+    const title = flags.title ?? name.split(':')[0];
+    this.cleanup.push({
+      name: title,
+      timeout: flags.timeout,
+      dispose: () => step(`Fixture "${title}"`, 'fixture', dispose),
+    });
     this.cache.set(name, value);
     return value;
   }
-  async close(info: ActiveTest) {
+  async close(info: ActiveTest, worker = false) {
     this.closed = true;
     const until = Date.now() + info.teardownBudget();
-    for (const dispose of this.cleanup.splice(0).reverse()) {
+    for (const { dispose, name, timeout: limit } of this.cleanup.splice(0).reverse()) {
       const timeout = Promise.withResolvers<never>();
-      const timer = setTimeout(
-        () => timeout.reject(new Deadline('Fixture teardown timeout')),
-        Math.max(1, until - Date.now()),
-      );
+      const message =
+        worker || limit !== undefined
+          ? `Fixture "${name}" timeout of ${limit ?? info.timeout}ms exceeded during teardown.`
+          : `Tearing down "${name}" exceeded the test timeout of ${info.timeout}ms.`;
+      const ms = limit ?? (info.timeout && Math.max(1, until - Date.now()));
+      const timer = ms ? setTimeout(() => timeout.reject(new Deadline(message)), ms) : undefined;
       try {
         await Promise.race([dispose(), timeout.promise]);
       } catch (error) {
@@ -324,6 +528,17 @@ export class Scope {
   }
 }
 export class Fixtures {
+  sites = new Map<string, ReturnType<typeof fixtureLocations.get>>();
+  site(name: string) {
+    const site = this.sites.get(name);
+    return site ? `${relative(this.info.config.rootDir, site.file)}:${site.line}:${site.column}` : '<builtin>';
+  }
+  problem(message: string, name?: string) {
+    const { file, line, column } = (name && this.sites.get(name)) || this.info;
+    const error = Error(message);
+    error.stack = `${error}\n    at ${file}:${line}:${column}`;
+    return error;
+  }
   local = new Scope();
   worker: Scope;
   info: ActiveTest;
@@ -340,6 +555,7 @@ export class Fixtures {
       const stack = this.definitions.get(name) ?? [];
       for (const value of values) {
         const previous = stack.at(-1);
+        this.registration(name, value, previous, !!stack.length);
         if (tuple(previous)) {
           stack.push(tuple(value) ? [value[0], { ...previous[1], ...value[1] }] : [value, previous[1]]);
         } else {
@@ -353,21 +569,33 @@ export class Fixtures {
       this.definitions.set(name, stack);
     }
   }
+  registration(name: string, value: unknown, previous: unknown, defined: boolean) {
+    const scope = tuple(previous) ? (previous[1].scope ?? 'test') : 'test';
+    if (defined && tuple(value) && value[1].scope && value[1].scope !== scope)
+      throw this.problem(
+        `Fixture "${name}" has already been registered as a { scope: '${scope}' } fixture defined in ${this.site(name)}.`,
+        name,
+      );
+    if (value instanceof Object) this.sites.set(name, fixtureLocations.get(value));
+  }
   layer(name: string, chain: string[]) {
     const defs = this.definitions.get(name);
     if (!defs) {
       const caller = chain.at(-1)?.split(':')[0];
-      throw Error(`${caller ? `Fixture "${caller}"` : 'Test'} has unknown parameter "${name}".`);
+      throw this.problem(`${caller ? `Fixture "${caller}"` : 'Test'} has unknown parameter "${name}".`, caller);
     }
     const parent = chain.at(-1);
     const index = parent?.startsWith(name + ':') ? Number(parent.slice(name.length + 1)) - 1 : defs.length - 1;
     const key = `${name}:${index}`;
     if (index < 0) {
-      throw Error(`Fixture "${name}" references itself, but does not have a base implementation.`);
+      throw this.problem(`Fixture "${name}" references itself, but does not have a base implementation.`, name);
     }
     if (chain.includes(key)) {
-      const cycle = [...chain.slice(chain.indexOf(key)), key].map((k) => `"${k.split(':')[0]}"`);
-      throw Error(`Fixtures ${cycle.join(' -> ')} form a dependency cycle:`);
+      const cycle = [...chain.slice(chain.indexOf(key)), key].map((k) => k.split(':')[0]);
+      throw this.problem(
+        `Fixtures ${cycle.map((k) => `"${k}"`).join(' -> ')} form a dependency cycle: ${cycle.map((k) => this.site(k)).join(' -> ')}`,
+        name,
+      );
     }
     const def = defs[index];
     const scope = tuple(def) ? def[1].scope : undefined;
@@ -385,21 +613,43 @@ export class Fixtures {
     if (!factory(value)) {
       return value;
     }
-    const worker = flags.scope === 'worker' || (name === 'browser' && !flags.scope);
+    const worker = flags.scope === 'worker';
     if (workerOnly && !worker) {
-      throw Error(`Worker cannot depend on ${name}`);
+      const caller = chain.at(-1)?.split(':')[0];
+      throw this.problem(
+        `worker fixture "${caller}" cannot depend on a test fixture "${name}" defined in ${this.site(name)}.`,
+        caller,
+      );
     }
     const scope = worker ? this.worker : this.local;
     if (scope.cache.has(key)) {
       return scope.cache.get(key);
     }
     const args = await this.args(value, [...chain, key], worker);
-    return scope.start(key, value, args, this.info);
+    return this.setup(scope, key, value, args, flags);
+  }
+  async setup(scope: Scope, key: string, value: Factory, args: Values, flags: Flags) {
+    const name = key.split(':')[0],
+      title = flags.title ?? name;
+    const run = () => scope.start(key, value, args, this.info, flags);
+    const start = () => (flags.box ? run() : step(`Fixture "${title}"`, 'fixture', run, this.sites.get(name)));
+    const previous = this.info.fixture;
+    this.info.fixture = title;
+    try {
+      if (flags.timeout === undefined) return await start();
+      return await this.info.independent(start, flags.timeout);
+    } catch (e) {
+      if (e instanceof Deadline)
+        throw this.problem(`Fixture "${title}" timeout of ${flags.timeout}ms exceeded during setup.`, name);
+      throw e;
+    } finally {
+      this.info.fixture = previous;
+    }
   }
   async args(fn: Function, chain: string[], worker: boolean) {
     const args: Values = {};
-    const names = dependencies(fn);
     const key = chain.at(-1);
+    const names = dependencies(fn, key === 'context:0' || key === 'request:0');
     if (key === 'context:0' || key === 'request:0') {
       names.push('contextOptions', ...(key === 'context:0' ? contextKeys : common));
     }
@@ -418,12 +668,24 @@ export class Fixtures {
       }
     }
   }
-  async invoke(body: Body, worker = false) {
+  async invoke(body: Body, kind: string) {
+    const hook = hookInfo.get(body);
+    const worker = kind.endsWith('All');
+    const run = () => step(hook?.title ?? kind, 'hook', () => this.runHook(body, worker), hook?.location);
+    this.info.hook = kind;
+    try {
+      return await (worker ? this.info.independent(run, this.info.timeout) : run());
+    } finally {
+      this.info.hook = undefined;
+    }
+  }
+  async runHook(body: Body, worker: boolean) {
     if (!worker) {
       return void (await body(await this.args(body, [], false), this.info));
     }
     const hooks = new Fixtures(this.worker, this.info, new Map(), this.options);
     hooks.definitions = this.definitions;
+    hooks.sites = this.sites;
     try {
       await body(await hooks.args(body, [], false), this.info);
     } finally {

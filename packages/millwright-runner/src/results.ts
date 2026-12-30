@@ -47,9 +47,7 @@ export function diagnostic(error: Diagnostic): Diagnostic {
       !line.startsWith('    at ') ||
       (!line.includes('node:') && !line.includes('/node_modules/') && !line.includes(import.meta.dirname + '/')),
   );
-  const match = frames
-    .find((line) => line.startsWith('    at '))
-    ?.match(/(file:\/\/\/.*?|\/[^()]+):(\d+):(\d+)\)?$/);
+  const match = frames.find((line) => line.startsWith('    at '))?.match(/(file:\/\/\/.*?|\/[^()]+):(\d+):(\d+)\)?$/);
   const stack = frames.join('\n');
   if (!match) {
     return { ...error, stack };
@@ -68,7 +66,7 @@ export function formatted(error: Diagnostic) {
 export type Chunk = string | Buffer;
 export type Event =
   | { kind: 'output'; stream: 'stdout' | 'stderr'; chunk: string | Uint8Array; attemptId?: number }
-  | (Pick<Step, 'title' | 'category' | 'error'> & {
+  | (Pick<Step, 'title' | 'category' | 'error' | 'location' | 'annotations'> & {
       kind: 'begin' | 'end';
       attemptId: number;
       id: number;
@@ -76,6 +74,8 @@ export type Event =
       time: number;
     });
 export type Step = {
+  location?: Location;
+  annotations?: { type: string; description?: string }[];
   title: string;
   category: string;
   startTime: Date;

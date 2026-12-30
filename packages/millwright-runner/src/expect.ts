@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import type { Page, Locator } from 'playwright-core';
 import { PNG } from 'pngjs';
 import pixelmatch from 'pixelmatch';
-import { active, info, type ActiveTest } from './dsl.ts';
+import { active, info, step, tracking, type ActiveTest } from './dsl.ts';
 const update = flags.includes('--update-snapshots') || flags.includes('-u');
 
 type Matcher = { isNot: boolean };
@@ -33,11 +33,7 @@ async function atomic(path: string, data: string | Buffer) {
     await rm(tmp, { force: true });
   }
 }
-function snapshot(
-  this: Matcher,
-  value: string | Buffer,
-  name = autoName(typeof value === 'string' ? 'txt' : 'bin'),
-) {
+function snapshot(this: Matcher, value: string | Buffer, name = autoName(typeof value === 'string' ? 'txt' : 'bin')) {
   if (info().project.ignoreSnapshots) {
     return ignored(this);
   }
@@ -96,8 +92,7 @@ function compare(a: PNG, b: PNG, options: Shot) {
   const pixels = pixelmatch(a.data, b.data, null, width, height, { threshold: options.threshold ?? 0.2 });
   const ratio = options.maxDiffPixelRatio;
   return (
-    pixels <=
-    Math.min(options.maxDiffPixels ?? (ratio === undefined ? 0 : Infinity), (ratio ?? 1) * width * height)
+    pixels <= Math.min(options.maxDiffPixels ?? (ratio === undefined ? 0 : Infinity), (ratio ?? 1) * width * height)
   );
 }
 function shotOptions(input: string | Shot, opts: Shot) {
@@ -210,8 +205,7 @@ async function aria(
   if (info().project.ignoreSnapshots) {
     return ignored(this);
   }
-  const file =
-    typeof input === 'object' && !(input instanceof RegExp) ? info().snapshotPath(input.name) : undefined;
+  const file = typeof input === 'object' && !(input instanceof RegExp) ? info().snapshotPath(input.name) : undefined;
   if (file && update && !this.isNot) {
     await atomic(file, await target.ariaSnapshot());
   }
@@ -273,19 +267,39 @@ function method(
   }
   return Reflect.get(receiver, key);
 }
-function matchers(target: object, subject: unknown, owner?: ActiveTest, check?: Probe, negated = false): object {
+function matcherTitle(key: PropertyKey, subject: unknown, message: unknown, modifiers: string) {
+  const label = typeof message === 'object' && message && 'message' in message ? message.message : message;
+  const title = typeof label === 'string' ? label : `Expect "${modifiers}${String(key)}"`;
+  if (subject instanceof Object && 'elementHandle' in subject && 'locator' in subject) return `${title} ${subject}`;
+  return title;
+}
+function matchers(
+  target: object,
+  subject: unknown,
+  owner?: ActiveTest,
+  check?: Probe,
+  negated = false,
+  message?: unknown,
+): object {
   return new Proxy(target, {
     get(receiver, key) {
       const value = method(receiver, key, subject, check, negated);
       if (typeof value === 'object' && value) {
-        return matchers(value, subject, owner, check, negated || key === 'not');
+        return matchers(value, subject, owner, check, negated || key === 'not', message);
       }
       if (typeof value !== 'function') {
         return value;
       }
       return (...args: unknown[]) => {
         try {
-          const result: unknown = Reflect.apply(value, receiver, args);
+          if (!owner && !tracking()) return Reflect.apply(value, receiver, args);
+          const title = matcherTitle(
+            key,
+            subject,
+            message,
+            `${owner ? 'soft ' : ''}${check ? 'poll ' : ''}${negated ? 'not ' : ''}`,
+          );
+          const result: unknown = step(title, 'expect', () => Reflect.apply(value, receiver, args));
           return owner && result instanceof Promise ? result.catch((e) => owner.record(e)) : result;
         } catch (e) {
           if (!owner) {
@@ -314,7 +328,14 @@ function wrapped<T extends Function>(target: T, soft = false, timeout?: number):
     const ms = timeout ?? active.getStore()?.expectTimeout;
     const configured = ms ? call(target, 'configure', [{ timeout: ms }]) : target;
     const receiver = polling ? Reflect.get(configured, 'poll') : configured;
-    return matchers(Reflect.apply(receiver, configured, args), args[0], owner, polling ? probe(args) : undefined);
+    return matchers(
+      Reflect.apply(receiver, configured, args),
+      args[0],
+      owner,
+      polling ? probe(args) : undefined,
+      false,
+      args[1],
+    );
   }
   return new Proxy(target, {
     apply: (_, __, args) => invoke(args),

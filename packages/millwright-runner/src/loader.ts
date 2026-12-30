@@ -75,29 +75,60 @@ function project(name: string, parent: string | undefined) {
 }
 function syntax(text: string) {
   try {
-    const tokens = Array.from(tokenizer(text, { ecmaVersion: 'latest', sourceType: 'module' }), (t) =>
-      t.type.label === 'name' ? text.slice(t.start, t.end) : t.type.label,
-    );
+    const raw = Array.from(tokenizer(text, { ecmaVersion: 'latest', sourceType: 'module' }));
+    const tokens = raw.map((t) => (t.type.label === 'name' ? text.slice(t.start, t.end) : t.type.label));
+    let depth = 0;
+    const top = tokens.map(t => {
+      if (['{', '(', '[', '${'].includes(t)) depth++;
+      if (['}', ')', ']'].includes(t)) depth--;
+      return depth === 0;
+    });
+    const declared = (name: string) => tokens.some((t, i) => t === name &&
+      (top[i] && ['const', 'let', 'var', 'import', ','].includes(tokens[i - 1]) ||
+        tokens[i - 1] === 'as' || ['import', 'const', 'let', 'var'].includes(tokens[i - 2]) && tokens[i - 1] === '{'));
     const require =
       tokens.some((t, i) => t === 'require' && tokens[i + 1] === '(' && tokens[i - 1] !== '.') &&
       !tokens.some((t, i) => t === 'require' && ['const', 'let', 'var', 'import', 'as'].includes(tokens[i - 1]));
     const esm = tokens.some((t, i) => t === 'export' || (t === 'import' && tokens[i + 1] !== '('));
-    return { require, esm };
+    const index = tokens.findIndex((t, i) => top[i] && t === 'module' &&
+      tokens[i - 1] !== '.' && tokens[i - 1] !== '=>' && tokens.slice(i + 1, i + 4).join('') === '.exports=');
+    return {
+      require,
+      esm,
+      dirname: tokens.includes('__dirname') && !declared('__dirname'),
+      filename: tokens.includes('__filename') && !declared('__filename'),
+      assignment: index < 0 ? undefined : [raw[index].start, raw[index + 3].end],
+    };
   } catch {
     return;
   }
 }
+function preamble(parsed: ReturnType<typeof syntax>) {
+  let prelude = parsed?.require
+    ? `import {createRequire as mwCreateRequire} from 'node:module';const require=mwCreateRequire(import.meta.url);`
+    : '';
+  if (parsed?.assignment) {
+    if (parsed.dirname) prelude += 'const __dirname=import.meta.dirname;';
+    if (parsed.filename) prelude += 'const __filename=import.meta.filename;';
+  }
+  return prelude;
+}
+function modulePackage(file: string) {
+  const pkg = findPackageJSON(pathToFileURL(file));
+  return !!pkg && JSON.parse(readFileSync(pkg, 'utf8')).type === 'module';
+}
 function transform(file: string, text: string) {
   const parsed = syntax(text);
   if (!parsed?.esm && !file.endsWith('x')) {
-    return;
+    if (!parsed?.assignment || !file.endsWith('.ts') || !modulePackage(file)) return;
   }
-  const prelude = parsed?.require
-    ? `import {createRequire as mwCreateRequire} from 'node:module';const require=mwCreateRequire(import.meta.url);`
-    : '';
+  if (parsed?.assignment) {
+    const [start, end] = parsed.assignment;
+    text = text.slice(0, start) + 'export default ' + text.slice(end);
+  }
   return {
     format: /\.tsx?$/.test(file) ? 'module-typescript' : 'module',
-    source: prelude + text,
+    source: preamble(parsed) + text,
     shortCircuit: true,
   };
 }
@@ -144,7 +175,6 @@ function commonJS(file: string) {
   if (!file.endsWith('.js')) {
     return file.endsWith('.cjs');
   }
-  const pkg = findPackageJSON(pathToFileURL(file));
   const text = readFileSync(file, 'utf8');
   const parsed = syntax(text);
   if (parsed?.esm) {
@@ -160,7 +190,7 @@ function commonJS(file: string) {
   if (parsed?.require) {
     return true;
   }
-  return !pkg || JSON.parse(readFileSync(pkg, 'utf8')).type !== 'module';
+  return !modulePackage(file);
 }
 export class CommonJS {
   modules = new Map<string, Module>();

@@ -1,4 +1,45 @@
-# Playwright upstream baseline — Sprint 2
+# Playwright upstream baseline — Sprint 3
+
+## Sprint 3 evidence
+
+[20-shard run #52750979242](https://github.com/quality-sh/millwright/actions/runs/52750979242) measured `17c797990cc8df10112254c9050660c3a5f37519` (5,495 lines). The subsequent P1-A/P1-B hardening commit restores terminal output for non-printing reporters and validates trace ZIP entries. It passed local checks at 5,498 lines (`wc -l packages/millwright-runner/src/*`); the matrix scores below are for `17c7979`.
+
+| Scope | [Sprint 2](https://github.com/quality-sh/millwright/actions/runs/52698132003) | Sprint 3 | Change in shared passes |
+|---|---:|---:|---:|
+| Core E2E | 575/1239 (46.41%) | 721/1240 (58.15%) | +146 |
+| Full upstream | 579/1658 (34.92%) | 725/1659 (43.70%) | +146 |
+| Local 10-file pilot | 190/293 (64.85%) | 212/293 (72.35%) | +22 |
+
+All 78 eligible files completed without outer runner incidents. Both sides recorded zero crashes and zero not-run cases. One candidate-only pass in Config and projects does not count toward parity. Core gained 11.74 percentage points and has 519 gaps, including 13 candidate timeouts. At the measured denominator, 65% requires 85 more shared passes.
+
+The comparison uses the same [scorer](score.mjs), [manifest](manifest.json) and upstream revision as Sprint 2. Each fraction counts shared passes over exercised oracle passes. The pilot measures ten files separately. The category totals include the full inventory, including cases outside Core E2E.
+
+The runner now collects screenshots before page closure and decides retention after hooks. The pure-Node ZIP merger in [src/zip.ts](../../packages/millwright-runner/src/zip.ts) uses `node:zlib` to combine context traces with test steps. Server readiness can capture environment values from stdout and stderr. Suite hooks get separate deadlines, and step reporters receive locations and skip annotations.
+
+| Full upstream category | Sprint 2 | Sprint 3 | Change in shared passes |
+|---|---:|---:|---:|
+| Browser integration | 39/168 (23.21%) | 88/168 (52.38%) | +49 |
+| CLI and discovery | 70/136 (51.47%) | 73/136 (53.68%) | +3 |
+| Config and projects | 41/83 (49.40%) | 52/83 (62.65%) | +11 |
+| Core execution | 27/61 (44.26%) | 28/61 (45.90%) | +1 |
+| Expect | 66/74 (89.19%) | 66/74 (89.19%) | 0 |
+| Fixtures | 37/81 (45.68%) | 49/82 (59.76%) | +12 |
+| Hooks and setup | 40/88 (45.45%) | 71/88 (80.68%) | +31 |
+| Reporters and stdio | 61/507 (12.03%) | 62/507 (12.23%) | +1 |
+| Retries and serial | 27/36 (75.00%) | 27/36 (75.00%) | 0 |
+| Sharding and workers | 24/36 (66.67%) | 24/36 (66.67%) | 0 |
+| Snapshots | 36/157 (22.93%) | 38/157 (24.20%) | +2 |
+| Test API | 11/70 (15.71%) | 41/70 (58.57%) | +30 |
+| Timeouts and teardown | 13/32 (40.63%) | 18/32 (56.25%) | +5 |
+| TS, ESM and CJS | 87/129 (67.44%) | 88/129 (68.22%) | +1 |
+
+`playwright.artifacts` rose from 0/13 to 13/13, `playwright.trace` from 7/52 to 39/52, and `web-server` from 18/39 to 37/39. Both remaining server cases import the upstream runner's web server plugin. Trace gaps include source selection, interrupted tests and errors in `beforeAll`.
+
+The largest remaining Core gaps by file are `to-have-screenshot` (45), `golden` (40), `runner` (25), `test-step` (20), `aria-snapshot-file` (19), `loader` (18) and `reporter-list` (18).
+
+Local checks on CPUs 2 and 3: 107/107 runner tests with no skips, 3/3 Python harness tests, 4/4 scorer tests, 15/15 Playwright obligations with rejected mutants, 4/4 virtual-isolation cases, 2/2 security cases and 11/11 Effect tests. The build, strict TypeScript, ESLint, zero-patch and Provenance checks passed. The earlier pilot replaces the interrupted `expect` oracle and its paired candidate with a rerun of that file. The official matrix required no replacement.
+
+## History through Sprint 2
 
 | Measurement | [Baseline](https://github.com/quality-sh/millwright/actions/runs/52669438585) | [Sprint 1](https://github.com/quality-sh/millwright/actions/runs/52686562777) | [Sprint 2](https://github.com/quality-sh/millwright/actions/runs/52698132003) |
 |---|---:|---:|---:|
@@ -12,7 +53,7 @@ The full inventory stayed at 1,693 cases. The oracle recorded one fewer exercise
 
 Sprint 2 gained 88 shared passes overall and 91 in Core E2E. The largest category gain was snapshots (+25). TS, ESM and CJS lost six shared passes; three pilot cases relied on the removed JSX implementation. Browser integration remains partial: `playwright.unhandled` passed 4/4, `playwright.trace` passed 7/52 and `playwright.artifacts` passed 0/13.
 
-## Change by category (full upstream)
+## Historical change by category through Sprint 2 (full upstream)
 
 | Category | Baseline | Sprint 1 | Sprint 2 | Shared pass change since Sprint 1 |
 |---|---:|---:|---:|---:|
@@ -44,7 +85,7 @@ The [regressions](../../packages/millwright-runner/test/report.test.mjs) cover t
 
 78 of 78 eligible files measured; 21 excluded by [manifest](manifest.json). Paired counts are oracle/candidate. Parity = shared passes / oracle passes. See [method](README.md) for status definitions.
 
-## Parity scorecard
+## Sprint 2 parity scorecard
 
 | Scope | Cases | Oracle | Candidate | Shared | Parity | Candidate only | Gaps | Errors | Timeouts | Crashes | Not run | Skips | Unexercised |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|

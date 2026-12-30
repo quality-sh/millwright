@@ -1,7 +1,7 @@
 import { flags } from './flags.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { BrowserContextOptions, Browser, Page, BrowserContext } from 'playwright-core';
-import { active } from './dsl.ts';
+import { active, step, caller, tracking } from './dsl.ts';
 export const loadingEnv = new AsyncLocalStorage<NodeJS.ProcessEnv>();
 export function isolateEnv() {
   const exit = process.exit;
@@ -30,10 +30,7 @@ export function isolateEnv() {
   );
 }
 export function validate(options?: BrowserContextOptions) {
-  if (
-    flags.includes('--strict-isolation') &&
-    (options?.ignoreHTTPSErrors || options?.clientCertificates?.length)
-  ) {
+  if (flags.includes('--strict-isolation') && (options?.ignoreHTTPSErrors || options?.clientCertificates?.length)) {
     throw Error('Strict isolation disallows ignoreHTTPSErrors and clientCertificates');
   }
 }
@@ -46,9 +43,7 @@ export function checkOptions(value: unknown) {
     flags.includes('--strict-isolation') &&
     'args' in value &&
     Array.isArray(value.args) &&
-    value.args.some((a) =>
-      /^--(?:ignore-certificate-errors(?:-spki-list)?|allow-insecure-localhost)(?:=|$)/.test(a),
-    )
+    value.args.some((a) => /^--(?:ignore-certificate-errors(?:-spki-list)?|allow-insecure-localhost)(?:=|$)/.test(a))
   ) {
     throw Error('Strict isolation disallows insecure browser arguments');
   }
@@ -79,36 +74,76 @@ function eventArgs(method: string, event: unknown, args: unknown[]) {
       );
     }
   } else if (pageEvent(event) && !method.startsWith('expose') && args[0] instanceof Object) {
-    args[0] = wrap(args[0]);
+    const page = args[0], current = active.getStore();
+    args[0] = wrap(page);
+    if (current && pageObject(page)) void observe.get(current)?.(wrap(page.context()), wrap(page), false).catch(e => current.record(e));
   }
   return args;
 }
 const owners = new WeakMap<object, number>();
-function created(method: string, value: unknown) {
-  if (!(value instanceof Object)) return value;
-  const owner = active.getStore()?.workerIndex;
-  if (owner !== undefined) {
-    if (method === 'newContext') owners.set(value, owner);
-    if (method === 'newPage' && 'context' in value && typeof value.context === 'function') {
-      owners.set(value.context(), owner);
-    }
-  }
-  return wrap(value);
+export const observe = new WeakMap<object, (context: BrowserContext, page?: Page, owned?: boolean) => Promise<void>>();
+function contextObject(value: object): value is BrowserContext {
+  return 'pages' in value && 'tracing' in value;
 }
-function output(method: string, event: unknown, result: unknown): unknown {
+function pageObject(value: object): value is Page {
+  return 'context' in value && typeof value.context === 'function';
+}
+async function created(method: string, value: unknown, owned: boolean) {
+  if (!(value instanceof Object)) return value;
+  const current = active.getStore();
+  const result = wrap(value);
+  if (current && method === 'newContext' && contextObject(value)) {
+    owners.set(value, current.workerIndex);
+    await observe.get(current)?.(wrap(value));
+  }
+  if (current && (method === 'newPage' || method === 'waitForEvent') && pageObject(value)) {
+    owners.set(value.context(), current.workerIndex);
+    await observe.get(current)?.(wrap(value.context()), wrap(value), owned);
+  }
+  return result;
+}
+function output(method: string, event: unknown, result: unknown, target: object): unknown {
   if ((method === 'browser' || method === 'context') && result instanceof Object) {
     return wrap(result);
   }
   if (['newContext', 'newPage', 'opener'].includes(method) || (method === 'waitForEvent' && pageEvent(event))) {
-    return Promise.resolve(result).then((v) => created(method, v));
+    return Promise.resolve(result).then((v) => created(method, v, method === 'newPage' && !contextObject(target)));
   }
   if (['pages', 'contexts'].includes(method) && Array.isArray(result)) {
     const owner = active.getStore()?.workerIndex;
-    return result.filter(v => method === 'pages' || owners.get(v) === owner).map(wrap);
+    return result.filter((v) => method === 'pages' || owners.get(v) === owner).map(wrap);
   }
+  return objectResult(result);
+}
+function objectResult(result: unknown) {
+  if (result instanceof Object && 'elementHandle' in result && 'locator' in result) return wrap(result);
   return result instanceof Object ? (facades.get(result) ?? result) : result;
 }
 export const beforeClose = new WeakMap<object, () => Promise<void>>();
+export const tracingOwners = new WeakSet<object>();
+function managedTracing(tracing: object) {
+  return new Proxy(tracing, {
+    get(target, key) {
+      if (['start', 'stop', 'startChunk', 'stopChunk'].includes(String(key)))
+        return async () => {
+          throw Error(
+            'Tracing is already started by the test runner. Set trace to "off" to use context.tracing manually.',
+          );
+        };
+      const value = Reflect.get(target, key);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+function apiTitle(method: string, arg: unknown, obj: object) {
+  if (method === 'newPage' && !contextObject(obj)) return 'Create page';
+  if (method === 'goto') return `Navigate to "${arg}"`;
+  if ('elementHandle' in obj && ['click', 'fill', 'press', 'check', 'uncheck'].includes(method)) return method[0].toUpperCase() + method.slice(1) + ' ' + obj;
+  if (method === 'click') return `Click locator('${arg}')`;
+  if (method === 'waitForEvent') return `Wait for event "${arg}"`;
+  if (method === 'setContent') return 'Set content';
+  if (method === 'close' && pageObject(obj)) return 'Close page';
+}
 function wrap<T extends object>(target: T): T;
 function wrap(target: object): object {
   const existing = facades.get(target);
@@ -151,18 +186,14 @@ function wrap(target: object): object {
     const value = args[i];
     if (typeof value === 'function') {
       args[i] = handler(method, event, value);
-    } else if (
-      value &&
-      typeof value === 'object' &&
-      'predicate' in value &&
-      typeof value.predicate === 'function'
-    ) {
+    } else if (value && typeof value === 'object' && 'predicate' in value && typeof value.predicate === 'function') {
       args[i] = { ...value, predicate: handler(method, event, value.predicate) };
     }
   }
   const proxy = new Proxy(target, {
     get(obj, key) {
       const value: unknown = Reflect.get(obj, key);
+      if (key === 'tracing' && value instanceof Object && tracingOwners.has(proxy)) return managedTracing(value);
       if (typeof value !== 'function') {
         return value;
       }
@@ -170,12 +201,15 @@ function wrap(target: object): object {
         if (key === 'newContext' || key === 'newPage') {
           checkOptions(args[0]);
         }
-        if (key === 'close' && beforeClose.has(proxy)) {
-          return beforeClose.get(proxy)!().finally(() => Reflect.apply(value, obj, args));
-        }
-        bind(String(key), args);
-        const result = Reflect.apply(value, obj, args);
-        return output(String(key), args[0], result);
+        const invoke = () => {
+          if (key === 'close' && beforeClose.has(proxy)) {
+            return beforeClose.get(proxy)!().finally(() => Reflect.apply(value, obj, args));
+          }
+          bind(String(key), args);
+          return output(String(key), args[0], Reflect.apply(value, obj, args), obj);
+        };
+        const title = tracking() && apiTitle(String(key), args[0], obj);
+        return title ? step(title, 'pw:api', invoke, caller()) : invoke();
       };
     },
   });

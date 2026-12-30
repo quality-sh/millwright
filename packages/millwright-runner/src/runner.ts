@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 import { flags } from './flags.ts';
-import { startServers, stopServers } from './server.ts';
+import { service, stopServices } from './server.ts';
 import { spawnSync } from 'node:child_process';
+import { writeFile, mkdir } from 'node:fs/promises';
+import { checkPath } from './dsl.ts';
 import { Worker } from 'node:worker_threads';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { report } from './report.ts';
-import { label, catalog, testId, type Event } from './results.ts';
+import { label, catalog, testId, type Event, type Test } from './results.ts';
 import { packed, Supervisor, type Launch } from './engine.ts';
 import { schedule, stopScheduler } from './scheduler.ts';
 import type { Request, Outcome, Attempt, Reply } from './host.ts';
@@ -47,7 +49,9 @@ function flush() {
 type HostMessage =
   { seq: number; result: Reply; error?: Error } | { launch: Launch } | { unowned: Error } | { event: Event };
 class Host {
-  thread = new Worker(new URL('./host.' + import.meta.url.split('.').at(-1), import.meta.url), { argv: process.argv.slice(2) });
+  thread = new Worker(new URL('./host.' + import.meta.url.split('.').at(-1), import.meta.url), {
+    argv: process.argv.slice(2),
+  });
   seq = 0;
   pending = new Map<number, PromiseWithResolvers<Reply>>();
   exited = false;
@@ -151,13 +155,16 @@ async function attemptResult(blocked: boolean, attempt: Attempt): Promise<Outcom
 }
 function retries(test: Group['tests'][number], result: Outcome) {
   if (!test.rules) return test.retries;
-  const matches = (re?: RegExp) => !re || result.errors.some(e => new RegExp(re).test(stripVTControlCharacters(e.message)));
-  return Math.max(0, ...test.rules.filter(r => matches(r.condition)).map(r => r.count));
+  const matches = (re?: RegExp) =>
+    !re || result.errors.some((e) => new RegExp(re).test(stripVTControlCharacters(e.message)));
+  return Math.max(0, ...test.rules.filter((r) => matches(r.condition)).map((r) => r.count));
 }
 function unexpected(result: Outcome) {
   return result.status !== 'skipped' && result.status !== result.expectedStatus;
 }
-function initialRetry(job: Group) { return job.retry ?? 0; }
+function initialRetry(job: Group) {
+  return job.retry ?? 0;
+}
 function flaky(retry: number, plan: Plan) {
   return retry && plan.failOnFlakyTests;
 }
@@ -196,6 +203,8 @@ function identity(job: Group, i: number, parallelIndex: number, retry: number): 
   outputs.set(outputDir, 0);
   return {
     testId: testId(job, job.tests[i]),
+    reportSteps: reporter?.reportSteps,
+    reportTitles: reporter?.reportTitles,
     attemptId: ++attemptId,
     title,
     titlePath,
@@ -238,18 +247,25 @@ function list(plan: Plan) {
     console.log(`  ${label(test)}`);
   }
   const files = new Set(tests.map((t) => t.location.file)).size;
-  console.log(
-    `Total: ${tests.length} test${tests.length === 1 ? '' : 's'} in ${files} file${files === 1 ? '' : 's'}`,
-  );
+  console.log(`Total: ${tests.length} test${tests.length === 1 ? '' : 's'} in ${files} file${files === 1 ? '' : 's'}`);
   return hostErrors ? 1 : 0;
 }
 function configureProxy(plan: Plan) {
   const env = process.env;
-  if (!packed && !env.MW_PROXY_BINARY) { return; }
-  const origins = new Set(plan.projects.flatMap(({ baseURL }) =>
-    typeof baseURL === 'string' && /^https?:/.test(baseURL) ? [new URL(baseURL).origin] : []));
-  if (origins.size === 1) { env.MW_SUT_ORIGIN ??= [...origins][0]; }
-  if (env.MW_SUT_ORIGIN && env.MW_PROXY_BINARY) { env.MW_ASSET_PROXY = env.MW_PROXY_BINARY; }
+  if (!packed && !env.MW_PROXY_BINARY) {
+    return;
+  }
+  const origins = new Set(
+    plan.projects.flatMap(({ baseURL }) =>
+      typeof baseURL === 'string' && /^https?:/.test(baseURL) ? [new URL(baseURL).origin] : [],
+    ),
+  );
+  if (origins.size === 1) {
+    env.MW_SUT_ORIGIN ??= [...origins][0];
+  }
+  if (env.MW_SUT_ORIGIN && env.MW_PROXY_BINARY) {
+    env.MW_ASSET_PROXY = env.MW_PROXY_BINARY;
+  }
 }
 async function runPlan(plan: Plan) {
   configureProxy(plan);
@@ -269,8 +285,9 @@ async function runPlan(plan: Plan) {
     setTimeout(() => terminate(1), plan.globalTimeout).unref();
   }
   try {
-    await startServers(plan);
-    await host.call({ kind: 'setup' });
+    const vars = {};
+    for (const server of [plan.webServer ?? []].flat()) await service(server, plan, vars);
+    await host.call({ kind: 'setup', vars });
   } catch (e) {
     output.error({
       message: e instanceof Error ? e.message : String(e),
@@ -320,7 +337,12 @@ async function runPlan(plan: Plan) {
           break;
         }
         if (plan.deferred) {
-          defer({ ...job, key: `${job.key}:retry:${start}:${retry}`, retry: retry + 1, tests: job.tests.slice(start, end + 1) });
+          defer({
+            ...job,
+            key: `${job.key}:retry:${start}:${retry}`,
+            retry: retry + 1,
+            tests: job.tests.slice(start, end + 1),
+          });
           break;
         }
       }
@@ -333,7 +355,15 @@ async function runPlan(plan: Plan) {
     return 1;
   }
   await host.close();
+  await saveLast(plan, output.suite.allTests(), failures + hostErrors);
   return output.finish(failures + hostErrors);
+}
+async function saveLast(plan: Plan, tests: Test[], failures: number) {
+  const last = join(plan.outputDir, '.last-run.json');
+  checkPath(last);
+  await mkdir(plan.outputDir, { recursive: true });
+  const failedTests = tests.filter((t) => t.outcome() === 'unexpected').map((t) => t.id);
+  await writeFile(last, JSON.stringify({ status: failures ? 'failed' : 'passed', failedTests }));
 }
 async function phases(plan: Plan, group: Parameters<typeof schedule>[1]) {
   const failed = new Set<string>();
@@ -361,7 +391,7 @@ async function shutdown() {
     await host?.close();
   } finally {
     flush();
-    stopServers();
+    await stopServices();
     await supervisor.close();
   }
 }
@@ -370,12 +400,14 @@ function terminate(code: number) {
     return;
   }
   stopping = true;
-  stopServers();
   flush();
   stopScheduler();
-  void Promise.allSettled([host?.thread.terminate(), supervisor.close(), reporter?.finish(1, true)]).then(() =>
-    process.exit(code),
-  );
+  void Promise.allSettled([
+    stopServices(),
+    host?.thread.terminate(),
+    supervisor.close(),
+    reporter?.finish(1, true),
+  ]).then(() => process.exit(code));
 }
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, () => terminate(signal === 'SIGINT' ? 130 : 143));

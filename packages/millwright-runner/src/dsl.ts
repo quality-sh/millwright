@@ -18,7 +18,7 @@ export type Settings = {
 export interface Use extends BrowserContextOptions, Values {
   launchOptions?: LaunchOptions;
   contextOptions?: BrowserContextOptions;
-  trace?: string | { mode: string };
+  trace?: string | { mode: string; attachments?: boolean };
   actionTimeout?: number;
   navigationTimeout?: number;
   channel?: string;
@@ -31,6 +31,8 @@ export interface Use extends BrowserContextOptions, Values {
 export type Status = 'passed' | 'failed' | 'timedOut' | 'skipped' | 'interrupted';
 export type Attachment = { name: string; path?: string; body?: Uint8Array; contentType: string };
 export type Identity = {
+  reportSteps?: boolean;
+  reportTitles?: boolean;
   attemptId: number;
   testId: string;
   titlePath: string[];
@@ -75,6 +77,8 @@ export class ActiveTest {
   createdOutput = false;
   env: NodeJS.ProcessEnv;
   scratch: string;
+  _tracing = { artifactsDir: () => this.scratch };
+  traceEvents?: Values[];
   get duration() {
     return Date.now() - this.started;
   }
@@ -121,12 +125,18 @@ export class ActiveTest {
     mkdirSync(dirname(target), { recursive: true });
     return target;
   }
-  skip(condition = true, reason = 'Skipped') {
+  skip(condition = true, reason?: string) {
     if (condition) {
+      this.annotations.push({ type: 'skip', description: reason, location: caller() });
       throw new Skip(reason);
     }
   }
-  fixme = this.skip;
+  fixme(condition = true, reason?: string) {
+    if (condition) {
+      this.annotations.push({ type: 'fixme', description: reason, location: caller() });
+      throw new Skip(reason);
+    }
+  }
   slowed = false;
   slow(condition = true) {
     if (condition && !this.slowed) {
@@ -146,11 +156,39 @@ export class ActiveTest {
   timeout = 0;
   started = Date.now();
   timer?: NodeJS.Timeout;
+  fixture?: string;
+  hook?: string;
+  budgetStart = this.started;
+  timeoutMessage() {
+    if (this.hook?.endsWith('All')) return `"${this.hook}" hook timeout of ${this.timeout}ms exceeded.`;
+    const reason = this.fixture ? ` while setting up "${this.fixture}"` : '';
+    const hook = this.hook ? ` while running "${this.hook}" hook` : '';
+    return `Test timeout of ${this.timeout}ms exceeded${reason || hook}.`;
+  }
   teardownEnd?: number;
   teardownBudget() {
     return this.teardownEnd ? Math.max(1, this.teardownEnd - Date.now()) : this.timeout || 30000;
   }
   deadline = Promise.withResolvers<never>();
+  separate?: PromiseWithResolvers<never>;
+  async independent<T>(fn: () => Promise<T>, timeout: number) {
+    const previous = this.timeout,
+      start = Date.now(),
+      origin = this.budgetStart;
+    const outer = this.separate, running = !!this.timer, slowed = this.slowed;
+    this.budgetStart = start;
+    this.separate = Promise.withResolvers<never>();
+    this.setTimeout(timeout);
+    try {
+      return await Promise.race([fn(), this.separate.promise]);
+    } finally {
+      this.separate = outer;
+      this.budgetStart = origin + Date.now() - start;
+      this.clearTimer();
+      this.timeout = this.slowed && !slowed ? previous * 3 : previous;
+      if (running) this.setTimeout(this.timeout);
+    }
+  }
   config: Omit<Plan, 'groups'>;
   constructor(id: Identity, plan: Plan, env: NodeJS.ProcessEnv, scratch: string) {
     this.env = { ...env };
@@ -158,13 +196,17 @@ export class ActiveTest {
     Object.assign(this, id);
     this.config = plan;
   }
-  setTimeout(ms: number) {
+  clearTimer() {
     clearTimeout(this.timer);
+    this.timer = undefined;
+  }
+  setTimeout(ms: number) {
+    this.clearTimer();
     this.timeout = ms;
     if (ms > 0) {
       this.timer = setTimeout(
-        () => this.deadline.reject(new Deadline(`Test timeout of ${ms}ms exceeded.`)),
-        ms + this.started - Date.now(),
+        () => { this.timer = undefined; (this.separate ?? this.deadline).reject(new Deadline(this.timeoutMessage())); },
+        ms + this.budgetStart - Date.now(),
       );
     }
   }
@@ -174,6 +216,7 @@ export class ActiveTest {
       this.expectedStatus = 'skipped';
       return;
     }
+    for (let frame = stepContext.getStore(); frame; frame = frame.parent) frame.error ??= e;
     this.errors.push(errorOf(e));
     if (this.status !== 'timedOut') {
       this.status = e instanceof Deadline ? 'timedOut' : 'failed';
@@ -182,15 +225,23 @@ export class ActiveTest {
   outputPath(...parts: string[]) {
     return parts.join('') ? inside(this.outputDir, ...parts) : this.outputDir;
   }
+  private copies = 0;
+  addAttachment(item: Attachment) {
+    const index = this.attachments.push(item) - 1, frame = stepContext.getStore();
+    if (frame) frame.attachment = index;
+  }
   async attach(name: string, data: { path?: string; body?: string | Buffer; contentType?: string }) {
+    return step(`Attach "${name}"`, 'attach', () => this.store(name, data), tracking() ? caller() : undefined);
+  }
+  private async store(name: string, data: { path?: string; body?: string | Buffer; contentType?: string }) {
     const { body, contentType } = data;
     if (data.path) {
-      const path = this.outputPath('attachments', `${this.attachments.length}-${name.replace(/\W/g, '-')}`);
+      const path = this.outputPath('attachments', `${this.copies++}-${name.replace(/\W/g, '-')}`);
       await copyFile(data.path, path);
-      this.attachments.push({ name, path, contentType: contentType ?? 'application/octet-stream' });
+      this.addAttachment({ name, path, contentType: contentType ?? 'application/octet-stream' });
     } else if (body !== undefined) {
       const type = typeof body === 'string' ? 'text/plain' : 'application/octet-stream';
-      this.attachments.push({
+      this.addAttachment({
         name,
         body: typeof body === 'string' ? Buffer.from(body) : body,
         contentType: contentType ?? type,
@@ -201,23 +252,94 @@ export class ActiveTest {
   }
 }
 export const active = new AsyncLocalStorage<ActiveTest>();
-const stepContext = new AsyncLocalStorage<number>();
+type Frame = { id: number; titles: string[]; parent?: Frame; error?: unknown; attachment?: number };
+export const stepContext = new AsyncLocalStorage<Frame>();
+export function tracking(owner = active.getStore()) { return !!(owner?.traceEvents || owner?.reportSteps); }
+export const fixtureLocations = new WeakMap<object, ReturnType<typeof caller>>();
+function extend(definitions: Definitions, extra: Values) {
+  const site = collection.getStore() && caller();
+  const entries = Object.entries(extra);
+  for (const [, value] of entries) {
+    if (site && value instanceof Object) fixtureLocations.set(value, site);
+  }
+  return define(layers(definitions, new Map(entries.map(([k, v]) => [k, [v]]))));
+}
+function stepLocation(category: string) {
+  return tracking() && ['test.step', 'expect'].includes(category) ? caller() : undefined;
+}
+export const hookInfo = new WeakMap<Body, { title: string; location: ReturnType<typeof caller> }>();
+export function caller() {
+  const file = active.getStore()?.file ?? catalog().file;
+  return { file, ...location(file) };
+}
 let sequence = 0;
-export async function step<T>(title: string, category: string, fn: () => Promise<T>) {
+export function step<T>(title: string, category: string, fn: () => T, at?: ReturnType<typeof caller>): T;
+export function step(title: string, category: string, fn: () => unknown, at?: ReturnType<typeof caller>) {
+  const owner = active.getStore();
+  if (!owner || (!tracking(owner) && category !== 'test.step')) return fn();
+  return recordedStep(owner, title, category, fn, at);
+}
+function recordedStep(owner: ActiveTest, title: string, category: string, fn: () => unknown, at?: ReturnType<typeof caller>) {
   const id = ++sequence;
-  const { attemptId } = info();
-  const data = { id, attemptId, title, category, parent: stepContext.getStore() };
-  parentPort?.postMessage({ event: { ...data, kind: 'begin', time: Date.now() } });
-  let error;
+  const { attemptId, traceEvents } = owner;
+  const outer = stepContext.getStore();
+  const titles = [...(outer?.titles ?? []), title];
+  const emit = owner.reportSteps || (category === 'test.step' && owner.reportTitles);
+  const location = at ?? stepLocation(category);
+  const data = { id, attemptId, title, category, parent: outer?.id, location };
+  const callId = `step@${id}`;
+  traceEvents?.push({
+    type: 'before',
+    callId,
+    stepId: callId,
+    parentId: outer && `step@${outer.id}`,
+    title,
+    class: 'Test',
+    method: category,
+    params: {},
+    stack: location ? [location] : [],
+    startTime: Math.floor(performance.now() * 1e3) / 1e3,
+  });
+  if (emit) parentPort?.postMessage({ event: { ...data, kind: 'begin', time: Date.now() } });
+  const frame: Frame = { id, titles, parent: outer };
+  function end(e?: unknown) {
+    const failure = e ?? frame.error;
+    const error =
+      failure && !(failure instanceof Skip || failure instanceof StepSkip)
+        ? { message: String(failure), stack: errorOf(failure).stack }
+        : undefined;
+    const annotations = e instanceof StepSkip ? [{ type: 'skip', description: e.message || undefined }] : [];
+    traceEvents?.push({
+      type: 'after',
+      callId,
+      error,
+      annotations,
+      endTime: performance.now(),
+      attachment: category === 'attach' ? frame.attachment : undefined,
+    });
+    if (emit) parentPort?.postMessage({ event: { ...data, kind: 'end', time: Date.now(), error, annotations } });
+  }
+  return runStep(frame, fn, end);
+}
+function runStep(frame: Frame, fn: () => unknown, end: (e?: unknown) => void) {
   try {
-    return await stepContext.run(id, fn);
+    const value = stepContext.run(frame, fn);
+    if (value instanceof Promise)
+      return value.then(
+        (result) => {
+          end();
+          return result;
+        },
+        (e) => {
+          end(e);
+          throw e;
+        },
+      );
+    else end();
+    return value;
   } catch (e) {
-    if (!(e instanceof Skip || e instanceof StepSkip)) {
-      error = { message: errorOf(e).message, stack: errorOf(e).stack };
-    }
+    end(e);
     throw e;
-  } finally {
-    parentPort?.postMessage({ event: { ...data, kind: 'end', time: Date.now(), error } });
   }
 }
 export function info() {
@@ -270,10 +392,10 @@ function layers(base: Definitions, extra: Definitions) {
   }
   return map;
 }
-function location() {
+function location(file = catalog().file) {
   const match = new Error().stack
     ?.split('\n')
-    .find((l) => l.includes(catalog().file) || l.includes(pathToFileURL(catalog().file).href))
+    .find((l) => l.includes(file) || l.includes(pathToFileURL(file).href))
     ?.match(/:(\d+):(\d+)\)?$/);
   return { line: Number(match?.[1] ?? 1), column: Number(match?.[2] ?? 1) };
 }
@@ -288,7 +410,15 @@ function catalog() {
 function suite() {
   return catalog().suites[catalog().suites.length - 1];
 }
-function describeAs(flags: Partial<Suite>) {
+function annotated(flags: Partial<Suite>, details: unknown, type?: string) {
+  const data = metadata(details);
+  for (const a of data.annotations) a.location ??= caller();
+  if (flags.skip) type ??= 'skip';
+  if (flags.fail) type ??= 'fail';
+  if (type) data.annotations.push({ type, location: caller() });
+  return data;
+}
+function describeAs(flags: Partial<Suite>, type?: string) {
   return (name: string | (() => void), details?: Values | (() => void), callback?: () => void) => {
     const { suites } = catalog();
     const fn = typeof details === 'function' ? details : callback;
@@ -296,7 +426,7 @@ function describeAs(flags: Partial<Suite>) {
       Object.assign(new Suite(), flags, {
         settings: { ...flags.settings },
         location: location(),
-        ...metadata(details),
+        ...annotated(flags, details, type),
         title: typeof name === 'string' ? name : '',
       }),
     );
@@ -321,23 +451,26 @@ function mode(mode: Settings['mode']) {
 const describe = Object.assign(describeAs({}), {
   only: describeAs({ only: true }),
   skip: describeAs({ skip: true }),
-  fixme: describeAs({ skip: true }),
+  fixme: describeAs({ skip: true }, 'fixme'),
   serial: mode('serial'),
   parallel: mode('parallel'),
   configure: (options: Partial<Settings>) => Object.assign(suite().settings, options),
 });
 function hook(kind: 'beforeEach' | 'afterEach' | 'beforeAll' | 'afterAll') {
   return (name: string | Body, fn?: Body) => {
+    if (!collection.getStore()) throw Error(`Playwright Test did not expect test.${kind}() to be called here`);
     const body = typeof name === 'string' ? fn : name;
     if (!body) {
       throw Error('Missing hook');
     }
+    hookInfo.set(body, { title: typeof name === 'string' ? name : `${kind} hook`, location: caller() });
     suite()[kind].push(body);
   };
 }
 function define(definitions: Definitions) {
-  function declare(flags: Partial<Suite>) {
+  function declare(flags: Partial<Suite>, type?: string) {
     return (title: string, details: Values | Body, callback?: Body) => {
+      if (!collection.getStore()) throw Error('Playwright Test did not expect test() to be called here');
       const body = typeof details === 'function' ? details : callback;
       if (!body) {
         throw Error('Missing test body');
@@ -348,43 +481,51 @@ function define(definitions: Definitions) {
         ...location(),
         body,
         definitions,
-        suites: [...state.suites, Object.assign(new Suite(), flags, metadata(details))],
+        suites: [...state.suites, Object.assign(new Suite(), flags, annotated(flags, details, type))],
       });
     };
   }
-  function modifier(kind: 'skip' | 'fail' | 'slow') {
-    function apply(
-      condition: boolean | string | Body = true,
-      reason?: string | Body | Values,
-      callback?: Body,
-    ): void {
+  function modifier(kind: 'skip' | 'fail' | 'slow', type: string = kind) {
+    function apply(condition?: boolean | string | Body, reason?: string | Body | Values, callback?: Body): void {
+      const annotation = { type, description: typeof reason === 'string' ? reason : undefined, location: caller() };
+      const run = () => {
+        info().annotations.push(annotation);
+        if (kind === 'skip') throw new Skip(annotation.description);
+        info()[kind]();
+      };
       if (typeof condition === 'function') {
-        suite().conditions.push({ predicate: condition, apply: () => apply(true, reason) });
+        suite().conditions.push({ predicate: condition, apply: run });
         return;
       }
       if (typeof condition === 'string' && !active.getStore()) {
         const details = typeof reason === 'string' ? {} : (reason ?? {});
-        declare({ [kind]: true })(condition, details, callback ?? (() => {}));
+        declare({ [kind]: true }, type)(condition, details, callback ?? (() => {}));
         return;
       }
-      if (!condition) {
+      if (arguments.length && !condition) {
         return;
       }
       const current = active.getStore();
       if (!current) {
         suite()[kind] = true;
+        suite().annotations.push(annotation);
         return;
       }
-      current[kind](true, String(reason ?? 'Skipped'));
+      run();
     }
     return apply;
   }
   return Object.assign(declare({}), {
     definitions,
+    abort(reason: string) {
+      const error = Error(`Test aborted: ${reason}`);
+      info().deadline.reject(error);
+      throw error;
+    },
     describe,
     only: declare({ only: true }),
     skip: modifier('skip'),
-    fixme: modifier('skip'),
+    fixme: modifier('skip', 'fixme'),
     fail: Object.assign(modifier('fail'), { only: declare({ fail: true, only: true }) }),
     slow: modifier('slow'),
     info,
@@ -405,25 +546,41 @@ function define(definitions: Definitions) {
     afterEach: hook('afterEach'),
     beforeAll: hook('beforeAll'),
     afterAll: hook('afterAll'),
-    extend: (extra: Values) =>
-      define(layers(definitions, new Map(Object.entries(extra).map(([k, v]) => [k, [v]])))),
+    extend: (extra: Values) => extend(definitions, extra),
     step: Object.assign(
       async <T>(
         title: string,
-        fn: (step: Pick<ActiveTest, 'skip' | 'attach'>) => Promise<T>,
-        options?: { box?: boolean },
+        fn: (step: Pick<ActiveTest, 'skip' | 'attach' | 'titlePath'>) => Promise<T>,
+        options?: { box?: boolean; location?: ReturnType<typeof caller>; timeout?: number },
       ) => {
         const box = options?.box ? new Error().stack : undefined;
         try {
-          return await step(title, 'test.step', () =>
-            fn({
-              skip: (condition = true) => {
-                if (condition) {
-                  throw new StepSkip();
-                }
-              },
-              attach: info().attach.bind(info()),
-            }),
+          return await step(
+            title,
+            'test.step',
+            async () => {
+              const work = fn({
+                titlePath: [...info().titlePath.slice(1), ...stepContext.getStore()!.titles],
+                skip: (condition = true, reason?: string) => {
+                  if (condition) {
+                    throw new StepSkip(reason);
+                  }
+                },
+                attach: info().attach.bind(info()),
+              });
+              if (!options?.timeout) return work;
+              const limit = Promise.withResolvers<never>();
+              const timer = setTimeout(
+                () => limit.reject(Error(`Step timeout of ${options.timeout}ms exceeded.`)),
+                options.timeout,
+              );
+              try {
+                return await Promise.race([work, limit.promise]);
+              } finally {
+                clearTimeout(timer);
+              }
+            },
+            options?.location,
           );
         } catch (e) {
           if (e instanceof StepSkip) {
@@ -435,7 +592,12 @@ function define(definitions: Definitions) {
           throw e;
         }
       },
-      { skip: async () => {} },
+      {
+        skip: async (title: string) =>
+          step(title, 'test.step', async () => {
+            throw new StepSkip();
+          }).catch(() => {}),
+      },
     ),
   });
 }

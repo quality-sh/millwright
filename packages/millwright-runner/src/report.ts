@@ -1,4 +1,17 @@
 import { pathToFileURL } from 'node:url';
+import { registerHooks } from 'node:module';
+import { readFileSync } from 'node:fs';
+registerHooks({
+  load(url, context, next) {
+    if (!url.startsWith('file:') || !url.endsWith('.ts') || url.includes('/node_modules/')) return next(url, context);
+    const text = readFileSync(new URL(url), 'utf8');
+    const source = text.replace(
+      /^(\s*import)\s+\{([^}]*)\}(?=\s+from\s+['"](?:@playwright\/test|playwright\/test)\/reporter['"])/gm,
+      (_, head: string, names: string) => head + ' type {' + names.replace(/\btype\s+/g, '') + '}',
+    );
+    return source === text ? next(url, context) : { format: 'module-typescript', source, shortCircuit: true };
+  },
+});
 import { defaultTerminal } from './defaults.ts';
 import type { Identity } from './dsl.ts';
 import type { Case, Plan } from './plan.ts';
@@ -212,6 +225,7 @@ function events(reporters: Reporter[], slots: Map<number, Current>) {
       const step: Step = {
         title: event.title,
         category: event.category,
+        location: event.location,
         startTime: new Date(event.time),
         duration: -1,
         steps: [],
@@ -224,7 +238,8 @@ function events(reporters: Reporter[], slots: Map<number, Current>) {
     } else {
       const step = steps.get(event.id);
       if (step) {
-        step.error = event.error;
+        step.error = event.error && diagnostic(event.error);
+        step.annotations = event.annotations;
         step.duration = event.time - step.startTime.getTime();
         steps.delete(event.id);
         reporters.forEach((r) => r.onStepEnd?.(test, result, step));
@@ -246,9 +261,11 @@ export async function report(plan: Plan) {
   };
   const capture = plan.reporter.some(([name]) => !['dot', 'list', 'line', 'null'].includes(name));
   const reporters = await Promise.all(plan.reporter.map(([name, options]) => create(run, name, options)));
-  if (!reporters.some((r) => r.printsToStdio?.() ?? true)) {
-    reporters.unshift(terminal(defaultTerminal, run));
-  }
+  const reportSteps = reporters.some((r, i) => plan.reporter[i][0].startsWith('/') &&
+    ('onStepBegin' in r || 'onStepEnd' in r || 'onTestEnd' in r || ('onBegin' in r && 'onEnd' in r)));
+  if (!reporters.some((r) => r.printsToStdio?.() ?? true)) reporters.unshift(terminal(defaultTerminal, run));
+  if (!plan.quiet && plan.reporter.every(([name]) => name.startsWith('/')) && !reporters.some(r => 'onStdOut' in r))
+    reporters.push({ onStdOut: (chunk, test) => { if (!test) process.stdout.write(chunk); } });
   reporters.forEach((r) => r.onBegin?.(plan, suite));
   const slots = new Map<number, Current>();
   function end(id: Identity, outcome: Outcome) {
@@ -257,13 +274,14 @@ export async function report(plan: Plan) {
       return;
     }
     const { test, result, steps } = current;
+    const errors = outcome.errors.map(e => diagnostic({ ...e, message: e.stack?.split(/\r?\n\s+at\s+/, 1)[0] || e.message }));
     for (const step of [...steps.values()].reverse()) {
+      if (outcome.status === 'timedOut') step.error = errors[0];
       step.duration = Date.now() - step.startTime.getTime();
-      step.error = outcome.errors[0];
       reporters.forEach((r) => r.onStepEnd?.(test, result, step));
     }
     steps.clear();
-    const errors = outcome.errors.map(diagnostic);
+
     Object.assign(result, outcome, { errors, error: errors[0] });
     test.expectedStatus = result.expectedStatus;
     test.annotations = result.annotations;
@@ -273,6 +291,9 @@ export async function report(plan: Plan) {
   }
   let finished: Promise<number> | undefined;
   return {
+    suite,
+    reportTitles: plan.reporter.some(([name]) => name === 'json'),
+    reportSteps,
     event: events(reporters, slots),
     error(raw: Diagnostic) {
       const error = diagnostic(raw);

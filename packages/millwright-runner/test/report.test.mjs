@@ -211,7 +211,9 @@ test('retained trace survives explicit close and records video and HAR', (t) => 
   const r = p.run(['--reporter=json']);
   const result = JSON.parse(r.stdout).suites[0].specs[0].tests[0].results[0];
   assert.match(result.error.message, /after close/);
-  assert.deepEqual(result.attachments.map((a) => a.name).sort(), ['har', 'trace', 'video']);
+  assert.deepEqual(result.attachments.map((a) => a.name).sort(), ['error-context', 'har', 'trace', 'video']);
+  const markdown = result.attachments.find((a) => a.name === 'error-context');
+  assert.match(readFileSync(markdown.path, 'utf8'), /after close/);
   for (const a of result.attachments) {
     assert.ok(readFileSync(a.path).length);
   }
@@ -230,7 +232,7 @@ test('first-failure screenshot respects fullPage and retry', (t) => {
   const r = p.run(['--reporter=json']);
   const [first, retry] = JSON.parse(r.stdout).suites[0].specs[0].tests[0].results;
   assert.ok(readFileSync(first.attachments.find((a) => a.name === 'screenshot').path).readUInt32BE(20) >= 1800);
-  assert.equal(retry.attachments.length, 0);
+  assert.deepEqual(retry.attachments.map(a => a.name), ['error-context']);
 });
 
 test('global timeout cancels retries and finishes reporters exactly once', (t) => {
