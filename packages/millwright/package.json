@@ -36,7 +36,8 @@
     "minimatch": "^11.0.31",
     "pixelmatch": "^8.0.0",
     "pngjs": "^7.0.0",
-    "sucrase": "^3.35.1"
+    "sucrase": "^3.35.1",
+    "typescript": "5.9.3"
   },
   "optionalDependencies": {
     "@millwright/sched-linux-x64": "0.1.0",

@@ -1,9 +1,35 @@
+import json
+from pathlib import Path
+import tempfile
 import unittest
 
 from score import score
 
 
 class Strict(unittest.TestCase):
+    def test_crashed_stock_cannot_replace_reference(self):
+        from score import expected_catalog
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog = [str(i) for i in range(87)]
+            (root / 'catalog.json').write_text(json.dumps(catalog))
+            expected = expected_catalog(root, 'stock', [])
+            self.assertEqual(score([], expected, 1, 1, 137, 1, None)['tests_min'], 0)
+            rows = [dict(attemptKey=name, title=name, start=i, duration=1,
+                         bodyStart=i, bodyEnd=i+1, status='passed') for i, name in enumerate(catalog)]
+            for arm in ('isolated', 'packed'):
+                expected = expected_catalog(root, arm, catalog)
+                self.assertEqual(score(rows, expected, 1, 60, 0, 0, 'passed')['tests_min'], 87)
+            self.assertEqual(json.loads((root / 'catalog.json').read_text()), catalog)
+
+    def test_literal_nginx_token(self):
+        from relay import nginx_token
+        token = 'abc$foo"\\$http_host${var}$$'
+        encoded = nginx_token(token)
+        self.assertNotIn('$foo', encoded)
+        self.assertNotIn('$http_host', encoded)
+        self.assertEqual(json.loads(encoded).replace('${dollar}', '$'), token)
+
     def setUp(self):
         self.rows = [dict(attemptKey=str(i), title=str(i), start=i, duration=20,
                           bodyStart=i+1, bodyEnd=i+19, status='passed', retry=0)

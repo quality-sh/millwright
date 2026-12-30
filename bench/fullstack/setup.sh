@@ -8,6 +8,7 @@ git -C "$RUNNER_TEMP/selenium" fetch --depth=1 origin "$SELENIUM_SHA"
 git -C "$RUNNER_TEMP/selenium" checkout --detach "$SELENIUM_SHA"
 python3 -m venv "$RUNNER_TEMP/venv"
 "$RUNNER_TEMP/venv/bin/pip" install pytest==8.3.5 selenium==4.35.0 webdriver-manager==4.0.2 Faker==30.8.1
+"$RUNNER_TEMP/venv/bin/python" -c 'from webdriver_manager.chrome import ChromeDriverManager; ChromeDriverManager().install()'
 cd "$RUNNER_TEMP/web"
 git clone --depth=1 --branch v12.4.0 --filter=blob:none --sparse https://github.com/grafana/grafana grafana
 git -C grafana sparse-checkout set --skip-checks e2e-playwright conf/provisioning scripts/tsconfig.base.json

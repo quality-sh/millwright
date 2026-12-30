@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 reports = {}
+cases_file = Path(os.environ['MW_RESULT'] + '.cases.json')
 
 
 def emit(**event):
@@ -14,7 +15,7 @@ def emit(**event):
 
 def pytest_collection_finish(session):
     if session.config.option.collectonly:
-        Path('cases.json').write_text(json.dumps([item.nodeid for item in session.items]))
+        cases_file.write_text(json.dumps([item.nodeid for item in session.items]))
 
 
 @pytest.hookimpl(hookwrapper=True)

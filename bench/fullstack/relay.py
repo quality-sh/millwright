@@ -3,12 +3,19 @@ import os
 from pathlib import Path
 import socket
 import subprocess
-import tempfile
 
-secret = os.environ.pop('CF_BENCH_AUTH')
-addresses = socket.getaddrinfo('mw-bench.quality.sh', 443, socket.AF_INET, socket.SOCK_STREAM)
-servers = ' '.join(f'server {ip}:443;' for ip in sorted({addr[0] for *_, addr in addresses}))
-with tempfile.TemporaryDirectory() as root:
+
+def nginx_token(secret):
+    if not secret or any(ord(c) < 32 or ord(c) == 127 for c in secret):
+        raise ValueError('Invalid relay token')
+    return json.dumps(secret.replace('$', '${dollar}'), ensure_ascii=False)
+
+
+if __name__ == '__main__':
+    root = os.environ['MW_RELAY_DIR']
+    secret = os.environ.pop('CF_BENCH_AUTH')
+    addresses = socket.getaddrinfo('mw-bench.quality.sh', 443, socket.AF_INET, socket.SOCK_STREAM)
+    servers = ' '.join(f'server {ip}:443;' for ip in sorted({addr[0] for *_, addr in addresses}))
     config = Path(root) / 'nginx.conf'
     config.write_text('''
 daemon off;
@@ -22,6 +29,7 @@ http {
     fastcgi_temp_path fastcgi;
     uwsgi_temp_path uwsgi;
     scgi_temp_path scgi;
+    geo $dollar { default "$"; }
     map $http_upgrade $connection_upgrade { default upgrade; "" close; }
     upstream cloudflare { SERVERS }
     server {
@@ -42,5 +50,5 @@ http {
         }
     }
 }
-'''.replace('SERVERS', servers).replace('TOKEN', json.dumps(secret.replace('$', '\\$'))))
+'''.replace('SERVERS', servers).replace('TOKEN', nginx_token(secret)))
     subprocess.run(['/usr/sbin/nginx', '-e', 'stderr', '-p', root, '-c', config], check=True)

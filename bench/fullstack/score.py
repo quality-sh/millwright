@@ -1,5 +1,12 @@
 from collections import Counter
+import json
 from math import ceil
+
+
+def expected_catalog(root, arm, catalog):
+    if arm in ('stock', 'isolated', 'packed'):
+        return json.loads((root / 'catalog.json').read_text())
+    return catalog
 
 
 def peak(intervals):

@@ -12,6 +12,15 @@ test -s "$out/boot"
 test "$(cat "$out/boot")" != "$(cat "$out/runner-boot")"
 CF_BENCH_AUTH="$CF_BENCH_AUTH" bash packages/millwright-runner/bench/health.sh https://mw-bench.quality.sh 45 | tee "$out/runner-health"
 echo "$GITHUB_SHA" > "$out/commit"
+(
+  cd "$RUNNER_TEMP/web"
+  MW_RESULT="$out/reference" node node_modules/@playwright/test/cli.js test --list --retries=0 \
+    --reporter="$GITHUB_WORKSPACE/bench/fullstack/reporter.cjs"
+)
+jq -es 'select(all(.[]; .fatal != true)) | [.[] | .catalog // empty] |
+  select(length == 1) | .[0] | select(type == "array" and length == 87 and all(.[]; type == "string"))' \
+  "$out/reference.events" > "$out/catalog.json"
+chmod 444 "$out/catalog.json"
 echo '+cpu +memory' | sudo tee /sys/fs/cgroup/cgroup.subtree_control
 integrity() {
   local path="$RUNNER_TEMP/web/grafana" sha="$GRAFANA_SHA"
@@ -21,6 +30,9 @@ integrity() {
   fi
   test "$(git -C "$path" rev-parse HEAD)" = "$sha"
   git -C "$path" diff --exit-code HEAD
+  local changes
+  changes=$(git -C "$path" status --porcelain)
+  test -z "$changes"
   echo "$W $ARM $1 $sha clean" >> "$out/integrity"
 }
 for W in 16 32 64; do

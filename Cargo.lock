@@ -922,6 +922,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tokio-tungstenite",
  "tower",
  "url",
  "uuid",

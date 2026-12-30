@@ -3,9 +3,10 @@ import os
 from pathlib import Path
 import subprocess as sp
 import sys
+import tempfile
 import time
 
-from score import score
+from score import expected_catalog, score
 
 here = Path(__file__).resolve().parent
 sys.path.insert(0, str(here.parents[1] / 'packages/millwright-runner/bench'))
@@ -24,13 +25,14 @@ def events():
     return records
 
 
-def run():
+def run(relay_dir):
     limits = {name: read(name) for name in ('memory.max', 'memory.swap.max', 'cpu.max')}
     if list(limits.values()) != ['8589934592', '0', '400000 100000'] or read('cgroup.procs'):
         raise RuntimeError(limits)
     peaks = {'node': 0, 'chromium': 0}
     start = time.monotonic()
-    proc = sp.Popen(['timeout', '-k', '5', '420', 'bash', str(here / 'arm.sh')])
+    proc = sp.Popen(['timeout', '-k', '5', '420', 'bash', str(here / 'arm.sh')],
+                    env=dict(os.environ, MW_RELAY_DIR=relay_dir))
     try:
         while proc.poll() is None:
             for name, value in memory().items():
@@ -49,11 +51,8 @@ def run():
                 row['duplicate'] = True
             row.update(event)
     catalog = next((e['catalog'] for e in records if 'catalog' in e), [])
-    reference = file.parent / f'{w}-catalog.json'
-    if arm == 'stock':
-        reference.write_text(json.dumps(catalog))
     web = arm in ('stock', 'isolated', 'packed')
-    expected = json.loads(reference.read_text()) if web else catalog
+    expected = expected_catalog(file.parent, arm, catalog)
     verdict = records[-1].get('verdict') if records else None
     if (sorted(expected) != sorted(catalog) or any(e.get('corrupt') or e.get('fatal') for e in records)
             or any(r.get('duplicate') for r in rows.values()) or not peaks['chromium']
@@ -75,4 +74,5 @@ def run():
 
 
 if __name__ == '__main__':
-    run()
+    with tempfile.TemporaryDirectory(prefix='mw-relay-') as relay_dir:
+        run(relay_dir)
