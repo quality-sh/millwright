@@ -203,6 +203,28 @@ impl WorkStealCoordinator {
         wait_for_reclaim: bool,
         now_ms: u64,
     ) -> ClaimDecision {
+        self.claim_with(
+            run_id,
+            runner_id,
+            preferred_hashes,
+            wait_for_reclaim,
+            now_ms,
+            &mut crate::Lpt,
+        )
+    }
+
+    pub fn claim_with<P: crate::Policy<crate::GroupPriority>>(
+        &mut self,
+        run_id: &str,
+        runner_id: &str,
+        preferred_hashes: &[String],
+        wait_for_reclaim: bool,
+        now_ms: u64,
+        policy: &mut P,
+    ) -> ClaimDecision
+    where
+        P::Output: Ord,
+    {
         let Some(run) = self.runs.get_mut(run_id) else {
             return ClaimDecision::Done;
         };
@@ -252,35 +274,23 @@ impl WorkStealCoordinator {
 
         let pref_set: BTreeSet<&str> = preferred_hashes.iter().map(String::as_str).collect();
 
-        let affinity_floor = max_est.saturating_mul(85) / 100;
-
-        let mut best_key: Option<String> = None;
-        let mut best_score: (bool, u64) = (false, 0);
-
-        for entry in run.groups.values() {
-            if !matches!(entry.status, GroupStatus::Pending) {
-                continue;
-            }
-            let is_preferred = pref_set.contains(entry.worker_hash.as_str())
-                && entry.estimated_ms >= affinity_floor;
-            let score = (is_preferred, entry.estimated_ms);
-            let replace = match &best_key {
-                None => true,
-                Some(curr) => {
-                    if score != best_score {
-                        score > best_score
-                    } else {
-                        entry.key < *curr
-                    }
-                }
-            };
-            if replace {
-                best_key = Some(entry.key.clone());
-                best_score = score;
-            }
-        }
-
-        let chosen_key = best_key.expect("has_pending guarantees at least one candidate");
+        let (_, std::cmp::Reverse(key)) = run
+            .groups
+            .values()
+            .filter(|e| matches!(e.status, GroupStatus::Pending))
+            .map(|e| {
+                (
+                    policy.decide(crate::GroupPriority {
+                        estimated_ms: e.estimated_ms,
+                        longest_ms: max_est,
+                        preferred: pref_set.contains(e.worker_hash.as_str()),
+                    }),
+                    std::cmp::Reverse(&e.key),
+                )
+            })
+            .max()
+            .expect("has_pending guarantees at least one candidate");
+        let chosen_key = key.clone();
         let lease_id = self.next_lease_id;
         self.next_lease_id += 1;
 

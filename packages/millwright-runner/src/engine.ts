@@ -6,7 +6,9 @@ import { connect } from 'node:net';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { MessagePort } from 'node:worker_threads';
 import { checkOptions } from './isolation.ts';
 const env = process.env;
@@ -23,11 +25,16 @@ export function numeric(name: string, fallback: number) {
   }
   return n;
 }
-const limit = numeric('--renderer-limit', 8);
+export const limit = numeric('--renderer-limit', 8);
 type Options = LaunchOptions & { wsPath?: string; port?: number };
 export type Launch = { options: Options; key?: string; port: MessagePort };
 // @provenance rule: rule_mw_runner_public
 async function gateway(options: Options) {
+  const disk = packed ? await mkdtemp(join(tmpdir(), 'mw-cache-')) : undefined;
+  const cleanup = () => disk && rm(disk, { recursive: true, force: true, maxRetries: 3 });
+  if (disk) {
+    options.args = [...(options.args ?? []), `--disk-cache-dir=${disk}`, '--enable-automation', '--remote-debugging-port=0'];
+  }
   const server = await chromium.launchServer({
     ...options,
     host: '127.0.0.1',
@@ -36,7 +43,11 @@ async function gateway(options: Options) {
     handleSIGINT: false,
     handleSIGTERM: false,
     handleSIGHUP: false,
+  }).catch(async error => {
+    await cleanup();
+    throw error;
   });
+  server.once('close', () => void cleanup());
   const upstream = new URL(server.wsEndpoint());
   const front = createServer((_, res) => res.writeHead(404).end());
   const path = '/' + (options.wsPath ?? upstream.pathname).replace(/^\/+/, '');

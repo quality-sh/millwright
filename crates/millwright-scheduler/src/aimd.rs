@@ -127,6 +127,13 @@ impl AimdController {
 
     // @provenance rule: rule_mw_aimd_three_gate
     pub fn step(&mut self, sample: ResourceSample) -> AimdDecision {
+        crate::Policy::decide(self, sample)
+    }
+}
+
+impl crate::Policy<ResourceSample> for AimdController {
+    type Output = AimdDecision;
+    fn decide(&mut self, sample: ResourceSample) -> AimdDecision {
         let lat_ratio = self.latency_ratio();
         let emergency = sample.mem_ratio >= self.cfg.mem_shed || lat_ratio >= self.cfg.lat_shed;
         let must_hold = sample.mem_ratio >= self.cfg.mem_hold

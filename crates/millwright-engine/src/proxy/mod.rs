@@ -430,7 +430,13 @@ mod fixture;
 async fn fetch(s: &Shared, builder: reqwest::RequestBuilder) -> FetchResult {
     #[cfg(any(test, feature = "simulation"))]
     s.requests.fetch_add(1, Relaxed);
-    s.upstream.fetch(builder).await
+    let start = std::time::Instant::now();
+    let response = s.upstream.fetch(builder).await?;
+    s.stats.observe(
+        start.elapsed().as_millis() as u64,
+        response.status().as_u16(),
+    );
+    Ok(response)
 }
 
 enum Payload {

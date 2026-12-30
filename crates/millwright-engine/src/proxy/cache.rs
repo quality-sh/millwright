@@ -122,11 +122,65 @@ pub(super) struct Stats {
     pub miss: AtomicU64,
     pub bypass: AtomicU64,
     pub bytes_saved: AtomicU64,
+    upstream: SyncMutex<UpstreamStats>,
+}
+#[derive(Default)]
+struct UpstreamStats {
+    times: std::collections::BTreeMap<u64, u64>,
+    count: u64,
+    throttled: u64,
+    errors: u64,
+}
+impl UpstreamStats {
+    fn percentile(&self, p: u64) -> u64 {
+        let rank = (self.count * p).div_ceil(100);
+        let mut total = 0;
+        for (&ms, &n) in &self.times {
+            total += n;
+            if total >= rank {
+                return ms;
+            }
+        }
+        0
+    }
 }
 impl Stats {
-    pub fn snapshot(&self) -> Value {
-        json!({"hit":self.hit.load(Relaxed),"miss":self.miss.load(Relaxed),"bypass":self.bypass.load(Relaxed),"bytes_saved":self.bytes_saved.load(Relaxed)})
+    pub fn observe(&self, ms: u64, code: u16) {
+        let mut s = self.upstream.lock().unwrap();
+        *s.times.entry(ms).or_default() += 1;
+        s.count += 1;
+        s.throttled += u64::from(code == 429);
+        s.errors += u64::from((500..600).contains(&code));
     }
+    pub fn snapshot(&self) -> Value {
+        let s = self.upstream.lock().unwrap();
+        json!({
+            "hit":self.hit.load(Relaxed),"miss":self.miss.load(Relaxed),
+            "bypass":self.bypass.load(Relaxed),"bytes_saved":self.bytes_saved.load(Relaxed),
+            "upstream_ttfb_p50_ms":s.percentile(50),"upstream_ttfb_p95_ms":s.percentile(95),
+            "status_429":s.throttled,"status_5xx":s.errors
+        })
+    }
+}
+#[test]
+fn upstream_percentiles_and_status_classes() {
+    let stats = Stats::default();
+    assert_eq!(stats.snapshot()["upstream_ttfb_p95_ms"], 0);
+    for ms in (1..=20).rev() {
+        let code = match ms {
+            1 => 429,
+            2 => 500,
+            3 => 599,
+            4 => 499,
+            _ => 200,
+        };
+        stats.observe(ms, code);
+    }
+    let snapshot = stats.snapshot();
+    assert_eq!(snapshot["upstream_ttfb_p50_ms"], 10);
+    assert_eq!(snapshot["upstream_ttfb_p95_ms"], 19);
+    assert_eq!(snapshot["status_429"], 1);
+    assert_eq!(snapshot["status_5xx"], 2);
 }
 #[test]
 fn eviction_preserves_the_most_recent_variant() {

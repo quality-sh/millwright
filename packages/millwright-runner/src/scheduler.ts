@@ -2,6 +2,7 @@ import { flags } from './flags.ts';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { hostname } from 'node:os';
+import { appendFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Group, Plan } from './plan.ts';
 
@@ -49,6 +50,9 @@ class Admission {
           throw Error(line);
         }
         this.target = reply.target_workers ?? this.target;
+        if (env.MW_RESULT && ['init','sample','stats'].includes(first.cmd)) {
+          appendFileSync(env.MW_RESULT + '.aimd', JSON.stringify({at: Date.now(), cmd: first.cmd, ...reply}) + '\n');
+        }
         this.queue.shift();
         first.pending.resolve();
       } catch (e) {
@@ -209,19 +213,25 @@ export async function schedule(
   const gate = (scheduler = adaptive || env.MILLWRIGHT_SCHED ? new Admission(plan.workers) : undefined);
   let failures = 0;
   let active = 0;
+  let claiming = 0;
   let drained = false;
   let change = Promise.withResolvers<void>();
   function wake() {
     change.resolve();
     change = Promise.withResolvers<void>();
   }
+  function blocked(slot: number) {
+    return adaptive && gate && (slot >= gate.target || active + claiming >= gate.target);
+  }
   async function loop(slot: number) {
     while (!stopping && !queue.stopped && !drained) {
-      if (adaptive && gate && slot >= gate.target) {
+      if (blocked(slot)) {
         await change.promise;
         continue;
       }
+      claiming++;
       const lease = await queue.claim();
+      claiming--;
       if (!lease) {
         if (!queue.url && active > 0) {
           await change.promise;

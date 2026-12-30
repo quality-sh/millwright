@@ -25,22 +25,17 @@ cp /tmp/tunnel-handoff/{boot,image.txt} /tmp/mw-results/
 cat /proc/sys/kernel/random/boot_id > /tmp/mw-results/bench-boot
 cd "$RUNNER_TEMP/grafana"
 cat > playwright.config.cjs <<'JS'
-module.exports = {fullyParallel:true,timeout:90000,testDir:'e2e/plugin-e2e/plugin-e2e-api-tests/as-admin-user',
+module.exports = {fullyParallel:true,timeout:30000,testDir:'e2e/plugin-e2e/plugin-e2e-api-tests/as-admin-user',
   use:{baseURL:process.env.TARGET_URL,extraHTTPHeaders: { 'x-mw-bench-auth': process.env.CF_BENCH_AUTH },
     storageState:'auth.json',provisioningRootDir:require('node:path').resolve('conf/provisioning')}};
 JS
 echo '+cpu +memory' | sudo tee /sys/fs/cgroup/cgroup.subtree_control
-arms='A B C'
-widths='16 32 64 128'
-if [[ ${MW_SHOWDOWN:-0} == 1 ]]; then
-  arms='A P B C'
-  widths+=' 3'
-fi
-for W in $widths; do
+for W in 16 32 64 128 8; do
+  arms='A B C'
   export MW_SUITE=scale
-  if [[ $W == 3 ]]; then
-    arms='A B C'
-    export MW_SUITE=full
+  if [[ $W == 8 ]]; then
+    arms=D
+    export MW_SUITE=adaptive
   fi
   for ARM in $arms; do
     export W ARM BENCH_CGROUP="/sys/fs/cgroup/mw-$GITHUB_RUN_ID-$W-$ARM" MW_RESULT="/tmp/mw-results/$W-$ARM.json"
@@ -54,13 +49,10 @@ for W in $widths; do
   done
 done
 python3 - <<'PY'
-import json, os
+import json
 from pathlib import Path
 rows = [json.loads(p.read_text()) for p in Path('/tmp/mw-results').glob('*.json')]
-showdown = os.getenv('MW_SHOWDOWN') == '1'
-expected = {(w,a) for w in [16,32,64,128] for a in ('APBC' if showdown else 'ABC')}
-if showdown:
-    expected.update((3,a) for a in 'ABC')
+expected = {(w,a) for w in [16,32,64,128] for a in 'ABC'} | {(8,'D')}
 assert {(r['W'],r['arm']) for r in rows} == expected
 assert any(r["catalog"] for r in rows), "No arm reached test discovery"
 for row in rows:
