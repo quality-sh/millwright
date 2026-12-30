@@ -1,0 +1,11 @@
+#!/bin/bash
+set -euo pipefail
+for option in "$@"; do
+  case "$option" in
+    --port=*) export PORT="${option#*=}" ;;
+  esac
+done
+test -n "${PORT:?}"
+export MW_NO_SANDBOX=1
+if [[ -n "${MW_RESULT:-}" ]]; then exec 2>>"$MW_RESULT.driver.stderr"; fi
+exec "$MW_BIN/millwright-webdriver"

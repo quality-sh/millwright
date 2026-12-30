@@ -328,11 +328,19 @@ async fn guard(
 #[tokio::main]
 async fn main() -> Result<()> {
     let port = std::env::var("PORT").unwrap_or("4444".into());
-    let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}"))
-        .await
+    let socket = tokio::net::TcpSocket::new_v4().map_err(Fault::internal)?;
+    socket.set_reuseaddr(true).map_err(Fault::internal)?;
+    socket
+        .bind(
+            (
+                [127, 0, 0, 1],
+                port.parse::<u16>().map_err(Fault::internal)?,
+            )
+                .into(),
+        )
         .map_err(Fault::internal)?;
     let mut config = Config {
-        port: listener.local_addr().map_err(Fault::internal)?.port(),
+        port: socket.local_addr().map_err(Fault::internal)?.port(),
         ..Config::default()
     };
     let mut args = Vec::new();
@@ -356,6 +364,7 @@ async fn main() -> Result<()> {
     let (count, proxy) = millwright_engine::cli::configure(args).await?;
     let pool = browser::Pool::with_script(count, proxy, DOM).await?;
     let app = application(pool, config);
+    let listener = socket.listen(1024).map_err(Fault::internal)?;
     println!("http://{}", listener.local_addr().map_err(Fault::internal)?);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(Fault::internal)?;

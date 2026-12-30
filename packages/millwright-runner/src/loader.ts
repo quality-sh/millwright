@@ -6,6 +6,7 @@ import { dirname, resolve, isAbsolute } from 'node:path';
 import { statSync, readFileSync } from 'node:fs';
 import { getTsconfig, createPathsMatcher, parseTsconfig } from 'get-tsconfig';
 import { parse, tokenizer } from 'acorn';
+import { transform as transpile } from 'sucrase';
 import { collection, Suite, type Spec } from './dsl.ts';
 import './entry.ts';
 const entry = new URL('./entry.' + import.meta.url.split('.').at(-1), import.meta.url).href;
@@ -126,8 +127,11 @@ function transform(file: string, text: string) {
     const [start, end] = parsed.assignment;
     text = text.slice(0, start) + 'export default ' + text.slice(end);
   }
+  if (/\.tsx?$/.test(file)) {
+    text = transpile(text, { transforms: ['typescript'], disableESTransforms: true, filePath: file }).code;
+  }
   return {
-    format: /\.tsx?$/.test(file) ? 'module-typescript' : 'module',
+    format: 'module',
     source: preamble(parsed) + text,
     shortCircuit: true,
   };
@@ -135,10 +139,19 @@ function transform(file: string, text: string) {
 export function install() {
   return registerHooks({
     load(url, context, next) {
-      if (!url.startsWith('file:') || url.includes('/node_modules/')) {
+      if (!url.startsWith('file:')) {
         return next(url, context);
       }
+      if (url.includes('/node_modules/')) {
+        const loaded = next(url, context);
+        return loaded.format === 'commonjs' && context.conditions.includes('import')
+          ? { ...loaded, format: 'commonjs-sync' }
+          : loaded;
+      }
       const file = fileURLToPath(url);
+      if (file.endsWith('.json') && context.importAttributes && !context.importAttributes.type) {
+        return next(url, { ...context, importAttributes: { ...context.importAttributes, type: 'json' } });
+      }
       if (file.endsWith('.css')) {
         return { format: 'module', source: 'export default {};', shortCircuit: true };
       }
