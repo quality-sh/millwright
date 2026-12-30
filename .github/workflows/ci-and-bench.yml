@@ -80,9 +80,11 @@ jobs:
       - name: Runner and isolation checks
         working-directory: packages/millwright-runner
         run: |
+          # Use Playwright's matching headless shell, not the image's system Chrome.
+          unset CHROME_BIN
           npm test
           python3 -B -m unittest discover -s test -p '*_test.py'
-      - run: npm run test:conformance
+      - run: env -u CHROME_BIN npm run test:conformance
       - run: node --test packages/millwright/cli.test.mjs
       - run: npm run stage:npm-binary
       - run: node packages/millwright/smoke.mjs
@@ -105,5 +107,5 @@ jobs:
       - run: npx playwright install --with-deps chromium-headless-shell
       - run: npm run build
       - run: npm run build:rust
-      - run: npm run test:conformance
+      - run: env -u CHROME_BIN npm run test:conformance
       - run: node conformance/grid.mjs
