@@ -1,5 +1,40 @@
 # Rust WebDriver Classic
 
+## BiDi isolation and concurrent commands: 3,655/3,655 (100.00%)
+
+The [push run](https://github.com/quality-sh/millwright/actions/runs/52745279830)
+and [manual dispatch](https://github.com/quality-sh/millwright/actions/runs/52745299844)
+each passed 21/21 jobs, including the new Rust and Selenium BiDi step.
+Both arms completed the same 3,954 Classic case IDs, with no errors or skips.
+
+| Run | ChromeDriver pass/fail | Rust pass/fail | Oracle passes retained |
+|---|---:|---:|---:|
+| Push | 3,655/299 | 3,825/129 | 3,655/3,655 |
+| Dispatch | 3,654/300 | 3,825/129 | 3,654/3,654 |
+
+Scoring both artifact sets produced empty `gaps.txt` files. Compared by ID
+with run 52731657641, both Rust runs retained **all 3,655 prior oracle passes**
+and the exact same 3,825 Rust passes. ChromeDriver gained `test_get_confirm_text`
+in both runs. It lost `test_interspersed_wheel_pointermove` on push, and
+`test_accept_confirm` and `test_spin_event_loop` on dispatch.
+
+`dd9d37b280b4329ee17af880b047f4c8d5a1170a` rejects BiDi in packed mode.
+The pool's first CI shard runs the Rust regression suite and Selenium BiDi.
+The socket tests use a simulated CDP transport and real loopback WebSockets.
+One test holds `Page.getFrameTree` open, injects 700 console events, checks
+that the connection still answers commands and delivers a later event,
+then deletes the session and checks that the socket task releases its slot.
+
+### Local verification
+
+The locked release built on CPUs 4 and 5. The default Rust suite passed
+107 tests; all 119 passed with the 12 Chromium tests enabled. Clippy with
+warnings denied, `cargo fmt --check` and `scripts/check-zero-patch.py` passed.
+Selenium Python 4.36.0 passed Classic 5/5, `enterprise.py` 22/22 and `bidi.py`
+4/4. With ChromeDriver and Chrome Headless Shell `151.0.7922.34`, seed 151
+of `diff_pbt.py --count 60` recorded zero divergences in 1,820 standard and
+1,789 packed steps on CPUs 4 and 5.
+
 ## BiDi upgrade: 3,655 of 3,655 oracle passes retained (100.00%)
 
 [Classic run 52731657641](https://github.com/quality-sh/millwright/actions/runs/52731657641)
