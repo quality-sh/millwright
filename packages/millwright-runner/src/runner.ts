@@ -10,7 +10,7 @@ import { stripVTControlCharacters } from 'node:util';
 import { report } from './report.ts';
 import { label, catalog, testId, type Event, type Test } from './results.ts';
 import { packed, Supervisor, type Launch } from './engine.ts';
-import { schedule, stopScheduler } from './scheduler.ts';
+import { proxyTelemetry, schedule, stopScheduler } from './scheduler.ts';
 import type { Request, Outcome, Attempt, Reply } from './host.ts';
 import type { Group, Plan } from './plan.ts';
 import type { Identity } from './dsl.ts';
@@ -367,6 +367,7 @@ async function saveLast(plan: Plan, tests: Test[], failures: number) {
 }
 async function phases(plan: Plan, group: Parameters<typeof schedule>[1]) {
   const failed = new Set<string>();
+  const telemetry = proxyTelemetry(async () => (await supervisor.proxy)?.server);
   for (const groups of Map.groupBy(plan.groups, (g) => g.phase).values()) {
     if (stopping) {
       return 1;
@@ -377,7 +378,7 @@ async function phases(plan: Plan, group: Parameters<typeof schedule>[1]) {
       failed.add(job.project);
       continue;
     }
-    if (await schedule({ ...plan, groups }, group)) {
+    if (await schedule({ ...plan, groups }, group, telemetry)) {
       failed.add(job.project);
     }
   }

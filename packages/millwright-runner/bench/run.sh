@@ -21,28 +21,22 @@ mkdir -p /tmp/mw-results
 echo "$GITHUB_SHA" > /tmp/mw-results/commit
 test -x "$MW_BIN/mw-cdp-shim"
 test -x "$MW_BIN/mw-asset-proxy"
+test -x "$MW_BIN/millwright-sched"
 cp /tmp/tunnel-handoff/{boot,image.txt} /tmp/mw-results/
 cat /proc/sys/kernel/random/boot_id > /tmp/mw-results/bench-boot
 cd "$RUNNER_TEMP/grafana"
 cat > playwright.config.cjs <<'JS'
-module.exports = {fullyParallel:true,timeout:90000,testDir:'e2e/plugin-e2e/plugin-e2e-api-tests/as-admin-user',
+module.exports = {fullyParallel:true,timeout:30000,testDir:'e2e/plugin-e2e/plugin-e2e-api-tests/as-admin-user',
   use:{baseURL:process.env.TARGET_URL,extraHTTPHeaders: { 'x-mw-bench-auth': process.env.CF_BENCH_AUTH },
     storageState:'auth.json',provisioningRootDir:require('node:path').resolve('conf/provisioning')}};
 JS
 echo '+cpu +memory' | sudo tee /sys/fs/cgroup/cgroup.subtree_control
-arms='A B C'
-widths='16 32 64 128'
-if [[ ${MW_SHOWDOWN:-0} == 1 ]]; then
-  arms='A P B C'
-  widths+=' 3'
-fi
-for W in $widths; do
-  export MW_SUITE=scale
-  if [[ $W == 3 ]]; then
-    arms='A B C'
-    export MW_SUITE=full
-  fi
+for W in 16 32 64 128; do
+  arms='A B C'
+  if [[ $W != 16 ]]; then arms+=' D'; fi
   for ARM in $arms; do
+    export MW_SUITE=scale
+    if [[ $ARM == D ]]; then export MW_SUITE=adaptive; fi
     export W ARM BENCH_CGROUP="/sys/fs/cgroup/mw-$GITHUB_RUN_ID-$W-$ARM" MW_RESULT="/tmp/mw-results/$W-$ARM.json"
     sudo mkdir "$BENCH_CGROUP"
     echo 8589934592 | sudo tee "$BENCH_CGROUP/memory.max"
@@ -54,13 +48,10 @@ for W in $widths; do
   done
 done
 python3 - <<'PY'
-import json, os
+import json
 from pathlib import Path
 rows = [json.loads(p.read_text()) for p in Path('/tmp/mw-results').glob('*.json')]
-showdown = os.getenv('MW_SHOWDOWN') == '1'
-expected = {(w,a) for w in [16,32,64,128] for a in ('APBC' if showdown else 'ABC')}
-if showdown:
-    expected.update((3,a) for a in 'ABC')
+expected = {(w,a) for w in [16,32,64,128] for a in 'ABC'} | {(w,'D') for w in [32,64,128]}
 assert {(r['W'],r['arm']) for r in rows} == expected
 assert any(r["catalog"] for r in rows), "No arm reached test discovery"
 for row in rows:

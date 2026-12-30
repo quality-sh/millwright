@@ -1,6 +1,80 @@
 pub mod aimd;
 pub mod work_steal;
 
+pub trait Policy<Input> {
+    type Output;
+    type Feedback;
+    fn decide(&mut self, input: Input) -> Self::Output;
+    fn observe(&mut self, feedback: Self::Feedback);
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GroupPriority<'a> {
+    pub group_key: &'a str,
+    pub worker_hash: &'a str,
+    pub runner_id: &'a str,
+    pub attempts: u32,
+    pub estimated_ms: u64,
+    pub longest_ms: u64,
+    pub preferred: bool,
+}
+pub struct GroupFeedback<'a> {
+    pub group_key: &'a str,
+    pub runner_id: &'a str,
+    pub duration_ms: u64,
+    pub failed_count: u64,
+    pub previous_ms: Option<u64>,
+    pub estimate_ms: &'a mut u64,
+}
+
+pub struct Lpt;
+impl<'a> Policy<GroupPriority<'a>> for Lpt {
+    type Output = (bool, u64);
+    type Feedback = GroupFeedback<'a>;
+    fn observe(&mut self, feedback: Self::Feedback) {
+        if let Some(previous) = feedback.previous_ms {
+            *feedback.estimate_ms =
+                ((u128::from(previous) * 7 + u128::from(feedback.duration_ms) * 3) / 10) as u64;
+        }
+    }
+    fn decide(&mut self, group: GroupPriority) -> Self::Output {
+        let floor = group.longest_ms.saturating_mul(85) / 100;
+        (
+            group.preferred && group.estimated_ms >= floor,
+            group.estimated_ms,
+        )
+    }
+}
+#[test]
+fn custom_order_cannot_reassign_a_live_lease() {
+    use work_steal::{ClaimDecision, GroupSpec, WorkStealCoordinator};
+    struct Shortest;
+    impl<'a> Policy<GroupPriority<'a>> for Shortest {
+        type Output = std::cmp::Reverse<u64>;
+        type Feedback = GroupFeedback<'a>;
+        fn observe(&mut self, _: Self::Feedback) {}
+        fn decide(&mut self, group: GroupPriority) -> Self::Output {
+            std::cmp::Reverse(group.estimated_ms)
+        }
+    }
+    let mut c = WorkStealCoordinator::new(100);
+    let groups = [10, 20].map(|estimated_ms| GroupSpec {
+        key: estimated_ms.to_string(),
+        estimated_ms,
+        worker_hash: String::new(),
+    });
+    c.register_groups("run", &groups, 0, 0);
+    for expected in ["10", "20"] {
+        let decision = c.claim_with("run", "runner", &[], false, 1, &mut Shortest);
+        assert!(matches!(decision, ClaimDecision::Run {group_key,..} if group_key == expected));
+    }
+    assert_eq!(
+        c.claim_with("run", "runner", &[], false, 1, &mut Shortest),
+        ClaimDecision::Done
+    );
+    c.check_invariants().unwrap();
+}
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub type TestId = u32;

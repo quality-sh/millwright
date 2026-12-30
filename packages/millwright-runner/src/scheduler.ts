@@ -2,6 +2,7 @@ import { flags } from './flags.ts';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { hostname } from 'node:os';
+import { appendFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Group, Plan } from './plan.ts';
 
@@ -32,7 +33,11 @@ function valid(cmd: Command, r: Reply, max: number) {
   return true;
 }
 class Admission {
-  child = spawn(env.MILLWRIGHT_SCHED || 'millwright-sched', [], { stdio: ['pipe', 'pipe', 'inherit'] });
+  curve: string[] = [];
+  child = spawn(env.MILLWRIGHT_SCHED || 'millwright-sched', [], {
+    stdio: ['pipe', 'pipe', 'inherit'],
+    env: flags.includes('--pack-renderers') ? { ...env, MW_PACK_RENDERERS: '1' } : env,
+  });
   replies = createInterface({ input: this.child.stdout });
   queue: { cmd: Command; pending: PromiseWithResolvers<void> }[] = [];
   target = 1;
@@ -49,6 +54,9 @@ class Admission {
           throw Error(line);
         }
         this.target = reply.target_workers ?? this.target;
+        if (env.MW_RESULT && ['init', 'sample', 'stats'].includes(first.cmd)) {
+          this.curve.push(JSON.stringify({ at: Date.now(), cmd: first.cmd, ...reply }));
+        }
         this.queue.shift();
         first.pending.resolve();
       } catch (e) {
@@ -199,9 +207,37 @@ export function stopScheduler() {
   stopping = true;
   scheduler?.child.kill('SIGKILL');
 }
+type ProxyStats = Record<
+  'status_429' | 'status_5xx' | 'upstream_errors' | 'upstream_ttfb_p95_ms' | 'upstream_requests',
+  number
+>;
+export function proxyTelemetry(server: () => Promise<string | undefined>) {
+  let previous: ProxyStats | undefined;
+  let lastServer: string | undefined;
+  return async () => {
+    const url = await server();
+    if (!url) return {};
+    const response = await fetch(url + '/__mw/stats', { signal: AbortSignal.timeout(500) });
+    if (!response.ok) return {};
+    const stats: ProxyStats = await response.json();
+    const prior = lastServer === url ? previous : undefined;
+    const delta = (key: keyof ProxyStats) =>
+      stats[key] - (prior && prior[key] <= stats[key] ? prior[key] : 0);
+    const sample = {
+      status_429: delta('status_429'),
+      status_5xx: delta('status_5xx'),
+      upstream_errors: delta('upstream_errors'),
+      upstream_ttfb_p95_ms: delta('upstream_requests') > 0 ? stats.upstream_ttfb_p95_ms : undefined,
+    };
+    previous = stats;
+    lastServer = url;
+    return sample;
+  };
+}
 export async function schedule(
   plan: Plan,
   run: (group: Group, slot: number, stop: () => boolean, defer: (retry: Group) => void) => Promise<number>,
+  telemetry?: () => Promise<object>,
 ) {
   const queue = new Queue(plan.groups);
   await queue.register(plan.maxFailures);
@@ -209,19 +245,29 @@ export async function schedule(
   const gate = (scheduler = adaptive || env.MILLWRIGHT_SCHED ? new Admission(plan.workers) : undefined);
   let failures = 0;
   let active = 0;
+  let claiming = 0;
   let drained = false;
   let change = Promise.withResolvers<void>();
   function wake() {
     change.resolve();
     change = Promise.withResolvers<void>();
   }
+  function blocked(slot: number) {
+    return adaptive && gate && (slot >= gate.target || active + claiming >= gate.target);
+  }
   async function loop(slot: number) {
     while (!stopping && !queue.stopped && !drained) {
-      if (adaptive && gate && slot >= gate.target) {
+      if (blocked(slot)) {
         await change.promise;
         continue;
       }
-      const lease = await queue.claim();
+      let lease;
+      claiming++;
+      try {
+        lease = await queue.claim();
+      } finally {
+        claiming--;
+      }
       if (!lease) {
         if (!queue.url && active > 0) {
           await change.promise;
@@ -233,28 +279,31 @@ export async function schedule(
       }
       const { group, id } = lease;
       active++;
-      const count = await queue.execute(group, id, async () => {
-        const start = performance.now();
-        await gate?.send('dispatch', { slot, job: group.key });
-        try {
-          const pending = [group];
-          const defer = (retry: Group) => {
-            if (queue.url) pending.push(retry);
-            else {
-              queue.groups.set(retry.key, retry);
-              wake();
-            }
-          };
-          let failed = 0;
-          for (const job of pending) failed += await run(job, slot, () => stopping || (!!queue.url && queue.stopped), defer);
-          return failed;
-        } finally {
-          await gate?.send('complete', { slot, duration_ms: performance.now() - start });
-        }
-      }).finally(() => {
-        active--;
-        wake();
-      });
+      const count = await queue
+        .execute(group, id, async () => {
+          const start = performance.now();
+          await gate?.send('dispatch', { slot, job: group.key });
+          try {
+            const pending = [group];
+            const defer = (retry: Group) => {
+              if (queue.url) pending.push(retry);
+              else {
+                queue.groups.set(retry.key, retry);
+                wake();
+              }
+            };
+            let failed = 0;
+            for (const job of pending)
+              failed += await run(job, slot, () => stopping || (!!queue.url && queue.stopped), defer);
+            return failed;
+          } finally {
+            await gate?.send('complete', { slot, duration_ms: performance.now() - start });
+          }
+        })
+        .finally(() => {
+          active--;
+          if (queue.url || queue.groups.size || !active) wake();
+        });
       failures += count;
       if (plan.maxFailures && failures >= plan.maxFailures) {
         queue.stopped = true;
@@ -262,20 +311,36 @@ export async function schedule(
       }
     }
   }
-  const timer = adaptive
-    ? setInterval(() => {
-        gate?.send('sample').then(wake, () => {
+  let sampling: Promise<void> | undefined;
+  function sample() {
+    if (!gate || sampling) return;
+    const target = gate.target;
+    sampling = (telemetry?.().catch(() => ({})) ?? Promise.resolve({}))
+      .then((data) => gate.send('sample', data))
+      .then(
+        () => {
+          if (gate.target > target && (queue.url || queue.groups.size)) wake();
+        },
+        () => {
           queue.stopped = true;
           wake();
-        });
-      }, 250)
-    : undefined;
+        },
+      )
+      .finally(() => {
+        sampling = undefined;
+      });
+  }
+  let timer: NodeJS.Timeout | undefined;
   try {
     await gate?.send('init', { workers: plan.workers });
+    if (adaptive) timer = setInterval(sample, 250);
     await Promise.all(Array.from({ length: plan.workers }, (_, slot) => loop(slot)));
     clearInterval(timer);
+    await sampling;
     await gate?.send('stats');
     await gate?.send('quit');
+    if (env.MW_RESULT && gate?.curve.length)
+      await appendFile(env.MW_RESULT + '.aimd', gate.curve.join('\n') + '\n');
     return failures;
   } finally {
     queue.stopped = true;

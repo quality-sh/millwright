@@ -9,6 +9,7 @@ env = os.environ
 cg = Path(env['BENCH_CGROUP'])
 w = int(env['W'])
 arm = env['ARM']
+total = 128 if arm == 'D' else w
 file = Path(env['MW_RESULT'])
 
 
@@ -70,10 +71,11 @@ def summarize(stop):
     def quantile(p):
         return durations[math.ceil(p * len(durations)) - 1] if durations else None
     return dict(cases=[dict(title=r.get('title'), status=r['status']) for r in finished],
-                complete_intervals=len(attempts_by_id) == w and all(
+                complete_intervals=len(attempts_by_id) == total and all(
                     'begin' in r and 'duration' in r and r.get('bodyEnd', 0) > r.get('bodyStart', stop)
                     for r in attempts_by_id.values()),
-                passed=sum(r['status']=='passed' for r in finished), total=w, completed=len(finished),
+                passed=sum(r['status']=='passed' for r in finished), total=total, completed=len(finished),
+                timeouts=sum(r['status']=='timedOut' or (r.get('diagnostic') or {}).get('kind')=='Timeout' for r in finished),
                 peakOverlap=peak, sustained=sustained, full_ms=full, body_peak=body_peak,
                 body_mean=body_mean, body_full_ms=body_full, p50=quantile(.5), p95=quantile(.95),
                 retries=sum(r.get('retry',0)>0 for r in finished), skipped=sum(r['status']=='skipped' for r in finished),
@@ -92,12 +94,20 @@ def cached(proxy):
     return proxy.get('hit', 0) > 0 and proxy.get('bytes_saved', 0) > 0
 
 
+def concurrency_ok(result, samples):
+    if arm != 'D':
+        return result['peakOverlap'] == result['body_peak'] == w
+    return (0 < result['body_peak'] <= result['peakOverlap'] <= w
+            and any(s['active'] > 0 for s in samples)
+            and all(0 <= s['active'] <= w and 1 <= s['target_workers'] <= w for s in samples))
+
+
 if __name__ == '__main__':
     assert read('memory.max') == '8589934592' and read('memory.swap.max') == '0'
     assert read('cpu.max') == '400000 100000'
     peaks = {'node': 0, 'chromium': 0}
     start = time.monotonic()
-    child = subprocess.Popen(['timeout','-k','10','240','bash','-ec','echo $$ | sudo tee "$BENCH_CGROUP/cgroup.procs" >/dev/null; exec node "$1/arm.cjs"','bench',str(Path(__file__).parent)])
+    child = subprocess.Popen(['timeout','-k','10','600' if arm == 'D' else '240','bash','-ec','echo $$ | sudo tee "$BENCH_CGROUP/cgroup.procs" >/dev/null; exec node "$1/arm.cjs"','bench',str(Path(__file__).parent)])
     try:
         while child.poll() is None:
             for key, n in memory().items():
@@ -112,11 +122,19 @@ if __name__ == '__main__':
     stats = Path(str(file)+'.stats')
     proxy = json.loads(stats.read_text()) if stats.exists() else {}
     oom = counter('memory.events','oom_kill')
-    valid = (child.returncode == 0 and not oom and result['peakOverlap'] == w and result['body_peak'] == w
-             and result['passed'] == result['completed'] == result['catalog'] == w and result['verdict']=='passed'
-             and not result['retries'] and not result['skipped'] and min(peaks.values())>0 and result['complete_intervals'] and (arm in ('A', 'P') or cached(proxy)))
+    curve = Path(str(file)+'.aimd')
+    samples = []
+    if curve.exists():
+        samples = [s for s in map(json.loads, curve.read_text().splitlines()) if s['cmd']=='sample']
+    valid = (child.returncode == 0 and not oom and not result['timeouts'] and concurrency_ok(result, samples)
+             and result['passed'] == result['completed'] == result['catalog'] == total and result['verdict']=='passed'
+             and not result['retries'] and not result['skipped'] and min(peaks.values())>0 and result['complete_intervals'] and (arm == 'A' or cached(proxy)))
+    cpu = counter('cpu.stat','usage_usec')/1e6
     result.update(suite=env.get('MW_SUITE','scale'),arm=arm,W=w,chromium='151.0.7922.34',playwright='1.62.1',elapsed_s=elapsed,rss_peak_bytes=peaks,
-                  memory_peak=int(read('memory.peak')),oom_kill=oom,cpu_s=counter('cpu.stat','usage_usec')/1e6,
-                  proxy=proxy,valid=valid,exit=child.returncode,tests_min=60*w/elapsed if valid else 0)
+                  memory_peak=int(read('memory.peak')),oom_kill=oom,cpu_s=cpu,
+                  cpu_s_per_test=cpu/result['completed'] if result['completed'] else None,
+                  proxy=proxy,valid=valid,exit=child.returncode,tests_min=60*total/elapsed if valid else 0)
     print(result,flush=True)
+    if arm == 'D':
+        result['concurrency_curve'] = samples
     file.write_text(json.dumps(result))

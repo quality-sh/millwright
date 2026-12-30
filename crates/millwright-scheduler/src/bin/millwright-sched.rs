@@ -8,14 +8,16 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use millwright_scheduler::aimd::{
-    allowed_cpu_count, read_linux_memory_ratio, AimdAction, AimdConfig, AimdController,
-    LinuxCpuSampler, ResourceSample,
+    read_linux_memory_ratio, Aimd, AimdAction, AimdConfig, AimdController, LinuxCpuSampler,
+    ResourceSample, SafetyEnvelope,
 };
 use millwright_scheduler::work_steal::{ClaimDecision, GroupSpec, WorkStealCoordinator};
 
 struct LiveMonitor {
+    packed: bool,
+    last_growth_completion: u64,
     max_workers: usize,
-    aimd: AimdController,
+    aimd: SafetyEnvelope<Aimd>,
     cpu_sampler: LinuxCpuSampler,
     last_shed_at: Option<Instant>,
     warmed_slots: BTreeSet<usize>,
@@ -31,14 +33,15 @@ struct LiveMonitor {
 impl LiveMonitor {
     fn new(max_workers: usize) -> Self {
         let max_w = max_workers.max(1);
-        let cpus = allowed_cpu_count().max(1);
-        let initial_w = max_w.min(cpus * 2);
+        let cpu_sampler = LinuxCpuSampler::new();
         let mut cfg = AimdConfig::for_max_workers(max_w);
-        cfg.initial_workers = initial_w;
+        cfg.initial_workers = cpu_sampler.initial_workers(max_w);
         Self {
+            packed: env::var("MW_PACK_RENDERERS").as_deref() == Ok("1"),
+            last_growth_completion: 0,
             max_workers: max_w,
             aimd: AimdController::new(cfg),
-            cpu_sampler: LinuxCpuSampler::new(),
+            cpu_sampler,
             last_shed_at: None,
             warmed_slots: BTreeSet::new(),
             active_slots: BTreeMap::new(),
@@ -95,7 +98,15 @@ impl LiveMonitor {
         }
     }
 
+    #[cfg(test)]
     fn on_sample(&mut self, cpu_ratio: f64, mem_ratio: f64) {
+        self.sample(ResourceSample {
+            cpu_ratio,
+            mem_ratio,
+            ..Default::default()
+        });
+    }
+    fn sample(&mut self, sample: ResourceSample) {
         if self.stopped || self.active_slots.is_empty() {
             return;
         }
@@ -103,16 +114,17 @@ impl LiveMonitor {
         let cooling = self
             .last_shed_at
             .is_some_and(|t| now.duration_since(t) < Duration::from_millis(1500));
-        if cooling && (cpu_ratio > 0.94 || mem_ratio >= 0.78 || self.aimd.latency_ratio() >= 2.5) {
-            return;
-        }
         let decision = self.aimd.step(ResourceSample {
-            mem_ratio,
-            cpu_ratio,
+            growth_blocked: self.packed && self.last_growth_completion == self.completions,
+            cooling,
             active_slots: self.active_slots.len(),
+            ..sample
         });
         if decision.action == AimdAction::Shed {
             self.last_shed_at = Some(now);
+        }
+        if decision.action == AimdAction::Increase {
+            self.last_growth_completion = self.completions;
         }
     }
 
@@ -898,6 +910,12 @@ fn parse_command(line: &str) -> Result<JsonVal, String> {
         return Err("missing cmd".into());
     };
     let allowed: &[&str] = match cmd {
+        "sample" => &[
+            "status_429",
+            "status_5xx",
+            "upstream_errors",
+            "upstream_ttfb_p95_ms",
+        ],
         "init" => &["workers"],
         "admit" => &["active"],
         "dispatch" => &["slot", "job", "worker_index"],
@@ -927,7 +945,10 @@ fn parse_command(line: &str) -> Result<JsonVal, String> {
             integer("slot").is_some()
                 && matches!(value.get("duration_ms"), Some(JsonVal::Num(n)) if *n >= 0.0)
         }
-        "sample" | "stats" | "stop" | "quit" => true,
+        "sample" => allowed
+            .iter()
+            .all(|k| value.get(k).is_none() || integer(k).is_some()),
+        "stats" | "stop" | "quit" => true,
         _ => false,
     };
     if valid {
@@ -1023,13 +1044,21 @@ fn run_stdio_coprocess() {
             "sample" => {
                 let cpu = monitor.cpu_sampler.sample();
                 let mem = read_linux_memory_ratio();
-                monitor.on_sample(cpu, mem);
+                monitor.sample(ResourceSample {
+                    cpu_ratio: cpu,
+                    mem_ratio: mem,
+                    status_429: integer("status_429"),
+                    status_5xx: integer("status_5xx"),
+                    upstream_errors: integer("upstream_errors"),
+                    upstream_ttfb_p95_ms: integer("upstream_ttfb_p95_ms"),
+                    ..Default::default()
+                });
                 let target = monitor.aimd.target_workers();
                 let lat_ratio = monitor.aimd.latency_ratio();
                 let _ = writeln!(
                     out,
-                    "{{\"ok\":true,\"target_workers\":{},\"mem_ratio\":{:.4},\"cpu_ratio\":{:.4},\"latency_ratio\":{:.3}}}",
-                    target, mem, cpu, lat_ratio
+                    "{{\"ok\":true,\"target_workers\":{},\"mem_ratio\":{:.4},\"cpu_ratio\":{:.4},\"latency_ratio\":{:.3},\"active\":{}}}",
+                    target, mem, cpu, lat_ratio,monitor.active_slots.len()
                 );
             }
             "stop" => {
@@ -1063,9 +1092,31 @@ fn run_stdio_coprocess() {
 }
 
 #[test]
+fn packed_warmup_needs_completed_work_before_growth() {
+    let initial = LinuxCpuSampler::new().initial_workers(usize::MAX);
+    let mut monitor = LiveMonitor::new(initial + 8);
+    monitor.packed = true;
+    for slot in 0..initial {
+        monitor.on_dispatch(slot, slot.to_string(), None).unwrap();
+    }
+    for _ in 0..50 {
+        monitor.on_sample(0.1, 0.2);
+    }
+    assert_eq!(monitor.aimd.target_workers(), initial);
+    monitor.on_complete(0, 100.);
+    monitor.on_dispatch(0, "second".into(), None).unwrap();
+    monitor.on_sample(0.1, 0.2);
+    monitor.on_dispatch(initial, "extra".into(), None).unwrap();
+    monitor.on_sample(0.1, 0.2);
+    assert_eq!(monitor.aimd.target_workers(), initial + 1);
+    monitor.on_sample(0.1, 0.9);
+    assert_eq!(monitor.aimd.target_workers(), initial.div_ceil(2));
+}
+#[test]
 fn io_bound_ramps_without_completions() {
-    let initial = 2 * allowed_cpu_count();
+    let initial = LinuxCpuSampler::new().initial_workers(usize::MAX);
     let mut monitor = LiveMonitor::new(initial + 4);
+    monitor.packed = false;
     for slot in 0..initial {
         monitor.on_dispatch(slot, slot.to_string(), None).unwrap();
     }
@@ -1077,9 +1128,9 @@ fn io_bound_ramps_without_completions() {
 }
 
 #[test]
-fn slow_start_caps_at_two_workers_per_cpu() {
-    let cpus = allowed_cpu_count();
-    assert_eq!(LiveMonitor::new(8 * cpus).aimd.target_workers(), 2 * cpus);
+fn slow_start_respects_capacity() {
+    let cpus = LinuxCpuSampler::new().initial_workers(usize::MAX);
+    assert_eq!(LiveMonitor::new(8 * cpus).aimd.target_workers(), cpus);
     assert_eq!(LiveMonitor::new(1).aimd.target_workers(), 1);
 }
 
@@ -1093,8 +1144,38 @@ fn main() {
 }
 
 #[test]
+fn cooldown_blocks_growth_but_never_memory_emergencies() {
+    let mut m = LiveMonitor::new(16);
+    m.aimd = AimdController::new(AimdConfig {
+        cpu_shed: 0.9,
+        mem_shed: 0.7,
+        ..AimdConfig::for_max_workers(16)
+    });
+    m.packed = false;
+    for slot in 0..16 {
+        m.on_dispatch(slot, slot.to_string(), None).unwrap();
+    }
+    for (cpu, mem, target) in [
+        (0.92, 0.1, 15),
+        (1., 0.1, 15),
+        (0.1, 0.1, 15),
+        (1., 0.71, 7),
+        (1., f64::NAN, 3),
+    ] {
+        m.on_sample(cpu, mem);
+        assert_eq!(m.aimd.target_workers(), target);
+    }
+    m.last_shed_at = None;
+    m.on_sample(0.1, 0.1);
+    assert_eq!(m.aimd.target_workers(), 4);
+}
+#[test]
 fn strict_command_frames() {
+    assert!(parse_command(r#"{"cmd":"sample","status_429":1,"status_5xx":2,"upstream_errors":4,"upstream_ttfb_p95_ms":42}"#).is_ok());
     for bad in [
+        r#"{"cmd":"sample","status_429":-1}"#,
+        r#"{"cmd":"sample","upstream_errors":1.5}"#,
+        r#"{"cmd":"sample","cpu_ratio":0}"#,
         r#"{"cmd":"quit","extra":1}"#,
         r#"{"cmd":"init","workers":0}"#,
         r#"{"cmd":"init","workers":01}"#,

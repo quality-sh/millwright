@@ -122,11 +122,120 @@ pub(super) struct Stats {
     pub miss: AtomicU64,
     pub bypass: AtomicU64,
     pub bytes_saved: AtomicU64,
+    upstream: UpstreamStats,
+}
+const WINDOW: usize = 128;
+struct UpstreamStats {
+    times: [AtomicU64; WINDOW],
+    count: AtomicU64,
+    throttled: AtomicU64,
+    server_errors: AtomicU64,
+    errors: AtomicU64,
+}
+impl Default for UpstreamStats {
+    fn default() -> Self {
+        Self {
+            times: [const { AtomicU64::new(0) }; WINDOW],
+            count: AtomicU64::default(),
+            throttled: AtomicU64::default(),
+            server_errors: AtomicU64::default(),
+            errors: AtomicU64::default(),
+        }
+    }
+}
+fn increment(counter: &AtomicU64) {
+    let _ = counter.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_add(1)));
+}
+impl UpstreamStats {
+    fn percentiles(&self) -> (u64, u64) {
+        let mut samples = self.times.each_ref().map(|slot| slot.load(Relaxed));
+        samples.sort_unstable();
+        let recent = &samples[samples.partition_point(|&v| v == 0)..];
+        if recent.is_empty() {
+            return (0, 0);
+        }
+        let percentile = |p: usize| recent[(recent.len() * p).div_ceil(100) - 1] - 1;
+        (percentile(50), percentile(95))
+    }
 }
 impl Stats {
-    pub fn snapshot(&self) -> Value {
-        json!({"hit":self.hit.load(Relaxed),"miss":self.miss.load(Relaxed),"bypass":self.bypass.load(Relaxed),"bytes_saved":self.bytes_saved.load(Relaxed)})
+    pub fn observe(&self, ms: u64, code: Option<u16>) {
+        let s = &self.upstream;
+        let index = s.count.fetch_add(1, Relaxed) as usize % WINDOW;
+        s.times[index].store(ms.saturating_add(1), Relaxed);
+        match code {
+            Some(429) => increment(&s.throttled),
+            Some(500..=599) => increment(&s.server_errors),
+            None => increment(&s.errors),
+            _ => {}
+        }
     }
+    pub fn snapshot(&self) -> Value {
+        let s = &self.upstream;
+        let count = s.count.load(Relaxed);
+        let (p50, p95) = s.percentiles();
+        json!({
+            "hit":self.hit.load(Relaxed),"miss":self.miss.load(Relaxed),
+            "bypass":self.bypass.load(Relaxed),"bytes_saved":self.bytes_saved.load(Relaxed),
+            "upstream_requests":count, "upstream_errors":s.errors.load(Relaxed),
+            "upstream_ttfb_p50_ms":p50,"upstream_ttfb_p95_ms":p95,
+            "status_429":s.throttled.load(Relaxed),"status_5xx":s.server_errors.load(Relaxed)
+        })
+    }
+}
+#[test]
+fn upstream_detects_late_brownout() {
+    let stats = Stats::default();
+    for _ in 0..10000 {
+        stats.observe(20, Some(200));
+    }
+    for _ in 0..16 {
+        stats.observe(600, Some(200));
+    }
+    let snapshot = stats.snapshot();
+    assert!(snapshot["upstream_ttfb_p95_ms"].as_u64().unwrap() >= 500);
+    assert_eq!(snapshot["upstream_requests"], 10016);
+}
+#[test]
+fn upstream_recovers_after_spike() {
+    let stats = Stats::default();
+    for _ in 0..32 {
+        stats.observe(500, Some(200));
+    }
+    assert_eq!(stats.snapshot()["upstream_ttfb_p95_ms"], 500);
+    for _ in 0..256 {
+        stats.observe(20, Some(200));
+    }
+    assert!(stats.snapshot()["upstream_ttfb_p95_ms"].as_u64().unwrap() <= 50);
+}
+#[test]
+fn upstream_percentiles_and_status_classes() {
+    let stats = Stats::default();
+    assert_eq!(stats.snapshot()["upstream_ttfb_p95_ms"], 0);
+    for ms in (1..=20).rev() {
+        let code = match ms {
+            1 => 429,
+            2 => 500,
+            3 => 599,
+            4 => 499,
+            _ => 200,
+        };
+        stats.observe(ms, Some(code));
+    }
+    let snapshot = stats.snapshot();
+    assert_eq!(snapshot["upstream_ttfb_p50_ms"], 10);
+    assert_eq!(snapshot["upstream_ttfb_p95_ms"], 19);
+    assert_eq!(snapshot["status_429"], 1);
+    assert_eq!(snapshot["status_5xx"], 2);
+    assert_eq!(snapshot["upstream_requests"], 20);
+    assert_eq!(snapshot["upstream_errors"], 0);
+    stats.observe(120000, None);
+    stats.observe(120000, None);
+    let snapshot = stats.snapshot();
+    assert_eq!(snapshot["upstream_requests"], 22);
+    assert_eq!(snapshot["upstream_errors"], 2);
+    assert_eq!(snapshot["status_5xx"], 2);
+    assert_eq!(snapshot["upstream_ttfb_p95_ms"], 120000);
 }
 #[test]
 fn eviction_preserves_the_most_recent_variant() {

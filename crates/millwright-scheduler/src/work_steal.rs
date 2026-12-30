@@ -203,6 +203,28 @@ impl WorkStealCoordinator {
         wait_for_reclaim: bool,
         now_ms: u64,
     ) -> ClaimDecision {
+        self.claim_with(
+            run_id,
+            runner_id,
+            preferred_hashes,
+            wait_for_reclaim,
+            now_ms,
+            &mut crate::Lpt,
+        )
+    }
+
+    pub fn claim_with<P, Score: Ord>(
+        &mut self,
+        run_id: &str,
+        runner_id: &str,
+        preferred_hashes: &[String],
+        wait_for_reclaim: bool,
+        now_ms: u64,
+        policy: &mut P,
+    ) -> ClaimDecision
+    where
+        P: for<'a> crate::Policy<crate::GroupPriority<'a>, Output = Score>,
+    {
         let Some(run) = self.runs.get_mut(run_id) else {
             return ClaimDecision::Done;
         };
@@ -252,35 +274,27 @@ impl WorkStealCoordinator {
 
         let pref_set: BTreeSet<&str> = preferred_hashes.iter().map(String::as_str).collect();
 
-        let affinity_floor = max_est.saturating_mul(85) / 100;
-
-        let mut best_key: Option<String> = None;
-        let mut best_score: (bool, u64) = (false, 0);
-
-        for entry in run.groups.values() {
-            if !matches!(entry.status, GroupStatus::Pending) {
-                continue;
-            }
-            let is_preferred = pref_set.contains(entry.worker_hash.as_str())
-                && entry.estimated_ms >= affinity_floor;
-            let score = (is_preferred, entry.estimated_ms);
-            let replace = match &best_key {
-                None => true,
-                Some(curr) => {
-                    if score != best_score {
-                        score > best_score
-                    } else {
-                        entry.key < *curr
-                    }
-                }
-            };
-            if replace {
-                best_key = Some(entry.key.clone());
-                best_score = score;
-            }
-        }
-
-        let chosen_key = best_key.expect("has_pending guarantees at least one candidate");
+        let (_, std::cmp::Reverse(key)) = run
+            .groups
+            .values()
+            .filter(|e| matches!(e.status, GroupStatus::Pending))
+            .map(|e| {
+                (
+                    policy.decide(crate::GroupPriority {
+                        group_key: &e.key,
+                        worker_hash: &e.worker_hash,
+                        runner_id,
+                        attempts: e.attempts,
+                        estimated_ms: e.estimated_ms,
+                        longest_ms: max_est,
+                        preferred: pref_set.contains(e.worker_hash.as_str()),
+                    }),
+                    std::cmp::Reverse(&e.key),
+                )
+            })
+            .max()
+            .expect("has_pending guarantees at least one candidate");
+        let chosen_key = key.clone();
         let lease_id = self.next_lease_id;
         self.next_lease_id += 1;
 
@@ -378,6 +392,35 @@ impl WorkStealCoordinator {
         failed_count: u64,
         now_ms: u64,
     ) -> CompleteResult {
+        self.complete_with(
+            run_id,
+            runner_id,
+            lease_id,
+            group_key,
+            duration_ms,
+            failed_count,
+            now_ms,
+            &mut crate::Lpt,
+        )
+    }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "preserve the scheduler completion API"
+    )]
+    pub fn complete_with<P>(
+        &mut self,
+        run_id: &str,
+        runner_id: &str,
+        lease_id: u64,
+        group_key: &str,
+        duration_ms: u64,
+        failed_count: u64,
+        now_ms: u64,
+        policy: &mut P,
+    ) -> CompleteResult
+    where
+        P: for<'a> crate::Policy<crate::GroupPriority<'a>, Feedback = crate::GroupFeedback<'a>>,
+    {
         let Some(run) = self.runs.get_mut(run_id) else {
             return CompleteResult {
                 accepted: false,
@@ -411,11 +454,17 @@ impl WorkStealCoordinator {
                     failed_count,
                 };
 
-                let updated_hist = match self.history_ms.get(group_key).copied() {
-                    Some(prev) => ((prev.saturating_mul(7) + dur.saturating_mul(3)) / 10).max(1),
-                    None => dur,
-                };
-                self.history_ms.insert(group_key.to_string(), updated_hist);
+                let mut estimate = dur;
+                policy.observe(crate::GroupFeedback {
+                    group_key,
+                    runner_id,
+                    duration_ms: dur,
+                    failed_count,
+                    previous_ms: self.history_ms.get(group_key).copied(),
+                    estimate_ms: &mut estimate,
+                });
+                self.history_ms
+                    .insert(group_key.to_string(), estimate.max(1));
 
                 run.record_failures_and_check_stop(failed_count);
                 let stats = run.runners.entry(runner_id.to_string()).or_default();
@@ -525,6 +574,56 @@ impl WorkStealCoordinator {
 mod tests {
     use super::{ClaimDecision, GroupSpec, WorkStealCoordinator};
 
+    // @provenance verification: examples
+    // @provenance rule: rule_mw_ws_lease_fencing
+    #[test]
+    fn only_live_completions_train_policy_and_zero_is_floored() {
+        struct Hostile(usize);
+        impl<'a> crate::Policy<crate::GroupPriority<'a>> for Hostile {
+            type Output = ();
+            type Feedback = crate::GroupFeedback<'a>;
+            fn decide(&mut self, _: crate::GroupPriority<'a>) {}
+            fn observe(&mut self, f: Self::Feedback) {
+                self.0 += 1;
+                *f.estimate_ms = 0;
+            }
+        }
+        let mut c = WorkStealCoordinator::new(1000);
+        let mut policy = Hostile(0);
+        c.register_groups(
+            "r",
+            &[GroupSpec {
+                key: "g".into(),
+                worker_hash: String::new(),
+                estimated_ms: 50,
+            }],
+            0,
+            0,
+        );
+        let ClaimDecision::Run { lease_id: old, .. } = c.claim("r", "a", &[], false, 1) else {
+            panic!()
+        };
+        let ClaimDecision::Run { lease_id: new, .. } = c.claim("r", "a", &[], false, 2000) else {
+            panic!()
+        };
+        for (who, id, key) in [("a", old, "g"), ("b", new, "g"), ("a", new, "bad")] {
+            assert!(
+                !c.complete_with("r", who, id, key, 10, 0, 2001, &mut policy)
+                    .accepted
+            );
+        }
+        assert_eq!(policy.0, 0);
+        assert!(c.history_ms.is_empty());
+        for accepted in [true, false] {
+            assert_eq!(
+                c.complete_with("r", "a", new, "g", 10, 0, 2002, &mut policy)
+                    .accepted,
+                accepted
+            );
+        }
+        assert_eq!(policy.0, 1);
+        assert_eq!(c.history_ms["g"], 1);
+    }
     struct XorShift64(u64);
     impl XorShift64 {
         fn next(&mut self) -> u64 {
