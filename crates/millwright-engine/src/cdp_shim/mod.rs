@@ -113,6 +113,37 @@ mod regression {
         assert!(super::codec::transcode(&wire).unwrap().is_none());
     }
     #[test]
+    fn fullscreen_transition_needs_display_until_reply() {
+        let mut q = Scheduler::default();
+        q.event(&json!({"method":"Target.attachedToTarget","params":{"sessionId":"a","targetInfo":{"type":"page"}}}));
+        for (id, params, skip) in [
+            (
+                1,
+                json!({"arguments":[{"value":"() => panel.requestFullscreen()"}]}),
+                false,
+            ),
+            (
+                2,
+                json!({"arguments":[{"value":"() => document.fullscreenElement"}]}),
+                true,
+            ),
+            (
+                3,
+                json!({"functionDeclaration":"() => document.exitFullscreen()"}),
+                false,
+            ),
+        ] {
+            q.queue(
+                json!({"sessionId":"a","id":id,"method":"Runtime.callFunctionOn","params":params}),
+            );
+            q.tick();
+            let frame = q.next().unwrap();
+            assert_eq!(frame["params"]["noDisplayUpdates"], skip);
+            q.complete(frame["id"].as_i64().unwrap());
+            q.complete(id);
+        }
+    }
+    #[test]
     fn internal_ids_do_not_keep_pacing_alive() {
         let mut q = Scheduler::default();
         q.event(&json!({"method":"Target.attachedToTarget","params":{"sessionId":"a","targetInfo":{"type":"page"}}}));

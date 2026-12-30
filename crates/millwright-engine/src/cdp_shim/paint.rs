@@ -12,6 +12,26 @@ struct Job {
     ticks: u8,
     command: Option<Value>,
 }
+fn fullscreen_transition(method: &str, params: &Value) -> bool {
+    let changes_display = |source: &str| {
+        source.contains(".requestFullscreen(") || source.contains(".exitFullscreen(")
+    };
+    match method {
+        "Runtime.evaluate" => params["expression"].as_str().is_some_and(changes_display),
+        "Runtime.callFunctionOn" => {
+            params["functionDeclaration"]
+                .as_str()
+                .is_some_and(changes_display)
+                || params["arguments"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|arg| arg["value"].as_str())
+                    .any(changes_display)
+        }
+        _ => false,
+    }
+}
 #[derive(Default)]
 struct Activity {
     paused: bool,
@@ -202,7 +222,7 @@ impl BrowserBeginFrameScheduler {
             if method.starts_with("Runtime.") || method.starts_with("Input.") || ticks > 0 {
                 if let Some(n) = msg["id"].as_i64().filter(|n| *n > -1000000) {
                     a.pending.insert(n);
-                    if ticks > 0 {
+                    if ticks > 0 || fullscreen_transition(method, &msg["params"]) {
                         a.display_pending.insert(n);
                     }
                 }
