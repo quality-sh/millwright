@@ -12,7 +12,7 @@ import {
   type Status,
   type Attachment,
 } from './dsl.ts';
-import { install, collect } from './loader.ts';
+import { install, collect, CommonJS, discoveryModules } from './loader.ts';
 import { mkdir } from 'node:fs/promises';
 import { isolateEnv } from './isolation.ts';
 import { pool } from './client.ts';
@@ -50,14 +50,23 @@ class Slot {
   last?: ActiveTest;
   file = '';
   profile = '';
+  previous?: Fixtures;
   async close() {
-    const info = this.last;
-    if (info) {
-      await active.run(info, () => bounded(info, () => this.scope.close(info)));
+    const fixtures = this.previous;
+    if (fixtures) {
+      const { info } = fixtures;
+      await active.run(info, async () => {
+        await bounded(info, () => this.after(fixtures, [...this.opened].reverse(), 'afterAll'));
+        this.opened.clear();
+        await bounded(info, () => this.scope.close(info));
+      });
+      this.previous = undefined;
     }
   }
 
   specs: Spec[] = [];
+  catalog = new Map<string, Spec[]>();
+  modules = new CommonJS();
   scope = new Scope();
   opened = new Set<Suite>();
   async before(spec: Spec, fixtures: Fixtures, entered: Suite[]) {
@@ -99,13 +108,19 @@ class Slot {
       defaults.get(info.project.name) ?? {},
     );
     info.project = { ...info.project, use: options };
-    const profile = JSON.stringify([options.launchOptions, options.channel, options.headless]);
-    if (this.profile && this.profile !== profile) {
+    const profile = JSON.stringify([
+      info.project.name,
+      options.browserName,
+      options.launchOptions,
+      options.channel,
+      options.headless,
+    ]);
+    if ((this.profile && this.profile !== profile) || this.scope.disconnected()) {
       await this.close();
       this.scope = new Scope();
     }
     this.profile = profile;
-    return new Fixtures(this.scope, info, spec.definitions, options);
+    return (this.previous = new Fixtures(this.scope, info, spec.definitions, options));
   }
   async execute(info: ActiveTest, { test, next }: Attempt) {
     this.last = info;
@@ -156,9 +171,8 @@ class Slot {
       info.errors.push(Error('Expected to fail, but passed.'));
     }
     if (info.status !== 'skipped' && info.status !== info.expectedStatus) {
-      await bounded(info, () => this.after(fixtures, [...this.opened].reverse(), 'afterAll'));
       await this.close();
-      slots.delete(info.workerIndex);
+      slots.delete(info.parallelIndex);
     }
     return {
       status: info.status,
@@ -175,12 +189,8 @@ class Slot {
 }
 const slots = new Map<number, Slot>();
 async function handle(request: Request): Promise<Reply> {
-  if (request.kind === 'resume') {
-    await discover(true);
-    return { kind: 'closed' };
-  }
-  if (request.kind === 'discover') {
-    return { kind: 'plan', plan: await discover() };
+  if (request.kind === 'discover' || request.kind === 'resume') {
+    return { kind: 'plan', plan: await discover(request.kind === 'resume') };
   }
   if (request.kind !== 'attempt') {
     await Promise.all([...slots.values()].map((s) => s.close()));
@@ -189,45 +199,40 @@ async function handle(request: Request): Promise<Reply> {
     return { kind: 'closed' };
   }
   const { id } = request.attempt;
-  let slot = slots.get(id.workerIndex);
-  if (!slot) {
+  let slot = slots.get(id.parallelIndex);
+  if (slot?.last?.workerIndex !== id.workerIndex) {
+    await slot?.close();
     slot = new Slot();
-    slots.set(id.workerIndex, slot);
+    slots.set(id.parallelIndex, slot);
   }
   if (slot.file !== id.file || slot.last?.project.name !== id.project.name) {
-    if (slot.last) {
-      await slot.close();
-      slot.scope = new Scope();
-    }
+    slot.specs = slot.catalog.get(id.file) ?? (await catalog(id, slot.modules));
+    slot.catalog.set(id.file, slot.specs);
     slot.file = id.file;
-    slot.specs = await catalog(id);
   }
   const info = new ActiveTest(id);
   const current = slot;
   return { kind: 'result', outcome: await active.run(info, () => current.execute(info, request.attempt)) };
 }
-const registrations = new Map<string, Promise<Spec[]>>();
-function catalog(id: Identity) {
-  const key = `${id.parallelIndex}:${id.file}`;
-  let loaded = registrations.get(key);
-  if (!loaded) {
-    const saved = id.parallelIndex === 0 ? initial.get(id.file) : undefined;
-    loaded = saved ? Promise.resolve(saved) : collect(id.file, id.parallelIndex);
-    registrations.set(key, loaded);
-    if (saved) {
-      initial.delete(id.file);
-    }
+function catalog(id: Identity, modules: CommonJS) {
+  const saved = id.workerIndex === 0 ? initial.get(id.file) : undefined;
+  if (saved) {
+    initial.delete(id.file);
+    return saved;
   }
-  return loaded;
+  return collect(id.file, id.workerIndex, id.workerIndex === 0 ? discoveryModules : modules);
 }
 isolateEnv();
-process.on('unhandledRejection', (e) => {
+function contain(e: unknown) {
   const owner = active.getStore();
   if (!owner) {
-    throw e;
+    parentPort?.postMessage({ unowned: errorOf(e) });
+    return;
   }
-  owner.record(e);
-});
+  owner.deadline.reject(e);
+}
+process.on('unhandledRejection', contain);
+process.on('uncaughtException', contain);
 install();
 parentPort?.on('message', async ({ seq, request }: { seq: number; request: Request }) => {
   try {

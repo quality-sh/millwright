@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { writeFile } from 'node:fs/promises';
 import type { MessagePort } from 'node:worker_threads';
+import { checkOptions } from './isolation.ts';
 const env = process.env;
 export const packed = process.argv.includes('--pack-renderers') || env.MW_PACK_RENDERERS === '1';
 export function numeric(name: string, fallback: number) {
@@ -35,12 +36,14 @@ async function gateway(options: Options) {
   });
   const upstream = new URL(server.wsEndpoint());
   const front = createServer((_, res) => res.writeHead(404).end());
-  const path = options.wsPath ?? upstream.pathname;
+  const path = '/' + (options.wsPath ?? upstream.pathname).replace(/^\/+/, '');
   let endpoint = '';
   front.on('upgrade', (req, socket, head) => {
     const origin = req.headers.origin;
+    const url = req.url ?? '';
+    const query = url.slice(url.indexOf('?') < 0 ? url.length : url.indexOf('?'));
     if (
-      req.url !== path ||
+      url !== path + query ||
       (origin !== undefined && origin !== new URL(endpoint.replace('ws:', 'http:')).origin)
     ) {
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
@@ -51,8 +54,19 @@ async function gateway(options: Options) {
     backend.on('error', () => socket.destroy());
     socket.on('close', () => backend.destroy());
     backend.on('close', () => socket.destroy());
+    const headers = Object.entries(req.headers)
+      .filter(([k]) => /^(sec-websocket-(key|version|protocol|extensions)$|x-playwright-)/i.test(k))
+      .map(([k, v]) => `${k}: ${v}`);
     backend.write(
-      `GET ${upstream.pathname} HTTP/1.1\r\nHost: ${upstream.host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${req.headers['sec-websocket-key']}\r\n\r\n`,
+      [
+        `GET ${upstream.pathname}${query} HTTP/1.1`,
+        `Host: ${upstream.host}`,
+        'Connection: Upgrade',
+        'Upgrade: websocket',
+        ...headers,
+        '',
+        '',
+      ].join('\r\n'),
     );
     backend.write(head);
     socket.pipe(backend).pipe(socket);
@@ -109,12 +123,7 @@ function prepare(options: Options, proxy?: ProxyInfo) {
     '--disable-dev-shm-usage',
     '--disable-features=BackForwardCache,MediaRouter,Translate',
   ];
-  if (
-    process.argv.includes('--strict-isolation') &&
-    args.some((a) => /^--ignore-certificate-errors(?:=|$)/.test(a))
-  ) {
-    throw Error('Strict isolation disallows --ignore-certificate-errors');
-  }
+  checkOptions(options);
   if (packed) {
     args.push(`--renderer-process-limit=${limit}`, '--disable-site-isolation-trials');
   }
@@ -191,15 +200,12 @@ export class Supervisor {
       }
       const { endpoint, server } = await root;
       port.postMessage({ endpoint, origins: packed ? proxy?.origins : undefined });
-      if (key) {
+      port.once('message', async () => {
+        await server.kill().catch(() => {});
+        port.postMessage('closed');
         port.close();
-      } else {
-        port.once('message', async () => {
-          await server.kill().catch(() => {});
-          port.postMessage('closed');
-          port.close();
-        });
-      }
+      });
+      port.unref();
     } catch (error) {
       port.postMessage({ error });
       port.close();
@@ -214,11 +220,25 @@ export class Supervisor {
     }
     try {
       if (env.MW_RESULT) {
-        const response = await fetch(proxy.server + '/__mw/stats', { signal: AbortSignal.timeout(3000) });
-        await writeFile(env.MW_RESULT + '.stats', await response.text());
+        const stats = await fetch(proxy.server + '/__mw/stats', { signal: AbortSignal.timeout(3000) })
+          .then((r) => (r.ok ? r.text() : undefined))
+          .catch(() => undefined);
+        if (stats) {
+          await writeFile(env.MW_RESULT + '.stats', stats);
+        }
       }
     } finally {
-      proxy.child.kill('SIGINT');
+      await stopProxy(proxy.child);
     }
+  }
+}
+async function stopProxy(child: ProxyInfo['child']) {
+  for (const signal of ['SIGINT', 'SIGKILL'] as const) {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      return;
+    }
+    const done = once(child, 'exit', { signal: AbortSignal.timeout(1500) }).catch(() => {});
+    child.kill(signal);
+    await done;
   }
 }

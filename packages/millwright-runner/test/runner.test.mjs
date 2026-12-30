@@ -253,12 +253,49 @@ test(
   (t) => {
     const { results, code } = run(
       t,
-      `import {test,expect} from '@playwright/test';test.use({baseURL:'https://example.com'});test.describe.configure({mode:'parallel'});for(let i=0;i<2;i++)test('packed '+i,async({page},info)=>{await page.route('**/*',r=>r.fulfill({body:'ok'}));await page.goto('/probe');const host=new URL(page.url()).hostname;expect(host.endsWith('.localhost')).toBeTruthy();await info.attach(host,{body:'host'})})`,
+      `import {test,expect} from '@playwright/test';test.use({baseURL:'https://example.com/',storageState:{cookies:[],origins:[{origin:'https://example.com',localStorage:[{name:'k',value:'seed'}]}]}});test.describe.configure({mode:'parallel'});for(let i=0;i<4;i++)test('packed '+i,async({page},info)=>{
+      await page.route('**/*',r=>r.fulfill({contentType:'text/html',body:'ok'}));
+      const handler=r=>r.fulfill({contentType:'text/html',body:'api'});
+      await page.route('/api/probe',handler);await page.goto('/api/probe');
+      expect(await page.textContent('body')).toBe('api');
+      await page.unroute('/api/probe',handler);await page.goto('/api/probe');
+      expect(await page.textContent('body')).toBe('ok');
+      expect(page.url()).toBe('https://example.com/api/probe');
+      expect(await page.evaluate(()=>[localStorage.k,localStorage.dirty])).toEqual(['seed',undefined]);
+      await page.evaluate(()=>localStorage.dirty='yes');
+      const host=await page.evaluate(()=>location.hostname);expect(host.endsWith('.localhost')).toBeTruthy();await info.attach(host,{body:'host'})})`,
       ['--pack-renderers', '--workers=2'],
       { MW_ASSET_PROXY: process.env.MW_PACKED_PROXY, MW_SUT_ORIGIN: 'https://example.com' },
     );
     assert.equal(code, 0, JSON.stringify(results));
     assert.equal(new Set(results.map((r) => r.attachments[0].name)).size, 2);
+  },
+);
+test(
+  'packed origin reuse clears shared storage and tracks popups',
+  { skip: !process.env.MW_PACKED_PROXY },
+  (t) => {
+    const r = run(
+      t,
+      `import {test,expect} from '@playwright/test';
+  test.use({baseURL:'https://example.com'});
+  for(let i=0;i<2;i++)test('shared '+i,async({page,context})=>{
+    await page.route('/probe',r=>r.fulfill({contentType:'text/html',body:'ok'}));
+    await page.goto('/probe');
+    expect(await page.evaluate(()=>localStorage.getItem('dirty'))).toBeNull();
+    await page.evaluate(()=>localStorage.dirty='yes');
+    const popup=page.waitForEvent('popup');
+    await page.evaluate(()=>window.open('about:blank'));
+    const child=await popup;
+    expect(child.context()===context).toBe(true);
+    expect(context.pages().length).toBe(2);
+    await child.close();
+    expect(context.pages().length).toBe(1);
+  })`,
+      ['--pack-renderers', '--workers=1', '--timeout=4000'],
+      { MW_ASSET_PROXY: process.env.MW_PACKED_PROXY, MW_SUT_ORIGIN: 'https://example.com' },
+    );
+    assert.equal(r.code, 0, JSON.stringify(r.results));
   },
 );
 test('virtual exit does not interrupt an overlapping sibling', (t) => {

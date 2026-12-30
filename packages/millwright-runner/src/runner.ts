@@ -10,20 +10,32 @@ import type { Group, Plan } from './plan.ts';
 import type { Identity } from './dsl.ts';
 
 const supervisor = new Supervisor();
+let hostErrors = 0;
+type HostMessage = { seq: number; result: Reply; error?: Error } | { launch: Launch } | { unowned: Error };
 class Host {
   thread = new Worker(new URL('./host.ts', import.meta.url), { stdout: true, argv: process.argv.slice(2) });
   seq = 0;
   pending = new Map<number, PromiseWithResolvers<Reply>>();
   exited = false;
   constructor() {
-    this.thread.stdout.pipe(process.stderr, { end: false });
+    if (process.argv.includes('--quiet')) {
+      this.thread.stdout.resume();
+    } else {
+      this.thread.stdout.pipe(process.stderr, { end: false });
+    }
     this.thread.on(
       'message',
-      ({ seq, result, error, launch }: { seq: number; result: Reply; error?: Error; launch?: Launch }) => {
-        if (launch) {
-          void supervisor.serve(launch);
+      (message: HostMessage) => {
+        if ('launch' in message) {
+          void supervisor.serve(message.launch);
           return;
         }
+        if ('unowned' in message) {
+          hostErrors++;
+          console.error('Unowned asynchronous error', message.unowned);
+          return;
+        }
+        const { seq, result, error } = message;
         const call = this.pending.get(seq);
         this.pending.delete(seq);
         if (error) {
@@ -67,34 +79,10 @@ class Host {
 }
 let host: Host;
 let ready: Promise<Plan>;
-const replacements = new Map<number, Host>();
-const retired = new Set<number>();
-async function recycle(slot: number) {
-  retired.add(slot);
-  const old = replacements.get(slot);
-  replacements.delete(slot);
-  await old?.close();
-}
-async function owner(slot: number) {
-  if (!retired.has(slot)) {
-    return host;
-  }
-  let thread = replacements.get(slot);
-  if (!thread || thread.exited) {
-    thread = new Host();
-    replacements.set(slot, thread);
-    await thread.call({ kind: 'resume' });
-  }
-  return thread;
-}
-async function closeHosts() {
-  await Promise.all([...replacements.values()].map((r) => r.close()));
-  await host?.close();
-}
-
-function start() {
+let stopping = false;
+function start(resume = false) {
   host = new Host();
-  ready = host.call({ kind: 'discover' }).then((reply) => {
+  ready = host.call({ kind: resume ? 'resume' : 'discover' }).then((reply) => {
     if (reply.kind !== 'plan') {
       throw Error('Expected catalog');
     }
@@ -104,12 +92,11 @@ function start() {
 }
 async function execute(attempt: Attempt): Promise<Outcome> {
   try {
-    if (host.exited) {
-      start();
+    if (host.exited && !stopping) {
+      start(true);
     }
     await ready;
-    const target = await owner(attempt.id.parallelIndex);
-    const reply = await target.call({ kind: 'attempt', attempt });
+    const reply = await host.call({ kind: 'attempt', attempt });
     if (reply.kind !== 'result') {
       throw Error('Expected outcome');
     }
@@ -186,6 +173,9 @@ async function run() {
     return 0;
   }
   const reporter = await report(plan);
+  if (plan.globalTimeout) {
+    setTimeout(() => terminate(1), plan.globalTimeout).unref();
+  }
   let failures = 0;
   async function group(job: Group, slot: number, stop: () => boolean) {
     let count = 0;
@@ -207,10 +197,13 @@ async function run() {
           }
         }
         if (limit === undefined) {
+          if (retry && plan.failOnFlakyTests) {
+            failures++;
+            count++;
+          }
           break;
         }
         indices.delete(slot);
-        await recycle(slot);
         if (retry >= limit) {
           failures++;
           count++;
@@ -232,25 +225,26 @@ async function run() {
       failed.add(job.project);
     }
   }
-  await closeHosts();
+  await host.close();
+  failures += hostErrors;
   await reporter.finish(failures);
   return failures ? 1 : 0;
 }
 async function shutdown() {
   stopScheduler();
   try {
-    await closeHosts();
+    await host?.close();
   } finally {
     await supervisor.close();
   }
 }
+function terminate(code: number) {
+  stopping = true;
+  stopScheduler();
+  void Promise.allSettled([host?.thread.terminate(), supervisor.close()]).then(() => process.exit(code));
+}
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
-  process.once(signal, () => {
-    stopScheduler();
-    void Promise.allSettled([host?.thread.terminate(), supervisor.close()]).then(() =>
-      process.exit(signal === 'SIGINT' ? 130 : 143),
-    );
-  });
+  process.once(signal, () => terminate(signal === 'SIGINT' ? 130 : 143));
 }
 const args = process.argv.slice(2);
 if (args.includes('--debug') || args.includes('--ui')) {

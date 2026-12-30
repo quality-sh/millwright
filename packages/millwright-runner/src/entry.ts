@@ -1,4 +1,4 @@
-export { chromium } from './client.ts';
+export { chromium, firefox, webkit, request } from './client.ts';
 import { test } from './dsl.ts';
 export { test, mergeTests } from './dsl.ts';
 export { expect, mergeExpects } from './expect.ts';

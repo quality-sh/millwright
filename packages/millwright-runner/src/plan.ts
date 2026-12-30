@@ -1,12 +1,13 @@
 import { existsSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { glob } from 'node:fs/promises';
-import { dirname, resolve, relative } from 'node:path';
+import { dirname, resolve, relative, basename } from 'node:path';
 import { availableParallelism } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { minimatch } from 'minimatch';
 import type { Spec, Use, Settings, Identity } from './dsl.ts';
-import { collect } from './loader.ts';
+import { collect, source } from './loader.ts';
 export type Case = Pick<Identity, 'title' | 'tags' | 'annotations' | 'titlePath' | 'expectTimeout'> & {
   index: number;
   retries: number;
@@ -28,6 +29,8 @@ export type Plan = {
   groups: Group[];
   workers: number;
   maxFailures: number;
+  globalTimeout: number;
+  failOnFlakyTests: boolean;
   reporter: [string, object?][];
   outputDir: string;
   list: boolean;
@@ -51,6 +54,8 @@ type Config = Project & {
   globalSetup?: string | string[];
   globalTeardown?: string | string[];
   maxFailures?: number;
+  globalTimeout?: number;
+  failOnFlakyTests?: boolean;
   outputDir?: string;
   repeatEach?: number;
   forbidOnly?: boolean;
@@ -64,6 +69,13 @@ const { values: v, positionals } = parseArgs({
     workers: { ...str, short: 'j' },
     retries: str,
     'max-failures': str,
+    'no-deps': bool,
+    'fail-on-flaky-tests': bool,
+    'global-timeout': str,
+    'ignore-snapshots': bool,
+    x: bool,
+    browser: str,
+    quiet: bool,
     timeout: str,
     reporter: str,
     output: str,
@@ -112,9 +124,13 @@ function workers(value: string | number) {
   return n;
 }
 function matches(file: string, patterns?: Pattern | Pattern[]) {
-  return [patterns]
-    .flat()
-    .some((p) => (typeof p === 'string' ? minimatch(file, p, { matchBase: true }) : p?.test(file)));
+  return [patterns].flat().some((p) => {
+    if (p instanceof RegExp) {
+      p.lastIndex = 0;
+      return p.test(file);
+    }
+    return p && minimatch(file, p, { matchBase: true });
+  });
 }
 const positions = positionals.map((p) => {
   const [, file, line] = p.match(/^(.*?):(\d+)(?::\d+)?$/) ?? ['', p];
@@ -122,31 +138,40 @@ const positions = positionals.map((p) => {
 });
 function paths(cwd: string) {
   return positions.map(({ file, line }) => ({
+    pattern: file,
     file: existsSync(file) ? resolve(file) : resolve(cwd, file),
     line,
   }));
 }
+function includes(input: ReturnType<typeof paths>[number], file: string) {
+  if (existsSync(input.file)) {
+    return input.file === file || file.startsWith(input.file + '/');
+  }
+  return file.includes(input.pattern) || new RegExp(input.pattern, 'i').test(file);
+}
 async function filesFor(project: Project, cwd: string) {
   const files = new Set<string>();
   const inputs = paths(cwd);
-  if (!inputs.length) {
-    inputs.push({ file: cwd, line: 0 });
+  const selected = (file: string) => !inputs.length || inputs.some((p) => includes(p, file));
+  const accepted = (file: string) =>
+    !matches(file, project.testIgnore) &&
+    matches(file, project.testMatch ?? '**/*.{spec,test}.{ts,js,mjs,cjs,mts}');
+  const direct = inputs.filter((p) => statSync(p.file, { throwIfNoEntry: false })?.isFile());
+  if (inputs.length && direct.length === inputs.length) {
+    return direct
+      .map((p) => p.file)
+      .filter((f) => {
+        const path = relative(cwd, f);
+        return path.startsWith('../') ? !project.testDir && accepted(basename(f)) : accepted(path);
+      });
   }
-  for (const { file } of inputs) {
-    if (statSync(file).isFile()) {
+  for await (const p of glob('**/*', { cwd, exclude: ['**/node_modules/**', '.git/**'] })) {
+    const file = resolve(cwd, p);
+    if (accepted(p) && selected(file) && statSync(file).isFile()) {
       files.add(file);
-      continue;
-    }
-    for await (const p of glob('**/*', { cwd: file, exclude: ['**/node_modules/**', '.git/**'] })) {
-      const path = resolve(file, p);
-      if (matches(path, project.testMatch ?? '**/*.{spec,test}.{ts,js,mjs,cjs,mts}')) {
-        files.add(path);
-      }
     }
   }
-  return [...files]
-    .sort()
-    .filter((f) => !matches(f, project.testIgnore) && (!project.testMatch || matches(f, project.testMatch)));
+  return [...files].sort();
 }
 function metadata(spec: Spec, file: string, project: Project) {
   const tags = spec.suites.flatMap((s) => s.tags);
@@ -245,7 +270,9 @@ function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], 
   return groups;
 }
 function order(config: Config) {
-  const projects = config.projects ?? [{}];
+  const projects = (config.projects ?? [{}]).map((p) =>
+    v['no-deps'] ? { ...p, dependencies: [], teardown: undefined } : p,
+  );
   const sorted = new Map<string, Project>();
   const teardown = new Set<string>();
   function add(name: string, stack: string[]) {
@@ -276,17 +303,23 @@ function order(config: Config) {
   }
   return [...sorted.values()];
 }
+async function hook(root: string, path: string) {
+  const module = await import(source(resolve(root, path)) ?? path);
+  return module.default?.default ?? module.default;
+}
 async function setup(config: Config, root: string) {
   if (v.list) {
     return;
   }
   for (const path of [config.globalTeardown ?? []].flat()) {
     cleanups.push(async () => {
-      await (await import(resolve(root, path))).default(config);
+      await (
+        await hook(root, path)
+      )(config);
     });
   }
   for (const path of [config.globalSetup ?? []].flat()) {
-    const cleanup = await (await import(resolve(root, path))).default(config);
+    const cleanup = await (await hook(root, path))(config);
     if (typeof cleanup === 'function') {
       cleanups.push(() => cleanup());
     }
@@ -296,7 +329,8 @@ async function configure(resume: boolean) {
   const file =
     v.config ??
     ['ts', 'js', 'mjs', 'cjs', 'mts'].map((ext) => `playwright.config.${ext}`).find((p) => existsSync(p));
-  const config: Config = file ? (await import(pathToFileURL(file).href)).default : {};
+  const loaded = file ? (await import(pathToFileURL(file).href)).default : {};
+  const config: Config = loaded?.default ?? loaded;
   const root = file ? dirname(resolve(file)) : process.cwd();
   if (v['fast-headless']) {
     process.env.MILLWRIGHT_FAST_HEADLESS = '1';
@@ -304,36 +338,68 @@ async function configure(resume: boolean) {
   if (!resume) {
     await setup(config, root);
   }
-  return { root, config };
+  return { root, config: browserConfig(config) };
+}
+function browserConfig(config: Config): Config {
+  if (!v.browser) {
+    return config;
+  }
+  const names = ['chromium', 'firefox', 'webkit'];
+  if (v.browser === 'all') {
+    const projects = (config.projects ?? [{}]).flatMap((p) =>
+      names.map((browserName) => ({
+        ...p,
+        name: [p.name, browserName].filter(Boolean).join('-'),
+        use: { ...p.use, browserName },
+        dependencies: p.dependencies?.map((d) => `${d}-${browserName}`),
+        teardown: p.teardown ? `${p.teardown}-${browserName}` : undefined,
+      })),
+    );
+    return { ...config, projects };
+  }
+  if (!names.includes(v.browser)) {
+    throw Error('Unknown browser ' + v.browser);
+  }
+  return config;
 }
 function reporters(root: string, config: Config): Plan['reporter'] {
   const value = v.reporter ?? config.reporter ?? 'list';
   const entries: Plan['reporter'] = typeof value === 'string' ? value.split(',').map((n) => [n]) : value;
-  return entries.map(([n, o]) => [
-    n.startsWith('.') || existsSync(resolve(root, n)) ? resolve(root, n) : n,
-    o,
-  ]);
+  const require = createRequire(resolve(root, 'package.json'));
+  return entries.map(([n, o]) => {
+    if (['json', 'junit', 'html', 'dot', 'list', 'line', 'null', 'blob', 'github'].includes(n)) {
+      return [n, o];
+    }
+    return [source(resolve(root, n)) ?? require.resolve(n), o];
+  });
+}
+function projectUse(project: Project, root: string) {
+  const use: Use = { ...project.use, configDir: root };
+  if (v.browser && v.browser !== 'all') {
+    use.browserName = v.browser;
+  }
+  if (v.headed) {
+    use.headless = false;
+  }
+  if (v.trace) {
+    use.trace = v.trace;
+  }
+  return use;
 }
 async function jobsFor(config: Config, root: string) {
   const jobs: Job[] = [];
+  const repeats = count(v['repeat-each'] ?? config.repeatEach ?? 1);
   for (const [phase, project] of order(config).entries()) {
     const cwd = resolve(root, project.testDir ?? '.');
-    const use = { ...project.use, configDir: root };
-    if (v.headed) {
-      use.headless = false;
-    }
-    if (v.trace) {
-      use.trace = v.trace;
-    }
-    defaults.set(project.name ?? '', use);
+    defaults.set(project.name ?? '', projectUse(project, root));
     for (const file of await filesFor(project, cwd)) {
       if (!initial.has(file)) {
         initial.set(file, await collect(file, 0));
       }
       const lines = paths(cwd)
-        .filter((p) => p.file === file && p.line)
+        .filter((p) => includes(p, file) && p.line)
         .map((p) => p.line);
-      for (let repeat = 0; repeat < count(v['repeat-each'] ?? config.repeatEach ?? 1); repeat++) {
+      for (let repeat = 0; repeat < repeats; repeat++) {
         jobs.push({ file, phase, project, repeat, lines });
       }
     }
@@ -375,7 +441,9 @@ function buildPlan(groups: Group[], root: string, config: Config) {
     list: !!v.list,
     workers: workers(v.workers ?? config.workers ?? 1),
     reporter: reporters(root, config),
-    maxFailures: count(v['max-failures'] ?? config.maxFailures ?? 0),
+    maxFailures: v.x ? 1 : count(v['max-failures'] ?? config.maxFailures ?? 0),
+    globalTimeout: count(v['global-timeout'] ?? config.globalTimeout ?? 0),
+    failOnFlakyTests: !!(v['fail-on-flaky-tests'] || config.failOnFlakyTests),
     outputDir: resolve(root, v.output ?? config.outputDir ?? 'test-results'),
   };
 }

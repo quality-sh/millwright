@@ -8,6 +8,11 @@ import { PNG } from 'pngjs';
 import pixelmatch from 'pixelmatch';
 import { active, info, type ActiveTest } from './dsl.ts';
 const update = process.argv.includes('--update-snapshots') || process.argv.includes('-u');
+const ignore = process.argv.includes('--ignore-snapshots');
+type Matcher = { isNot: boolean };
+function ignored(matcher: Matcher) {
+  return { pass: !matcher.isNot, message: () => '' };
+}
 const counters = new WeakMap<ActiveTest, number>();
 function autoName(ext: string) {
   const test = info();
@@ -24,9 +29,16 @@ async function atomic(path: string, data: string | Buffer) {
     await rm(tmp, { force: true });
   }
 }
-function snapshot(value: string | Buffer, name: string) {
+function snapshot(
+  this: Matcher,
+  value: string | Buffer,
+  name = autoName(typeof value === 'string' ? 'txt' : 'bin'),
+) {
+  if (ignore) {
+    return ignored(this);
+  }
   const path = info().snapshotPath(name);
-  if (update) {
+  if (update && !this.isNot) {
     const tmp = path + '.' + randomUUID();
     try {
       writeFileSync(tmp, value, { mode: 0o600 });
@@ -88,14 +100,25 @@ function compare(a: PNG, b: PNG, options: Shot) {
     Math.min(options.maxDiffPixels ?? (ratio === undefined ? 0 : Infinity), (ratio ?? 1) * width * height)
   );
 }
-async function screenshot(target: Page | Locator, input: string | Shot = {}, opts: Shot = {}) {
-  const options = typeof input === 'string' ? { ...opts, name: input } : input;
+function shotOptions(input: string | Shot, opts: Shot) {
+  return typeof input === 'string' ? { ...opts, name: input } : input;
+}
+async function screenshot(this: Matcher, target: Page | Locator, input: string | Shot = {}, opts: Shot = {}) {
+  if (ignore) {
+    return ignored(this);
+  }
+  const negative = this.isNot;
+  const write = update && !negative;
+  const options = shotOptions(input, opts);
   const { name = autoName('png'), maxDiffPixels, maxDiffPixelRatio, threshold, ...capture } = options;
   const path = info().snapshotPath(name);
   const expected = await readFile(path).then(
     (data) => PNG.sync.read(data),
     () => undefined,
   );
+  if (!(expected || write)) {
+    return { pass: negative, message: () => `Missing screenshot baseline ${path}` };
+  }
   let last: PNG | undefined;
   let bytes = Buffer.alloc(0);
   const timeout = options.timeout ?? info().expectTimeout;
@@ -112,40 +135,78 @@ async function screenshot(target: Page | Locator, input: string | Shot = {}, opt
     const image = PNG.sync.read(bytes);
     const stable = !!last && compare(last, image, options);
     last = image;
-    return stable && (update || (!!expected && compare(expected, image, options)));
+    return stable && (write || (!!expected && compare(expected, image, options) !== negative));
   }, timeout);
-  if (pass && update) {
+  if (pass && write) {
     await atomic(path, bytes);
   }
   if (!pass) {
     await atomic(info().outputPath('actual', name), bytes);
   }
-  return { pass, message: () => `Screenshot ${path} did not match` };
+  return { pass: pass !== negative, message: () => `Unexpected screenshot comparison: ${path}` };
+}
+type Branch = { label: string; children: Branch[]; indent: number };
+function tree(text: string) {
+  const root: Branch = { label: '', children: [], indent: -1 };
+  const stack = [root];
+  for (const line of text.split('\n')) {
+    const indent = line.search(/\S/);
+    if (indent < 0) {
+      continue;
+    }
+    while (stack[stack.length - 1].indent >= indent) {
+      stack.pop();
+    }
+    const node = { label: line.trim().replace(/:$/, ''), children: [], indent };
+    stack[stack.length - 1].children.push(node);
+    stack.push(node);
+  }
+  return root;
+}
+function labelMatches(expected: string, actual: string) {
+  const match = expected.match(/^(.*?)\/((?:\\.|[^/])+)\/([dgimsuvy]*)(.*)$/);
+  if (!match) {
+    return actual === expected || actual.startsWith(expected + ' ') || actual.startsWith(expected + ':');
+  }
+  const [, prefix, pattern, flags, suffix] = match;
+  if (!actual.startsWith(prefix) || !actual.endsWith(suffix)) {
+    return false;
+  }
+  const value = actual.slice(prefix.length, actual.length - suffix.length).replace(/^"|"$/g, '');
+  return new RegExp(pattern, flags).test(value);
+}
+function subset(expected: Branch, actual: Branch) {
+  let index = 0;
+  for (const child of actual.children) {
+    const next = expected.children[index];
+    if (!next) {
+      break;
+    }
+    if (labelMatches(next.label, child.label) && subset(next, child)) {
+      index++;
+    }
+  }
+  return index === expected.children.length;
 }
 function ariaPattern(expected: string) {
-  const lines = expected
-    .trimEnd()
-    .split('\n')
-    .filter((l) => l.trim());
-  const indent = Math.min(...lines.map((l) => l.search(/\S/)));
-  const value = lines.map((l) => l.slice(indent)).join('\n');
-  const parts = value.split(/(\/(?:\\.|[^/\n])+\/)/g);
-  return new RegExp(
-    '^' +
-      parts
-        .map((s, i) => (i % 2 ? `"?(?:${s.slice(1, -1)})"?` : s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
-        .join('') +
-      '$',
-  );
+  const template = tree(expected);
+  function matches(node: Branch): boolean {
+    return subset(template, node) || node.children.some(matches);
+  }
+  return { lastIndex: 0, test: (actual: string) => matches(tree(actual)) };
 }
 async function aria(
+  this: Matcher,
   target: Locator | Page,
   input: string | RegExp | { name: string; timeout?: number },
   opts: { timeout?: number } = {},
 ) {
+  if (ignore) {
+    return ignored(this);
+  }
   const file =
     typeof input === 'object' && !(input instanceof RegExp) ? info().snapshotPath(input.name) : undefined;
-  if (file && update) {
+  if (file && update && !this.isNot) {
     await atomic(file, await target.ariaSnapshot());
   }
   const expected = file ? await readFile(file, 'utf8') : input;
@@ -155,11 +216,11 @@ async function aria(
     async () => {
       actual = await target.ariaSnapshot();
       pattern.lastIndex = 0;
-      return pattern.test(actual.trim());
+      return pattern.test(actual.trim()) !== this.isNot;
     },
     typeof input === 'object' && 'timeout' in input ? input.timeout : opts.timeout,
   );
-  return { pass, message: () => `Expected ARIA: ${expected}\nReceived: ${actual}` };
+  return { pass: pass !== this.isNot, message: () => `Expected ARIA: ${expected}\nReceived: ${actual}` };
 }
 const real = base.extend({
   toMatchSnapshot: snapshot,

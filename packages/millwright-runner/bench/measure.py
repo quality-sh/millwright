@@ -48,7 +48,7 @@ def overlap(intervals):
     return peak, area / max(1, last - times[0][0]) if times else 0, full
 
 
-def summarize():
+def summarize(stop):
     events = file.with_suffix('.json.events')
     rows = []
     if events.exists():
@@ -58,12 +58,12 @@ def summarize():
             except json.JSONDecodeError:
                 break
     finished = [r for r in rows if 'status' in r]
-    slots = {}
+    attempts_by_id = {}
     for event in rows:
         if 'slot' in event:
-            slots.setdefault(event['slot'], {}).update(event)
-    attempts = [(r.get('start', r['begin']), r.get('start', r['begin']) + r['duration'] if 'duration' in r else stop) for r in slots.values() if 'begin' in r]
-    bodies = [(r['bodyStart'], r.get('bodyEnd', stop)) for r in slots.values() if r.get('bodyStart')]
+            attempts_by_id.setdefault(event['attemptKey'], {}).update(event)
+    attempts = [(r.get('start', r['begin']), r.get('start', r['begin']) + r['duration'] if 'duration' in r else stop) for r in attempts_by_id.values() if 'begin' in r]
+    bodies = [(r['bodyStart'], r.get('bodyEnd', stop)) for r in attempts_by_id.values() if r.get('bodyStart')]
     peak, sustained, full = overlap(attempts)
     body_peak, body_mean, body_full = overlap(bodies)
     durations = sorted(r['duration'] for r in finished)
@@ -76,29 +76,43 @@ def summarize():
                 catalog=rows[0].get('total') if rows else None, verdict=rows[-1].get('verdict') if rows else None)
 
 
-assert read('memory.max') == '8589934592' and read('memory.swap.max') == '0'
-assert read('cpu.max') == '400000 100000'
-peaks = {'node': 0, 'chromium': 0}
-start = time.monotonic()
-child = subprocess.Popen(['timeout','-k','10','240','bash','-ec','echo $$ | sudo tee "$BENCH_CGROUP/cgroup.procs" >/dev/null; exec node "$1/arm.cjs"','bench',str(Path(__file__).parent)])
-try:
-    while child.poll() is None:
-        for key, n in memory().items():
-            peaks[key] = max(peaks[key], n)
-        time.sleep(.1)
-finally:
-    stop = time.time_ns() // 1000000
-    elapsed = time.monotonic() - start
-    subprocess.run(['sudo','tee',str(cg/'cgroup.kill')],input=b'1\n',check=True)
-result = summarize()
-stats = Path(str(file)+'.stats')
-proxy = json.loads(stats.read_text()) if stats.exists() else {}
-oom = counter('memory.events','oom_kill')
-valid = (child.returncode == 0 and not oom and result['peakOverlap'] == w and result['body_peak'] == w
-         and result['passed'] == result['completed'] == result['catalog'] == w and result['verdict']=='passed'
-         and not result['retries'] and not result['skipped'] and min(peaks.values())>0 and (arm=='A' or 'hit' in proxy))
-result.update(arm=arm,W=w,chromium='151.0.7922.34',playwright='1.62.1',elapsed_s=elapsed,rss_peak_bytes=peaks,
-              memory_peak=int(read('memory.peak')),oom_kill=oom,cpu_s=counter('cpu.stat','usage_usec')/1e6,
-              proxy=proxy,valid=valid,exit=child.returncode,tests_min=60*w/elapsed if valid else 0)
-print(result,flush=True)
-file.write_text(json.dumps(result))
+def drain():
+    deadline = time.monotonic() + 5
+    while read('cgroup.procs'):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f'{cg} still populated after kill')
+        time.sleep(.025)
+
+
+def cached(proxy):
+    return proxy.get('hit', 0) > 0 and proxy.get('bytes_saved', 0) > 0
+
+
+if __name__ == '__main__':
+    assert read('memory.max') == '8589934592' and read('memory.swap.max') == '0'
+    assert read('cpu.max') == '400000 100000'
+    peaks = {'node': 0, 'chromium': 0}
+    start = time.monotonic()
+    child = subprocess.Popen(['timeout','-k','10','240','bash','-ec','echo $$ | sudo tee "$BENCH_CGROUP/cgroup.procs" >/dev/null; exec node "$1/arm.cjs"','bench',str(Path(__file__).parent)])
+    try:
+        while child.poll() is None:
+            for key, n in memory().items():
+                peaks[key] = max(peaks[key], n)
+            time.sleep(.1)
+    finally:
+        stop = time.time_ns() // 1000000
+        elapsed = time.monotonic() - start
+        subprocess.run(['sudo','tee',str(cg/'cgroup.kill')],input=b'1\n',check=True)
+        drain()
+    result = summarize(stop)
+    stats = Path(str(file)+'.stats')
+    proxy = json.loads(stats.read_text()) if stats.exists() else {}
+    oom = counter('memory.events','oom_kill')
+    valid = (child.returncode == 0 and not oom and result['peakOverlap'] == w and result['body_peak'] == w
+             and result['passed'] == result['completed'] == result['catalog'] == w and result['verdict']=='passed'
+             and not result['retries'] and not result['skipped'] and min(peaks.values())>0 and (arm=='A' or cached(proxy)))
+    result.update(arm=arm,W=w,chromium='151.0.7922.34',playwright='1.62.1',elapsed_s=elapsed,rss_peak_bytes=peaks,
+                  memory_peak=int(read('memory.peak')),oom_kill=oom,cpu_s=counter('cpu.stat','usage_usec')/1e6,
+                  proxy=proxy,valid=valid,exit=child.returncode,tests_min=60*w/elapsed if valid else 0)
+    print(result,flush=True)
+    file.write_text(json.dumps(result))

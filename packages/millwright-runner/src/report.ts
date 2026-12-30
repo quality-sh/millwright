@@ -82,7 +82,8 @@ async function html(results: Result[], options?: object) {
 async function create(plan: Plan, name: string, options?: object) {
   const results: Result[] = [];
 
-  const custom: Reporter = name.startsWith('/') ? new (await import(name)).default(options) : {};
+  const module = name.startsWith('/') ? await import(name) : undefined;
+  const custom: Reporter = module ? new (module.default?.default ?? module.default)(options) : {};
   custom.onBegin?.(plan, { allTests: () => plan.groups.flatMap((g) => g.tests) });
   return {
     begin(id: Identity) {
