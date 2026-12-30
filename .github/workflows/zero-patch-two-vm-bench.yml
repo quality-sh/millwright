@@ -6,6 +6,10 @@ on:
         description: Compare packed fixed, AIMD and frozen joint scheduling on matched Grafana queues
         type: boolean
         default: false
+      diagnose:
+        description: With joint enabled, cross the previous and current adaptive runners with both workloads
+        type: boolean
+        default: false
 concurrency: mw-bench-named-tunnel
 permissions:
   contents: read
@@ -102,6 +106,19 @@ jobs:
           cd packages/millwright-runner
           node --test bench/joint.test.mjs
           python3 -B -m unittest discover -s test -p bench_test.py
+      - name: Build the previous successful adaptive runner in isolation
+        if: inputs.joint && inputs.diagnose
+        run: |
+          sha=064a2173af9195cf8729fdf5492be62583fa2c64
+          git fetch --depth=1 origin "$sha"
+          git worktree add --detach "$RUNNER_TEMP/previous" "$sha"
+          cd "$RUNNER_TEMP/previous"
+          test "$(git rev-parse HEAD)" = "$sha"
+          npm ci --prefix packages/millwright-runner
+          npm ci
+          npm run build
+          cargo build --locked --release -p millwright-engine -p millwright-scheduler
+          for bin in mw-cdp-shim mw-asset-proxy millwright-sched; do test -x "target/release/$bin"; done
       - name: Build the pinned patched baseline
         if: ${{ !inputs.joint }}
         run: |
@@ -127,6 +144,7 @@ jobs:
         env:
           CF_BENCH_AUTH: ${{ secrets.CF_BENCH_AUTH }}
           MW_JOINT_MATRIX: ${{ inputs.joint && '1' || '0' }}
+          MW_DIAGNOSE: ${{ inputs.joint && inputs.diagnose && '1' || '0' }}
         run: |
           unset GH_TOKEN
           export MW_SHOWDOWN=1

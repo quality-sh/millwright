@@ -69,7 +69,7 @@ def summarize(stop, total=w):
     body_peak, body_mean, body_full = overlap(bodies)
     durations = sorted(r['duration'] for r in finished)
     keys = rows[0].get('keys') if rows else None
-    paired = env.get('MW_SUITE') == 'joint'
+    paired = env.get('MW_SUITE') in ('joint', 'single')
     matched = not paired or (keys and len(keys) == total and set(keys) == set(attempts_by_id)
                              and rows[0].get('workers') == w)
     def quantile(p):
@@ -121,7 +121,7 @@ if __name__ == '__main__':
         elapsed = time.monotonic() - start
         subprocess.run(['sudo','tee',str(cg/'cgroup.kill')],input=b'1\n',check=True)
         drain()
-    result = summarize(stop, 129 if env.get('MW_SUITE') == 'joint' else w)
+    result = summarize(stop, {'joint':129,'single':128}.get(env.get('MW_SUITE'), w))
     stats = Path(str(file)+'.stats')
     proxy = json.loads(stats.read_text()) if stats.exists() else {}
     oom = counter('memory.events','oom_kill')

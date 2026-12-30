@@ -50,11 +50,22 @@ for W in $widths; do
       64) arms='D J C' ;;
       128) arms='J C D' ;;
     esac
+    if [[ ${MW_DIAGNOSE:-0} == 1 ]]; then
+      case "$W" in
+        32) arms='S N M D J' ;;
+        64) arms='D M J N S' ;;
+        128) arms='J M S D N' ;;
+      esac
+    fi
   elif [[ $W == 3 ]]; then
     arms='A B C'
     export MW_SUITE=full
   fi
   for ARM in $arms; do
+    if [[ ${MW_DIAGNOSE:-0} == 1 ]]; then
+      export MW_SUITE=joint
+      if [[ $ARM == S || $ARM == N ]]; then export MW_SUITE=single; fi
+    fi
     export W ARM BENCH_CGROUP="/sys/fs/cgroup/mw-$GITHUB_RUN_ID-$W-$ARM" MW_RESULT="/tmp/mw-results/$W-$ARM.json"
     sudo mkdir "$BENCH_CGROUP"
     echo 8589934592 | sudo tee "$BENCH_CGROUP/memory.max"
@@ -73,10 +84,14 @@ rows = [json.loads(p.read_text()) for p in Path('/tmp/mw-results').glob('*.json'
 showdown = os.getenv('MW_SHOWDOWN') == '1'
 expected = {(w,a) for w in [16,32,64,128] for a in ('APBC' if showdown else 'ABC')}
 if os.getenv('MW_JOINT_MATRIX') == '1':
-    expected = {(w,a) for w in (32,64,128) for a in 'CDJ'}
-    assert len({r['catalog_hash'] for r in rows}) == 1 and all(r['catalog'] == 129 for r in rows)
+    arms = 'SNMDJ' if os.getenv('MW_DIAGNOSE') == '1' else 'CDJ'
+    expected = {(w,a) for w in (32,64,128) for a in arms}
+    for suite, size in [('joint',129),('single',128)]:
+        selected = [r for r in rows if r['suite'] == suite]
+        if not selected and suite == 'single' and 'S' not in arms: continue
+        assert len({r['catalog_hash'] for r in selected}) == 1 and all(r['catalog_hash'] and r['catalog'] == size for r in selected)
     assert all(Path(f"/tmp/mw-results/{w}-J.json.joint").exists() for w in (32,64,128))
-    assert all(any(r['arm'] == arm and r['body_peak'] > 0 for r in rows) for arm in 'CDJ'), "No test body reached for at least one scheduler"
+    assert all(any(r['arm'] == arm and r['body_peak'] > 0 for r in rows) for arm in arms), "No test body reached for at least one scheduler"
 elif showdown:
     expected.update((3,a) for a in 'ABC')
 assert {(r['W'],r['arm']) for r in rows} == expected

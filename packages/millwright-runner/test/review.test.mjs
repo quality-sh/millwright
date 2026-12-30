@@ -78,6 +78,27 @@ test('step',async()=>{
   assert.equal(p.run().code, 0);
   assert.deepEqual(JSON.parse(p.read('step')), [3, 'not configured']);
 });
+test('benchmark reporter separates browser loss from timeouts without copying credentials', t => {
+  const dir = mkdtempSync(resolve('reporter-'));
+  const prev = process.env.MW_RESULT;
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+    if (prev === undefined) delete process.env.MW_RESULT;
+    else process.env.MW_RESULT = prev;
+  });
+  process.env.MW_RESULT = resolve(dir, 'result.json');
+  const reporter = new Reporter();
+  reporter.onError({message: 'browserContext.newPage: Target page, context or browser has been closed; secret'});
+  reporter.onError({message: 'page.goto: Timeout 30000ms exceeded at https://secret'});
+  const data = readFileSync(process.env.MW_RESULT + '.events', 'utf8');
+  assert.doesNotMatch(data, /secret/);
+  const [closed, timeout] = data.trim().split('\n').map(s => JSON.parse(s).diagnostic);
+  assert.equal(closed.kind, 'target closed');
+  assert.equal(closed.operation, 'browserContext.newPage');
+  assert.equal(timeout.operation, 'page.goto');
+  assert.equal(timeout.timeout_ms, 30000);
+});
+
 test('benchmark reporter pairs start, hooks and end across slot reuse', (t) => {
   const prev = process.env.MW_RESULT;
   const dir = mkdtempSync(resolve('reporter-'));
