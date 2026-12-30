@@ -76,6 +76,7 @@ if os.getenv('MW_JOINT_MATRIX') == '1':
     expected = {(w,a) for w in (32,64,128) for a in 'CDJ'}
     assert len({r['catalog_hash'] for r in rows}) == 1 and all(r['catalog'] == 129 for r in rows)
     assert all(Path(f"/tmp/mw-results/{w}-J.json.joint").exists() for w in (32,64,128))
+    assert all(any(r['arm'] == arm and r['body_peak'] > 0 for r in rows) for arm in 'CDJ'), "No test body reached for at least one scheduler"
 elif showdown:
     expected.update((3,a) for a in 'ABC')
 assert {(r['W'],r['arm']) for r in rows} == expected

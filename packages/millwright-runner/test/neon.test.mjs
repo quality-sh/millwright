@@ -28,6 +28,16 @@ function project(t, source) {
   return { cwd, run };
 }
 
+test('project use supplies a custom worker option without registering a test fixture', (t) => {
+  const { cwd, run } = project(t, `
+    const test = base.extend({ rootDirOption: ['default', { option: true, scope: 'worker' }] });
+    test('configured', ({ rootDirOption }) => expect(rootDirOption).toBe('configured'));
+  `);
+  writeFileSync(join(cwd, 'playwright.config.cjs'), "module.exports={use:{rootDirOption:'configured'}}");
+  const result = run();
+  assert.equal(result.code, 0, result.results[0]?.error?.message);
+});
+
 test('nonparallel file keeps nested serial segments in order and retries the failing policy', (t) => {
   const { run } = project(
     t,

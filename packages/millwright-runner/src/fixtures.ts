@@ -348,13 +348,17 @@ async function requestContext(options?: Parameters<typeof request.newContext>[0]
   });
 }
 const api = browserAPI();
-function builtins(options: Use): Values {
+function builtins(options: Use, definitions: Definitions): Values {
+  const configured = { ...options };
+  for (const [name, [first]] of definitions) {
+    if (tuple(first) && first[1].option) delete configured[name];
+  }
   return {
     browserName: 'chromium',
     playwright: api,
     ...Object.fromEntries(contextKeys.map((key) => [key, undefined])),
     contextOptions: undefined,
-    ...options,
+    ...configured,
     browser: [
       async ({}, use: Provide<Browser>) => {
         const browser = await step('Launch browser', 'pw:api', () => browserFor(options));
@@ -548,7 +552,7 @@ export class Fixtures {
     this.worker = worker;
     this.info = info;
     this.options = options;
-    for (const [name, value] of Object.entries(builtins(options))) {
+    for (const [name, value] of Object.entries(builtins(options, definitions))) {
       this.definitions.set(name, [value]);
     }
     for (const [name, values] of definitions) {
