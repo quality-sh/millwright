@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { rm } from 'node:fs/promises';
 import type { Video } from 'playwright-core';
 import {
@@ -247,6 +248,7 @@ function factory(value: unknown): value is Factory {
 function tuple(value: unknown): value is [unknown, { scope?: string; auto?: boolean; option?: boolean }] {
   return Array.isArray(value) && value.length === 2 && value[1] !== null && typeof value[1] === 'object';
 }
+export const fixtureScope = new AsyncLocalStorage<Scope>();
 export class Scope {
   closed = false;
   cache = new Map<string, unknown>();
@@ -270,18 +272,20 @@ export class Scope {
     const ready = Promise.withResolvers<unknown>();
     const release = Promise.withResolvers<void>();
     let called = false;
-    const done = Promise.resolve().then(() =>
-      fn(
-        args,
-        async (value) => {
-          if (called) {
-            throw Error('Cannot provide fixture value for the second time');
-          }
-          called = true;
-          ready.resolve(value);
-          await release.promise;
-        },
-        info,
+    const done = fixtureScope.run(this, () =>
+      Promise.resolve().then(() =>
+        fn(
+          args,
+          async (value) => {
+            if (called) {
+              throw Error('Cannot provide fixture value for the second time');
+            }
+            called = true;
+            ready.resolve(value);
+            await release.promise;
+          },
+          info,
+        ),
       ),
     );
     done.then(() => ready.reject(Error(`use() was not called in fixture "${name.split(':')[0]}"`)), ready.reject);

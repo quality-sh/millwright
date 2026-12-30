@@ -584,6 +584,20 @@ export async function discover(): Promise<Plan> {
     return { ...buildPlan([], root, config), error: error instanceof Error ? error : Error(String(error)) };
   }
 }
+function selectJobs(jobs: Job[], initial: Map<string, Spec[]>, focused: boolean) {
+  const create = (job: Job) => groupsFor(job, initial.get(job.file) ?? [], focused);
+  const groups = jobs.flatMap(create);
+  const prerequisites = new Set(jobs.filter((j) => prerequisite(j.project)).map((j) => j.phase));
+  if (groups.some((g) => !prerequisites.has(g.phase))) {
+    return groups;
+  }
+  return jobs
+    .filter(({ file, project }) => {
+      const inputs = paths(resolve(project.rootDir ?? '.', project.testDir ?? '.'));
+      return !inputs.length || inputs.some((p) => includes(p, file));
+    })
+    .flatMap((job) => create({ ...job, project: { ...job.project, dependency: false } }));
+}
 async function collectPlan(config: Config, root: string) {
   const initial = new Map<string, Spec[]>();
   const jobs = await jobsFor(config, root, initial);
@@ -591,10 +605,7 @@ async function collectPlan(config: Config, root: string) {
   if (focused && (config.forbidOnly || v['forbid-only'])) {
     throw Error('Focused tests forbidden');
   }
-  const groups = shard(
-    jobs.flatMap((job) => groupsFor(job, initial.get(job.file) ?? [], focused)),
-    config,
-  );
+  const groups = shard(selectJobs(jobs, initial, focused), config);
   if (!groups.length && !v['pass-with-no-tests'] && !v['only-changed'] && !v.shard && !config.shard) {
     throw Error(
       'No tests found' +

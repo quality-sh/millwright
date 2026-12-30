@@ -384,3 +384,35 @@ test('output retention is bounded without losing the next test and line retries 
   assert.deepEqual(report.suites[0].specs[0].tests[0].results[0].stdout, []);
   assert.deepEqual(report.suites[0].specs[1].tests[0].results[0].stdout, [{ text: 'next\n' }]);
 });
+
+test('worker teardown output is visible without attaching it to the final test', (t) => {
+  const p = project(t);
+  p.write(
+    'a.spec.ts',
+    `import {test as base} from '@playwright/test';const test=base.extend({worker:[async({},use)=>{await use(1);console.log('worker done')},{auto:true,scope:'worker'}]});test('one',()=>{});test('two',()=>{});`,
+  );
+  const r = p.run([], { PW_TEST_REPORTER: 'json', PLAYWRIGHT_JSON_OUTPUT_NAME: 'result.json' });
+  assert.match(r.stdout, /worker done/);
+  assert.deepEqual(
+    read(p.read('result.json')).results.map((x) => x.stdout),
+    [[], []],
+  );
+});
+
+test('focused dependency can be selected on its own', (t) => {
+  const p = project(t);
+  p.write(
+    'playwright.config.cjs',
+    `module.exports={projects:[{name:'setup',testMatch:'setup.ts'},{name:'main',dependencies:['setup']}]}`,
+  );
+  p.write(
+    'setup.ts',
+    `import {test} from '@playwright/test';test('excluded',()=>{throw Error()});test.only('focus',()=>{})`,
+  );
+  p.write('a.spec.ts', `import {test} from '@playwright/test';test('main',()=>{})`);
+  const r = p.run(['--reporter=json']);
+  assert.deepEqual(
+    read(r.stdout).results.map((x) => x.title),
+    ['focus'],
+  );
+});

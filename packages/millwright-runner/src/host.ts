@@ -19,7 +19,7 @@ import { join } from 'node:path';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { isolateEnv, loadingEnv } from './isolation.ts';
 import { pool } from './client.ts';
-import { Fixtures, Scope } from './fixtures.ts';
+import { Fixtures, Scope, fixtureScope } from './fixtures.ts';
 import { discover, initialize, finish, defaults, type Case, type Plan } from './plan.ts';
 
 export type Attempt = { id: Identity; test: Case; next: number };
@@ -236,6 +236,14 @@ class Slot {
 }
 let plan: Plan;
 const slots = new Map<number, Slot>();
+function outputOwner() {
+  const owner = active.getStore(),
+    scope = fixtureScope.getStore();
+  if (owner && scope?.closed && slots.get(owner.parallelIndex)?.scope === scope) {
+    return;
+  }
+  return owner?.attemptId;
+}
 async function handle(request: Request): Promise<Reply> {
   if (request.kind === 'discover' || request.kind === 'resume') {
     plan = await discover();
@@ -297,7 +305,7 @@ for (const stream of ['stdout', 'stderr'] as const) {
     }
     const done = typeof encoding === 'function' ? encoding : callback;
     parentPort?.postMessage({
-      event: { kind: 'output', stream, chunk, attemptId: active.getStore()?.attemptId },
+      event: { kind: 'output', stream, chunk, attemptId: outputOwner() },
     });
     if (done) {
       process.nextTick(done);

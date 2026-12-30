@@ -1,6 +1,6 @@
 # Playwright upstream runner matrix
 
-Run from this directory on Linux, Node 22.22.0, in a checkout with no hidden path components. The candidate matches absolute paths with minimatch and skips dot directories.
+Run from this directory on Linux, Node 22.22.0, in a checkout with no hidden path components. The candidate matches paths relative to the test directory. Discovery respects `.gitignore` by default when `testDir` is implicit.
 
 ```sh
 taskset -c 2,3 bash setup.sh
@@ -12,9 +12,10 @@ taskset -c 2,3 node score.mjs results
 Omit the stems for all files. Use `xvfb-run -a` for headed cases. Use a fresh working directory per shard; `SHARD` is zero-based and `SHARDS` defaults to 1. The workflow uses 20 shards. To reproduce a complete report:
 
 ```sh
-gh run download "$RUN" --pattern 'pw-*' --dir /tmp/mw-pw-upstream-baseline
-cp -n /tmp/mw-pw-upstream-baseline/pw-*/* /tmp/mw-pw-upstream-baseline/
-taskset -c 2,3 node score.mjs /tmp/mw-pw-upstream-baseline "https://github.com/quality-sh/millwright/actions/runs/$RUN" > BASELINE.md
+out=$(mktemp -d)
+gh run download "$RUN" --pattern 'pw-*' --dir "$out"
+cp -n "$out"/pw-*/* "$out"/
+taskset -c 2,3 node score.mjs "$out" "https://github.com/quality-sh/millwright/actions/runs/$RUN" > "$out/report.md"
 ```
 
 ## Boundary

@@ -1,10 +1,10 @@
-import { Module, stripTypeScriptTypes, registerHooks, createRequire, findPackageJSON } from 'node:module';
+import { Module, registerHooks, createRequire, findPackageJSON } from 'node:module';
 import { compileFunction, constants } from 'node:vm';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { dirname, resolve, isAbsolute } from 'node:path';
 import { statSync, readFileSync } from 'node:fs';
 import { getTsconfig, createPathsMatcher, parseTsconfig } from 'get-tsconfig';
-import { parse } from 'acorn';
+import { parse, tokenizer } from 'acorn';
 import { collection, Suite, type Spec } from './dsl.ts';
 import './entry.ts';
 const entry = new URL('./entry.ts', import.meta.url).href;
@@ -74,35 +74,31 @@ function project(name: string, parent: string | undefined) {
 }
 function syntax(text: string) {
   try {
-    const tokens: string[] = [];
-    const tree = parse(text, {
-      ecmaVersion: 'latest',
-      sourceType: 'module',
-      onToken: (t) => tokens.push(t.type.label === 'name' ? text.slice(t.start, t.end) : t.type.label),
-    });
-    const esm = tree.body.some((n) => n.type === 'ImportDeclaration' || n.type.startsWith('Export'));
+    const tokens = Array.from(tokenizer(text, { ecmaVersion: 'latest', sourceType: 'module' }), (t) =>
+      t.type.label === 'name' ? text.slice(t.start, t.end) : t.type.label,
+    );
     const require =
       tokens.some((t, i) => t === 'require' && tokens[i + 1] === '(' && tokens[i - 1] !== '.') &&
       !tokens.some((t, i) => t === 'require' && ['const', 'let', 'var', 'import', 'as'].includes(tokens[i - 1]));
-    return { esm, require };
+    const esm = tokens.some((t, i) => t === 'export' || (t === 'import' && tokens[i + 1] !== '('));
+    return { require, esm };
   } catch {
     return;
   }
 }
 function transform(file: string, text: string) {
-  let source = text,
-    parsed = syntax(text);
-  if (!parsed && /\.tsx?$/.test(file)) {
-    source = stripTypeScriptTypes(text);
-    parsed = syntax(source);
-  }
+  const parsed = syntax(text);
   if (!parsed?.esm && !file.endsWith('x')) {
     return;
   }
   const prelude = parsed?.require
     ? `import {createRequire as mwCreateRequire} from 'node:module';const require=mwCreateRequire(import.meta.url);`
     : '';
-  return { format: 'module', source: prelude + source, shortCircuit: true };
+  return {
+    format: /\.tsx?$/.test(file) ? 'module-typescript' : 'module',
+    source: prelude + text,
+    shortCircuit: true,
+  };
 }
 export function install() {
   return registerHooks({
@@ -147,11 +143,18 @@ function commonJS(file: string) {
   const pkg = findPackageJSON(pathToFileURL(file));
   const text = readFileSync(file, 'utf8');
   const parsed = syntax(text);
-  if (parsed?.require && !parsed.esm) {
-    return true;
-  }
   if (parsed?.esm) {
-    return false;
+    try {
+      const tree = parse(text, { ecmaVersion: 'latest', sourceType: 'module' });
+      if (tree.body.some((n) => n.type === 'ImportDeclaration' || n.type.startsWith('Export'))) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  if (parsed?.require) {
+    return true;
   }
   return !pkg || JSON.parse(readFileSync(pkg, 'utf8')).type !== 'module';
 }
