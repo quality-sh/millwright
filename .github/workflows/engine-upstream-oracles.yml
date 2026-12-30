@@ -71,3 +71,16 @@ jobs:
           name: evidence-${{ matrix.shard }}
           path: evidence/*.json
           if-no-files-found: error
+  score:
+    needs: verify
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: evidence-*
+          path: reports
+      - run: node conformance/engine-oracles/score.mjs reports

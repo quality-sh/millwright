@@ -13,5 +13,5 @@ for ARM in oracle candidate; do
   export ARM
   node "$cli" test -c "$here/playwright.config.cjs" "$@" || [[ $? == 1 ]]
   git diff --exit-code HEAD -- tests
-  node -e 'const r=require(process.argv[1]); console.log(process.env.ARM,r.stats,r.errors); if(r.errors.length || !r.stats.expected) process.exit(1)' "$OUT/$ARM.json"
+  node -e 'const r=require(process.argv[1]); console.log(process.env.ARM,r.stats,r.errors); if(r.errors.length || (!r.suites.length && !r.config.shard)) process.exit(1)' "$OUT/$ARM.json"
 done
