@@ -377,11 +377,14 @@ impl Page {
             slot,
         };
         let handle = page.create(false).await?;
-        page.switch(&handle).await?;
+        page.attach(&handle).await?;
         Ok(page)
     }
     pub async fn create(&self, window: bool) -> Result<String> {
         let mut params = json!({"url":"about:blank","newWindow":window});
+        if self.packed() && self.handle.is_empty() {
+            params["newWindow"] = json!(true);
+        }
         if !self.packed() {
             params["browserContextId"] = json!(self.context);
         }
@@ -409,6 +412,20 @@ impl Page {
         self.dialog_session().map(|(_, d)| d)
     }
     pub async fn switch(&mut self, handle: &str) -> Result {
+        self.attach(handle).await?;
+        self.activate().await
+    }
+    async fn activate(&self) -> Result {
+        self.cdp
+            .send(
+                "Target.activateTarget",
+                json!({"targetId":self.handle}),
+                None,
+            )
+            .await?;
+        Ok(Value::Null)
+    }
+    async fn attach(&mut self, handle: &str) -> Result {
         let handles = self.handles();
         if !handles.iter().any(|h| h == handle) {
             return Err(Fault::new("no such window"));
@@ -449,12 +466,18 @@ impl Page {
                         .map(proxy::Site::network_rules),
                 )
                 .await?;
+            if self.packed() {
+                self.cdp
+                    .send(
+                        "Emulation.setFocusEmulationEnabled",
+                        json!({"enabled":true}),
+                        Some(sid),
+                    )
+                    .await?;
+            }
             self.attached.insert(handle.into(), sid.into());
             sid.to_owned()
         };
-        self.cdp
-            .send("Target.activateTarget", json!({"targetId":handle}), None)
-            .await?;
         self.handle = handle.into();
         self.sid = sid;
         Ok(Value::Null)
@@ -767,8 +790,16 @@ impl Page {
             }
             loop {
                 match loads.recv().await {
-                    CdpEvent::Loaded | CdpEvent::Dialog => break,
-                    CdpEvent::Interactive if self.strategy == LoadStrategy::Eager => break,
+                    CdpEvent::Dialog => break,
+                    CdpEvent::Interactive if self.strategy != LoadStrategy::Eager => continue,
+                    CdpEvent::Loaded | CdpEvent::Interactive
+                        if !self.loading()
+                            && r["loaderId"]
+                                .as_str()
+                                .is_none_or(|loader| self.loader().as_deref() == Some(loader)) =>
+                    {
+                        break
+                    }
                     CdpEvent::ChildLoaded if entry.is_some() && !self.loading() => {
                         let history = self.call("Page.getNavigationHistory", json!({})).await?;
                         if let Some(index) = history["currentIndex"].as_u64() {
@@ -907,6 +938,9 @@ impl Root {
         let (tx, rx) = mpsc::channel(2);
         let warmer = cdp.clone();
         tokio::spawn(async move {
+            if proxy.as_ref().is_some_and(|p| p.limit.is_some()) {
+                return;
+            }
             while let Ok(permit) = tx.reserve().await {
                 match Page::open(
                     warmer.clone(),
@@ -1001,18 +1035,22 @@ impl Pool {
             .flatten()
         {
             if page.handles().contains(&page.handle) {
+                drop(root);
+                page.activate().await?;
                 return Ok(page);
             }
         }
         let cdp = root.cdp.clone();
         drop(root);
-        tokio::spawn(Page::open(
+        let page = tokio::spawn(Page::open(
             cdp,
             self.proxy.as_ref().map(proxy::Proxy::site),
             options,
         ))
         .await
-        .map_err(Fault::internal)?
+        .map_err(Fault::internal)??;
+        page.activate().await?;
+        Ok(page)
     }
 }
 

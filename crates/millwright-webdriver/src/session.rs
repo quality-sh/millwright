@@ -437,6 +437,9 @@ impl Session {
     async fn actions(&mut self, b: &Value) -> Result {
         let sources = b["actions"].as_array().ok_or_else(invalid)?;
         actions::validate(sources, &mut self.sources)?;
+        if self.page.packed() {
+            self.page.call("Page.bringToFront", json!({})).await?;
+        }
         self.input.begin_sequence();
         let mut released = false;
         let mut tick = 0usize;
@@ -702,6 +705,9 @@ impl Session {
             )
             | ("POST", ["element", id, op @ "clear"]) => self.dom(op, &b, id, "").await,
             ("POST", ["element", id, "click"]) => {
+                if p.packed() {
+                    p.call("Page.bringToFront", json!({})).await?;
+                }
                 let pos = self.dom("click", &b, id, "").await?;
                 if pos.is_null() {
                     return Ok(Value::Null);

@@ -384,3 +384,32 @@ async fn packed_frame_is_configured_before_resume() {
     );
     assert!(requests.try_recv().is_err());
 }
+
+#[tokio::test(start_paused = true)]
+async fn navigation_ignores_previous_document_load() {
+    let (page, mut requests, state, events) = closing_page();
+    let peer = tokio::spawn(async move {
+        let (_, reply) = requests.recv().await.unwrap();
+        state.lock().unwrap().event(
+            "Page.frameNavigated",
+            "s",
+            &json!({"frame":{"id":"a","loaderId":"old"}}),
+        );
+        events.send("s", CdpEvent::Loaded);
+        reply.send(Ok(json!({"loaderId":"new"}))).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        state.lock().unwrap().event(
+            "Page.frameNavigated",
+            "s",
+            &json!({"frame":{"id":"a","loaderId":"new"}}),
+        );
+        events.send("s", CdpEvent::Loaded);
+        requests.recv().await;
+    });
+    page.navigate("Page.navigate", json!({}), Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(page.loader().as_deref(), Some("new"));
+    drop(page);
+    peer.await.unwrap();
+}

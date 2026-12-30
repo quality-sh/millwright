@@ -294,8 +294,15 @@ impl Input {
         };
         let active = matches!(event, "touchStart" | "touchMove");
         if event == "touchStart" {
-            self.next_touch += 1;
+            if !self
+                .pointers
+                .values()
+                .any(|pointer| pointer.touch_target.as_deref() == Some(&p.handle))
+            {
+                self.next_touch = 0;
+            }
             self.current.touch_id = self.next_touch;
+            self.next_touch += 1;
         }
         let mut points = Vec::new();
         if active {
@@ -310,6 +317,9 @@ impl Input {
                 points.push(point);
             }
             points.sort_by_key(|pt| pt["id"].as_u64());
+            if let [point] = points.as_mut_slice() {
+                point.as_object_mut().ok_or_else(invalid)?.remove("id");
+            }
         }
         p.call(
             "Input.dispatchTouchEvent",
