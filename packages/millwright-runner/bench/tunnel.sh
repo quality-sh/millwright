@@ -10,6 +10,7 @@ for attempt in {1..3}; do
     if ! kill -0 "$relay" 2>/dev/null; then break; fi
     if grep -Eo 'https://[a-z0-9.-]+\.trycloudflare\.com' "$log" > /tmp/candidate.txt; then
       TARGET_URL=$(node "$GITHUB_WORKSPACE/bench/quick-tunnel.mjs" /tmp/candidate.txt)
+      sleep 20
       if bash "$GITHUB_WORKSPACE/packages/millwright-runner/bench/health.sh" "$TARGET_URL" 45; then
         printf '%s\n' "$TARGET_URL" > /tmp/tunnel-handoff/url.txt
         exit 0
