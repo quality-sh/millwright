@@ -49,6 +49,7 @@ def overlap(intervals):
 
 
 def summarize(stop):
+    total = 192 if env.get('MW_SUITE') == 'waves' else w
     events = file.with_suffix('.json.events')
     rows = []
     if events.exists():
@@ -70,10 +71,10 @@ def summarize(stop):
     def quantile(p):
         return durations[math.ceil(p * len(durations)) - 1] if durations else None
     return dict(cases=[dict(title=r.get('title'), status=r['status']) for r in finished],
-                complete_intervals=len(attempts_by_id) == w and all(
+                complete_intervals=len(attempts_by_id) == total and all(
                     'begin' in r and 'duration' in r and r.get('bodyEnd', 0) > r.get('bodyStart', stop)
                     for r in attempts_by_id.values()),
-                passed=sum(r['status']=='passed' for r in finished), total=w, completed=len(finished),
+                passed=sum(r['status']=='passed' for r in finished), total=total, completed=len(finished),
                 peakOverlap=peak, sustained=sustained, full_ms=full, body_peak=body_peak,
                 body_mean=body_mean, body_full_ms=body_full, p50=quantile(.5), p95=quantile(.95),
                 retries=sum(r.get('retry',0)>0 for r in finished), skipped=sum(r['status']=='skipped' for r in finished),
@@ -97,9 +98,14 @@ if __name__ == '__main__':
     assert read('cpu.max') == '400000 100000'
     peaks = {'node': 0, 'chromium': 0}
     start = time.monotonic()
-    child = subprocess.Popen(['timeout','-k','10','240','bash','-ec','echo $$ | sudo tee "$BENCH_CGROUP/cgroup.procs" >/dev/null; exec node "$1/arm.cjs"','bench',str(Path(__file__).parent)])
+    limit = '480' if env.get('MW_SUITE') == 'waves' else '240'
+    child = subprocess.Popen(['timeout','-k','10',limit,'bash','-ec','echo $$ | sudo tee "$BENCH_CGROUP/cgroup.procs" >/dev/null; exec node "$1/arm.cjs"','bench',str(Path(__file__).parent)])
+    samples = []
     try:
         while child.poll() is None:
+            if env.get('MW_SHADOW') == '1':
+                samples.append(dict(cpu_us=counter('cpu.stat','usage_usec'),
+                                    memory=int(read('memory.current')), at=time.time_ns() // 1000000))
             for key, n in memory().items():
                 peaks[key] = max(peaks[key], n)
             time.sleep(.1)
@@ -109,14 +115,17 @@ if __name__ == '__main__':
         subprocess.run(['sudo','tee',str(cg/'cgroup.kill')],input=b'1\n',check=True)
         drain()
     result = summarize(stop)
+    if samples:
+        file.with_suffix('.samples').write_text(json.dumps(samples))
+        result['deadlines'] = env['MW_DEADLINES']
     stats = Path(str(file)+'.stats')
     proxy = json.loads(stats.read_text()) if stats.exists() else {}
     oom = counter('memory.events','oom_kill')
     valid = (child.returncode == 0 and not oom and result['peakOverlap'] == w and result['body_peak'] == w
-             and result['passed'] == result['completed'] == result['catalog'] == w and result['verdict']=='passed'
+             and result['passed'] == result['completed'] == result['catalog'] == result['total'] and result['verdict']=='passed'
              and not result['retries'] and not result['skipped'] and min(peaks.values())>0 and result['complete_intervals'] and (arm in ('A', 'P') or cached(proxy)))
     result.update(suite=env.get('MW_SUITE','scale'),arm=arm,W=w,chromium='151.0.7922.34',playwright='1.62.1',elapsed_s=elapsed,rss_peak_bytes=peaks,
                   memory_peak=int(read('memory.peak')),oom_kill=oom,cpu_s=counter('cpu.stat','usage_usec')/1e6,
-                  proxy=proxy,valid=valid,exit=child.returncode,tests_min=60*w/elapsed if valid else 0)
+                  proxy=proxy,valid=valid,exit=child.returncode,tests_min=60*result['total']/elapsed if valid else 0)
     print(result,flush=True)
     file.write_text(json.dumps(result))

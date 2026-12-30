@@ -30,7 +30,9 @@ async function main() {
   delete env.ADMIN_PASSWORD;
   const args = invocation(env);
   args.push('datasourceConfigPage.spec.ts', `--workers=${W}`, '--retries=0', `--reporter=${join(__dirname, 'reporter.cjs')}`);
-  if (env.MW_SUITE !== 'full') {
+  if (env.MW_SUITE === 'waves') {
+    args.push('--repeat-each=64');
+  } else if (env.MW_SUITE !== 'full') {
     args.push('--grep', '^.*invalid credentials should return an error$', `--repeat-each=${W}`);
   }
   const child = spawn(process.execPath, args, { env, stdio: ['ignore', 'ignore', 'pipe'] });

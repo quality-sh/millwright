@@ -1,5 +1,6 @@
 const { appendFileSync } = require('node:fs');
 function emit(event) {
+  if (process.env.MW_SHADOW === '1') event.received = Date.now();
   appendFileSync(process.env.MW_RESULT + '.events', JSON.stringify(event) + '\n');
 }
 function attemptKey(test, result) {
@@ -9,7 +10,11 @@ function diagnostic(error) {
   if (!error) { return; }
   const frames = String(error.stack).match(/[\w.-]+\.(?:ts|js|cjs):\d+:\d+/g);
   const kinds = ['Timeout', 'fixture', 'Cannot read', 'browser closed', 'net::ERR', 'Expected', 'not a function', 'ECONNREFUSED'];
-  return { kind: kinds.find(k => error.message?.includes(k)) ?? 'other', frames: frames?.slice(0, 5) };
+  const operations = ['page.goto', 'page.waitForLoadState', 'browserContext.newPage',
+    'browser.newContext', 'apiRequestContext.get', 'apiRequestContext.post',
+    'locator.fill', 'locator.click', 'locator.waitFor', 'Test timeout'];
+  const operation = operations.find(k => error.message?.includes(k));
+  return { kind: kinds.find(k => error.message?.includes(k)) ?? 'other', frames: frames?.slice(0, 5), operation };
 }
 module.exports = class Reporter {
   onError(error) {
@@ -23,6 +28,7 @@ module.exports = class Reporter {
       attemptKey: attemptKey(test, result),
       slot: result.parallelIndex,
       begin: Date.now(),
+      title: process.env.MW_SHADOW === '1' ? test.title : undefined,
       retry: result.retry,
     });
   }

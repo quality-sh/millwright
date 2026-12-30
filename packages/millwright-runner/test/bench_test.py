@@ -10,6 +10,22 @@ with patch.dict(os.environ, BENCH_CGROUP='.', W='2', ARM='B', MW_RESULT='test.js
 
 
 class Bench(unittest.TestCase):
+    def test_waves_require_all_attempts_not_one_per_slot(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, MW_SUITE='waves'), \
+                patch.object(measure, 'file', Path(d) / 'batch.json'):
+            rows = [dict(total=192, workers=2)]
+            for i in range(192):
+                start = 10 * (i // 2)
+                rows.append(dict(slot=i % 2, attemptKey=i, begin=start, duration=9,
+                                 bodyStart=start+1, bodyEnd=start+8, status='passed'))
+            events = Path(str(measure.file) + '.events')
+            events.write_text('\n'.join(map(json.dumps, rows)))
+            result = measure.summarize(1000)
+            self.assertEqual((result['peakOverlap'], result['total']), (2, 192))
+            self.assertTrue(result['complete_intervals'])
+            events.write_text('\n'.join(map(json.dumps, rows[:3])))
+            self.assertFalse(measure.summarize(1000)['complete_intervals'])
+
     def test_drain(self):
         with patch.object(measure, 'read', side_effect=['1', '2', '']) as read:
             measure.drain()

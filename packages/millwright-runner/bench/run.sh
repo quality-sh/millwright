@@ -26,10 +26,38 @@ cat /proc/sys/kernel/random/boot_id > /tmp/mw-results/bench-boot
 cd "$RUNNER_TEMP/grafana"
 cat > playwright.config.cjs <<'JS'
 module.exports = {fullyParallel:true,timeout:90000,testDir:'e2e/plugin-e2e/plugin-e2e-api-tests/as-admin-user',
-  use:{baseURL:process.env.TARGET_URL,extraHTTPHeaders: { 'x-mw-bench-auth': process.env.CF_BENCH_AUTH },
+  use:{...(process.env.MW_DEADLINES === 'stock' ? {actionTimeout:0,navigationTimeout:0} : {}),
+    baseURL:process.env.TARGET_URL,extraHTTPHeaders: { 'x-mw-bench-auth': process.env.CF_BENCH_AUTH },
     storageState:'auth.json',provisioningRootDir:require('node:path').resolve('conf/provisioning')}};
 JS
 echo '+cpu +memory' | sudo tee /sys/fs/cgroup/cgroup.subtree_control
+measure() {
+  export W ARM BENCH_CGROUP="/sys/fs/cgroup/mw-$GITHUB_RUN_ID-$1" MW_RESULT="/tmp/mw-results/$1.json"
+  sudo mkdir "$BENCH_CGROUP"
+  echo 8589934592 | sudo tee "$BENCH_CGROUP/memory.max"
+  echo 0 | sudo tee "$BENCH_CGROUP/memory.swap.max"
+  echo '400000 100000' | sudo tee "$BENCH_CGROUP/cpu.max"
+  python3 "$here/measure.py"
+  rm -f auth.json
+  sudo rmdir "$BENCH_CGROUP"
+}
+if [[ ${MW_SHADOW:-0} == 1 ]]; then
+  export MW_SUITE=scale MW_DEADLINES
+  for W in 32 64 128; do
+    for ARM in B C; do
+      order='default stock'
+      if [[ $ARM == C ]]; then order='stock default'; fi
+      for MW_DEADLINES in $order; do
+        measure "$W-$ARM-$MW_DEADLINES"
+      done
+    done
+  done
+  export MW_SUITE=waves MW_DEADLINES=stock ARM=C
+  for W in 8 32 64 128; do
+    measure "$W-$ARM-waves"
+  done
+  exit 0
+fi
 arms='A B C'
 widths='16 32 64 128'
 if [[ ${MW_SHOWDOWN:-0} == 1 ]]; then
@@ -43,14 +71,7 @@ for W in $widths; do
     export MW_SUITE=full
   fi
   for ARM in $arms; do
-    export W ARM BENCH_CGROUP="/sys/fs/cgroup/mw-$GITHUB_RUN_ID-$W-$ARM" MW_RESULT="/tmp/mw-results/$W-$ARM.json"
-    sudo mkdir "$BENCH_CGROUP"
-    echo 8589934592 | sudo tee "$BENCH_CGROUP/memory.max"
-    echo 0 | sudo tee "$BENCH_CGROUP/memory.swap.max"
-    echo '400000 100000' | sudo tee "$BENCH_CGROUP/cpu.max"
-    python3 "$here/measure.py"
-    rm -f auth.json
-    sudo rmdir "$BENCH_CGROUP"
+    measure "$W-$ARM"
   done
 done
 python3 - <<'PY'
