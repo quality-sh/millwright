@@ -445,7 +445,11 @@ pub fn read_linux_memory_ratio() -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_cpu_list, AimdAction, AimdConfig, AimdController, ResourceSample};
+    use super::{
+        memory_ratio, parse_cpu_list, AimdAction, AimdConfig, AimdController, LinuxCpuSampler,
+        ResourceSample, SafetyEnvelope,
+    };
+    use std::fs;
 
     #[test]
     fn envelope_bounds_hostile_policy() {

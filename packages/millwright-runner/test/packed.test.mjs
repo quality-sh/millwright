@@ -80,6 +80,53 @@ test('reset failure evicts even before a delayed close event', async () => {
   assert.equal(contexts.length, 2);
 });
 
+// @provenance verifies: rule_mw_pack_renderers_origin_isolation
+test('unknown frames fail closed during popup setup and recover after guard failure', async () => {
+  const targetInfo = { browserContextId: 'packed', targetId: 'parent' };
+  const popup = { ...targetInfo, targetId: 'popup', openerId: 'parent' };
+  const session = Object.assign(new EventEmitter(), {
+    async send(method) {
+      if (method === 'Target.getTargetInfo') throw Error('no frame target');
+      if (method === 'Target.getTargets') return { targetInfos: [targetInfo, popup] };
+      if (method.startsWith('Fetch.')) session.emit('decision', method);
+    },
+  });
+  let fail = false;
+  const browser = {
+    async newBrowserCDPSession() { return session; },
+    async newContext() {
+      return Object.assign(new EventEmitter(), {
+        browser: () => browser,
+        async addCookies() {},
+        async newPage() {
+          return Object.assign(new EventEmitter(), { isClosed: () => false, async close() {} });
+        },
+        async newCDPSession() {
+          return Object.assign(new EventEmitter(), {
+            async send(method) {
+              if (method === 'Target.getTargetInfo') return { targetInfo: fail ? popup : targetInfo };
+              if (method === 'Page.enable' && fail) throw Error('closed during enable');
+              if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'parent' } } };
+            },
+          });
+        },
+      });
+    },
+  };
+  const context = await packedContext(browser, { ...options, locale: 'en' }, origin);
+  await context.newPage();
+  async function check() {
+    const result = once(session, 'decision');
+    session.emit('Fetch.requestPaused', { frameId: 'child', request: { url: 'https://outside.test' } });
+    assert.deepEqual(await result, ['Fetch.failRequest']);
+  }
+  await check();
+  fail = true;
+  await assert.rejects(context.newPage(), /closed during enable/);
+  await check();
+  await context.close();
+});
+
 async function run(t, source, workers = 1, flags = []) {
   const blocked = [];
   const barrier = [];
@@ -218,6 +265,23 @@ test('frame traversal, fluent page methods and popup callbacks stay scoped', nat
  });`,
   );
 });
+test('immediate popup frames cannot race the origin guard', native, async (t) => {
+  await run(
+    t,
+    `test('frames',async({page})=>{
+      await page.goto('/');
+      await page.evaluate(url=>{
+        const w=window.open('about:blank');
+        return Promise.all(['src','srcdoc'].map(key=>new Promise(resolve=>{
+          const frame=w.document.createElement('iframe');
+          frame.onload=frame.onerror=()=>resolve();
+          frame[key]=key==='src'?url:"<img src='"+url+"'>";
+          w.document.body.append(frame);
+        })));
+      },baseURL+'/blocked');
+    });`,
+  );
+});
 test('blank popup subresources cannot race the origin guard', native, async (t) => {
   await run(
     t,
@@ -265,11 +329,65 @@ test('ordinary pooled contexts retain network access', native, async (t) => {
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const packed = await packedContext(browser, { ...options, locale: 'en' }, origin);
-  await packed.newPage();
+  const page = await packed.newPage();
+  assert.ok(page.mainFrame().page() === page);
+  assert.equal(packed.pages().length, 1);
   const ordinary = await browser.newPage();
   const response = await ordinary.goto(`http://127.0.0.1:${server.address().port}`);
   assert.equal(await response.text(), 'ordinary');
   await packed.close();
+});
+// @provenance verifies: rule_mw_packed_facade
+test('property maps preserve packed element ownership', native, async (t) => {
+  await run(
+    t,
+    `test('properties',async({page,context})=>{
+      await page.goto('/');
+      await page.evaluate(()=>{
+        const body=document.body;
+        Object.defineProperty(body,'parentElement',{enumerable:true,value:body.parentElement});
+      });
+      const props=await (await page.$('body')).getProperties();
+      const object=await page.evaluateHandle(()=>({el:document.body}));
+      const elements=[props.get('parentElement'),(await object.getProperties()).get('el')];
+      for(const element of elements){
+        const owner=(await element.asElement().ownerFrame()).page().context();
+        assert.ok(owner===context);
+        assert.deepEqual(owner.pages(),[page]);
+        assert.deepEqual(await owner.cookies(),[]);
+        assert.throws(()=>owner.browser(),/packed/i);
+      }
+    });`,
+  );
+});
+// @provenance verifies: rule_mw_packed_facade
+test('shared routes reject fetch and HAR updates', native, async (t) => {
+  await run(
+    t,
+    `test('routes',async({page})=>{
+      await page.goto('/');
+      await page.route('**/probe',async route=>{
+        await assert.rejects(async()=>route.fetch({url:baseURL+'/blocked'}),/packed/i);
+        await route.fulfill({body:'scoped'});
+      });
+      assert.equal(await page.evaluate(()=>fetch('/probe').then(r=>r.text())),'scoped');
+      await assert.rejects(async()=>page.routeFromHAR('shared.har',{update:true}),/packed/i);
+    });`,
+  );
+});
+test('dedicated routes retain fetch', native, async (t) => {
+  await run(
+    t,
+    `test.use({trace:'on'});
+    test('routes',async({page})=>{
+      await page.goto('/');
+      await page.route('**/probe',async route=>{
+        const response=await route.fetch({url:baseURL+'/busy'});
+        await route.fulfill({response});
+      });
+      assert.equal(await page.evaluate(()=>fetch('/probe').then(r=>r.status)),429);
+    });`,
+  );
 });
 test('popup first request cannot reach an outside origin', native, async (t) => {
   await run(

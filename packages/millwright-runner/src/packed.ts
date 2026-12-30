@@ -214,18 +214,21 @@ function isHandle(value: object) {
     (key) => typeof Reflect.get(value, key) === 'function',
   );
 }
-function handleScope(track: (page: Page) => Page) {
+function handleScope(track: (page: Page) => Page, dedicated: boolean) {
   const cache = new WeakMap<object, object>();
   function scoped(value: unknown): unknown {
     if (!value || typeof value !== 'object') return value;
     if (value instanceof Promise) return value.then(scoped);
     if (Array.isArray(value)) return value.map(scoped);
+    if (value instanceof Map) return new Map([...value].map(([k, v]) => [k, scoped(v)]));
     if (isPage(value)) return track(protect(value));
     if (!isHandle(value)) return value;
     const known = cache.get(value);
     if (known) return known;
     const wrapped = new Proxy(value, {
       get(target, key) {
+        if (!dedicated && key === 'fetch' && typeof Reflect.get(target, 'fulfill') === 'function')
+          throw Error('Unsupported packed route operation: fetch');
         const member = Reflect.get(target, key);
         return typeof member === 'function'
           ? (...args: unknown[]) => scoped(member.apply(target, args))
@@ -306,6 +309,10 @@ function pageFor(
   const handles = {
     context: () => context,
     url: () => address(page.url(), site, sut),
+    routeFromHAR(har: string, opts?: Parameters<Page['routeFromHAR']>[1]) {
+      if (!dedicated && opts?.update) throw Error('Unsupported packed page operation: routeFromHAR');
+      return page.routeFromHAR(har, dedicated ? opts : { ...opts, update: false });
+    },
     goto: (path: string, opts?: Parameters<Page['goto']>[1]) =>
       scoped(navigate(page, site, pool, address(new URL(path, base).href, sut, site), opts)),
   };
@@ -371,8 +378,17 @@ async function installGuard(browser: Browser) {
     if (known) return matchesSite(origin, known);
     const info = await session.send('Target.getTargetInfo', { targetId: id }).catch(() => undefined);
     if (!info) {
+      const guarded = new Set(sites.keys());
       const parent = sites.get(id) ?? (await inherited(id));
-      return !parent || matchesSite(origin, parent);
+      if (parent) return matchesSite(origin, parent);
+      const { targetInfos } = await session.send('Target.getTargets');
+      const attached = sites.get(id);
+      if (attached) return matchesSite(origin, attached);
+      return targetInfos.every(({ browserContextId, targetId, openerId }) => {
+        if (!contexts.has(browserContextId ?? '') || guarded.has(targetId)) return true;
+        const site = sites.get(targetId) ?? (openerId && sites.get(openerId));
+        return !!site && matchesSite(origin, site);
+      });
     }
     const { openerId, browserContextId } = info.targetInfo;
     const packed = contexts.get(browserContextId ?? '');
@@ -415,20 +431,32 @@ async function guard(context: BrowserContext, session: CDPSession, page: Page, s
   packed.set(session, site);
   const frames = new Set([targetInfo.targetId]);
   sites.set(targetInfo.targetId, site);
-  session.on('Page.frameAttached', ({ frameId }) => {
+  function attach({ frameId }: { frameId: string }) {
     frames.add(frameId);
     sites.set(frameId, site);
-  });
-  session.on('Page.frameDetached', ({ frameId }) => {
+  }
+  function detach({ frameId }: { frameId: string }) {
     frames.delete(frameId);
     sites.delete(frameId);
-  });
-  page.once('close', () => {
+  }
+  session.on('Page.frameAttached', attach);
+  session.on('Page.frameDetached', detach);
+  function cleanup() {
+    if (!packed.delete(session)) return;
+    session.off('Page.frameAttached', attach);
+    session.off('Page.frameDetached', detach);
+    page.off('close', cleanup);
     for (const frame of frames) sites.delete(frame);
-    packed.delete(session);
     if (!packed.size) contexts.delete(id);
-  });
-  await session.send('Page.enable');
+  }
+  page.once('close', cleanup);
+  try {
+    if (page.isClosed()) throw Error('Closed page');
+    await session.send('Page.enable');
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
 }
 async function restrict(context: BrowserContext, page: Page, site: string) {
   const session = await context.newCDPSession(page);
@@ -478,14 +506,15 @@ export async function packedContext(
   const events = new EventEmitter();
   const timeouts = new Map<'setDefaultTimeout' | 'setDefaultNavigationTimeout', number>();
   const pending = new WeakMap<Page, Promise<Page>>();
-  function ready(page: Page) {
+  function ready(input: Page) {
+    const page = protect(input);
     const known = pending.get(page);
     if (known) return known;
     const result = preparePage(page);
     pending.set(page, result);
     return result;
   }
-  const scoped = handleScope(track);
+  const scoped = handleScope(track, dedicated);
   const tracked = new WeakMap<Page, Page>();
   function track(page: Page): Page {
     const known = tracked.get(page);
