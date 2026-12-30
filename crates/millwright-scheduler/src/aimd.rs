@@ -37,6 +37,7 @@ impl AimdConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ResourceSample {
+    pub growth_blocked: bool,
     pub upstream_ttfb_p95_ms: Option<u64>,
     pub status_429: Option<u64>,
     pub status_5xx: Option<u64>,
@@ -185,7 +186,8 @@ impl crate::Policy<ResourceSample> for Aimd {
             target / 2
         } else if s.cpu_ratio > cfg.cpu_shed {
             target.saturating_sub(1)
-        } else if s.mem_ratio >= cfg.mem_hold
+        } else if s.growth_blocked
+            || s.mem_ratio >= cfg.mem_hold
             || s.cpu_ratio >= cfg.cpu_hold
             || s.latency_ratio >= cfg.lat_hold
             || s.active_slots < target
