@@ -348,17 +348,25 @@ async function requestContext(options?: Parameters<typeof request.newContext>[0]
   });
 }
 const api = browserAPI();
-function builtins(options: Use, definitions: Definitions): Values {
-  const configured = { ...options };
-  for (const [name, [first]] of definitions) {
-    if (tuple(first) && first[1].option) delete configured[name];
-  }
+function builtins(options: Use): Values {
+  const workerOption = { scope: 'worker', option: true };
+  const option = { option: true };
   return {
-    browserName: 'chromium',
-    playwright: api,
-    ...Object.fromEntries(contextKeys.map((key) => [key, undefined])),
-    contextOptions: undefined,
-    ...configured,
+    playwright: [api, { scope: 'worker' }],
+    browserName: ['chromium', workerOption],
+    defaultBrowserType: ['chromium', workerOption],
+    launchOptions: [{}, workerOption],
+    connectOptions: [undefined, workerOption],
+    headless: [undefined, workerOption],
+    channel: [undefined, workerOption],
+    screenshot: ['off', workerOption],
+    trace: ['off', workerOption],
+    video: ['off', workerOption],
+    ...Object.fromEntries(contextKeys.map((key) => [key, [undefined, option]])),
+    contextOptions: [undefined, option],
+    actionTimeout: [0, option],
+    navigationTimeout: [0, option],
+    testIdAttribute: ['data-testid', option],
     browser: [
       async ({}, use: Provide<Browser>) => {
         const browser = await step('Launch browser', 'pw:api', () => browserFor(options));
@@ -548,30 +556,49 @@ export class Fixtures {
   info: ActiveTest;
   definitions: Definitions = new Map();
   options: Use;
-  constructor(worker: Scope, info: ActiveTest, definitions: Definitions, options: Use, overrides: Use = {}) {
+  constructor(worker: Scope, info: ActiveTest, definitions: Definitions, configDefaults: Use, overrides: Use = {}) {
     this.worker = worker;
     this.info = info;
-    this.options = options;
-    for (const [name, value] of Object.entries(builtins(options, definitions))) {
-      this.definitions.set(name, [value]);
+    this.options = { ...configDefaults, ...overrides };
+    for (const [name, value] of Object.entries(builtins(this.options))) {
+      this.definitions.set(name, [this.configured(name, value, undefined, configDefaults)]);
     }
     for (const [name, values] of definitions) {
       const stack = this.definitions.get(name) ?? [];
       for (const value of values) {
         const previous = stack.at(-1);
         this.registration(name, value, previous, !!stack.length);
-        if (tuple(previous)) {
-          stack.push(tuple(value) ? [value[0], { ...previous[1], ...value[1] }] : [value, previous[1]]);
-        } else {
-          stack.push(value);
-        }
-      }
-      if (Object.hasOwn(overrides, name) && overrides[name] !== undefined) {
-        const last = stack.at(-1);
-        stack.push(tuple(last) ? [overrides[name], last[1]] : overrides[name]);
+        stack.push(this.configured(name, value, previous, configDefaults));
       }
       this.definitions.set(name, stack);
     }
+    for (const [name, value] of Object.entries(overrides)) {
+      const stack = this.definitions.get(name);
+      if (stack && value !== undefined) {
+        const last = stack.at(-1);
+        stack.push(tuple(last) ? [value, last[1]] : value);
+      }
+    }
+  }
+  configured(name: string, definition: unknown, previous: unknown, defaults: Use) {
+    const inherited = tuple(previous) ? previous[1] : undefined;
+    const [value, flags] = tuple(definition)
+      ? [definition[0], { ...inherited, ...definition[1] }]
+      : [definition, inherited];
+    if (!flags) return value;
+    const configured = Object.hasOwn(defaults, name) ? defaults[name] : undefined;
+    if (flags.option && configured !== undefined && !(inherited?.option && factory(value))) {
+      return [configured, flags];
+    }
+    return [value, flags];
+  }
+  workerProfile() {
+    const profile = new Map<string, unknown[]>();
+    for (const [name, stack] of this.definitions) {
+      const last = stack.at(-1);
+      if (tuple(last) && last[1].scope === 'worker' && last[1].option) profile.set(name, stack);
+    }
+    return { project: this.info.project.name, options: profile };
   }
   registration(name: string, value: unknown, previous: unknown, defined: boolean) {
     const scope = tuple(previous) ? (previous[1].scope ?? 'test') : 'test';
@@ -611,10 +638,6 @@ export class Fixtures {
   async resolve(name: string, chain: string[], workerOnly: boolean): Promise<unknown> {
     const { key, def } = this.layer(name, chain);
     const [value, flags] = tuple(def) ? def : [def, {}];
-    if (!factory(value)) {
-      const configured = this.options[name];
-      return flags.option && configured !== undefined && !factory(configured) ? configured : value;
-    }
     const worker = flags.scope === 'worker';
     if (workerOnly && !worker) {
       const caller = chain.at(-1)?.split(':')[0];
@@ -623,6 +646,7 @@ export class Fixtures {
         caller,
       );
     }
+    if (!factory(value)) return value;
     const scope = worker ? this.worker : this.local;
     if (scope.cache.has(key)) {
       return scope.cache.get(key);
