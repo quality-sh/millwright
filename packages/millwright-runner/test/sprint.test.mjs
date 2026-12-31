@@ -259,7 +259,7 @@ test('beforeAll slow survives nested fixture budgets', (t) => {
 test('zero test timeout leaves teardown unlimited', async (t) => {
   const { info } = project(t);
   const scope = new Scope();
-  info.teardownEnd = 1;
+  await info.beginTeardown().run(async () => {}, () => 'unexpected timeout');
   scope.cleanup.push({ name: 'zero', dispose: () => new Promise((r) => setTimeout(r, 20)) });
   await scope.close(info);
   assert.deepEqual(info.errors, []);

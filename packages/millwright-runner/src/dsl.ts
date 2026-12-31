@@ -53,6 +53,43 @@ export type Identity = {
 class StepSkip extends Error {}
 export class Skip extends Error {}
 export class Deadline extends Error {}
+export class TeardownBudget {
+  private elapsed = 0;
+  private rearm?: () => void;
+  private limit: number;
+  constructor(timeout: number) {
+    this.limit = timeout;
+  }
+  get exhausted() {
+    return this.limit > 0 && this.elapsed >= this.limit;
+  }
+  setTimeout(ms: number) {
+    this.limit = ms;
+    this.rearm?.();
+  }
+  async run(task: () => Promise<void>, describe: (ms: number) => string) {
+    const start = performance.now();
+    const timeout = Promise.withResolvers<never>();
+    let timer: NodeJS.Timeout | undefined;
+    this.rearm = () => {
+      clearTimeout(timer);
+      if (!this.limit) return;
+      const remaining = this.limit - this.elapsed - (performance.now() - start);
+      timer = setTimeout(() => {
+        this.elapsed = this.limit;
+        timeout.reject(new Deadline(describe(this.limit)));
+      }, Math.ceil(remaining));
+    };
+    this.rearm();
+    try {
+      await Promise.race([task(), timeout.promise]);
+    } finally {
+      this.elapsed += performance.now() - start;
+      this.rearm = undefined;
+      clearTimeout(timer);
+    }
+  }
+}
 export function errorOf(e: unknown) {
   return e instanceof Error ? e : new Error(String(e));
 }
@@ -166,15 +203,10 @@ export class ActiveTest {
     const hook = this.hook ? ` while running "${this.hook}" hook` : '';
     return `Test timeout of ${timeout}ms exceeded${reason || hook}.`;
   }
-  teardownEnd?: number;
-  teardownTimeout?: number;
+  teardown?: TeardownBudget;
   beginTeardown() {
     const limit = this.project.timeout;
-    this.teardownTimeout = limit && this.timeout ? Math.max(limit, this.timeout) : 0;
-    this.teardownEnd = performance.now() + this.teardownTimeout;
-  }
-  teardownBudget() {
-    return this.teardownEnd === undefined ? this.timeout : Math.max(0, this.teardownEnd - performance.now());
+    return this.teardown = new TeardownBudget(limit && this.timeout ? Math.max(limit, this.timeout) : 0);
   }
   deadline = Promise.withResolvers<never>();
   separate?: PromiseWithResolvers<never>;
@@ -208,6 +240,7 @@ export class ActiveTest {
     this.timer = undefined;
   }
   setTimeout(ms: number) {
+    if (this.teardown && !this.separate) return this.teardown.setTimeout(ms);
     this.clearTimer();
     this.timeout = ms;
     if (ms > 0) {

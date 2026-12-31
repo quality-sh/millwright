@@ -18,6 +18,7 @@ import {
   fixtureLocations,
   overridesFor,
   Deadline,
+  TeardownBudget,
   errorOf,
   type ActiveTest,
   type Body,
@@ -756,42 +757,26 @@ export class Scope {
   }
   async close(info: ActiveTest, worker = false) {
     this.closed = true;
-    const budget = info.teardownTimeout ?? info.timeout;
-    let remaining = info.teardownBudget();
+    const shared = info.teardown ?? new TeardownBudget(info.timeout);
     for (const entry of this.cleanup.splice(0).reverse()) {
-      if (worker || entry.timeout !== undefined) {
-        await this.dispose(entry, info, entry.timeout ?? info.timeout, true);
-        continue;
+      const independent = worker || entry.timeout !== undefined;
+      const budget = independent || (entry.resource && shared.exhausted)
+        ? new TeardownBudget(entry.timeout ?? info.timeout) : shared;
+      if (budget.exhausted) continue;
+      const previous = info.teardown;
+      info.teardown = budget;
+      try {
+        await budget.run(entry.dispose, ms => independent
+          ? `Fixture "${entry.name}" timeout of ${ms}ms exceeded during teardown.`
+          : `Tearing down "${entry.name}" exceeded the test timeout of ${ms}ms.`);
+      } catch (error) {
+        info.record(errorOf(error));
+      } finally {
+        info.teardown = previous;
       }
-      if (budget && remaining <= 0) {
-        if (entry.resource) await this.dispose(entry, info, budget, false);
-        continue;
-      }
-      const start = performance.now();
-      const timedOut = await this.dispose(entry, info, budget && Math.ceil(remaining), false);
-      remaining = timedOut ? 0 : remaining - (performance.now() - start);
     }
     this.cleanup = [];
     this.cache.clear();
-  }
-  private async dispose({dispose, name}: Cleanup, info: ActiveTest, ms: number, independent: boolean) {
-    const timeout = Promise.withResolvers<never>();
-    const message = independent
-      ? `Fixture "${name}" timeout of ${ms}ms exceeded during teardown.`
-      : `Tearing down "${name}" exceeded the test timeout of ${info.teardownTimeout ?? info.timeout}ms.`;
-    let expired = false;
-    const timer = ms ? setTimeout(() => {
-      expired = true;
-      timeout.reject(new Deadline(message));
-    }, ms) : undefined;
-    try {
-      await Promise.race([dispose(), timeout.promise]);
-    } catch (error) {
-      info.record(errorOf(error));
-    } finally {
-      clearTimeout(timer);
-    }
-    return expired;
   }
 }
 export class Fixtures {

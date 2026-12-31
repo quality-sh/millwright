@@ -308,6 +308,26 @@ test('shared teardown uses the larger project budget after the test shortens its
   assert.deepEqual(r.results[0].errors,[{message:'Tearing down "item" exceeded the test timeout of 400ms.'}]);
 });
 
+test('afterEach can disable and reset the active timeout for hooks and shared fixtures', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base} from '@playwright/test';
+      const test=base.extend({item:async({},use)=>{await use();await new Promise(()=>{})}});
+      test.afterEach(()=>test.setTimeout(0));
+      test.afterEach(({},info)=>{
+        test.setTimeout(150);
+        if(info.title==='hook')return new Promise(()=>{});
+      });
+      test('hook',()=>{});
+      test('fixture',({item})=>{});`,
+  });
+  const r = p.run('--reporter=json','--timeout=400');
+  assert.deepEqual(r.results.map(a=>a.status),['timedOut','timedOut']);
+  assert.deepEqual(r.results.flatMap(a=>a.errors.map(e=>e.message)),[
+    'Test timeout of 150ms exceeded while running "afterEach" hook.',
+    'Tearing down "item" exceeded the test timeout of 150ms.',
+  ]);
+});
+
 test('wall clock changes during afterEach do not exhaust shared cleanup time', t => {
   const p = project(t, {
     'case.spec.js': `import {test as base} from '@playwright/test';

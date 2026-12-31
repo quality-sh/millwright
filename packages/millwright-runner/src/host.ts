@@ -55,21 +55,6 @@ export type Reply = { kind: 'plan'; plan: Plan } | { kind: 'result'; outcome: Ou
 const bodies = new Set<ActiveTest>();
 let peakOverlap = 0;
 let native = false;
-async function bounded(info: ActiveTest, task: () => Promise<void>) {
-  const timeout = Promise.withResolvers<never>();
-  const timer = info.teardownTimeout ? setTimeout(
-    () => timeout.reject(new Deadline(info.hook ? info.timeoutMessage(info.teardownTimeout) : 'Teardown timeout')),
-    Math.ceil(info.teardownBudget()),
-  ) : undefined;
-  try {
-    await Promise.race([task(), timeout.promise]);
-  } catch (e) {
-    if (e instanceof Deadline) info.teardownEnd = 0;
-    info.record(e);
-  } finally {
-    clearTimeout(timer);
-  }
-}
 const nativeEnv = process.env;
 let workerStart: NodeJS.ProcessEnv | undefined;
 class Slot {
@@ -276,9 +261,10 @@ class Slot {
       bodies.delete(info);
       if (interval) interval[1] = performance.now();
       info.clearTimer();
-      info.beginTeardown();
+      const budget = info.beginTeardown();
       await step('After Hooks', 'hook', async () => {
-        await bounded(info, () => this.after(fixtures, entered, 'afterEach'));
+        await budget.run(() => this.after(fixtures, entered, 'afterEach'), ms => info.timeoutMessage(ms))
+          .catch(error => info.record(error));
         await fixtures.local.close(info);
         await this.finishSuites(info, fixtures, next);
       });
@@ -310,8 +296,7 @@ class Slot {
   async finishSuites(info: ActiveTest, fixtures: Fixtures, next: number) {
     const following = info.status === info.expectedStatus || info.status === 'skipped' ? this.specs[next] : null;
     const closing = [...this.opened.keys()].reverse().filter((s) => !following?.suites.includes(s));
-    info.teardownEnd = undefined;
-    info.teardownTimeout = undefined;
+    info.teardown = undefined;
     await this.after(fixtures, closing, 'afterAll');
     for (const s of closing) this.opened.delete(s);
   }
