@@ -105,15 +105,19 @@ function syntax(text: string) {
     return;
   }
 }
-function preamble(parsed: ReturnType<typeof syntax>) {
+function preamble(file: string, parsed: ReturnType<typeof syntax>) {
   let prelude = parsed?.require
     ? `import {createRequire as mwCreateRequire} from 'node:module';const require=mwCreateRequire(import.meta.url);`
     : '';
-  if (parsed?.assignment) {
+  if (parsed && (parsed.dirname || parsed.filename) && (parsed.assignment || commonPathBindings(file))) {
     if (parsed.dirname) prelude += 'const __dirname=import.meta.dirname;';
     if (parsed.filename) prelude += 'const __filename=import.meta.filename;';
   }
   return prelude;
+}
+function commonPathBindings(file: string) {
+  if (/\.m[jt]s$/.test(file)) return false;
+  return /\.c[jt]s$/.test(file) || !modulePackage(file);
 }
 function modulePackage(file: string) {
   const pkg = findPackageJSON(pathToFileURL(file));
@@ -161,15 +165,15 @@ function transform(file: string) {
     }
     if (!decorated && !assigned) return;
   }
-  return { format: 'module', source: render(text, parsed), shortCircuit: true };
+  return { format: 'module', source: render(file, text, parsed), shortCircuit: true };
 }
-function render(text: string, parsed: ReturnType<typeof syntax>) {
+function render(file: string, text: string, parsed: ReturnType<typeof syntax>) {
   if (parsed?.assignment) {
     const [from, to] = parsed.assignment;
     text = text.slice(0, from) + 'export default ' + text.slice(to);
   }
   const start = text.startsWith('#!') ? text.indexOf('\n') + 1 : 0;
-  return text.slice(0, start) + preamble(parsed) + text.slice(start);
+  return text.slice(0, start) + preamble(file, parsed) + text.slice(start);
 }
 const legacy = Number(process.versions.node.split('.')[0]) < 24;
 function localSource(file: string) {

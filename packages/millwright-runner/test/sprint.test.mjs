@@ -19,6 +19,7 @@ function project(t, body = '', config = '{}') {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = (name) => resolve(dir, name);
   const write = (name, text) => writeFileSync(path(name), text);
+  write('package.json', '{"type":"module"}');
   write('a.spec.ts', `import {test, expect} from '@playwright/test';\n${body || "test('a',()=>{})"}`);
   write('playwright.config.ts', `export default ${config}`);
   const args = [resolve('src/runner.ts'), '--reporter=json'];

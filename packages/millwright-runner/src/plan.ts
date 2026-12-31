@@ -839,10 +839,18 @@ async function collectPlan(config: Config, root: string) {
   }
   return buildPlan(groups, root, config);
 }
+function outputDirectory(project: Config, root: string) {
+  if (v.output) return resolve(v.output);
+  if (project.outputDir !== undefined) return resolve(root, project.outputDir);
+  for (let dir = root; ; dir = dirname(dir)) {
+    if (existsSync(resolve(dir, 'package.json'))) return resolve(dir, 'test-results');
+    if (dirname(dir) === dir) return resolve('test-results');
+  }
+}
 function projectPaths(project: Config, root: string) {
   return {
     testDir: resolve(root, project.testDir ?? '.'),
-    outputDir: resolve(root, v.output ?? project.outputDir ?? 'test-results'),
+    outputDir: outputDirectory(project, root),
   };
 }
 function snapshotSettings(project: Project, root: string) {
@@ -905,6 +913,6 @@ function buildPlan(groups: Group[], root: string, config: Config): Plan {
     reporter: reporters(root, config),
     globalTimeout: count(v['global-timeout'] ?? config.globalTimeout ?? 0),
     failOnFlakyTests: !!(v['fail-on-flaky-tests'] || config.failOnFlakyTests),
-    outputDir: resolve(root, v.output ?? config.outputDir ?? 'test-results'),
+    outputDir: outputDirectory(config, root),
   };
 }

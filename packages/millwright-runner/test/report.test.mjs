@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 
 function project(t) {
   const cwd = mkdtempSync(resolve('report-'));
+  writeFileSync(resolve(cwd,'package.json'),'{"type":"module"}');
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   return {
     cwd,

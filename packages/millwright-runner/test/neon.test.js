@@ -11,6 +11,7 @@ import { schedule } from '../src/scheduler.ts';
 function project(t, source) {
   mkdirSync('evidence', { recursive: true });
   const cwd = mkdtempSync(resolve('evidence/neon-'));
+  writeFileSync(join(cwd,'package.json'),'{"type":"module"}');
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   writeFileSync(
     join(cwd, 'test.spec.ts'),

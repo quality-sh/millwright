@@ -13,7 +13,7 @@ function project(t, files) {
   mkdirSync('evidence', { recursive: true });
   const cwd = mkdtempSync(resolve('evidence/review-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  for (const [name, data] of Object.entries(files)) {
+  for (const [name, data] of Object.entries({ 'package.json':'{"type":"module"}', ...files })) {
     const path = resolve(cwd, name);
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, data);
@@ -1047,6 +1047,37 @@ test('sanitized snapshot names keep separate failure evidence even after path pr
   assert.equal(r.results[0].errors.length,2);
   assert.equal(p.read('test-results/case-clash/a-b-actual.txt'),'first');
   assert.equal(p.read('test-results/case-clash/a-b-1-actual.txt'),'second');
+});
+
+test('default test artifacts use the nearest package root and explicit output overrides it', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'nested/playwright.config.ts':'export default {testDir:"specs"};',
+    'nested/specs/a.spec.ts':`import {test} from '@playwright/test';
+      import {writeFileSync} from 'node:fs';
+      test('path',({},info)=>writeFileSync(info.outputPath('file'),'ok'));`,
+  });
+  const run = (...args) => p.run('--reporter=json','--config=nested/playwright.config.ts',...args);
+  assert.equal(run().code,0);
+  assert.equal(p.read('test-results/a-path/file'),'ok');
+  assert.equal(run('--output=custom').code,0);
+  assert.equal(p.read('custom/a-path/file'),'ok');
+});
+
+test('import syntax in CommonJS projects retains the entry and helper file globals', t => {
+  const p = project(t, {
+    'package.json':'{"type":"commonjs"}',
+    'dir/helper.js':`export const location = [__filename, __dirname];`,
+    'case.spec.js':`import {test,expect} from '@playwright/test';
+      import {location} from './dir/helper';
+      test('path',()=>{
+        expect(__dirname).toBe(process.cwd());
+        expect(__filename).toBe(process.cwd()+'/case.spec.js');
+        expect(location).toEqual([__dirname+'/dir/helper.js',__dirname+'/dir']);
+      });`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify([r.errors,r.results[0]?.errors]));
 });
 
 test('output directories retain Unicode and shorten the entry and title before adding worker suffixes', t => {
