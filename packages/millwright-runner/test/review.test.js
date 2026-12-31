@@ -412,6 +412,27 @@ test('repeated serial pool mismatches report failures in dispatch order and exec
   ]);
 });
 
+test('a fatal pool mismatch tears down worker fixtures without entering remaining suite hooks', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base} from '@playwright/test';
+      import {appendFileSync} from 'node:fs';
+      const shared=base.extend({late:[async({},use)=>{
+        await use();appendFileSync('events','worker;');
+      },{scope:'worker'}]});
+      const first=shared.extend({foo:['a',{scope:'worker'}]});
+      const second=shared.extend({foo:[process.env.TEST_WORKER_INDEX?'b':'a',{scope:'worker'}]});
+      base.beforeAll(()=>appendFileSync('events','before;'));
+      base.afterAll(()=>{appendFileSync('events','after;');throw Error('unexpected afterAll')});
+      first('first',({late})=>{});
+      second('second',()=>{});`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.equal(r.code,1);
+  assert.match(r.results[1].errors[0].message,/inconsistent test.use\(\) options/);
+  assert.equal(p.read('events'),'before;worker;');
+  assert.deepEqual(r.errors,[]);
+});
+
 test('worker teardown failures include the last ten test locations without failing those tests', t => {
   const p = project(t, {
     'playwright.config.ts': `export default {name:'web'};`,

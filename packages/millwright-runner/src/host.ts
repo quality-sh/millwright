@@ -368,12 +368,15 @@ async function attempt(task: Attempt, seq: number): Promise<Reply> {
     const message = prepareGroup(slot, task.selected);
     if (message) return { kind: 'invalid', message: `Error: project#${slot.project}:1:1: ${message}` };
   }
-  if (!slot.compatible(task.test.index)) return {kind:'invalid',message:[
-    'Error: Playwright detected inconsistent test.use() options.',
-    'Most common mistakes that lead to this issue:',
-    '  - Calling test.use() outside of the test file, for example in a common helper.',
-    '  - One test file imports from another test file.',
-  ].join('\n')};
+  if (!slot.compatible(task.test.index)) {
+    slot.opened.clear();
+    return { kind: 'invalid', message: [
+      'Error: Playwright detected inconsistent test.use() options.',
+      'Most common mistakes that lead to this issue:',
+      '  - Calling test.use() outside of the test file, for example in a common helper.',
+      '  - One test file imports from another test file.',
+    ].join('\n') };
+  }
   parentPort?.postMessage({started:seq});
   id.project = slot.config.projects.find(p => p.id === id.project.id)!;
   const info = new ActiveTest(id, slot.config, slot.env, await slot.workspace(id));
