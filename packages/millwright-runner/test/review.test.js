@@ -519,6 +519,32 @@ test('isolated retries prefer a compatible worker then the first free slot', t =
   }
 });
 
+test('isolated retries cannot reuse a redundant worker released before the failure', t => {
+  const spec = (name,prior) => `import {test} from '@playwright/test';
+    import {existsSync} from 'node:fs';
+    import {setImmediate} from 'node:timers/promises';
+    test('${name}',async({},info)=>{
+      if(info.retry)return;
+      ${prior ? `while(!existsSync('${prior}'))await setImmediate();` : ''}
+      if('${name}'==='b')throw Error('retry');
+    });`;
+  const p = project(t, {
+    'playwright.config.js': `export default {retryStrategy:'isolated',retries:1,workers:3,
+      reporter:[['./reporter.cjs'],['json']]};`,
+    'reporter.cjs': `module.exports=class {
+      onTestEnd(test){require('node:fs').writeFileSync(test.title,'')}
+    }`,
+    'a.spec.js': spec('a'),
+    'b.spec.js': spec('b','a'),
+    'c.spec.js': spec('c','b'),
+  });
+  const r = p.run();
+  assert.equal(r.code,0);
+  assert.deepEqual(r.results.map(a=>[a.title,a.workerIndex,a.parallelIndex]),[
+    ['a',0,0],['b',1,1],['c',2,2],['b',2,2],
+  ]);
+});
+
 test('a fatal pool mismatch tears down worker fixtures without entering remaining suite hooks', t => {
   const p = project(t, {
     'case.spec.js': `import {test as base} from '@playwright/test';

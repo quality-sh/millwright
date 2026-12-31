@@ -252,6 +252,29 @@ function retrySlot(job: Group, workers: number) {
   }
   return 0;
 }
+type RunGroup = Parameters<typeof schedule>[1];
+function phaseDispatcher(strategy: Plan['retryStrategy'], groups: Group[], run: RunGroup): RunGroup {
+  if (strategy !== 'isolated' || process.env.MILLWRIGHT_COORDINATOR_URL) return run;
+  const remaining = new Map<string, number>();
+  function adjust(job: Group, delta: number) {
+    const count = (remaining.get(job.workerKey) ?? 0) + delta;
+    remaining.set(job.workerKey, count);
+    return count;
+  }
+  for (const job of groups) adjust(job, 1);
+  return async (job, slot, stop, defer) => {
+    const failures = await run(job, slot, stop, retry => {
+      adjust(retry, 1);
+      defer(retry);
+    });
+    const pending = adjust(job, -1);
+    if (indices.get(slot)?.key === job.workerKey && !job.tests.every(t => t.skip)) {
+      const compatible = [...indices.values()].filter(w => w.key === job.workerKey);
+      if (compatible.length > pending) indices.delete(slot);
+    }
+    return failures;
+  };
+}
 function workerFor(job: Group, parallelIndex: number) {
   if (parallelIndex < 0) return -1;
   const previous = indices.get(parallelIndex);
@@ -395,7 +418,7 @@ async function runPlan(plan: Plan) {
   let failures = 0;
   const attempts = new WeakMap<Case, number>();
   const retryOf = (test: Case) => attempts.get(test) ?? 0;
-  const group: Parameters<typeof schedule>[1] = async (job, slot, stop, defer) => {
+  const group: RunGroup = async (job, slot, stop, defer) => {
     if (!job.tests.every(t => t.skip)) return runGroup(job, slot, stop, defer);
     if (halt(job, stop, plan.maxFailures, failures)) return 0;
     for (const [index, test] of job.tests.entries()) {
@@ -505,7 +528,7 @@ async function saveLast(plan: Plan, tests: Test[], failures: number) {
   const failedTests = tests.filter((t) => t.outcome() === 'unexpected').map((t) => t.id);
   await writeFile(last, JSON.stringify({ status: failures ? 'failed' : 'passed', failedTests }));
 }
-async function phases(plan: Plan, group: Parameters<typeof schedule>[1]) {
+async function phases(plan: Plan, group: RunGroup) {
   const failed = new Set<string>();
   const producers = new Set(plan.groups.flatMap(g => g.envFrom));
   const telemetry = proxyTelemetry(async () => (await supervisor.proxy)?.server);
@@ -531,11 +554,13 @@ async function phases(plan: Plan, group: Parameters<typeof schedule>[1]) {
       Math.min(plan.workers, groups[0].workerLimit ?? plan.workers) : plan.workers;
     try {
       const maxFailures = groups[0].cleanup ? 0 : plan.maxFailures;
-      await schedule({ ...plan, workers, groups, maxFailures }, async (job, ...args) => {
+      const run: RunGroup = async (job, ...args) => {
         const count = await group(job, ...args);
         if (count) failed.add(job.project);
         return count;
-      }, telemetry, retrySlot);
+      };
+      const dispatch = phaseDispatcher(plan.retryStrategy, groups, run);
+      await schedule({ ...plan, workers, groups, maxFailures }, dispatch, telemetry, retrySlot);
     } finally {
       await closeWorkers();
       if (!separate && !host.exited) await host.call({kind:'drain'}).catch(workerError);
