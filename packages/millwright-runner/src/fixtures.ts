@@ -220,10 +220,19 @@ async function saveImages(info: ActiveTest, failed: boolean, photos: Map<Page, B
   });
 }
 type Provide<T> = (value: T) => Promise<void>;
+function bindPackedRelease(browser: Browser, context: BrowserContext) {
+  const previous = beforeClose.get(browser);
+  const release = () => context.close().finally(previous);
+  beforeClose.set(browser, release);
+  return () => {
+    if (beforeClose.get(browser) !== release) return;
+    if (previous) beforeClose.set(browser, previous);
+    else beforeClose.delete(browser);
+  };
+}
 async function withContext(options: Use, browser: Browser, use: Provide<BrowserContext>, info: ActiveTest) {
   const { config, context, video } = await openContext(options, browser, info);
-  const release = () => context.close();
-  if (packed) beforeClose.set(browser, release);
+  const unbind = packed && bindPackedRelease(browser, context);
   const videos: Video[] = [];
   try {
     if (options.actionTimeout !== undefined) {
@@ -242,7 +251,7 @@ async function withContext(options: Use, browser: Browser, use: Provide<BrowserC
     }
     await use(context);
   } finally {
-    if (beforeClose.get(browser) === release) beforeClose.delete(browser);
+    if (unbind) unbind();
     await step('Close context', 'pw:api', () => context.close());
   }
   const keep = (retain?: boolean) => info.status !== 'skipped' && (!retain || info.status !== info.expectedStatus);
