@@ -1279,6 +1279,17 @@ test('a failed TypeScript transform retains the actual static import sites in or
   assert.doesNotMatch(r.errors[0].stack,/helper\.ts:1:/);
 });
 
+test('inline type-only imports are not reported as runtime dependency sites', t => {
+  const p=project(t,{
+    'package.json':'{}',
+    'case.spec.ts':`import {type A} from './broken';\nimport {x} from './broken';console.log(x);`,
+    'broken.ts':`export const x={foo:'bar';};`,
+  });
+  const r=p.run('--reporter=json');
+  assert.equal(r.code,1);
+  assert.match(r.errors[0].stack,/case\.spec\.ts:2:1/);
+});
+
 test('missing static CommonJS specifiers retain spelling while dynamic and ESM failures use resolved paths', t => {
   const p=project(t,{
     'package.json':'{}',

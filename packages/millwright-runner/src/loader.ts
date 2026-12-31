@@ -144,12 +144,19 @@ function modulePackage(file: string) {
 }
 const compiled = new Map<string, ReturnType<typeof transform>>();
 const loadedSources = new Set<string>();
+function typeOnly(ts: typeof import('typescript'), node: import('typescript').ImportDeclaration | import('typescript').ExportDeclaration) {
+  const clause = ts.isImportDeclaration(node) ? node.importClause : node;
+  if (!clause || clause.isTypeOnly) return !!clause;
+  if (ts.isImportClause(clause) && clause.name) return false;
+  const bindings = ts.isImportClause(clause) ? clause.namedBindings : clause.exportClause;
+  return !!bindings && 'elements' in bindings && bindings.elements.length > 0 && bindings.elements.every(item => item.isTypeOnly);
+}
 function importLocation(file: string, name: string, text = readFileSync(file, 'utf8')) {
   const ts: typeof import('typescript') = createRequire(import.meta.url)('typescript');
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest);
   for (const node of source.statements) {
     if (!ts.isImportDeclaration(node) && !ts.isExportDeclaration(node)) continue;
-    if (ts.isImportDeclaration(node) ? node.importClause?.isTypeOnly : node.isTypeOnly) continue;
+    if (typeOnly(ts, node)) continue;
     if (!node.moduleSpecifier || !ts.isStringLiteral(node.moduleSpecifier) || node.moduleSpecifier.text !== name) continue;
     const { line, character } = source.getLineAndCharacterOfPosition(node.getStart(source));
     return `${pathToFileURL(file).href}:${line + 1}:${character + 1}`;

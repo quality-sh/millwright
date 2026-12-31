@@ -75,15 +75,8 @@ async function remember(dir: string, stamps: string[]) {
   await rename(stage, manifest(dir));
 }
 
-function reportStamps(output: string, external: boolean, active: Set<string>) {
+function reportStamps(output: string, external: boolean) {
   const stamps: string[] = [];
-  if (external) {
-    for (const child of active) {
-      if (!child.startsWith(output + sep) || !lstatSync(child, { throwIfNoEntry: false })?.isDirectory()) continue;
-      checkPath(child);
-      for (let dir = child; dir !== output; dir = dirname(dir)) stamps.push(stamp(dir));
-    }
-  }
   for (const [file, value] of reports) {
     if (!file.startsWith(output + sep) || (!external && !sourceEntry(file))) continue;
     stamps.push(value);
@@ -92,22 +85,25 @@ function reportStamps(output: string, external: boolean, active: Set<string>) {
   return stamps;
 }
 
+async function recordAttempt(dir: string, external: boolean, stamps: string[]) {
+  if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return;
+  checkPath(dir);
+  stamps.push(stamp(dir));
+  for (const entry of await readdir(dir, { recursive: true, withFileTypes: true })) {
+    if (external || sourceEntry(entry.name)) stamps.push(stamp(join(entry.parentPath, entry.name)));
+  }
+}
+
 export async function recordArtifacts(root: string, attempts: Set<string>, selected: Set<string>) {
   const folders = workspace(root);
   const groups = Map.groupBy(attempts, dir => dirname(dir));
-  const active = new Set(groups.keys());
   for (const output of selected) if (!groups.has(output)) groups.set(output, []);
   for (const [output, dirs] of groups) {
     const external = !local(folders, output);
-    const stamps = reportStamps(output, external, active);
-    for (const dir of dirs) {
-      if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue;
-      checkPath(dir);
-      stamps.push(stamp(dir));
-      for (const entry of await readdir(dir, { recursive: true, withFileTypes: true })) {
-        if (external || sourceEntry(entry.name)) stamps.push(stamp(join(entry.parentPath, entry.name)));
-      }
-    }
+    const stamps = reportStamps(output, external);
+    for (const dir of dirs) await recordAttempt(dir, external, stamps);
+    if (external && (dirs.length || stamps.length) && lstatSync(output, { throwIfNoEntry: false })?.isDirectory())
+      stamps.push(stamp(output));
     await remember(output, stamps);
   }
 }
@@ -128,6 +124,16 @@ export async function ownedAttempt(root: string, dir: string) {
   return generated.has(stamp(dir)) && recognized(dir, generated, !local(workspace(root), output));
 }
 
+function includeAncestors(roots: string[], generated: Set<string>) {
+  for (const child of roots) {
+    if (!generated.has(stamp(child))) continue;
+    for (const parent of roots) {
+      if (!child.startsWith(parent + sep)) continue;
+      for (let dir = dirname(child); dir !== parent; dir = dirname(dir)) generated.add(stamp(dir));
+    }
+  }
+}
+
 export async function clearDirectories(root: string, selected: Set<string>, protectedPaths: string[]) {
   const folders = workspace(root);
   const protectedRoots = [...folders, ...protectedPaths, cache];
@@ -142,6 +148,7 @@ export async function clearDirectories(root: string, selected: Set<string>, prot
     for (const stamp of history(dir)) generated.add(stamp);
     ready.push(dir);
   }
+  includeAncestors(ready, generated);
   for (const dir of ready) {
     const external = !local(folders, dir);
     if (!await recognized(dir, generated, external))
