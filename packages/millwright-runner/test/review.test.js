@@ -608,6 +608,17 @@ test('parallel tests sharing suite hooks snapshot their fixtures before beforeAl
   assert.deepEqual(r.results.map(t=>t.status),['passed','passed']);
 });
 
+test('hook batching preserves the first selected worker profile when sharding', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base} from '@playwright/test';
+      const [a,b,c]=['A','B','C'].map(x=>base.extend({x:[x,{scope:'worker'}]}));
+      a.describe.parallel('hooked',()=>{a.beforeAll(()=>{});a('A1',()=>{})});
+      base.describe.parallel('other',()=>{b('B1',()=>{});c('C1',()=>{});b('B2',()=>{})});`,
+  });
+  const r = p.run('--shard=3/4','--reporter=json');
+  assert.deepEqual(r.results.map(t=>t.title),['B2']);
+});
+
 test('parallel hook groups divide by shard count before worker count', t => {
   const p = project(t, {
     'case.spec.js': `import {test} from '@playwright/test';
