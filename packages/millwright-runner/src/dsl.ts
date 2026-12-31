@@ -263,14 +263,14 @@ function locatedFixtures(extra: Values) {
   for (const [, value] of entries) {
     if (site && value instanceof Object) fixtureLocations.set(value, site);
   }
-  return entries;
+  return { source: extra, entries, site };
 }
-type FixtureLayer = { source: Values; entries: [string, unknown][] };
+type FixtureLayer = { source: Values; entries: [string, unknown][]; site?: ReturnType<typeof caller> };
 const fixtureLayers = new WeakMap<object, FixtureLayer[]>();
 function extend(layers: FixtureLayer[], extra: Values) {
   if (fixtureLayers.has(extra))
     throw Error('test.extend() accepts fixtures object, not a test object.\nDid you mean to call mergeTests()?');
-  return define([...layers, { source: extra, entries: locatedFixtures(extra) }]);
+  return define([...layers, locatedFixtures(extra)]);
 }
 function stepLocation(category: string) {
   return tracking() && ['test.step', 'expect'].includes(category) ? caller() : undefined;
@@ -365,6 +365,7 @@ export class Suite {
   annotations: Values[] = [];
   settings: Partial<Settings> = {};
   use: Use = {};
+  useLayers: FixtureLayer[] = [];
   only = false;
   skip = false;
   fail = false;
@@ -382,6 +383,7 @@ export type Spec = {
   body: Body;
   suites: Suite[];
   definitions: Definitions;
+  layers: FixtureLayer[];
 };
 function metadata(details: unknown) {
   if (!details || typeof details !== 'object') {
@@ -494,6 +496,7 @@ function define(layers: FixtureLayer[]) {
         ...location(),
         body,
         definitions,
+        layers,
         suites: [...state.suites, Object.assign(new Suite(), flags, annotated(flags, details, type))],
       });
     };
@@ -553,7 +556,7 @@ function define(layers: FixtureLayer[]) {
       }
     },
     use(options: Use) {
-      locatedFixtures(options);
+      suite().useLayers.push(locatedFixtures(options));
       Object.assign(suite().use, options);
     },
     beforeEach: hook('beforeEach'),
