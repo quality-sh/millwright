@@ -69,6 +69,7 @@ async function bounded(info: ActiveTest, task: () => Promise<void>) {
 const nativeEnv = process.env;
 let workerStart: NodeJS.ProcessEnv | undefined;
 class Slot {
+  config = native ? plan : { ...plan, ...structuredClone({ projects: plan.projects, metadata: plan.metadata }) };
   reported?: number;
   artifacts = new Artifacts();
   env = { ...process.env };
@@ -326,7 +327,6 @@ async function handle(request: Request): Promise<Reply> {
 }
 async function attempt(task: Attempt): Promise<Reply> {
   const { id } = task;
-  id.project = plan.projects.find(p => p.id === id.project.id)!;
   let slot = slots.get(id.parallelIndex);
   if (slot?.last?.workerIndex !== id.workerIndex) {
     await slot?.dispose();
@@ -338,7 +338,8 @@ async function attempt(task: Attempt): Promise<Reply> {
     slot.catalog.set(id.file, slot.specs);
     slot.file = id.file;
   }
-  const info = new ActiveTest(id, plan, slot.env, await slot.workspace(id));
+  id.project = slot.config.projects.find(p => p.id === id.project.id)!;
+  const info = new ActiveTest(id, slot.config, slot.env, await slot.workspace(id));
   const current = slot;
   const outcome = await active.run(info, () => current.execute(info, task));
   current.reported = info.errors.length;

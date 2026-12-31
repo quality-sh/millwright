@@ -530,6 +530,7 @@ type Registration = {
   site?: FixtureSite;
   base?: Registration;
   boxed: boolean;
+  worker: boolean;
   deps: string[];
 };
 function fixtureDependencies(fn: Function, key?: string) {
@@ -540,6 +541,7 @@ function fixtureDependencies(fn: Function, key?: string) {
   return names;
 }
 function builtinDependencies(name: string, def: unknown) {
+  if (name === 'request') return ['playwright'];
   const value = fixtureValue(def);
   if (value === fromContext) return ['contextOptions'];
   if (value === fromLaunch) return ['launchOptions'];
@@ -547,37 +549,44 @@ function builtinDependencies(name: string, def: unknown) {
 }
 const builtinPool = new Map<string, Registration>();
 for (const [name, def] of builtinDefinitions) {
-  builtinPool.set(name, { name, boxed: tuple(def) && !!def[1].box, deps: builtinDependencies(name, def) });
+  const boxed = fixtureValue(def) === fromContext || name === 'contextOptions' || (tuple(def) && !!def[1].box);
+  builtinPool.set(name, { name, boxed, worker: workerFixture(name, def), deps: builtinDependencies(name, def) });
 }
 function fixtureCycles(pool: Map<string, Registration>, report: (message: string, site: FixtureSite) => void) {
   const path: Registration[] = [];
+  const positions = new Map<Registration, number>();
   const visited = new Set<Registration>();
   const roots = [...pool.keys()].sort().map(name => pool.get(name)!);
   let failed = false;
   function location({site}: Registration) {
     return site ? `${relative(process.cwd(),site.file)}:${site.line}:${site.column}` : '<builtin>';
   }
+  function cycleAt(start: number, showBoxed: boolean) {
+    const cycle = path.slice(start);
+    const visible = cycle.filter(r => !r.boxed);
+    const chain = [...(showBoxed || !visible.length ? cycle : visible), path[start]];
+    const site = cycle.find(r => r.site)?.site;
+    if (!site) return;
+    const names = chain.map(r => `"${r.name}"`).join(' -> ');
+    report(`Fixtures ${names} form a dependency cycle: ${chain.map(location).join(' -> ')}`, site);
+    failed = true;
+  }
   function visit(node: Registration, showBoxed: boolean) {
     if (visited.has(node)) return;
-    const start = path.indexOf(node);
-    if (start !== -1) {
-      const cycle = path.slice(start);
-      const visible = cycle.filter(r => !r.boxed);
-      const chain = [...(showBoxed || !visible.length ? cycle : visible), node];
-      const site = cycle.find(r => r.site)?.site;
-      if (site) {
-        const names = chain.map(r => `"${r.name}"`).join(' -> ');
-        report(`Fixtures ${names} form a dependency cycle: ${chain.map(location).join(' -> ')}`, site);
-        failed = true;
-      }
-      return;
-    }
+    const start = positions.get(node);
+    if (start !== undefined) return cycleAt(start, showBoxed);
+    positions.set(node, path.length);
     path.push(node);
     for (const name of node.deps) {
       const dep = name === node.name ? node.base : pool.get(name);
-      if (dep) visit(dep, showBoxed);
+      if (!dep) continue;
+      if (node.worker && !dep.worker && node.site) {
+        report(`worker fixture "${node.name}" cannot depend on a test fixture "${name}" defined in ${location(dep)}.`, node.site);
+        failed = true;
+      } else visit(dep, showBoxed);
     }
     path.pop();
+    positions.delete(node);
     visited.add(node);
   }
   for (const node of roots) if (!node.boxed) visit(node, false);
@@ -585,14 +594,14 @@ function fixtureCycles(pool: Map<string, Registration>, report: (message: string
 }
 export function parameterErrors(files: Map<string, Spec[]>) {
   const errors: Error[] = [];
-  const checked = new Map<object, Pick<Registration, 'deps' | 'boxed'>>();
   const pools = new Map<Definitions, Map<string, Registration>>();
+  const signatures = new Map<Function, string[]>();
   function report(message: string, { file, line, column }: ReturnType<typeof caller>) {
     const error = Error(message);
     error.stack = `${error}\n    at ${file}:${line}:${column}`;
     errors.push(error);
   }
-  function parameters(fn: Function, site: ReturnType<typeof caller>) {
+  function parseParameters(fn: Function, site: ReturnType<typeof caller>) {
     try {
       return dependencies(fn, false);
     } catch (error) {
@@ -600,39 +609,42 @@ export function parameterErrors(files: Map<string, Spec[]>) {
       return [];
     }
   }
-  function inspect(def: unknown, site: FixtureSite) {
-    if (!(def instanceof Object)) return { deps: [], boxed: false };
-    const cached = checked.get(def);
-    if (cached) return cached;
+  function parameters(fn: Function, site: ReturnType<typeof caller>) {
+    const names = signatures.get(fn) ?? parseParameters(fn, site);
+    signatures.set(fn, names);
+    return names;
+  }
+  function register(pool: Map<string, Registration>, name: string, def: unknown, site: FixtureSite) {
+    const base = pool.get(name);
+    let worker = base?.worker ?? false;
     let boxed = false;
     if (tuple(def)) {
-      for (const key of ['auto', 'scope', 'option', 'timeout', 'title']) Reflect.get(def[1], key);
+      Reflect.get(def[1], 'auto');
+      const scope = def[1].scope;
+      if (scope !== undefined) worker = scope === 'worker';
+      for (const key of ['option', 'timeout', 'title']) Reflect.get(def[1], key);
       boxed = !!def[1].box;
     }
     const fn = fixtureValue(def);
-    const result = { boxed, deps: factory(fn) ? parameters(fn, site) : [] };
-    checked.set(def, result);
-    return result;
+    pool.set(name, {name, site, base, worker, boxed, deps: factory(fn) ? parameters(fn, site) : []});
   }
-  function register(pool: Map<string, Registration>, name: string, def: unknown, fallback: FixtureSite) {
-    const site = def instanceof Object ? fixtureLocations.get(def) ?? fallback : fallback;
-    pool.set(name, { name, site, base: pool.get(name), ...inspect(def, site) });
+  function extendPool(parent: Map<string, Registration>, layers: Spec['layers'], fallback: FixtureSite) {
+    const pool = new Map(parent);
+    for (const layer of layers) {
+      for (const [name, def] of layer.entries) register(pool, name, def, layer.site ?? fallback);
+      for (const def of Object.values(layer.source)) if (tuple(def)) Reflect.get(def[1], 'option');
+    }
+    fixtureCycles(pool, report);
+    return pool;
   }
   function poolFor(spec: Spec, site: FixtureSite) {
     let pool = pools.get(spec.definitions);
     if (!pool) {
-      pool = new Map(builtinPool);
-      for (const [name, stack] of spec.definitions) {
-        for (const def of stack) register(pool, name, def, site);
-      }
-      fixtureCycles(pool, report);
+      pool = extendPool(builtinPool, spec.layers, site);
       pools.set(spec.definitions, pool);
     }
     for (const suite of spec.suites) {
-      if (!Object.keys(suite.use).length) continue;
-      pool = new Map(pool);
-      for (const [name, def] of Object.entries(suite.use)) register(pool, name, def, site);
-      fixtureCycles(pool, report);
+      if (suite.useLayers.length) pool = extendPool(pool, suite.useLayers, site);
     }
     return pool;
   }

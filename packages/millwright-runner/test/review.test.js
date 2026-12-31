@@ -552,6 +552,33 @@ test('unrelated', ({missing})=>{});`,
   }
 });
 
+test('fixture option getters run in layer order once per registration in a shared pool', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base} from '@playwright/test';
+      let calls=0, options=0;
+      const shared=[0,{get box(){++calls;return false},get option(){++options;return true}}];
+      const test=base.extend({a:0,b:shared,c:shared}).extend({
+        a:[0,{get box(){if(calls!==2||options!==4) throw Error('count '+calls+':'+options);return false}}],
+      });
+      test('first',()=>{});
+      test('second',()=>{});`,
+  });
+  const r = spawnSync(process.execPath, [resolve('src/runner.ts'),'--list'], {cwd:p.cwd,encoding:'utf8',timeout:20000});
+  assert.equal(r.status, 0, r.stderr+r.stdout);
+  assert.match(r.stdout, /first[\s\S]*second/);
+});
+
+test('a shared factory has only one parameter diagnostic across registrations', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test as base} from '@playwright/test';
+      const bad=async(args,use)=>{};
+      const test=base.extend({one:bad,two:bad});
+      test('invalid',()=>{});`,
+  });
+  const r = p.run('--reporter=json');
+  assert.deepEqual(r.errors.map(e=>e.message),['First argument must use the object destructuring pattern: args']);
+});
+
 // @provenance verification: examples
 // @provenance rule: rule_mw_error_locations
 test('fixture parameter errors stop discovery before any test and report each declaration', t => {
@@ -1124,6 +1151,22 @@ test('shared cleanup breaks phase ties in declaration order even for hoisted dep
   });
   const r = p.run('--workers=2','--reporter=json');
   assert.deepEqual(r.results.map(t=>t.status),Array(4).fill('passed'));
+});
+
+test('worker metadata persists within one virtual worker and resets on retry', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {retries:1,metadata:{},projects:[{name:'a',metadata:{}}]}`,
+    'case.spec.js': `import {test,expect} from '@playwright/test';
+      const objects = info => [info.config.metadata,info.project.metadata,info.config.projects[0].metadata];
+      test('set',({},info)=>{for(const m of objects(info)) m.value='private'});
+      test('reset',({},info)=>{
+        expect(objects(info).map(m=>m.value)).toEqual(Array(3).fill(info.retry?undefined:'private'));
+        if(!info.retry) throw Error('intentional retry');
+      });`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.deepEqual(r.results.map(t=>t.status),['passed','failed','passed']);
+  assert.match(r.results[1].error.message,/intentional retry/);
 });
 
 for (const mode of ['restored','published','unchanged']) {

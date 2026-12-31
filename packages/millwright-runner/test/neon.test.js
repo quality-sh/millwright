@@ -489,9 +489,10 @@ test('workers cannot depend on test-scoped option values', (t) => {
     });
     test('invalid', ({ wk }) => {});
   `);
-  const { code, results } = run('--workers=1');
+  const { code, errors, results } = run('--workers=1');
   assert.equal(code, 1);
-  assert.match(results[0].errors[0].message, /worker fixture "wk" cannot depend on a test fixture "testOpt"/);
+  assert.deepEqual(results, []);
+  assert.match(errors[0].message, /worker fixture "wk" cannot depend on a test fixture "testOpt"/);
 });
 
 test('falsy configured options survive worker and test defaults', (t) => {
