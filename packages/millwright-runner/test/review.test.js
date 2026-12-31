@@ -1351,6 +1351,40 @@ test('CommonJS entry imports are checked after file selection and before grep', 
   assert.equal(r.errors[0].message,'Error: test file "a.spec.cjs" should not import test file "b.spec.cjs"');
 });
 
+test('relative directory packages use Node main resolution only for static CommonJS imports', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'lib/package.json':'{"main":"index.jsx"}',
+    'lib/index.jsx':'export const answer=0;',
+    'lib/index.ts':'export const answer=42;',
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      import {answer} from './lib';
+      test('main',()=>expect(answer).toBe(42));`,
+    'case.spec.mts':`import {answer} from './lib';console.log(answer);`,
+  });
+  const cjs = p.run('--reporter=json','case.spec.ts');
+  assert.equal(cjs.code,1);
+  assert.match(cjs.results[0].errors[0].message,/Received:.*0/);
+  const esm = p.run('--reporter=json','case.spec.mts');
+  assert.equal(esm.code,1);
+  assert.match(esm.errors[0].message,/Directory import/);
+});
+
+test('baseUrl applies to dotted package names but never to relative paths', t => {
+  const p = project(t, {
+    'tsconfig.json':'{"compilerOptions":{"baseUrl":"src"}}',
+    'src/.value.ts':'export const value=42;',
+    'src/index.ts':'export const local=0;',
+    'tests/index.ts':'export const local=17;',
+    'tests/case.spec.ts':`import {test,expect} from '@playwright/test';
+      import {value} from '.value';import {local} from '.';
+      test('paths',()=>expect([value,local]).toEqual([42,17]));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.equal(r.results.length,1);
+});
+
 test('extensionless and explicit imports select distinct source files in stock order', t => {
   const p = project(t, {
     'item.jsx':`export const value='jsx';`,

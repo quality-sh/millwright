@@ -56,8 +56,11 @@ export function affected(file: string, changed: Set<string>, seen = new Set<stri
   seen.add(file);
   return [...dependenciesOf(file)].some((item) => affected(item, changed, seen));
 }
+function relativeSpecifier(name: string) {
+  return /^\.\.?(?:[/\\]|$)/.test(name);
+}
 function candidates(name: string, dir: string) {
-  if (name.startsWith('.') || isAbsolute(name)) {
+  if (relativeSpecifier(name) || isAbsolute(name)) {
     return [resolve(dir, name)];
   }
   if (!matchers.has(dir)) {
@@ -95,6 +98,7 @@ export function source(base: string, mapped = false) {
   const file = sourceFile(base);
   if (file) return file;
   if (!statSync(base, { throwIfNoEntry: false })?.isDirectory()) return;
+  if (!mapped && isFile(resolve(base,'package.json'))) return;
   return (mapped ? mappedMain(base) : undefined) ?? sourceFile(resolve(base, 'index'));
 }
 function project(name: string, parent: string | undefined) {
@@ -102,7 +106,7 @@ function project(name: string, parent: string | undefined) {
     return;
   }
   for (const base of candidates(name, dirname(fileURLToPath(parent)))) {
-    const path = source(base, !name.startsWith('.') && !isAbsolute(name));
+    const path = source(base, !relativeSpecifier(name) && !isAbsolute(name));
     if (path) {
       track(fileURLToPath(parent), path, name);
       return path;
@@ -358,9 +362,10 @@ function linkedSubpath(file: string, name: string) {
 function missingImport(file: string, name: string, require: boolean) {
   if (!require) {
     const emitted = compiled.get(file)?.source;
-    if (name.startsWith('.') && emitted && commonPathBindings(file) && importLocation(file, name, emitted))
-      createRequire(file).resolve(name);
-    return;
+    if (!relativeSpecifier(name) || !emitted || !commonPathBindings(file) || !importLocation(file, name, emitted)) return;
+    const path = createRequire(file).resolve(name);
+    track(file, path, name);
+    return path;
   }
   let linked;
   try {
@@ -372,7 +377,8 @@ function missingImport(file: string, name: string, require: boolean) {
   return linked;
 }
 function missingModule(error: unknown) {
-  return error instanceof Error && 'code' in error && (error.code === 'ERR_MODULE_NOT_FOUND' || error.code === 'MODULE_NOT_FOUND');
+  return error instanceof Error && 'code' in error &&
+    (error.code === 'ERR_MODULE_NOT_FOUND' || error.code === 'MODULE_NOT_FOUND' || error.code === 'ERR_UNSUPPORTED_DIR_IMPORT');
 }
 const resolveProject: ResolveHookSync = (name, context, next) => {
   if (name === 'millwright:playwright/jsx-runtime') {
@@ -485,7 +491,7 @@ export class CommonJS {
     const local = createRequire(file);
     const require = new Proxy(local, {
       apply: (_, __, [name]: [string]) => {
-        if (!name.startsWith('.')) {
+        if (!relativeSpecifier(name)) {
           return local(name);
         }
         const path = source(resolve(dirname(file), name)) ?? local.resolve(name);
