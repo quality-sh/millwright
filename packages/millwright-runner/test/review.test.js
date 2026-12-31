@@ -105,6 +105,18 @@ test('conflict', ({fruit})=>{});`,
   assert.match(JSON.stringify(r), /a.spec.ts:3:/);
 });
 
+test('an undefined scope preserves a worker option across tests', t => {
+  const p = project(t, {
+    'a.spec.ts': `import {test as base,expect} from '@playwright/test';
+      let count = 0;
+      const test = base.extend({fruit:['apple',{scope:'worker'}]});
+      test.use({fruit:[async ({},use)=>use(++count),{scope:undefined}]});
+      for (const title of ['one','two']) test(title, ({fruit}) => expect(fruit).toBe(1));`,
+  });
+  const r = p.run('--reporter=json', '--workers=1');
+  assert.deepEqual(r.results.map(result => result.status), ['passed', 'passed']);
+});
+
 test('test.use registers new factories with their automatic scopes and teardown order', t => {
   const p = project(t, {
     'new.spec.ts': `import {test,expect} from '@playwright/test';
