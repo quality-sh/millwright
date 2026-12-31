@@ -1,5 +1,6 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { EventEmitter } from 'node:events';
+import { isDeepStrictEqual } from 'node:util';
 import {
   type Browser,
   type BrowserContext,
@@ -9,6 +10,8 @@ import {
   type CDPSession,
 } from 'playwright-core';
 import { limit, launchProfile } from './engine.ts';
+import { contextDefaults } from './defaults.ts';
+import { pool } from './client.ts';
 import { beforeClose, protect } from './isolation.ts';
 import { active } from './dsl.ts';
 import { registerURL } from './packed-url.ts';
@@ -94,8 +97,7 @@ export async function navigate(
   }
 }
 async function profile(browser: Browser, options: BrowserContextOptions, pin: string) {
-  const use = active.getStore()?.project.use;
-  const launch = { headless: use?.headless, channel: use?.channel, ...use?.launchOptions };
+  const launch = pool.profiles.get(browser) ?? {};
   const { context, close } = await active.exit(() => launchProfile(launch, pin, options.extraHTTPHeaders));
   try {
     const anchors = context.pages();
@@ -122,7 +124,9 @@ async function acquire(browser: Browser, options: BrowserContextOptions, pin: st
   const cache = shared.get(browser) ?? new Map<string, Promise<BrowserContext>>();
   shared.set(browser, cache);
   const key = JSON.stringify(options);
-  const compatible = Object.keys(options).every((k) => k === 'extraHTTPHeaders');
+  const compatible = Object.entries(options).every(([key, value]) =>
+    key === 'extraHTTPHeaders' || isDeepStrictEqual(value, Reflect.get(contextDefaults, key)),
+  );
   const existing = cache.get(key);
   if (existing) return existing;
   const opened = compatible ? profile(browser, options, pin) : active.exit(() => browser.newContext(options));

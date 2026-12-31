@@ -24,6 +24,7 @@ import {
   type Definitions,
 } from './dsl.ts';
 import { pool, firefox, webkit } from './client.ts';
+import { contextDefaults } from './defaults.ts';
 import { packed } from './engine.ts';
 import { isSharedContext, packedContext } from './packed.ts';
 import { applyTimeouts, validate, beforeClose, observe, tracingOwners } from './isolation.ts';
@@ -37,16 +38,20 @@ const contextKeys = common.concat(
     ' ',
   ),
 );
+const fromLaunch = Symbol('launchOptions');
+const fromContext = Symbol('contextOptions');
 function contextOptions(options: Use, api = false): BrowserContextOptions {
-  const merged = { ...options, ...options.contextOptions };
-  if (typeof options.baseURL === 'string') merged.baseURL = options.baseURL;
+  const keys = api ? common : contextKeys;
+  const merged = { ...options.contextOptions };
+  for (const key of keys) {
+    if (options[key] !== undefined) Reflect.set(merged, key, options[key]);
+  }
   validate(merged);
   if (typeof merged.storageState === 'string') {
     merged.storageState = resolve(options.configDir ?? '.', merged.storageState);
   }
 
-  const keys = api ? common : contextKeys;
-  return Object.fromEntries(Object.entries(merged).filter(([k]) => keys.includes(k)));
+  return api ? Object.fromEntries(Object.entries(merged).filter(([k]) => keys.includes(k))) : merged;
 }
 function recording(option: Use['trace'], retry: number) {
   const mode = typeof option === 'string' ? option : (option?.mode ?? 'off');
@@ -321,7 +326,7 @@ async function exposeClock(page: Page) {
   await page.evaluate(describeClock, factor);
 }
 async function browserFor(options: Use) {
-  const launch = { headless: options.headless, channel: options.channel, ...options.launchOptions };
+  const launch = { ...options.launchOptions, headless: options.headless, channel: options.channel };
   if (options.browserName === 'firefox' || options.browserName === 'webkit') {
     return (options.browserName === 'firefox' ? firefox : webkit).launch(launch);
   }
@@ -368,23 +373,26 @@ function builtins(options: Use): Values {
     defaultBrowserType: ['chromium', workerOption],
     launchOptions: [{}, workerOption],
     connectOptions: [undefined, workerOption],
-    headless: [undefined, workerOption],
-    channel: [undefined, workerOption],
+    headless: [fromLaunch, workerOption],
+    channel: [fromLaunch, workerOption],
     screenshot: ['off', workerOption],
     trace: ['off', workerOption],
     video: ['off', workerOption],
-    ...Object.fromEntries(contextKeys.map((key) => [key, [undefined, option]])),
-    contextOptions: [undefined, option],
+    ...Object.fromEntries(contextKeys.map((key) => [key, [fromContext, option]])),
+    baseURL: [process.env.PLAYWRIGHT_TEST_BASE_URL, option],
+    contextOptions: [{}, option],
     actionTimeout: [0, option],
     navigationTimeout: [0, option],
     testIdAttribute: ['data-testid', option],
     browser: [
-      async ({}, use: Provide<Browser>) => {
-        const browser = await step('Launch browser', 'pw:api', () => browserFor(options));
+      async ({ browserName, launchOptions, headless, channel }: Use, use: Provide<Browser>) => {
+        const browser = await step('Launch browser', 'pw:api', () =>
+          browserFor({ browserName, launchOptions, headless, channel }),
+        );
         try {
           await use(browser);
         } finally {
-          if (options.browserName === 'firefox' || options.browserName === 'webkit') {
+          if (browserName === 'firefox' || browserName === 'webkit') {
             await browser.close();
           }
         }
@@ -468,6 +476,9 @@ function tuple(value: unknown): value is [unknown, Flags] {
 }
 function overrideFlags(inherited: Flags | undefined, flags: Flags): Flags {
   return { ...inherited, ...flags, scope: flags.scope ?? inherited?.scope };
+}
+function optionValue(value: unknown, inherited: Flags | undefined, original: unknown) {
+  return value === undefined && inherited?.option && tuple(original) ? original[0] : value;
 }
 export const fixtureScope = new AsyncLocalStorage<Scope>();
 export class Scope {
@@ -573,29 +584,29 @@ export class Fixtures {
   constructor(worker: Scope, info: ActiveTest, definitions: Definitions, configDefaults: Use, overrides: Use = {}) {
     this.worker = worker;
     this.info = info;
-    this.options = { ...configDefaults, ...overrides };
+    this.options = { ...configDefaults, ...Object.fromEntries(Object.entries(overrides).filter(([, v]) => v !== undefined)) };
     for (const [name, value] of Object.entries(builtins(this.options))) {
-      this.definitions.set(name, [this.configured(name, value, undefined, configDefaults)]);
+      this.definitions.set(name, [this.configured(name, value, [], configDefaults)]);
     }
     for (const [name, values] of definitions) {
       const stack = this.definitions.get(name) ?? [];
       for (const value of values) {
         const previous = stack.at(-1);
         this.registration(name, value, previous, !!stack.length);
-        stack.push(this.configured(name, value, previous, configDefaults));
+        stack.push(this.configured(name, value, stack, configDefaults));
       }
       this.definitions.set(name, stack);
     }
     for (const [name, value] of Object.entries(overrides)) {
-      if (value === undefined) continue;
       const stack = this.definitions.get(name) ?? [];
       const previous = stack.at(-1);
       this.registration(name, value, previous, !!stack.length);
-      stack.push(this.configured(name, value, previous, {}));
+      stack.push(this.configured(name, value, stack, {}));
       this.definitions.set(name, stack);
     }
   }
-  configured(name: string, definition: unknown, previous: unknown, defaults: Use) {
+  configured(name: string, definition: unknown, stack: unknown[], defaults: Use) {
+    const previous = stack.at(-1);
     const inherited = tuple(previous) ? previous[1] : undefined;
     const [value, flags] = tuple(definition)
       ? [definition[0], overrideFlags(inherited, definition[1])]
@@ -606,7 +617,7 @@ export class Fixtures {
     if (declared && configured !== undefined && !(inherited?.option && factory(value))) {
       return [configured, flags];
     }
-    return [value, flags];
+    return [optionValue(value, inherited, stack[0]), flags];
   }
   workerProfile() {
     const profile = new Map<string, unknown[]>();
@@ -654,6 +665,13 @@ export class Fixtures {
     }
     return { key, def };
   }
+  async fallback(name: string, chain: string[], launch: boolean): Promise<unknown> {
+    const options = await this.resolve(launch ? 'launchOptions' : 'contextOptions', chain, launch);
+    const value: unknown = options && typeof options === 'object' ? Reflect.get(options, name) : undefined;
+    if (value !== undefined) return value;
+    if (launch) return name === 'headless' ? true : undefined;
+    return name === 'viewport' ? { ...contextDefaults.viewport } : Reflect.get(contextDefaults, name);
+  }
   async resolve(name: string, chain: string[], workerOnly: boolean): Promise<unknown> {
     const { key, def } = this.layer(name, chain);
     const [value, flags] = tuple(def) ? def : [def, {}];
@@ -664,6 +682,9 @@ export class Fixtures {
         `worker fixture "${caller}" cannot depend on a test fixture "${name}" defined in ${this.site(name)}.`,
         caller,
       );
+    }
+    if (value === fromContext || value === fromLaunch) {
+      return this.fallback(name, [...chain, key], value === fromLaunch);
     }
     if (!factory(value)) return value;
     const scope = worker ? this.worker : this.local;

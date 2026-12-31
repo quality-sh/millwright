@@ -46,6 +46,70 @@ function workerOption(t, source, count = 1) {
   `, count);
 }
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_artifact_scoping
+test('launch and context fixtures read the resolved option bag, including null and false', t => {
+  configuredProject(t, {
+    launchOptions: { headless: false, channel: 'chrome' },
+    contextOptions: { viewport: null, acceptDownloads: false, locale: 'fr-FR', permissions: ['geolocation'] },
+  }, `
+    const test = base.extend({
+      contextOptions: async ({ contextOptions }, use) => use({ ...contextOptions, offline: true }),
+    });
+    test('fallback', ({ headless, channel, locale, viewport, acceptDownloads, permissions, offline }) => {
+      expect([headless, channel, locale, viewport, acceptDownloads, permissions, offline])
+        .toEqual([false, 'chrome', 'fr-FR', null, false, ['geolocation'], true]);
+    });
+  `);
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_artifact_scoping
+test('explicit option fixtures override nested defaults on the actual browser and page', t => {
+  configuredProject(t, {
+    launchOptions: { channel: 'not-a-browser', headless: false },
+    channel: 'chromium', headless: true,
+    contextOptions: { locale: 'fr-FR', viewport: { width: 700, height: 500 }, offline: true },
+    offline: false,
+  }, `
+    const test = base.extend({
+      locale: async ({ locale }, use) => use(locale === 'fr-FR' ? 'de-DE' : 'en-US'),
+    });
+    test.use({viewport: { width: 400, height: 300 }});
+    test('effective', async ({ page, offline, locale, viewport }) => {
+      expect([offline, locale, viewport]).toEqual([false, 'de-DE', {width: 400, height: 300}]);
+      expect(page.viewportSize()).toEqual(viewport);
+      expect(await page.evaluate(() => [navigator.language, navigator.onLine])).toEqual(['de-DE', true]);
+    });
+  `);
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_artifact_scoping
+test('built-in options have Playwright defaults without a launch or context bag', t => {
+  configuredProject(t, {}, `
+    base('defaults', ({ headless, contextOptions, locale, viewport, colorScheme, serviceWorkers, offline }) => {
+      expect([headless, contextOptions, locale, viewport, colorScheme, serviceWorkers, offline])
+        .toEqual([true, {}, 'en-US', {width: 1280, height: 720}, 'light', 'allow', false]);
+    });
+  `);
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_artifact_scoping
+test('undefined resets an option to its configured or declared value across extension layers', t => {
+  configuredProject(t, { fruit: 'apple' }, `
+    const original = base.extend({ fruit: ['pear', {option: true}], count: [0, {option: true}] });
+    const changed = original.extend({ fruit: ['plum', {scope: 'test'}], count: 5 });
+    const check = ({ fruit, count }) => expect([fruit, count]).toEqual(['apple', 0]);
+    changed.extend({ fruit: undefined, count: undefined })('extend', check);
+    changed.describe('suite', () => {
+      changed.use({fruit: undefined, count: undefined});
+      changed('use', check);
+    });
+  `, 2);
+});
+
 test('configured worker option feeds a dependent worker fixture', (t) => {
   workerOption(t, `
     t1('configured', ({ provisioningRootDir, pluginConfig }) => {

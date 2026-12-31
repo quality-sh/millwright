@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { flags } from './flags.ts';
+import { contextDefaults } from './defaults.ts';
 import { chromium, type LaunchOptions } from 'playwright-core';
 import { createServer } from 'node:http';
 import { connect } from 'node:net';
@@ -193,6 +194,7 @@ export async function launchProfile(options: LaunchOptions, pin: string, headers
   try {
     const context = await chromium.launchPersistentContext(join(dir, 'profile'), {
       ...launch,
+      ...contextDefaults,
       args: [...launch.args, `--disk-cache-dir=${join(dir, 'cache')}`, '--enable-automation'],
       extraHTTPHeaders: headers,
       handleSIGINT: false,
