@@ -100,6 +100,30 @@ test('undefined worker overrides retain nested launch options on built-in and ma
   for (const result of results) assert.match(result.error?.message ?? result.status, /not-a-browser/);
 });
 
+test('browser launch options cannot depend on the browser that uses them', t => {
+  const { run } = project(t, `
+    const test = base.extend({launchOptions:[async ({browser},use)=>use({}),{scope:'worker'}]});
+    test('cycle', async ({browser})=>{await browser.close()});
+  `);
+  assert.match(JSON.stringify(run()), /dependency cycle/);
+});
+
+test('a non-browser test can inspect a null launch channel', t => {
+  configuredProject(t, {launchOptions:{channel:null}}, `base('unit', ({channel})=>expect(channel).toBe(null));`);
+});
+
+test('afterAll retains launch defaults when the last test is statically skipped', t => {
+  const { cwd, run } = project(t, `
+    base.afterAll(async ({browser}) => { await browser.close(); });
+    base('first', () => {});
+    base.skip('last', () => {});
+  `);
+  writeFileSync(join(cwd, 'playwright.config.cjs'), `module.exports={use:{launchOptions:{channel:'not-a-browser'}}}`);
+  const report = run('--workers=1');
+  assert.match(JSON.stringify(report), /not-a-browser/);
+  assert.equal(report.code, 1);
+});
+
 test('default browser type and lazy environment values resolve in their owning scopes', t => {
   configuredProject(t, { defaultBrowserType: 'firefox' }, `
     base.beforeAll(() => { process.env.PLAYWRIGHT_TEST_BASE_URL = 'https://ready.test'; });
