@@ -259,6 +259,19 @@ test('retained trace survives explicit close and records video and HAR', (t) => 
   }
 });
 
+test('an undefined suite override preserves project HAR capture', (t) => {
+  const p = project(t);
+  p.write('playwright.config.cjs', `module.exports={use:{recordHar:{path:'project.har'}}}`);
+  p.write('a.spec.ts', `import {test} from '@playwright/test';
+    test.use({recordHar:undefined});
+    test('capture',async({page})=>page.setContent('ok'));`);
+  const r = p.run(['--reporter=json']);
+  assert.equal(r.status,0,r.stdout);
+  const result = JSON.parse(r.stdout).suites[0].specs[0].tests[0].results[0];
+  assert.deepEqual(result.attachments.map(a=>a.name),['har']);
+  assert.ok(JSON.parse(p.read('project.har')).log);
+});
+
 test('first-failure screenshot respects fullPage and retry', (t) => {
   const p = project(t);
   p.write(

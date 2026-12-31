@@ -789,7 +789,7 @@ export class Fixtures {
     this.options = { ...configDefaults, ...Object.fromEntries(Object.entries(overrides).filter(([, v]) => v !== undefined)) };
     const browserOptions = { ...this.options };
     for (const key of browserOnly) {
-      if (definitions.has(key) || Object.hasOwn(overrides, key)) delete browserOptions[key];
+      if (definitions.has(key) || overrides[key] !== undefined) delete browserOptions[key];
     }
     for (const [name, value] of Object.entries(builtins(browserOptions))) {
       this.definitions.set(name, [this.configured(name, value, [], configDefaults)]);
