@@ -63,6 +63,44 @@ test('duplicate project labels preserve options, test IDs and filtered report id
   assert.deepEqual(seen.slice(5), seen.slice(0, 3));
 });
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_error_locations
+test('unused fixture cycles fail discovery at the repeated override, once per pool', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test as base} from '@playwright/test';
+const one=base.extend({z:0,a:1});
+const two=one.extend({z:({z,a},use)=>use(a)});
+const test=two.extend({a:({a,z},use)=>use(z)});
+test('unrelated',()=>{});
+test('again',()=>{});`,
+  });
+  const r = p.run('--reporter=json', '--grep=unrelated');
+  assert.equal(r.code, 1);
+  assert.deepEqual(r.results, []);
+  assert.deepEqual(r.errors.map(e => e.message), [
+    'Fixtures "a" -> "z" -> "a" form a dependency cycle: case.spec.ts:4:16 -> case.spec.ts:3:15 -> case.spec.ts:4:16',
+  ]);
+  assert.deepEqual(r.errors[0].location, {file:resolve(p.cwd,'case.spec.ts'),line:4,column:16});
+});
+
+test('fixture cycles hide internal steps and ignore unreachable overridden layers', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test as base} from '@playwright/test';
+const test=base.extend({z:({a},use)=>use(a),a:[({z},use)=>use(z),{box:true}]});
+test('unused',()=>{});`,
+  });
+  const r = p.run('--reporter=json');
+  assert.deepEqual(r.errors.map(e => e.message), [
+    'Fixtures "z" -> "z" form a dependency cycle: case.spec.ts:2:17 -> case.spec.ts:2:17',
+  ]);
+  const valid = project(t, {
+    'case.spec.ts': `import {test as base,expect} from '@playwright/test';
+const test=base.extend({z:({a},use)=>use(a),a:({z},use)=>use(z)}).extend({a:42});
+test('resolved',({z})=>expect(z).toBe(42));`,
+  });
+  assert.equal(valid.run('--reporter=json').code, 0);
+});
+
 test('CommonJS declaration locations distinguish imported calls, methods and shadowed locals', t => {
   const spec = `import {test as base} from '@playwright/test';
   base('plain',()=>{});
