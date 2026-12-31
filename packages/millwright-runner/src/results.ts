@@ -87,7 +87,7 @@ export function installSourceLocations(files: ReadonlySet<string>) {
   Error.prepareStackTrace = (error, frames) => {
     const stack = prepare(error, frames);
     try {
-      if (typeof stack === 'string' && (error instanceof TypeError || error instanceof ReferenceError))
+      if (typeof stack === 'string' && (stack.startsWith('TypeError: ') || stack.startsWith('ReferenceError: ')))
         return mappedStack(stack, files, frames[0]);
     } catch {
       return stack;

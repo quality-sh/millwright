@@ -1004,6 +1004,23 @@ register(test);`,
   assert.deepEqual(r.errors[0].location,{file:resolve(p.cwd,'helper.ts'),line:2,column:3});
 });
 
+test('stack formatting does not invoke user instance checks', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+      test('stack',()=>{
+        const e = Error('ordinary');
+        let seen = false;
+        Object.defineProperty(TypeError,Symbol.hasInstance,{
+          configurable:true,value(x){if(x===e)seen=true;return false}
+        });
+        try { void e.stack; } finally { delete TypeError[Symbol.hasInstance]; }
+        if(seen)throw Error('unexpected instanceof');
+      });`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.results[0]?.errors));
+});
+
 test('declaration and annotation locations survive a short user stack limit', t => {
   const p = project(t, {
     'case.spec.ts': `import {test} from '@playwright/test';
