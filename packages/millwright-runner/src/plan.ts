@@ -378,7 +378,7 @@ function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], 
 function identified(config: Config): IdentifiedProject[] {
   const used = new Set<string>();
   return (config.projects ?? [{}]).map(p => {
-    const name = p.name ?? '';
+    const name = p.name ?? config.name ?? '';
     let id = name;
     for (let n = 1; used.has(id); n++) id = name + n;
     used.add(id);
@@ -395,16 +395,22 @@ function linkedProjects(config: Config) {
     if (matches.length !== 1) throw Error(`Project ${kind} should have unique names, reading ${name}`);
     return matches[0].id;
   }
-  const teardownNames = new Set(projects.flatMap(p => p.teardown ? [p.teardown] : []));
-  return projects.map(p => {
-    const dependencies = p.dependencies?.map(name => reference(p.name, name, 'dependencies')) ?? [];
-    const teardown = p.teardown ? reference(p.name, p.teardown, 'teardowns') : undefined;
-    if (teardownNames.has(p.name) && dependencies.length)
-      throw Error(`Teardown project ${p.name} must not have dependencies`);
-    const invalid = p.dependencies?.find(name => teardownNames.has(name));
-    if (invalid) throw Error(`Project ${p.name} must not depend on a teardown project ${invalid}`);
-    return v['no-deps'] ? { ...p, dependencies: [], teardown: undefined } : { ...p, dependencies, teardown };
-  });
+  const linked = projects.map(p => ({
+    ...p,
+    dependencies: p.dependencies?.map(name => reference(p.name, name, 'dependencies')) ?? [],
+    teardown: p.teardown ? reference(p.name, p.teardown, 'teardowns') : undefined,
+  }));
+  const byId = new Map(linked.map(p => [p.id, p]));
+  const teardowns = new Set(linked.flatMap(p => p.teardown ? [p.teardown] : []));
+  for (const id of teardowns) {
+    const project = byId.get(id)!;
+    if (project.dependencies.length) throw Error(`Teardown project ${project.name} must not have dependencies`);
+  }
+  for (const project of linked) {
+    const invalid = project.dependencies.find(id => teardowns.has(id));
+    if (invalid) throw Error(`Project ${project.name} must not depend on a teardown project ${byId.get(invalid)!.name}`);
+  }
+  return v['no-deps'] ? linked.map(p => ({ ...p, dependencies: [], teardown: undefined })) : linked;
 }
 function order(config: Config) {
   const projects = linkedProjects(config);

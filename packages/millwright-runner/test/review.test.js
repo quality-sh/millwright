@@ -63,6 +63,33 @@ test('duplicate project labels preserve options, test IDs and filtered report id
   assert.deepEqual(seen.slice(5), seen.slice(0, 3));
 });
 
+test('project filters and dependencies inherit the top-level project name', t => {
+  for (const projects of ['', "projects:[{}, {name:'app', dependencies:['desktop']}]"]) {
+    const p = project(t, {
+      'playwright.config.ts': `export default {name:'desktop', ${projects}}`,
+      'a.spec.ts': `import {test} from '@playwright/test';
+        test('identity', ({}, info) => console.log(info.project.name));`,
+    });
+    const report = p.run('--reporter=json', projects ? '--project=app' : '--project=desktop');
+    assert.equal(report.code, 0, JSON.stringify(report.errors));
+    const expected = projects ? ['desktop', 'app'] : ['desktop'];
+    assert.deepEqual(report.results.map(r => r.stdout[0].text.trim()), expected);
+    assert.deepEqual(report.suites[0].specs[0].tests.map(r => r.projectId), expected);
+  }
+});
+
+test('ambiguous teardown names fail before teardown edge validation', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {projects:[
+      {name:'B', dependencies:['D']}, {name:'B'}, {name:'D'}, {name:'A', teardown:'B'}
+    ]}`,
+    'a.spec.ts': `import {test} from '@playwright/test'; test('never', () => {});`,
+  });
+  const report = p.run('--reporter=json');
+  assert.equal(report.code, 1);
+  assert.match(report.errors[0].message, /Project teardowns should have unique names, reading B/);
+});
+
 test('dependency and teardown references require a unique project name', t => {
   for (const reference of ["dependencies:['shared']", "teardown:'shared'"]) {
     const p = project(t, {
