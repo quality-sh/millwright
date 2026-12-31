@@ -49,11 +49,37 @@ fn string(text: &str, out: &mut Vec<u8>, escaped: bool) -> Result<()> {
     ciborium::into_writer(&ciborium::value::Value::Bytes(bytes), out)?;
     Ok(())
 }
-pub(super) fn escaped_command(input: &[u8]) -> Result<(Value, Vec<u8>)> {
+pub(super) fn escaped_command(input: &[u8]) -> Result<Vec<u8>> {
     let value = preserve_escapes(input)?;
     let mut wire = Vec::new();
     write(&value, &mut wire, true)?;
-    Ok((value, wire))
+    Ok(wire)
+}
+fn unit(input: &[u8]) -> Option<u16> {
+    let hex = input.strip_prefix(br"\u")?.get(..4)?;
+    u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+}
+pub(super) fn scheduler_view(mut input: &[u8]) -> Result<Value> {
+    let mut view = Vec::with_capacity(input.len());
+    while let Some(i) = memchr::memchr(b'\\', input) {
+        view.extend_from_slice(&input[..i]);
+        input = &input[i..];
+        let len = match unit(input) {
+            Some(0xd800..=0xdbff) if matches!(unit(&input[6..]), Some(0xdc00..=0xdfff)) => 12,
+            Some(0xd800..=0xdfff) => {
+                view.push(b'\\');
+                6
+            }
+            _ => 2,
+        };
+        let Some((escape, rest)) = input.split_at_checked(len) else {
+            bail!("unterminated JSON escape")
+        };
+        view.extend_from_slice(escape);
+        input = rest;
+    }
+    view.extend_from_slice(input);
+    Ok(serde_json::from_slice(&view)?)
 }
 fn write(v: &Value, out: &mut Vec<u8>, escaped: bool) -> Result<()> {
     if v.is_object() || v.is_array() {
