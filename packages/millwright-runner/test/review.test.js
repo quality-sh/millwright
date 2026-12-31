@@ -61,7 +61,8 @@ test('invalid TypeScript points to the original source line', t => {
   assert.equal(r.errors[0].location?.line, 2);
   assert.match(r.errors[0].snippet, /wrong: 'value';/);
 });
-// @provenance verifies: rule_mw_error_locations
+// @provenance verification: examples
+// @provenance rule: rule_mw_error_locations
 test('a CommonJS TypeScript config can export a default after an erased import', t => {
   const p = project(t, {
     'package.json': '{}',
@@ -89,7 +90,8 @@ test('test.use tuple overrides run the factory after project defaults', t => {
   assert.equal(r.results[0].status, 'passed');
 });
 
-// @provenance verifies: rule_mw_error_locations
+// @provenance verification: examples
+// @provenance rule: rule_mw_error_locations
 test('test.use rejects a conflicting fixture scope at the override site', t => {
   const p = project(t, {
     'a.spec.ts': `import {test as base} from '@playwright/test';
@@ -133,7 +135,8 @@ test('server wait exports captures to setup and tests', (t) => {
   const result = p.run('--reporter=json');
   assert.equal(result.code, 0, JSON.stringify(result.errors));
 });
-// @provenance verifies: rule_mw_virtual_artifact_scoping
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_artifact_scoping
 test('retains closed context evidence after a later failure', (t) => {
   const p = project(t, {
     'a.spec.ts': `import {test} from '@playwright/test';test.use({screenshot:'only-on-failure',trace:'retain-on-failure'});
@@ -144,7 +147,8 @@ test('closed',async({browser})=>{const page=await browser.newPage();await page.s
   assert.ok(p.read('test-results/a-closed/test-failed-1.png').includes('PNG'));
   assert.ok(p.read('test-results/a-closed/trace.zip').startsWith('PK'));
 });
-// @provenance verifies: rule_mw_virtual_artifact_scoping
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_artifact_scoping
 test('a manual stop cannot take the runner trace', (t) => {
   const p = project(t, {
     'a.spec.ts': `import {test,expect} from '@playwright/test';
