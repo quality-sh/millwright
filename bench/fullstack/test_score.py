@@ -28,6 +28,7 @@ class Strict(unittest.TestCase):
                 for arm in ('stock', 'isolated', 'packed', 'chromedriver', 'rust'):
                     path = Path(tmp) / f'{width}-{arm}.json'
                     row = dict(arm=arm, W=width, valid=True, tests_min=5, passed=width, total=width,
+                               relay=dict(requests=50, http_5xx=0, missing_headers=0, errors={}),
                                peakOverlap=width, body_peak=width, memory_peak=123456, oom_kill=0)
                     path.write_text(json.dumps(row))
             missing = run()
@@ -38,6 +39,11 @@ class Strict(unittest.TestCase):
                 row = row | dict(arm=arm, W=128, passed=128, total=128, peakOverlap=128, body_peak=128)
                 path.write_text(json.dumps(row))
             self.assertEqual(run().returncode, 0)
+            for relay in (None, {}, row['relay'] | {'requests': 0}, row['relay'] | {'requests': True},
+                          row['relay'] | {'missing_headers': 1}, row['relay'] | {'http_5xx': 1},
+                          row['relay'] | {'errors': {'connect_timeout': 1}}):
+                path.write_text(json.dumps(row | dict(relay=relay)))
+                self.assertNotEqual(run().returncode, 0)
             path.write_text(json.dumps(row | dict(body_peak=127)))
             self.assertNotEqual(run().returncode, 0)
             path.write_text(json.dumps(row | dict(valid=False, tests_min=0, oom_kill=1)))
@@ -110,6 +116,18 @@ class Strict(unittest.TestCase):
         self.assertNotIn('$foo', encoded)
         self.assertNotIn('$http_host', encoded)
         self.assertEqual(json.loads(encoded).replace('${dollar}', '$'), token)
+
+    def test_relay_evidence_is_closed_on_missing_or_partial_records(self):
+        from relay import evidence
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertIsNone(evidence(root))
+            (root / 'relay-errors.log').write_text('upstream timed out while connecting to upstream secret\n')
+            (root / 'responses.log').write_text('200 0.100\n502')
+            self.assertIsNone(evidence(root))
+            (root / 'responses.log').write_text('200 0.100\n504 -\n499 -\n')
+            self.assertEqual(evidence(root), {'requests': 3, 'http_5xx': 0, 'missing_headers': 1,
+                                              'errors': {'connect_timeout': 1}})
 
     def setUp(self):
         self.rows = [dict(attemptKey=str(i), title=str(i), start=i, duration=20,

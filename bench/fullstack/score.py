@@ -4,6 +4,8 @@ from math import ceil
 from pathlib import Path
 import sys
 
+from relay import healthy
+
 
 def expected_catalog(root, arm, catalog):
     if arm in ('stock', 'isolated', 'packed'):
@@ -61,7 +63,7 @@ def matrix(root):
                 valid = False
                 continue
             r = json.loads(path.read_text())
-            passed = (r['valid'] is True and r['arm'] == arm and r['W'] == width
+            passed = (r['valid'] is True and healthy(r.get('relay')) and r['arm'] == arm and r['W'] == width
                       and r['body_peak'] == r['peakOverlap'] == width and not r['oom_kill']
                       and r['passed'] == r['total'] and r['tests_min'] > 0)
             valid &= passed

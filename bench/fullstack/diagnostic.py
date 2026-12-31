@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import sys
 
+from relay import healthy
 from score import peak
 
 
@@ -57,7 +58,8 @@ if __name__ == '__main__':
         data = json.loads((root / '1-stock.json').read_text())
         print(f"Passed: {data['passed']}/{data['total']}; memory.peak: {data['memory_peak']} bytes; "
               f"oom_kill: {data['oom_kill']}; exit: {data['exit']}")
-        ok = (data['complete'] is True and data['passed'] == data['total'] == len(CATALOG)
+        ok = (data['complete'] is True and healthy(data.get('relay'))
+              and data['passed'] == data['total'] == len(CATALOG)
               and data['peakOverlap'] == 1 and data['memory_peak'] > 0
               and data['oom_kill'] == data['oom'] == data['exit'] == 0)
     except (OSError, ValueError, KeyError, TypeError):

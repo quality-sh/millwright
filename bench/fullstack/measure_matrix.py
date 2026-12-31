@@ -8,6 +8,7 @@ import time
 
 from score import expected_catalog, score
 from diagnostic import measure_stock
+from relay import evidence, healthy
 
 here = Path(__file__).resolve().parent
 sys.path.insert(0, str(here.parents[1] / 'packages/millwright-runner/bench'))
@@ -47,10 +48,11 @@ def run(relay_dir):
     records = events()
     kills = counter('memory.events', 'oom_kill')
     oom = counter('memory.events', 'oom')
+    relay = evidence(Path(relay_dir))
     if diagnostic:
         result = measure_stock(records, relay_dir, proc.returncode, int(read('memory.peak')), kills, oom)
-        result['limits'] = limits
-        if not peaks['chromium'] or not peaks['node']:
+        result.update(limits=limits, relay=relay)
+        if not peaks['chromium'] or not peaks['node'] or not healthy(relay):
             result['complete'] = False
         file.write_text(json.dumps(result))
         return
@@ -65,7 +67,8 @@ def run(relay_dir):
     web = arm in ('stock', 'isolated', 'packed')
     expected = expected_catalog(file.parent, arm, catalog)
     verdict = records[-1].get('verdict') if records else None
-    if (sorted(expected) != sorted(catalog) or any(e.get('corrupt') or e.get('fatal') for e in records)
+    if (not healthy(relay) or sorted(expected) != sorted(catalog)
+            or any(e.get('corrupt') or e.get('fatal') for e in records)
             or any(r.get('duplicate') for r in rows.values()) or not peaks['chromium']
             or (web and (len(expected) != 87 or not peaks['node']))):
         verdict = 'invalid'
@@ -77,7 +80,7 @@ def run(relay_dir):
         proxy = None
     result.update(arm=arm, W=w, limits=limits, memory_peak=int(read('memory.peak')),
                   oom_kill=kills, oom=oom, cpu_s=counter('cpu.stat', 'usage_usec') / 1e6,
-                  rss_peak_bytes=peaks, proxy=proxy, verdict=verdict)
+                  rss_peak_bytes=peaks, proxy=proxy, relay=relay, verdict=verdict)
     print(json.dumps(result), flush=True)
     file.write_text(json.dumps(result))
 

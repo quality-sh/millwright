@@ -71,6 +71,15 @@ jobs:
       - run: packages/millwright-runner/node_modules/.bin/eslint packages/millwright{,-runner,-effect} --max-warnings=0
       - run: python3 scripts/check-zero-patch.py
       - run: python3 -B -m unittest discover -s bench/fullstack
+      - name: Verify relay transport with nginx
+        if: matrix.node-version == '22'
+        run: |
+          if ! command -v nginx >/dev/null; then
+            sudo apt-get update -qq
+            (cd "$RUNNER_TEMP" && apt-get download nginx && dpkg-deb -x nginx_*.deb nginx-bin)
+            export PATH="$RUNNER_TEMP/nginx-bin/usr/sbin:$PATH"
+          fi
+          python3 -B bench/fullstack/relay_test.py
       - name: Install Chromium headless shell
         run: |
           npx playwright install --with-deps chromium-headless-shell

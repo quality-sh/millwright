@@ -62,10 +62,11 @@ class StockDiagnostic(unittest.TestCase):
             self.assertNotEqual(missing.returncode, 0)
             self.assertNotIn('Traceback', missing.stderr)
             report = dict(complete=True, passed=87, total=87, peakOverlap=1, oom_kill=0, oom=0,
-                          exit=0, memory_peak=50000)
+                          exit=0, memory_peak=50000, relay=dict(requests=500, http_5xx=0, missing_headers=0, errors={}))
             path.write_text(json.dumps(report))
             self.assertEqual(run().returncode, 0)
-            for change in ({'passed': 86}, {'oom_kill': 1}, {'oom': 1}, {'peakOverlap': 2}, {'exit': 137}):
+            for change in ({'passed': 86}, {'oom_kill': 1}, {'oom': 1}, {'peakOverlap': 2}, {'exit': 137},
+                           {'relay': None}, {'relay': report['relay'] | {'errors': {'closed': 1}}}):
                 path.write_text(json.dumps(report | change))
                 self.assertNotEqual(run().returncode, 0)
 
