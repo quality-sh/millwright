@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 from score import expected_catalog, score, score_events
+from test_fresh import seed_receipts
 
 
 def report(arm, width):
@@ -182,7 +183,25 @@ class Strict(unittest.TestCase):
             for arm in ('chromedriver', 'rust'):
                 self.assertIn(f'| 128 | {arm} | Missing', missing.stdout)
                 path, row = write_cell(Path(tmp), arm, 128)
+            self.assertNotEqual(run().returncode, 0, 'A complete matrix requires fresh SUT evidence')
+            seed_receipts(Path(tmp))
+            integrity = Path(tmp) / 'integrity'
+            grafana = 'd1729c53a7f44e2e58947eb44eb896c2fb1c30b3'
+            selenium = '5d6a42f373ed5860ff89811d0e0a039ae3aacd24'
+            from score import schedule
+            lines = [f'{width} {arm} {phase} {selenium if arm in ("chromedriver", "rust") else grafana} clean'
+                     for width, arms in schedule() for arm in arms for phase in ('before', 'after')]
+            integrity.write_text('\n'.join(lines))
+            for summary in Path(tmp).glob('*.json'):
+                result = json.loads(summary.read_text())
+                result['site'] = json.loads(summary.with_suffix('.ready').read_text())['site']
+                summary.write_text(json.dumps(result))
+            row = json.loads(path.read_text())
             self.assertEqual(run().returncode, 0)
+            for changed in (lines[:-1], lines[:1] + lines, [line.replace(selenium, grafana) for line in lines]):
+                integrity.write_text('\n'.join(changed))
+                self.assertNotEqual(run().returncode, 0)
+            integrity.write_text('\n'.join(lines))
             raw = path.with_suffix('.json.events')
             original = raw.read_text()
             raw.unlink()
@@ -191,7 +210,8 @@ class Strict(unittest.TestCase):
             self.assertNotEqual(run().returncode, 0)
             raw.write_text(original)
             for change in ({'limits': {}}, {'exit': 1}, {'tests_min': 999}, {'retries': 1}, {'oom': 2},
-                           {'cpu_s': float('inf')}, {'memory_peak': True}, {'oom_kill': False}):
+                           {'cpu_s': float('inf')}, {'memory_peak': True}, {'oom_kill': False},
+                           {'site': 'a' * 64}):
                 path.write_text(json.dumps(row | change))
                 self.assertNotEqual(run().returncode, 0)
             for relay in (None, {}, row['relay'] | {'requests': 0}, row['relay'] | {'requests': True},

@@ -5,11 +5,14 @@ from pathlib import Path
 import sys
 
 from relay import healthy
+from fresh import schedule, verify
 
 
 WEB = ('stock', 'isolated', 'packed')
 LIMITS = {'memory.max': '8589934592', 'memory.swap.max': '0', 'cpu.max': '400000 100000'}
 CHROME = '151.0.7922.34'
+GRAFANA = 'd1729c53a7f44e2e58947eb44eb896c2fb1c30b3'
+SELENIUM = '5d6a42f373ed5860ff89811d0e0a039ae3aacd24'
 
 
 def expected_catalog(arm, width):
@@ -162,15 +165,21 @@ def verified(path, result, arm, width):
     return replay['valid'] and all(type(result[k]) is type(v) and result[k] == v for k, v in replay.items())
 
 
-def schedule():
-    drivers = ('chromedriver', 'rust')
-    for width in (16, 32, 64):
-        yield width, ('stock', 'isolated', 'packed', *drivers)
-    yield 128, drivers
-
-
 def matrix(root):
-    valid = True
+    try:
+        sites = verify(root)
+    except (OSError, ValueError, TypeError):
+        sites = {}
+        print('Missing, mismatched or reused application state.\n')
+    expected = [f'{width} {arm} {phase} {GRAFANA if arm in WEB else SELENIUM} clean'
+                for width, arms in schedule() for arm in arms for phase in ('before', 'after')]
+    try:
+        intact = (root / 'integrity').read_text().splitlines() == expected
+    except (OSError, ValueError):
+        intact = False
+    if not intact:
+        print('Missing or incorrect upstream source checks.\n')
+    valid = bool(sites) and intact
     results = []
     print('| W | Arm | Passed | Peak / body | Memory peak (bytes) | OOM kills | Valid tests/min |')
     print('|---:|---|---:|---:|---:|---:|---:|')
@@ -179,7 +188,7 @@ def matrix(root):
             path = root / f'{width}-{arm}.json'
             try:
                 r = json.loads(path.read_text(), parse_constant=invalid_number)
-                passed = verified(path, r, arm, width)
+                passed = verified(path, r, arm, width) and r.get('site') == sites.get(path.stem)
                 row = (f"| {width} | {arm} | {r['passed']}/{r['total']} | {r['peakOverlap']}/{r['body_peak']} "
                        f"| {r['memory_peak']} | {r['oom_kill']} |")
                 results.append((row, r['tests_min'] if passed else 0))

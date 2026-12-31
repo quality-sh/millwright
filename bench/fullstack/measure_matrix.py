@@ -52,7 +52,7 @@ def run(relay_dir):
         proxy = json.loads(stats.read_text()) if stats.exists() else None
     except json.JSONDecodeError:
         proxy = None
-    result.update(arm=arm, W=w, limits=limits, memory_peak=int(read('memory.peak')),
+    result.update(arm=arm, W=w, site=os.environ['MW_SITE'], limits=limits, memory_peak=int(read('memory.peak')),
                   oom_kill=kills, oom=oom, cpu_s=counter('cpu.stat', 'usage_usec') / 1e6,
                   rss_peak_bytes=peaks, proxy=proxy, relay=relay)
     print(json.dumps(result), flush=True)

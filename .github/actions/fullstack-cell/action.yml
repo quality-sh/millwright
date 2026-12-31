@@ -1,0 +1,37 @@
+name: Isolated full-stack cell
+description: Replace application data on one host and measure on the other
+inputs:
+  cell:
+    description: Width and arm
+    required: true
+runs:
+  using: composite
+  steps:
+    - if: github.job == 'app-host' && inputs.cell != '16-stock'
+      shell: bash
+      env:
+        CELL: ${{ inputs.cell }}
+      run: bash bench/fullstack/reset.sh "$CELL"
+    - if: github.job == 'app-host'
+      uses: actions/upload-artifact@v4
+      with:
+        name: ready-${{ github.run_attempt }}-${{ inputs.cell }}
+        path: ${{ runner.temp }}/${{ inputs.cell }}.ready
+        if-no-files-found: error
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        CELL: ${{ inputs.cell }}
+        SIDE: ${{ github.job == 'app-host' && 'app' || 'runner' }}
+      run: python3 -B bench/fullstack/fresh.py "$SIDE" "$CELL"
+    - if: github.job == 'bench-runner'
+      shell: bash
+      env:
+        CELL: ${{ inputs.cell }}
+      run: bash bench/fullstack/run.sh "$CELL"
+    - if: github.job == 'bench-runner'
+      uses: actions/upload-artifact@v4
+      with:
+        name: complete-${{ github.run_attempt }}-${{ inputs.cell }}
+        path: /tmp/mw-results/${{ inputs.cell }}.ready
+        if-no-files-found: error
