@@ -2,8 +2,11 @@ use super::codec::transcode;
 use super::{decode, encode, BrowserBeginFrameScheduler};
 use crate::process;
 use anyhow::{bail, ensure, Result};
+use bytes::Bytes;
+use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
 use std::{
+    collections::VecDeque,
     env,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     time::Duration,
@@ -12,7 +15,6 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{unix::pipe, UnixStream},
     process::{Child, Command},
-    sync::mpsc,
     time,
 };
 
@@ -126,33 +128,30 @@ async fn read<R: AsyncRead + Unpin>(reader: &mut BufReader<R>, format: Format) -
     }
     Ok(buf)
 }
-fn frames<R: AsyncRead + Unpin + Send + 'static>(
-    reader: BufReader<R>,
+fn frames(
+    reader: impl AsyncRead + Unpin,
     format: Format,
-) -> mpsc::Receiver<Result<Vec<u8>>> {
-    let (tx, rx) = mpsc::channel(32);
-    tokio::spawn(async move {
-        let mut r = reader;
-        loop {
-            let frame = read(&mut r, format).await;
-            let done = frame.is_err();
-            if tx.send(frame).await.is_err() || done {
-                break;
-            }
+) -> impl stream::Stream<Item = Result<Vec<u8>>> {
+    stream::try_unfold(BufReader::new(reader), move |mut reader| async move {
+        if reader.fill_buf().await?.is_empty() {
+            return Ok(None);
         }
-    });
-    rx
+        let frame = read(&mut reader, format).await?;
+        Ok(Some((frame, reader)))
+    })
 }
-async fn send(w: &mut (impl AsyncWrite + Unpin), format: Format, msg: &Value) -> Result<()> {
-    let buf = match format {
+fn command(format: Format, msg: &Value) -> Result<Vec<u8>> {
+    Ok(match format {
         Format::Cbor => encode(msg)?,
         Format::Json => {
             let mut bytes = serde_json::to_vec(msg)?;
             bytes.push(0);
             bytes
         }
-    };
-    w.write_all(&buf).await?;
+    })
+}
+async fn send(w: &mut (impl AsyncWrite + Unpin), format: Format, msg: &Value) -> Result<()> {
+    w.write_all(&command(format, msg)?).await?;
     Ok(())
 }
 async fn connect(format: Format, controlled: bool) -> Result<(Child, UnixStream)> {
@@ -180,7 +179,7 @@ async fn probe(stream: UnixStream, format: Format) -> Result<UnixStream> {
         &json!({"id":-2000000000,"method":"Browser.getVersion"}),
     )
     .await?;
-    let frame = time::timeout(Duration::from_secs(5), read(&mut io, format)).await??;
+    let frame = time::timeout(Duration::from_secs(15), read(&mut io, format)).await??;
     let reply = match format {
         Format::Cbor => decode(&frame)?,
         Format::Json => serde_json::from_slice(&frame)?,
@@ -238,100 +237,108 @@ pub async fn run() -> Result<()> {
         child.id().unwrap()
     );
     let pid = child.id().unwrap();
-    let result = relay(&mut child, io, input, out, format, factor, controlled).await;
+    let result = tokio::select! {
+        status = child.wait() => status.map(|_| ()).map_err(Into::into),
+        result = relay_streams(io, input, out, format, factor, controlled, HIGH_WATER) => result,
+    };
+    if let Err(e) = &result {
+        eprintln!("mw-cdp-shim: relay exited: {e:#}");
+    }
     process::kill_group(pid);
     stop(&mut child).await;
     result
 }
-fn writer(
-    mut w: impl AsyncWrite + Unpin + Send + 'static,
-) -> (
-    mpsc::Sender<Vec<u8>>,
-    tokio::task::JoinHandle<std::io::Result<()>>,
-) {
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
-    let task = tokio::spawn(async move {
-        while let Some(buf) = rx.recv().await {
-            w.write_all(&buf).await?;
+const HIGH_WATER: usize = 128 * 1024 * 1024;
+
+#[derive(Default)]
+struct Outbox {
+    queued: VecDeque<Bytes>,
+    bytes: usize,
+}
+impl Outbox {
+    fn push(&mut self, frame: Vec<u8>) {
+        self.bytes += frame.len();
+        self.queued.push_back(frame.into());
+    }
+
+    async fn write_some(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> std::io::Result<()> {
+        if let Some(frame) = self.queued.front_mut() {
+            let written = writer.write_buf(frame).await?;
+            if written == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            self.bytes -= written;
+            if frame.is_empty() {
+                self.queued.pop_front();
+            }
         }
         Ok(())
-    });
-    (tx, task)
+    }
 }
-async fn enqueue(tx: &mpsc::Sender<Vec<u8>>, bytes: Vec<u8>) -> Result<()> {
-    time::timeout(Duration::from_secs(5), tx.send(bytes)).await??;
-    Ok(())
-}
-async fn command(tx: &mpsc::Sender<Vec<u8>>, format: Format, value: &Value) -> Result<()> {
-    let buf = match format {
-        Format::Cbor => encode(value)?,
-        Format::Json => {
-            let mut bytes = serde_json::to_vec(value)?;
-            bytes.push(0);
-            bytes
-        }
-    };
-    enqueue(tx, buf).await
-}
-async fn relay(
-    child: &mut Child,
+async fn relay_streams(
     io: UnixStream,
-    input: pipe::Receiver,
-    out: pipe::Sender,
+    input: impl AsyncRead + Unpin,
+    mut out: impl AsyncWrite + Unpin,
     format: Format,
     factor: Option<f64>,
     controlled: bool,
+    high_water: usize,
 ) -> Result<()> {
-    let (r, w) = io.into_split();
-    let (w, mut chrome_writer) = writer(w);
-    let (out, mut pw_writer) = writer(out);
-    let mut from_chrome = frames(BufReader::new(r), format);
-    let mut from_pw = frames(BufReader::new(input), Format::Json);
-    let exit = child.wait();
-    tokio::pin!(exit);
+    let (r, mut w) = io.into_split();
+    let mut to_chrome = Outbox::default();
+    let mut to_pw = Outbox::default();
+    let from_chrome = frames(r, format);
+    let from_pw = frames(input, Format::Json);
+    tokio::pin!(from_chrome, from_pw);
     let mut scheduler = BrowserBeginFrameScheduler::default();
     let mut clock = time::interval(Duration::from_millis(16));
     clock.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-    loop {
+    let mut closing = false;
+    while !closing || to_chrome.bytes != 0 || to_pw.bytes != 0 {
+        let both_saturated = to_chrome.bytes >= high_water && to_pw.bytes >= high_water;
         tokio::select! {
-            _ = &mut exit => break,
-            result=&mut chrome_writer=>{result??;break},
-            result=&mut pw_writer=>{result??;break},
-            _ = clock.tick(), if controlled && scheduler.active() => scheduler.tick(),
-            cmd = from_pw.recv() => {
-                let Some(Ok(mut bytes)) = cmd else { break };
+            result = to_chrome.write_some(&mut w), if to_chrome.bytes != 0 => { result?; continue; }
+            result = to_pw.write_some(&mut out), if to_pw.bytes != 0 => { result?; continue; }
+            _ = clock.tick(), if !closing && controlled && scheduler.active() => scheduler.tick(),
+            cmd = from_pw.next(), if !closing && (to_chrome.bytes < high_water || both_saturated) => {
+                let Some(mut bytes) = cmd.transpose()? else { closing = true; continue };
                 if format == Format::Json && (!controlled || memchr::memmem::find(&bytes,b"sessionId").is_none()) {
                     bytes.push(0);
-                    enqueue(&w,bytes).await?;
+                    to_chrome.push(bytes);
                     continue;
                 }
                 let cmd = serde_json::from_slice(&bytes)?;
                 if let Some(cmd) = if controlled { scheduler.queue(cmd) } else { Some(cmd) } {
-                    if format==Format::Json { bytes.push(0); enqueue(&w,bytes).await?; } else {command(&w,format,&cmd).await?;}
+                    if format == Format::Json {
+                        bytes.push(0);
+                        to_chrome.push(bytes);
+                    } else {
+                        to_chrome.push(command(format, &cmd)?);
+                    }
                 }
             }
-            msg = from_chrome.recv() => {
-                let Some(Ok(mut bytes)) = msg else { break };
+            msg = from_chrome.next(), if !closing && (to_pw.bytes < high_water || both_saturated) => {
+                let Some(mut bytes) = msg.transpose()? else { closing = true; continue };
                 if format == Format::Cbor {
                     let Some(json) = transcode(&bytes)? else {continue};
                     bytes = json;
                 }
-                if (!controlled && factor.is_none()) || forward_reply(&mut scheduler, &bytes, &w, format, factor).await? {
+                if (!controlled && factor.is_none()) || forward_reply(&mut scheduler, &bytes, &mut to_chrome, format, factor)? {
                     bytes.push(0);
-                    enqueue(&out,bytes).await?;
+                    to_pw.push(bytes);
                 }
             }
         }
         while let Some(cmd) = scheduler.next() {
-            command(&w, format, &cmd).await?;
+            to_chrome.push(command(format, &cmd)?);
         }
     }
     Ok(())
 }
-async fn forward_reply(
+fn forward_reply(
     scheduler: &mut BrowserBeginFrameScheduler,
     bytes: &[u8],
-    writer: &mpsc::Sender<Vec<u8>>,
+    writer: &mut Outbox,
     format: Format,
     factor: Option<f64>,
 ) -> Result<bool> {
@@ -354,7 +361,7 @@ async fn forward_reply(
             for (method, params) in setup_commands(factor) {
                 let message =
                     json!({"sessionId":sid,"id":scheduler.id(),"method":method,"params":params});
-                command(writer, format, &message).await?;
+                writer.push(command(format, &message)?);
             }
         }
     }
@@ -437,4 +444,159 @@ fn large_replies_and_unrelated_events_skip_json_materialization() {
     assert!(!needs_inspection(
         br#"{"id":23,"result":{"data":"Page.captureScreenshot"}}"#
     ));
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+
+    fn pair(
+        format: Format,
+        high_water: usize,
+    ) -> (UnixStream, UnixStream, tokio::task::JoinHandle<Result<()>>) {
+        let (pw, shim) = UnixStream::pair().unwrap();
+        let (chrome, io) = UnixStream::pair().unwrap();
+        let (input, out) = shim.into_split();
+        let task = tokio::spawn(relay_streams(
+            io, input, out, format, None, true, high_water,
+        ));
+        (pw, chrome, task)
+    }
+
+    fn frame(i: usize, event: bool) -> Value {
+        let data = "x".repeat(4096);
+        if event {
+            json!({"method":"Runtime.consoleAPICalled","params":{"index":i,"data":data}})
+        } else {
+            json!({"id":i,"method":"Runtime.evaluate","params":{"expression":data}})
+        }
+    }
+
+    async fn burst(
+        w: &mut (impl AsyncWrite + Unpin),
+        format: Format,
+        event: bool,
+        n: usize,
+    ) -> Result<()> {
+        for i in 0..n {
+            send(w, format, &frame(i, event)).await?;
+        }
+        Ok(())
+    }
+
+    async fn verify(
+        r: impl AsyncRead + Unpin,
+        format: Format,
+        event: bool,
+        n: usize,
+    ) -> Result<()> {
+        let mut reader = BufReader::new(r);
+        for i in 0..n {
+            let bytes = read(&mut reader, format).await?;
+            let value: Value = match format {
+                Format::Json => serde_json::from_slice(&bytes)?,
+                Format::Cbor => decode(&bytes)?,
+            };
+            assert_eq!(value, frame(i, event));
+        }
+        Ok(())
+    }
+
+    async fn saturate(format: Format, high_water: usize) -> Result<()> {
+        let (mut pw, mut chrome, mut task) = pair(format, high_water);
+        tokio::select! {
+            result = &mut task => { result??; bail!("premature exit") }
+            result = async {
+                tokio::try_join!(burst(&mut pw, Format::Json, false, 300), burst(&mut chrome, format, true, 300))?;
+                tokio::try_join!(verify(&mut pw, Format::Json, true, 300), verify(&mut chrome, format, false, 300))
+            } => { result?; }
+        }
+        pw.shutdown().await?;
+        task.await?
+    }
+
+    #[tokio::test]
+    // @provenance verification: examples
+    // @provenance rule: rule_mw_shim_cbor
+    async fn bidirectional_saturation() -> Result<()> {
+        for format in [Format::Json, Format::Cbor] {
+            time::timeout(Duration::from_secs(2), saturate(format, HIGH_WATER)).await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn simultaneous_high_water_keeps_reading() -> Result<()> {
+        time::timeout(Duration::from_secs(2), saturate(Format::Json, 64 * 1024)).await?
+    }
+
+    #[tokio::test]
+    async fn paused_playwright_reader() -> Result<()> {
+        time::timeout(Duration::from_secs(2), async {
+            let (mut pw, mut chrome, task) = pair(Format::Json, HIGH_WATER);
+            let (r, mut w) = chrome.split();
+            tokio::try_join!(burst(&mut w, Format::Json, true, 200), async {
+                burst(&mut pw, Format::Json, false, 50).await?;
+                verify(r, Format::Json, false, 50).await
+            })?;
+            verify(&mut pw, Format::Json, true, 200).await?;
+            chrome.shutdown().await?;
+            task.await?
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn high_water_pauses_only_events_and_drains_on_eof() -> Result<()> {
+        time::timeout(Duration::from_secs(2), async {
+            let (mut pw, input) = UnixStream::pair()?;
+            let (mut chrome, io) = UnixStream::pair()?;
+            let (out, mut events) = tokio::io::duplex(128);
+            let task = tokio::spawn(relay_streams(io, input, out, Format::Json, None, true, 256));
+            let event = command(Format::Json, &frame(0, true))?;
+            chrome.write_all(&event).await?;
+            let mut received = vec![events.read_u8().await?];
+            burst(&mut pw, Format::Json, false, 1).await?;
+            verify(&mut chrome, Format::Json, false, 1).await?;
+            pw.shutdown().await?;
+            events.read_to_end(&mut received).await?;
+            task.await??;
+            assert_eq!(received, event);
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn broken_output_is_reported() -> Result<()> {
+        let (_pw, input) = UnixStream::pair()?;
+        let (mut chrome, io) = UnixStream::pair()?;
+        let (out, events) = tokio::io::duplex(128);
+        drop(events);
+        burst(&mut chrome, Format::Json, true, 1).await?;
+        let relay = relay_streams(io, input, out, Format::Json, None, true, HIGH_WATER);
+        let error = time::timeout(Duration::from_secs(2), relay)
+            .await?
+            .unwrap_err();
+        assert_eq!(
+            error.downcast::<std::io::Error>()?.kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn truncated_frame_is_not_clean_eof() -> Result<()> {
+        let (_pw, mut chrome, task) = pair(Format::Cbor, HIGH_WATER);
+        chrome.write_all(&[0xd8, 24]).await?;
+        chrome.shutdown().await?;
+        let error = time::timeout(Duration::from_secs(2), task)
+            .await??
+            .unwrap_err();
+        assert_eq!(
+            error.downcast::<std::io::Error>()?.kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        Ok(())
+    }
 }
