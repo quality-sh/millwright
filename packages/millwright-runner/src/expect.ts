@@ -268,9 +268,12 @@ function method(
   }
   return Reflect.get(receiver, key);
 }
-function matcherTitle(key: PropertyKey, subject: unknown, message: unknown, modifiers: string) {
+function matcherLabel(message: unknown) {
   const label = typeof message === 'object' && message && 'message' in message ? message.message : message;
-  const title = typeof label === 'string' ? label : `Expect "${modifiers}${String(key)}"`;
+  return typeof label === 'string' ? label : undefined;
+}
+function matcherTitle(key: PropertyKey, subject: unknown, message: unknown, modifiers: string) {
+  const title = matcherLabel(message) ?? `Expect "${modifiers}${String(key)}"`;
   if (subject instanceof Object && 'elementHandle' in subject && 'locator' in subject) return `${title} ${subject}`;
   return title;
 }
@@ -285,7 +288,7 @@ function matchers(
 ): object {
   return new Proxy(target, {
     get(receiver, key) {
-      const url = key === 'toHaveURL' ? packedURL(subject, negated, message, timeout) : undefined;
+      const url = key === 'toHaveURL' ? packedURL(subject, negated, matcherLabel(message), timeout) : undefined;
       const value = url ?? method(receiver, key, subject, check, negated);
       if (typeof value === 'object' && value) {
         return matchers(value, subject, owner, check, negated || key === 'not', message, timeout);

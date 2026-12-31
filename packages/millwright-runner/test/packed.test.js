@@ -3,13 +3,14 @@ import { test } from 'node:test';
 import { EventEmitter, once } from 'node:events';
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { MessageChannel, Worker } from 'node:worker_threads';
 import { chromium } from 'playwright-core';
 import { launchProfile, Supervisor } from '../src/engine.ts';
+import { browserLifetime } from '../src/browser-events.ts';
 import { active } from '../src/dsl.ts';
 import { packedContext, navigate } from '../src/packed.ts';
 import { beforeClose, protect } from '../src/isolation.ts';
@@ -18,6 +19,58 @@ import { read } from './read.mjs';
 const native = { skip: !process.env.MW_CDP_SHIM && !process.env.MW_PACKED_PROXY, timeout: 45000 };
 const options = { baseURL: 'http://127.0.0.1' };
 const origin = 'https://abcd.localhost';
+
+test('lifecycle logging refuses symlinks and records a child that already exited', async t => {
+  const dir = await mkdtemp(resolve('mw-events-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const child = spawn(process.execPath, ['-e', 'process.exit(23)']);
+  await once(child, 'close');
+  const server = { process: () => child, kill: () => assert.fail('child already exited') };
+  const target = dir + '/target';
+  await writeFile(target, 'untouched');
+  await symlink(target, dir + '/link');
+  await browserLifetime(server, dir + '/link')('shutdown');
+  assert.equal(await readFile(target, 'utf8'), 'untouched');
+  const path = dir + '/events';
+  await browserLifetime(server, path)('shutdown');
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  const rows = (await readFile(path, 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.deepEqual(rows.map(r => [r.event, r.code, r.reason]), [['exit', 23, 'unexpected']]);
+});
+
+test('concurrent shutdown requests stop and log a live browser once', async t => {
+  const dir = await mkdtemp(resolve('mw-events-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const child = spawn(process.execPath, ['-e', 'process.stdin.resume()']);
+  t.after(() => child.kill());
+  const done = once(child, 'close');
+  const path = dir + '/events';
+  const stop = browserLifetime({ process: () => child, kill: () => { child.kill(); return done; } }, path);
+  await Promise.all([stop('proxy-exit'), stop('shutdown')]);
+  const rows = (await readFile(path, 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.deepEqual(rows.map(r => [r.event, r.reason]), [['ready', undefined], ['stop','proxy-exit'], ['exit','proxy-exit']]);
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_shim_cbor
+test('persistent browser diagnostics report the actual Chromium exit signal', native, async t => {
+  const dir = await mkdtemp(resolve('mw-events-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = dir + '/events';
+  const profile = await launchProfile({env:{ MW_BROWSER_EVENTS: path }}, '');
+  t.after(() => profile.close());
+  const rows = async () => (await readFile(path, 'utf8')).trim().split('\n').map(JSON.parse);
+  const session = await profile.context.browser().newBrowserCDPSession();
+  const {processInfo} = await session.send('SystemInfo.getProcessInfo');
+  const pid = processInfo.find(p => p.type === 'browser').id;
+  const closed = once(profile.context, 'close');
+  process.kill(pid, 'SIGKILL');
+  await closed;
+  const events = await rows();
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  assert.ok(events.some(r => r.event === 'chrome-start' && r.pid === pid));
+  assert.ok(events.some(r => r.event === 'chrome-exit' && r.pid === pid && r.signal === 9 && r.code === null));
+});
 
 test('browser diagnostics distinguish an unexpected exit from a last-client shutdown', {timeout:15000}, async t => {
   const cwd = await mkdtemp(resolve('mw-packed-'));
@@ -404,6 +457,31 @@ test('packed URL assertions follow the public origin and leave context internals
         assert.ok(error.message.includes(page.url()));
         return true;
       });
+    });`);
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_packed_facade
+test('packed URL text and regex match before a subresource finishes', native, async t => {
+  await run(t, `
+    import {expect} from '@playwright/test';
+    test('commit', async ({page}) => {
+      await page.goto('/slow',{waitUntil:'domcontentloaded'});
+      await expect(page).toHaveURL('/slow',{timeout:500});
+      await expect(page).toHaveURL(/slow$/,{timeout:500});
+      await expect(page).not.toHaveURL('http://[::1',{timeout:500});
+      assert.equal(await page.evaluate(()=>document.readyState),'interactive');
+    });`);
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_packed_facade
+test('packed URL predicates receive the case-folded visible URL when requested', native, async t => {
+  await run(t, `
+    import {expect} from '@playwright/test';
+    test('case', async ({page}) => {
+      await page.goto('/Mixed');
+      await expect(page).toHaveURL(url=>url.href===baseURL+'/mixed',{ignoreCase:true,timeout:500});
     });`);
 });
 
