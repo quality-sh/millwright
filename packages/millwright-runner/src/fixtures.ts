@@ -621,7 +621,7 @@ export class Fixtures {
     const scope = tuple(previous) ? (previous[1].scope ?? 'test') : 'test';
     const original = this.site(name);
     if (value instanceof Object) this.sites.set(name, fixtureLocations.get(value));
-    if (defined && tuple(value) && (value[1].scope ?? 'test') !== scope)
+    if (defined && tuple(value) && value[1].scope !== undefined && value[1].scope !== scope)
       throw this.problem(
         `Fixture "${name}" has already been registered as a { scope: '${scope}' } fixture defined in ${original}.`,
         name,
