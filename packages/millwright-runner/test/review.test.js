@@ -101,6 +101,35 @@ test('resolved',({z})=>expect(z).toBe(42));`,
   assert.equal(valid.run('--reporter=json').code, 0);
 });
 
+test('request has no context option dependencies during collection', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base} from '@playwright/test';
+      const test=base.extend({baseURL:async({request},use)=>use('https://example.com')});
+      test('unrelated',()=>{});`,
+  });
+  assert.equal(p.run('--reporter=json').code,0);
+});
+
+test('fixture dependency diagnostics use the registration site, boxing and legal scope edges', t => {
+  for (const [source, expected] of [
+    ['const test=base.extend({contextOptions:({viewport},use)=>use({})});',
+      'Fixtures "contextOptions" -> "contextOptions" form a dependency cycle: case.spec.js:2:17 -> case.spec.js:2:17'],
+    [`const f=({b},use)=>use(b);
+const test=base.extend({a:f,b:({a},use)=>use(a)});
+base.extend({c:f});`,
+      'Fixtures "a" -> "b" -> "a" form a dependency cycle: case.spec.js:3:17 -> case.spec.js:3:17 -> case.spec.js:3:17'],
+    [`const test=base.extend({a:[({b},use)=>use(b),{scope:'worker'}],b:({a},use)=>use(a)});`,
+      'worker fixture "a" cannot depend on a test fixture "b" defined in case.spec.js:2:17.'],
+  ]) {
+    const p = project(t, {
+      'case.spec.js': `import {test as base} from '@playwright/test';\n${source}\ntest('ok',()=>{});`,
+    });
+    const r = p.run('--reporter=json');
+    assert.deepEqual(r.results,[]);
+    assert.deepEqual(r.errors.map(e=>e.message),[expected]);
+  }
+});
+
 test('CommonJS declaration locations distinguish imported calls, methods and shadowed locals', t => {
   const spec = `import {test as base} from '@playwright/test';
   base('plain',()=>{});
