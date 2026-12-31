@@ -634,10 +634,9 @@ export function parameterErrors(files: Map<string, Spec[]>) {
   }
   function register(pool: Map<string, Registration>, name: string, def: unknown, site: FixtureSite) {
     const base = pool.get(name);
-    const flags = tuple(def) ? def[1] : undefined;
+    const [fn, flags] = tuple(def) ? def : [def] as const;
     const worker = flags?.scope === undefined ? base?.worker ?? false : flags.scope === 'worker';
     const boxed = !!flags?.box;
-    const fn = fixtureValue(def);
     pool.set(name, {name, site, base, worker, boxed, deps: factory(fn) ? parameters(fn, site) : []});
   }
   function extendPool(parent: Map<string, Registration>, layers: FixtureList, fallback: FixtureSite) {

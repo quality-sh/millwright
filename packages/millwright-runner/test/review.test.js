@@ -120,6 +120,22 @@ test('custom fixtures named after browser-only options can depend on page', t =>
   assert.equal(p.run('--reporter=json').code,0);
 });
 
+test('dependency discovery does not recheck raw array values for settings', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base} from '@playwright/test';
+      let reads=0;
+      const a=[0,1];
+      Object.defineProperty(a,1,{get(){return ++reads}});
+      const test=base.extend({a,b:[0,{get scope(){
+        if(reads>2)throw Error('extra');
+        return 'test';
+      }}]});
+      test('valid',()=>{});`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+});
+
 test('context reuse overrides inherit their worker scope', t => {
   const p = project(t, {
     'case.spec.js': `import {test as base,expect} from '@playwright/test';
