@@ -1,4 +1,4 @@
-use super::codec::{escaped_command, transcode};
+use super::codec::{escaped_command, scheduler_view, transcode};
 use super::paint::Command as Scheduled;
 use super::{decode, encode, BrowserBeginFrameScheduler};
 use crate::process;
@@ -92,6 +92,7 @@ fn spawn(format: Format, controlled: bool) -> Result<(Child, UnixStream)> {
     parent.set_nonblocking(true)?;
     let fd = child.as_raw_fd();
     let mut cmd = Command::new(process::chrome());
+    cmd.env_remove("MW_BROWSER_EVENTS");
     cmd.args(flags(env::args().skip(1), format, controlled))
         .kill_on_drop(true);
     process::isolate(&mut cmd);
@@ -159,8 +160,11 @@ fn incoming(format: Format, mut bytes: Vec<u8>) -> Result<Scheduled> {
     let (message, wire) = match serde_json::from_slice(&bytes) {
         Ok(value) => (value, None),
         Err(error) => {
-            let (value, wire) = escaped_command(&bytes).map_err(|_| error)?;
-            (value, Some(wire))
+            let view = scheduler_view(&bytes).map_err(|_| error)?;
+            let wire = (format == Format::Cbor)
+                .then(|| escaped_command(&bytes))
+                .transpose()?;
+            (view, wire)
         }
     };
     if format == Format::Json {
@@ -187,17 +191,17 @@ async fn connect(format: Format, controlled: bool) -> Result<(Child, UnixStream)
     match probe(stream, format).await {
         Ok(stream) => Ok((child, stream)),
         Err(e) => {
-            stop(&mut child).await;
+            let _ = stop(&mut child).await;
             Err(e)
         }
     }
 }
-async fn stop(child: &mut Child) {
+async fn stop(child: &mut Child) -> std::io::Result<std::process::ExitStatus> {
     if let Some(pid) = child.id() {
         process::kill_group(pid);
-        let _ = child.kill().await;
+        let _ = child.start_kill();
     }
-    let _ = child.wait().await;
+    child.wait().await
 }
 async fn probe(stream: UnixStream, format: Format) -> Result<UnixStream> {
     let mut io = BufReader::new(stream);
@@ -265,15 +269,22 @@ pub async fn run() -> Result<()> {
         child.id().unwrap()
     );
     let pid = child.id().unwrap();
-    let result = tokio::select! {
-        status = child.wait() => status.map(|_| ()).map_err(Into::into),
-        result = relay_streams(io, input, out, format, factor, controlled, HIGH_WATER) => result,
+    let events = super::events::Events::start(pid);
+    let (result, status, relay_first) = tokio::select! {
+        status = child.wait() => {
+            process::kill_group(pid);
+            (Ok(()), status, false)
+        },
+        result = relay_streams(io, input, out, format, factor, controlled, HIGH_WATER) =>
+            (result, stop(&mut child).await, true),
     };
     if let Err(e) = &result {
         eprintln!("mw-cdp-shim: relay exited: {e:#}");
     }
-    process::kill_group(pid);
-    stop(&mut child).await;
+    let status = status?;
+    if let Some(events) = events {
+        events.exit(status, relay_first);
+    }
     result
 }
 const HIGH_WATER: usize = 128 * 1024 * 1024;
@@ -395,7 +406,8 @@ fn forward_reply(
         return Ok(id > -1000000);
     }
     if needs_inspection(bytes) {
-        let Ok(event) = serde_json::from_slice::<Value>(bytes) else {
+        let Ok(event) = serde_json::from_slice::<Value>(bytes).or_else(|_| scheduler_view(bytes))
+        else {
             return Ok(true);
         };
         if let Some(id) = event["id"].as_i64() {
@@ -494,6 +506,44 @@ fn large_replies_and_unrelated_events_skip_json_materialization() {
 #[cfg(test)]
 mod relay_tests {
     use super::*;
+
+    // @provenance verification: examples
+    // @provenance rule: rule_mw_shim_cbor
+    #[test]
+    fn unpaired_title_does_not_skip_attached_target_setup() -> Result<()> {
+        let mut scheduler = BrowserBeginFrameScheduler::default();
+        let mut out = Outbox::default();
+        let event = br#"{"method":"Target.attachedToTarget","params":{"sessionId":"p\u0061ge","targetInfo":{"type":"page","title":"\ud800"}}}"#;
+        assert!(forward_reply(
+            &mut scheduler,
+            event,
+            Some(&mut out),
+            Format::Cbor,
+            None,
+        )?);
+        assert_eq!(out.queued.len(), 1);
+        let setup = decode(&out.queued[0])?;
+        assert_eq!(setup["method"], "Animation.enable");
+        assert_eq!(setup["sessionId"], "page");
+        Ok(())
+    }
+
+    // @provenance verification: examples
+    // @provenance rule: rule_mw_shim_cbor
+    #[test]
+    fn unpaired_argument_does_not_change_frame_barriers() -> Result<()> {
+        let bytes = br#"{"id":1,"sessionId":"one","meth\u006fd":"Runtime.callFunctionOn","params":{"functionDeclaration":"foc\u0075sNode(","arguments":[{"value":"\udfff"}]}}"#;
+        for format in [Format::Json, Format::Cbor] {
+            let mut scheduler = BrowserBeginFrameScheduler::default();
+            assert!(scheduler.queue(incoming(format, bytes.to_vec())?).is_none());
+            assert_eq!(
+                scheduler.next().unwrap()["method"],
+                "HeadlessExperimental.beginFrame"
+            );
+            assert!(incoming(format, br#"{"title":"\ud800\u0zz0"}"#.to_vec()).is_err());
+        }
+        Ok(())
+    }
 
     fn pair(
         format: Format,

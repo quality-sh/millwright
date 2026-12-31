@@ -153,7 +153,7 @@ function transform(file: string) {
   const { text, parsed, decorated } = parseSource(file);
   if (!parsed?.esm && !/\.(?:[jt]sx|mts)$/.test(file)) {
     const assigned = parsed?.assignment && file.endsWith('.ts');
-    if (file.endsWith('.cts') || (assigned && !modulePackage(file))) {
+    if (file.endsWith('.cts') || (file.endsWith('.ts') && !modulePackage(file))) {
       return { format: 'commonjs', source: text, shortCircuit: true };
     }
     if (!decorated && !assigned) return;
