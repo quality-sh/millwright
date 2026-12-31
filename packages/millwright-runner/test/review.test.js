@@ -1576,6 +1576,22 @@ test('explicit namespace re-exports take precedence over star exports', t => {
   assert.equal(r.results.length,1);
 });
 
+test('named re-exports do not assign through inherited read-only properties', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'data.json':'{"value":42}',
+    'empty.json':'{}',
+    'helper.ts':`export {value as lockedKey} from './data.json';export * from './empty.json';`,
+    'case.spec.cjs':`const {test,expect}=require('@playwright/test');
+      Object.defineProperty(Object.prototype,'lockedKey',{value:0});
+      const helper=require('./helper.ts');
+      test('ok',()=>expect(helper.lockedKey).toBe(42));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify([r.errors,r.results]));
+  assert.equal(r.results.length,1);
+});
+
 test('compiled CommonJS entries and static helpers resolve typed paths without loading them', t => {
   const p = project(t, {
     'package.json':'{}',

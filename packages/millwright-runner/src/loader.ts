@@ -364,8 +364,8 @@ function hoistImports(text: string) {
   if (imports.length) text = text.slice(0, insert) + ';' + imports.join(';') + ';' + text.slice(insert);
   if (!body.some(node => node.type === 'ExportAllDeclaration' && !node.exported)) return text;
   const reserved = body.flatMap(explicitExports).map(name => {
-    const key = JSON.stringify(name);
-    return `exports[${key}]=exports[${key}];`;
+    const value = name === 'hasOwnProperty' ? 'Object.prototype.hasOwnProperty' : 'void 0';
+    return `Object.defineProperty(exports,${JSON.stringify(name)},{value:${value},writable:true,enumerable:true,configurable:true});`;
   });
   return prepend(text, reserved.join(''));
 }
