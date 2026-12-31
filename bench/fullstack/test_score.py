@@ -9,6 +9,23 @@ from score import score
 
 
 class Strict(unittest.TestCase):
+    def test_reporter_preserves_disconnect_cause_and_secondary_error(self):
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as tmp:
+            result = Path(tmp) / 'report'
+            subprocess.run(['node', '-e', '''
+                const Reporter = require('./bench/fullstack/reporter.cjs');
+                const errors = [{message:'page.close: '.repeat(80) + 'browser has been closed'},
+                                {message:'close: ' + process.env.GRAFANA_ADMIN_PASSWORD + '\\nprivate'}];
+                new Reporter().onTestEnd({title:'case', location:{file:'case.ts'}},
+                                         {status:'failed', error:errors[0], errors});
+            '''], cwd=root, check=True, env=dict(os.environ, GITHUB_WORKSPACE=str(root),
+                                               MW_RESULT=str(result), GRAFANA_ADMIN_PASSWORD='secret'))
+            row = json.loads(result.with_suffix('.events').read_text())
+            self.assertIn('browser has been closed', row['error'])
+            self.assertLessEqual(len(row['error']), 240)
+            self.assertEqual(row['secondary'], ['close: ***'])
+
     def test_reporter_redacts_failures_before_truncation(self):
         root = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory() as tmp:
