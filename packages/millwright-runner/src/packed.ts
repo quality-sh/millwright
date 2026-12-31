@@ -14,6 +14,7 @@ import { active } from './dsl.ts';
 import { registerURL } from './packed-url.ts';
 
 const shared = new WeakMap<Browser, Map<string, Promise<BrowserContext>>>();
+export const sharedContexts = new WeakSet<BrowserContext>();
 type Warmup = { ready: Promise<void>; remaining: number; control: CDPSession; close: () => Promise<void> };
 const warmups = new WeakMap<BrowserContext, Warmup>();
 async function traceProfile(context: BrowserContext, session: CDPSession, path: string) {
@@ -121,7 +122,11 @@ async function acquire(browser: Browser, options: BrowserContextOptions, pin: st
   const compatible = Object.keys(options).every((k) => k === 'extraHTTPHeaders');
   const existing = cache.get(key);
   if (existing) return existing;
-  const pending = compatible ? profile(browser, options, pin) : active.exit(() => browser.newContext(options));
+  const opened = compatible ? profile(browser, options, pin) : active.exit(() => browser.newContext(options));
+  const pending = opened.then(context => {
+    sharedContexts.add(context);
+    return context;
+  });
   cache.set(key, pending);
   const forget = () => {
     if (cache.get(key) === pending) cache.delete(key);
@@ -555,7 +560,7 @@ export async function packedContext(
     }
     try {
       await Promise.all([...pages.keys()].map((page) => page.close()));
-      await reset(context, site);
+      await active.exit(() => reset(context, site));
     } catch (error) {
       evict.get(context)?.();
       await (warmups.get(context)?.close() ?? context.close()).catch(() => {});

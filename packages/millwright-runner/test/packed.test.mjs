@@ -324,7 +324,7 @@ test('unknown frames fail closed during popup setup and recover after guard fail
 });
 
 const bundle = `document.body.textContent = 'loaded';`;
-async function run(t, source, workers = 1, flags = [], { isolated = false, expected = workers } = {}) {
+async function run(t, source, workers = 1, flags = [], { isolated = false, expected = workers, unexpected = 0 } = {}) {
   const blocked = [];
   const barrier = [];
   const server = createServer((req, res) => {
@@ -389,10 +389,12 @@ async function run(t, source, workers = 1, flags = [], { isolated = false, expec
       },
     },
   ).catch((e) => {
+    if (unexpected && e.code === 1) return e;
     throw Error(e.stdout + e.stderr);
   });
   assert.deepEqual(blocked, []);
   const report = read(stdout);
+  assert.equal(report.stats.unexpected, unexpected);
   assert.equal(report.stats.expected, expected);
   return { ...report, cwd };
 }
@@ -673,6 +675,37 @@ test('popup first request cannot reach an outside origin', native, async (t) => 
     `test('blocked',async({page})=>{await page.goto('/');const popup=page.waitForEvent('popup');await page.evaluate(url=>{window.open(url)},baseURL+'/blocked');await (await popup).waitForLoadState();});`,
   );
 });
+// @provenance verifies: rule_mw_virtual_artifact_scoping
+test('packed failure artifacts capture the failing page when a sibling opened last', native, async t => {
+  const {results} = await run(t, `
+    import {existsSync, writeFileSync} from 'node:fs';
+    import {expect} from '@playwright/test';
+    test.use({permissions:['clipboard-read']});
+    test('failed', async ({page}) => {
+      await page.setContent('<h1>own failure content</h1>');
+      writeFileSync('opened','');
+      await expect.poll(()=>existsSync('ready')).toBe(true);
+      throw Error('intentional failure');
+    });
+    test('sibling', async ({context}) => {
+      await expect.poll(()=>existsSync('opened')).toBe(true);
+      const page = await context.newPage();
+      await page.setContent('<h1>private sibling content</h1>');
+      writeFileSync('ready','');
+      await expect.poll(()=>existsSync('finished')).toBe(true);
+      assert.equal(await page.textContent('h1'),'private sibling content');
+    });
+    test('next', async ({}) => {writeFileSync('finished','')});
+  `, 2, [], {expected:2, unexpected:1});
+  const failed = results.find(r=>r.title==='failed');
+  assert.match(failed.errors[0].message,/intentional failure/);
+  const context = failed.attachments.find(a=>a.name==='error-context');
+  assert.ok(context);
+  const markdown = await readFile(context.path,'utf8');
+  assert.doesNotMatch(markdown, /private sibling content/);
+  assert.match(markdown.split('# Page snapshot').at(-1), /own failure content/);
+});
+
 test('concurrent packed traces each attach a real zip, including early close', native, async (t) => {
   const { results } = await run(
     t,

@@ -26,7 +26,7 @@ import {
 } from './dsl.ts';
 import { pool, firefox, webkit } from './client.ts';
 import { packed } from './engine.ts';
-import { packedContext } from './packed.ts';
+import { packedContext, sharedContexts } from './packed.ts';
 import { validate, beforeClose, observe, tracingOwners } from './isolation.ts';
 const env = process.env;
 const common =
@@ -172,6 +172,10 @@ export class Artifacts {
       return state;
     };
     observe.set(info, async (context, page, owned) => {
+      if (sharedContexts.has(context)) {
+        if (page) beforeClose.set(page, () => capture(page));
+        return;
+      }
       if (page && (owned ?? !watched.has(context))) this.owned.add(page);
       const { start, stop } = watch(context);
       if (page) beforeClose.set(page, this.owned.has(page) ? stop : () => capture(page));
