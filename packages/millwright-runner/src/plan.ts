@@ -607,6 +607,16 @@ export async function workerPlan() {
   for (const project of order(config)) defaults.set(project.id, projectUse(project));
   return buildPlan([], root, config);
 }
+class ConfigurationError extends Error {}
+function validateTimeouts(file: string, config: Config) {
+  const validate = (project: Project, key: string) => {
+    const timeout = project.timeout;
+    if (timeout !== undefined && (typeof timeout !== 'number' || timeout < 0))
+      throw new ConfigurationError(`${relative(process.cwd(), file)}: ${key}.timeout must be a non-negative number`);
+  };
+  validate(config, 'config');
+  config.projects?.forEach((p, index) => validate(p, `config.projects[${index}]`));
+}
 async function configure() {
   if (v.tsconfig && !existsSync(v.tsconfig)) throw Error(`--tsconfig "${v.tsconfig}" does not exist`);
   configurePaths(v.tsconfig);
@@ -614,6 +624,7 @@ async function configure() {
     v.config ?? ['ts', 'js', 'mjs', 'cjs', 'mts'].map((ext) => `playwright.config.${ext}`).find((p) => existsSync(p));
   const loaded = file ? (await import(pathToFileURL(file).href)).default : {};
   const config: Config = loaded?.default ?? loaded;
+  if (file) validateTimeouts(file, config);
   const root = file ? dirname(resolve(file)) : process.cwd();
   if (v['fast-headless']) {
     process.env.MILLWRIGHT_FAST_HEADLESS = '1';
@@ -699,11 +710,9 @@ function baseURL(config: Config) {
     config.use = { baseURL: `http://localhost:${config.webServer.port}`, ...config.use };
   }
 }
-async function jobsFor(config: Config, root: string, initial: Map<string, Spec[]>) {
+async function jobsFor(config: Config, root: string, initial: Map<string, Spec[]>, projects: IdentifiedProject[]) {
   const jobs: Job[] = [];
   const changed = v['only-changed'] ? changes(root, v['only-changed']) : undefined;
-  const projects = order(config);
-  await clearOutput(config, root, projects);
   for (const [phase, project] of projects.entries()) {
     project.rootDir = projectPaths(config, root).testDir;
     const cwd = resolve(root, project.testDir ?? '.');
@@ -796,20 +805,27 @@ function partition(groups: Group[], config: Config) {
 function failedPlan(error: unknown, root = process.cwd(), config: Config = {}): Plan {
   return { ...buildPlan([], root, config), errors: [errorOf(error)] };
 }
-export async function discover(): Promise<Plan> {
+export async function prepareDiscovery() {
   let loaded: Awaited<ReturnType<typeof configure>>;
   try {
     loaded = await configure();
   } catch (error) {
-    return failedPlan(error);
+    if (error instanceof ConfigurationError) throw error;
+    const plan = failedPlan(error);
+    return { reporter: plan.reporter, collect: async () => plan };
   }
   const { config, root } = loaded;
   shardWeights = parseWeights(process.env.PWTEST_SHARD_WEIGHTS);
+  return { reporter: reporters(root, config), collect: (resume: boolean) => discover(config, root, resume) };
+}
+async function discover(config: Config, root: string, resume: boolean): Promise<Plan> {
   try {
     if (v['repeat-each'] !== undefined) count(v['repeat-each']);
     include = readList(v['test-list']);
     exclude = readList(v['test-list-invert']);
-    return await collectPlan(config, root);
+    const projects = order(config);
+    if (!resume && !v.list) await clearOutput(config, root, projects);
+    return await collectPlan(config, root, projects);
   } catch (error) {
     return failedPlan(error, root, config);
   }
@@ -833,9 +849,9 @@ function selectJobs({ jobs, projects }: Awaited<ReturnType<typeof jobsFor>>, ini
   const required = prerequisites(projects, [...direct.values()].flatMap(groups => groups.map(g => g.project)));
   return jobs.flatMap(job => required.has(job.project.id) ? create(job) : direct.get(job) ?? []);
 }
-async function collectPlan(config: Config, root: string) {
+async function collectPlan(config: Config, root: string, projects: IdentifiedProject[]) {
   const initial = new Map<string, Spec[]>();
-  const jobs = await jobsFor(config, root, initial);
+  const jobs = await jobsFor(config, root, initial, projects);
   const errors = parameterErrors(initial);
   if (errors.length) return { ...buildPlan([], root, config), errors };
   const byWorker = Map.groupBy(selectJobs(jobs, initial, !!(config.forbidOnly || v['forbid-only'])), group => group.workerKey);
@@ -866,14 +882,13 @@ async function disposableOutput(dir: string, folders: string[]) {
   if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return false;
   if (dir.split(sep).some(name => name === '.git' || name === 'node_modules')) return false;
   const entries = await readdir(dir, { recursive: true, withFileTypes: true });
-  for (const { name } of entries) {
-    if (name === '.git' || name === 'package.json' || /\.(?:spec|test)\.[cm]?[jt]sx?$/.test(name))
+  for (const { name, parentPath } of entries) {
+    if (name === '.git' || (name === 'package.json' && parentPath === dir) || /\.[cm]?[jt]sx?$/.test(name))
       throw Error(`The output directory contains project sources: ${dir}`);
   }
   return true;
 }
 async function clearOutput(config: Config, root: string, projects: IdentifiedProject[]) {
-  if (v.list) return;
   const selected = new Set(projects.filter(selectedProject).map(p => outputDirectory(p, root)));
   const folders = [root, process.cwd(), packageRoot(root)];
   const protectedPaths = [...folders, import.meta.dirname];

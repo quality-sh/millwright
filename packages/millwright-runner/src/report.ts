@@ -203,13 +203,16 @@ function protectedReporter(reporter: Reporter): Reporter {
     },
   });
 }
-async function create(run: Run, name: string, options?: object): Promise<Reporter> {
-  if (['dot', 'list', 'line'].includes(name)) {
-    return terminal(name, run);
-  }
-  if (name.startsWith('/')) {
+export function loadReporters(entries: Plan['reporter']) {
+  return Promise.all(entries.map(async ([name, options]) => {
+    if (!name.startsWith('/')) return;
     const module = await import(pathToFileURL(name).href);
     return protectedReporter(new (module.default?.default ?? module.default)(options ?? {}));
+  }));
+}
+function builtin(run: Run, name: string, options?: object): Reporter {
+  if (['dot', 'list', 'line'].includes(name)) {
+    return terminal(name, run);
   }
   const file = destination(run.plan, name, options);
   return { printsToStdio: () => name !== 'null' && !file, onEnd: () => publish(run, name, file) };
@@ -266,7 +269,7 @@ function events(reporters: Reporter[], slots: Map<number, Current>) {
     }
   };
 }
-export async function report(plan: Plan) {
+export function report(plan: Plan, loaded: (Reporter | undefined)[]) {
   const { suite, tests } = catalog(plan);
   if (plan.list) for (const test of tests.values()) test.block();
   const run: Run = {
@@ -280,7 +283,7 @@ export async function report(plan: Plan) {
     status: 'passed',
   };
   const capture = plan.reporter.some(([name]) => !['dot', 'list', 'line', 'null'].includes(name));
-  const reporters = await Promise.all(plan.reporter.map(([name, options]) => create(run, name, options)));
+  const reporters = plan.reporter.map(([name, options], i) => loaded[i] ?? builtin(run, name, options));
   const reportSteps = reporters.some((r, i) => plan.reporter[i][0].startsWith('/') &&
     ('onStepBegin' in r || 'onStepEnd' in r || 'onTestEnd' in r || ('onBegin' in r && 'onEnd' in r)));
   if (!reporters.some((r) => r.printsToStdio?.() ?? true)) reporters.unshift(terminal(defaultTerminal, run));

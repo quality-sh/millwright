@@ -1086,6 +1086,35 @@ test('an output directory cannot clear the test source tree', t => {
   assert.match(p.read('specs/a.spec.ts'),/test\('a'/);
 });
 
+test('a package manifest written as a test artifact does not prevent subsequent runs', t => {
+  const p = project(t, {
+    'a.spec.ts':`import {test} from '@playwright/test';
+      import {writeFileSync} from 'node:fs';
+      test('manifest',({},info)=>writeFileSync(info.outputPath('package.json'),'{}'));`,
+  });
+  for (let i=0; i<2; i++) {
+    const r = p.run('--reporter=json');
+    assert.equal(r.code,0,JSON.stringify(r.errors));
+  }
+});
+
+test('a resumed host cannot erase evidence from earlier attempts', t => {
+  const p = project(t, {
+    'case.spec.ts':`import {test} from '@playwright/test';
+      import {writeFileSync} from 'node:fs';
+      import {AsyncResource} from 'node:async_hooks';
+      const external=new AsyncResource('external');
+      test('restart',({},info)=>{
+        writeFileSync(info.outputPath('evidence.txt'),String(info.retry));
+        if(!info.retry)external.runInAsyncScope(()=>process.exit(17));
+      });`,
+  });
+  const r = p.run('--reporter=json','--retries=1');
+  assert.deepEqual(r.results.map(x=>x.status),['failed','passed']);
+  assert.equal(p.read('test-results/case-restart/evidence.txt'),'0');
+  assert.equal(p.read('test-results/case-restart-retry1/evidence.txt'),'1');
+});
+
 test('output cleanup protects nested source files when the test root is the project', t => {
   const p = project(t, {
     'specs/inner/a.spec.ts':`import {test} from '@playwright/test';test('a',()=>{});`,

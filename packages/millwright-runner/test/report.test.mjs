@@ -68,6 +68,38 @@ test('malformed weights fail before reporters can override the exit status', t =
   assert.match(mismatch.stdout,/reporter ran/);
 });
 
+test('reporter construction precedes both cleanup and test discovery', t => {
+  const p = project(t);
+  p.write('report.cjs',`module.exports=class {constructor(){throw Error('bad reporter')}}`);
+  p.write('case.spec.ts',`import {test} from '@playwright/test';
+    import {writeFileSync} from 'node:fs';
+    writeFileSync('seen','imported');
+    test('a',()=>{});`);
+  const dir = mkdtempSync(resolve(p.cwd,'artifacts-'));
+  writeFileSync(resolve(dir,'data.txt'),'keep');
+  const run = p.run(['--reporter=./report.cjs','--output='+dir]);
+  assert.equal(run.status,1);
+  assert.match(run.stderr,/bad reporter/);
+  assert.equal(p.read(resolve(dir,'data.txt')),'keep');
+  assert.throws(()=>p.read('seen'),{code:'ENOENT'});
+});
+
+test('invalid timeout values stop before reporters, cleanup and test collection', t => {
+  const p = project(t);
+  p.write('report.cjs',`module.exports=class {constructor(){throw Error('bad reporter')}}`);
+  p.write('case.spec.ts',`import {test} from '@playwright/test';test('a',()=>{});`);
+  for(const [config,field] of [
+    [`{timeout:'1000'}`,'config.timeout'],
+    [`{projects:[{}, {timeout:-1}]}`,'config.projects[1].timeout'],
+  ]) {
+    p.write('playwright.config.ts','export default '+config);
+    const run = p.run(['--reporter=./report.cjs','--timeout=500']);
+    assert.equal(run.status,1);
+    assert.ok(run.stderr.includes('playwright.config.ts: '+field+' must be a non-negative number'),run.stderr);
+    assert.doesNotMatch(run.stderr,/bad reporter/);
+  }
+});
+
 test('a reporter editing its projects array cannot remove scheduled work', t => {
   const p = project(t);
   p.write('playwright.config.ts', `export default {reporter:'./reporter.cjs'};`);

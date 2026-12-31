@@ -8,7 +8,7 @@ import { Worker } from 'node:worker_threads';
 import { join, relative, sep } from 'node:path';
 import { safeName, shortTitle } from './artifact-names.ts';
 import { stripVTControlCharacters } from 'node:util';
-import { report } from './report.ts';
+import { loadReporters, report } from './report.ts';
 import { diagnostic, formatted, testId, type Event, type Test } from './results.ts';
 import { packed, Supervisor, type Launch } from './engine.ts';
 import { proxyTelemetry, schedule, stopScheduler, type Enqueue } from './scheduler.ts';
@@ -172,7 +172,7 @@ async function closeWorkers() {
 let ready: Promise<Plan>;
 let stopping = false;
 function start(resume = false) {
-  host = new Host();
+  if (resume) host = new Host();
   ready = host.call({ kind: resume ? 'resume' : 'discover' }).then((reply) => {
     if (reply.kind !== 'plan') {
       throw Error('Expected catalog');
@@ -334,12 +334,16 @@ function redispatch(job: Group, dispatch: Case[], key: string): Group {
   return { ...job, tests: dispatch.toSorted((a,b) => a.index - b.index), dispatch, key };
 }
 async function run() {
+  host = new Host();
+  const config = await host.call({ kind: 'configure' });
+  if (config.kind !== 'configured') throw Error('Expected runner configuration');
+  const loaded = await loadReporters(config.reporter);
   const plan = await start();
   if (!plan.list || plan.errors) {
     configureProxy(plan);
     for (const project of plan.projects) projects.set(project.id, project);
   }
-  const output = await report(plan);
+  const output = report(plan, loaded);
   if (plan.list && hostErrors) {
     flush();
     return 1;

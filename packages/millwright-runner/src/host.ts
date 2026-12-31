@@ -23,7 +23,7 @@ import { exitedWorkers, isolateEnv, loadingEnv } from './isolation.ts';
 import { pool } from './client.ts';
 import { registerTestIds } from './test-ids.ts';
 import { Artifacts, Fixtures, Scope, fixtureScope, prepareFixtures, workerProfiles } from './fixtures.ts';
-import { discover, initialize, finish, defaults, reporterPlan, workerPlan, type Case, type Plan } from './plan.ts';
+import { prepareDiscovery, initialize, finish, defaults, reporterPlan, workerPlan, type Case, type Plan } from './plan.ts';
 
 export type Attempt = { id: Identity; entry: string; test: Case; next: number; selected?: number[] };
 export type Outcome = {
@@ -46,12 +46,13 @@ export type Outcome = {
   interval?: [number, number];
 };
 export type Request =
-  | { kind: 'discover' | 'close' | 'resume' | 'drain' }
+  | { kind: 'configure' | 'discover' | 'close' | 'resume' | 'drain' }
   | { kind: 'interrupt'; through: number }
   | { kind: 'prepare'; actualWorkers: number }
   | { kind: 'setup'; vars: NodeJS.ProcessEnv }
   | { kind: 'attempt'; attempt: Attempt };
 export type Reply = { kind: 'plan'; plan: Plan } | { kind: 'result'; outcome: Outcome } | { kind: 'closed' }
+  | { kind: 'configured'; reporter: Plan['reporter'] }
   | { kind: 'cancelled' }
   | { kind: 'invalid'; message: string }
   | { kind: 'environment'; vars: NodeJS.ProcessEnv };
@@ -333,6 +334,7 @@ class Slot {
   }
 }
 let plan: Plan;
+let discovery: Awaited<ReturnType<typeof prepareDiscovery>>;
 const slots = new Map<number, Slot>();
 function outputOwner() {
   const owner = active.getStore(),
@@ -342,17 +344,23 @@ function outputOwner() {
   }
   return owner?.attemptId;
 }
+async function loadCatalog(kind: 'configure' | 'discover' | 'resume'): Promise<Reply> {
+  if (kind !== 'discover') {
+    await registerTestIds();
+    discovery = await prepareDiscovery();
+    if (kind === 'configure') return { kind: 'configured', reporter: discovery.reporter };
+  }
+  plan = await discovery.collect(kind === 'resume');
+  return { kind: 'plan', plan: reporterPlan(plan) };
+}
 async function handle(request: Request, seq: number): Promise<Reply> {
   if (request.kind === 'interrupt') {
     cancelledThrough = request.through;
     for (const info of running) if (info.attemptId <= cancelledThrough) info.stop();
     return { kind: 'closed' };
   }
-  if (request.kind === 'discover' || request.kind === 'resume') {
-    await registerTestIds();
-    plan = await discover();
-    return { kind: 'plan', plan: reporterPlan(plan) };
-  }
+  if (request.kind === 'configure' || request.kind === 'discover' || request.kind === 'resume')
+    return loadCatalog(request.kind);
   if (request.kind === 'setup') {
     Object.assign(process.env, request.vars);
     await initialize();
