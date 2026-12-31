@@ -838,16 +838,6 @@ export class Fixtures {
     }
     return [optionValue(value, inherited, stack[0]), flags];
   }
-  workerProfile() {
-    const profile = new Map<string, unknown[]>();
-    for (const [name, stack] of this.definitions) {
-      const last = stack.at(-1);
-      if (tuple(last) && last[1].scope === 'worker') {
-        profile.set(name, (name === 'browser' ? stack.slice(1) : stack).map(fixtureValue));
-      }
-    }
-    return { project: this.info.project.id, options: profile };
-  }
   registration(name: string, value: unknown, previous: unknown, defined: boolean) {
     const scope = tuple(previous) ? (previous[1].scope ?? 'test') : 'test';
     const original = this.site(name);

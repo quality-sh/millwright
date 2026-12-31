@@ -244,6 +244,45 @@ test('invalid project fixture configuration retries the group and honors max fai
   assert.deepEqual(capped.results.map(a=>[a.title,a.status]),[['first','failed']]);
 });
 
+test('a helper applying test.use once fails only the inconsistent worker group', t => {
+  const p = project(t, {
+    'helper.ts': `import {test as base} from '@playwright/test';
+      export const test=base.extend({foo:[async({},use)=>use('base'),{scope:'worker'}]});
+      test.use({foo:'foo'});`,
+    ...Object.fromEntries(['a','b','c','d'].map(name=>[name+'.spec.ts',
+      `import {test} from './helper';
+       test('${name}',({foo})=>console.log('body '+foo));`])),
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results.map(a=>[a.title,a.status,a.workerIndex]),[
+    ['a','passed',0],['b','passed',1],['c','failed',-1],['d','passed',2],
+  ]);
+  assert.deepEqual(r.results[2].stdout,[]);
+  assert.deepEqual(r.results[2].errors,[{message:[
+    'Playwright detected inconsistent test.use() options.',
+    'Most common mistakes that lead to this issue:',
+    '  - Calling test.use() outside of the test file, for example in a common helper.',
+    '  - One test file imports from another test file.',
+  ].join('\n')}]);
+});
+
+test('a worker profile change within a group fails before the mismatched body', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base} from '@playwright/test';
+      const first=base.extend({foo:['a',{scope:'worker'}]});
+      const second=base.extend({foo:[process.env.TEST_WORKER_INDEX?'b':'a',{scope:'worker'}]});
+      first('first',({foo})=>{});
+      second('second',({foo})=>{});
+      first('last',({foo})=>{});`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.deepEqual(r.results.map(a=>[a.title,a.status,a.workerIndex]),[
+    ['first','passed',0],['second','failed',-1],['last','skipped',-1],
+  ]);
+  assert.match(r.results[1].errors[0].message,/Playwright detected inconsistent test.use\(\) options/);
+});
+
 test('worker teardown failures include the last ten test locations without failing those tests', t => {
   const p = project(t, {
     'playwright.config.ts': `export default {name:'web'};`,

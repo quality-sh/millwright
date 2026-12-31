@@ -1,5 +1,4 @@
 import { parentPort } from 'node:worker_threads';
-import { isDeepStrictEqual } from 'node:util';
 import {
   active,
   step,
@@ -21,7 +20,7 @@ import { mkdir, mkdtemp, rm, rmdir } from 'node:fs/promises';
 import { exitedWorkers, isolateEnv, loadingEnv } from './isolation.ts';
 import { pool } from './client.ts';
 import { registerTestIds } from './test-ids.ts';
-import { Artifacts, Fixtures, Scope, fixtureScope, prepareFixtures } from './fixtures.ts';
+import { Artifacts, Fixtures, Scope, fixtureScope, prepareFixtures, workerProfiles } from './fixtures.ts';
 import { discover, initialize, finish, defaults, reporterPlan, workerPlan, type Case, type Plan } from './plan.ts';
 
 export type Attempt = { id: Identity; test: Case; next: number; selected?: number[] };
@@ -47,10 +46,9 @@ export type Request =
   | { kind: 'discover' | 'close' | 'resume' | 'drain' }
   | { kind: 'prepare'; actualWorkers: number }
   | { kind: 'setup'; vars: NodeJS.ProcessEnv }
-  | { kind: 'load'; id: Identity; selected: number[] }
   | { kind: 'attempt'; attempt: Attempt };
 export type Reply = { kind: 'plan'; plan: Plan } | { kind: 'result'; outcome: Outcome } | { kind: 'closed' }
-  | { kind: 'loaded' } | { kind: 'invalid'; message: string }
+  | { kind: 'invalid'; message: string }
   | { kind: 'environment'; vars: NodeJS.ProcessEnv };
 const bodies = new Set<ActiveTest>();
 let peakOverlap = 0;
@@ -137,6 +135,13 @@ class Slot {
   catalog = new Map<string, Spec[]>();
   modules = new CommonJS();
   scope = new Scope();
+  private profile = workerProfiles();
+  private workerKey?: string;
+  compatible(index: number) {
+    const key = this.profile(this.specs[index]);
+    this.workerKey ??= key;
+    return this.workerKey === key;
+  }
   opened = new Map<Suite, { modifiers: (() => void)[]; skipped: boolean }>();
   blocked?: number[];
   async conditions(suite: Suite, fixtures: Fixtures, inherited?: (() => void)[]) {
@@ -200,7 +205,7 @@ class Slot {
     const configDefaults = defaults.get(info.project.id) ?? {};
     const fixtures = new Fixtures(this.scope, info, spec.definitions, configDefaults, overrides);
     info.project = { ...info.project, use: fixtures.options };
-    if (this.scope.disconnected() || !isDeepStrictEqual(this.previous?.workerProfile(), fixtures.workerProfile())) {
+    if (this.scope.disconnected()) {
       await this.close();
       this.scope = new Scope();
       fixtures.worker = this.scope;
@@ -311,7 +316,7 @@ function outputOwner() {
   }
   return owner?.attemptId;
 }
-async function handle(request: Request): Promise<Reply> {
+async function handle(request: Request, seq: number): Promise<Reply> {
   if (request.kind === 'discover' || request.kind === 'resume') {
     await registerTestIds();
     plan = await discover();
@@ -331,7 +336,6 @@ async function handle(request: Request): Promise<Reply> {
     plan.metadata.actualWorkers = request.actualWorkers;
     return { kind: 'closed' };
   }
-  if (request.kind === 'load') return loadGroup(request.id, request.selected);
   if (request.kind !== 'attempt') {
     await Promise.all([...slots.values()].map((s) => s.dispose()));
     slots.clear();
@@ -340,9 +344,9 @@ async function handle(request: Request): Promise<Reply> {
     await finish();
     return { kind: 'closed' };
   }
-  return attempt(request.attempt);
+  return attempt(request.attempt, seq);
 }
-async function loadGroup(id: Identity, selected: number[]): Promise<Reply> {
+async function loadGroup(id: Identity) {
   let slot = slots.get(id.parallelIndex);
   if (slot?.last?.workerIndex !== id.workerIndex) {
     await slot?.dispose();
@@ -354,12 +358,22 @@ async function loadGroup(id: Identity, selected: number[]): Promise<Reply> {
     slot.catalog.set(id.file, slot.specs);
     slot.file = id.file;
   }
-  const message = prepareGroup(slot, selected);
-  return message ? { kind: 'invalid', message: `Error: project#${slot.project}:1:1: ${message}` } : { kind: 'loaded' };
+  return slot;
 }
-async function attempt(task: Attempt): Promise<Reply> {
+async function attempt(task: Attempt, seq: number): Promise<Reply> {
   const { id } = task;
-  const slot = slots.get(id.parallelIndex)!;
+  const slot = await loadGroup(id);
+  if (task.selected) {
+    const message = prepareGroup(slot, task.selected);
+    if (message) return { kind: 'invalid', message: `Error: project#${slot.project}:1:1: ${message}` };
+  }
+  if (!slot.compatible(task.test.index)) return {kind:'invalid',message:[
+    'Error: Playwright detected inconsistent test.use() options.',
+    'Most common mistakes that lead to this issue:',
+    '  - Calling test.use() outside of the test file, for example in a common helper.',
+    '  - One test file imports from another test file.',
+  ].join('\n')};
+  parentPort?.postMessage({started:seq});
   id.project = slot.config.projects.find(p => p.id === id.project.id)!;
   const info = new ActiveTest(id, slot.config, slot.env, await slot.workspace(id));
   const outcome = await active.run(info, () => slot.execute(info, task));
@@ -426,7 +440,7 @@ process.on('uncaughtException', contain);
 install();
 parentPort?.on('message', async ({ seq, request }: { seq: number; request: Request }) => {
   try {
-    parentPort?.postMessage({ seq, result: await handle(request) });
+    parentPort?.postMessage({ seq, result: await handle(request, seq) });
   } catch (e) {
     parentPort?.postMessage({ seq, error: errorOf(e) });
   }

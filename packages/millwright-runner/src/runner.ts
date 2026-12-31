@@ -50,18 +50,23 @@ function flush() {
 const inherited = new Map<string, NodeJS.ProcessEnv>();
 const produced = new Map<string, NodeJS.ProcessEnv>();
 type HostMessage =
+  | { started: number }
   | { project: string; produced: NodeJS.ProcessEnv }
   | { seq: number; result: Reply; error?: Error } | { launch: Launch } | { unowned: Error } | { event: Event };
 class Host {
   thread: Worker;
   seq = 0;
-  pending = new Map<number, PromiseWithResolvers<Reply>>();
+  pending = new Map<number, PromiseWithResolvers<Reply> & { begin?: () => void }>();
   exited = false;
   constructor(env?: NodeJS.ProcessEnv) {
     this.thread = new Worker(new URL('./host.' + import.meta.url.split('.').at(-1), import.meta.url), {
       argv: process.argv.slice(2), env,
     });
     this.thread.on('message', (message: HostMessage) => {
+      if ('started' in message) {
+        this.pending.get(message.started)?.begin?.();
+        return;
+      }
       if ('produced' in message) {
         produced.set(message.project, { ...produced.get(message.project), ...message.produced });
         return;
@@ -103,13 +108,13 @@ class Host {
     }
     this.pending.clear();
   }
-  call(request: Request) {
+  call(request: Request, begin?: () => void) {
     if (this.exited) {
       throw Error('Worker exited unexpectedly');
     }
     const seq = ++this.seq;
     const pending = Promise.withResolvers<Reply>();
-    this.pending.set(seq, pending);
+    this.pending.set(seq, { ...pending, begin });
     this.thread.postMessage({ seq, request });
     return pending.promise;
   }
@@ -182,14 +187,11 @@ async function execute(attempt: Attempt, begin: () => void): Promise<Outcome | {
     }
     await ready;
     const target = await executionHost(attempt.id);
-    if (attempt.selected) {
-      const load = await target.call({ kind: 'load', id: attempt.id, selected: attempt.selected });
-      if (load.kind === 'invalid') return { invalid: load.message };
-      if (load.kind !== 'loaded') throw Error('Expected loaded worker group');
-    }
-    started = true;
-    begin();
-    const reply = await target.call({ kind: 'attempt', attempt });
+    const reply = await target.call({ kind: 'attempt', attempt }, () => {
+      started = true;
+      begin();
+    });
+    if (reply.kind === 'invalid') return { invalid: reply.message };
     if (reply.kind !== 'result') {
       throw Error('Expected outcome');
     }
