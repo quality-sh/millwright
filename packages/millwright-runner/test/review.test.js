@@ -1416,6 +1416,27 @@ test('a dangling workspace link preserves the native missing module error', t =>
   assert.equal(r.results.length,1);
 });
 
+test('static workspace imports read named JSON properties through CommonJS', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'node_modules/.keep':'',
+    'library/package.json':'{"name":"library"}',
+    'library/value.json':'{"answer":42}',
+    'library/value.ts':'export const answer=0;',
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      import data,{answer} from 'library/value';
+      test('json',async()=>{
+        expect(data).toBe(require('library/value'));
+        expect(answer).toBe(42);
+        await expect(import('library/value')).rejects.toMatchObject({code:'ERR_MODULE_NOT_FOUND'});
+      });`,
+  });
+  symlinkSync(resolve(p.cwd,'library'),resolve(p.cwd,'node_modules/library'),'dir');
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify([r.errors,r.results]));
+  assert.equal(r.results.length,1);
+});
+
 test('workspace imports prefer a JavaScript file over a same-name TypeScript file', t => {
   const p = project(t, {
     'package.json':'{}',

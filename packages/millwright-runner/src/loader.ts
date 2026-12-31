@@ -274,12 +274,20 @@ function parseSource(file: string) {
   const parsed = syntax(text);
   return { text: parsed?.esm ? stripStylesheets(file, text) : text, parsed, decorated, common: transforms.includes('imports') };
 }
-function transform(file: string) {
-  const { text, parsed, decorated, common } = parseSource(file);
-  if (common) {
-    nativeSources.add(file);
-    return { format: 'commonjs', source: text, shortCircuit: true };
+function workspaceImports(file: string, text: string) {
+  if (!text.includes('/')) return false;
+  try {
+    const tree = parse(text, { ecmaVersion: 'latest', sourceType: 'module' });
+    for (const node of tree.body) {
+      if (node.type !== 'ImportDeclaration' && node.type !== 'ExportNamedDeclaration' && node.type !== 'ExportAllDeclaration') continue;
+      if (node.source && linkedSubpath(file, String(node.source.value))) return true;
+    }
+  } catch {
+    return false;
   }
+  return false;
+}
+function scriptSource(file: string, { text, parsed, decorated }: ReturnType<typeof parseSource>) {
   if (!parsed?.esm && !/\.(?:[jt]sx|mts)$/.test(file)) {
     const assigned = parsed?.assignment && file.endsWith('.ts');
     if (file.endsWith('.cts') || (file.endsWith('.ts') && !modulePackage(file))) {
@@ -288,6 +296,15 @@ function transform(file: string) {
     if (!decorated && !assigned) return;
   }
   return { format: 'module', source: render(file, text, parsed), shortCircuit: true };
+}
+function transform(file: string) {
+  const source = parseSource(file);
+  if (source.common || (source.parsed?.esm && commonPathBindings(file) && workspaceImports(file, source.text))) {
+    nativeSources.add(file);
+    const text = source.common ? source.text : compileSource(file, source.text, ['imports']);
+    return { format: 'commonjs', source: text, shortCircuit: true };
+  }
+  return scriptSource(file, source);
 }
 function render(file: string, text: string, parsed: ReturnType<typeof syntax>) {
   if (parsed?.assignment) {
@@ -313,7 +330,6 @@ function catalogSource(file: string) {
     return { format: 'commonjs', source: readFileSync(file, 'utf8'), shortCircuit: true };
   return local;
 }
-const linkedModules = new Set<string>();
 function linkedPackage(file: string, pkg: string) {
   for (const dir of createRequire(file).resolve.paths(pkg) ?? []) {
     const link = resolve(dir, pkg);
@@ -342,10 +358,8 @@ function linkedSubpath(file: string, name: string) {
 function missingImport(file: string, name: string, require: boolean) {
   if (!require) {
     const emitted = compiled.get(file)?.source;
-    if (!emitted || !(linkedModules.has(file) || commonPathBindings(file)) || !importLocation(file, name, emitted)) return;
-  }
-  if (name.startsWith('.')) {
-    if (!require) createRequire(file).resolve(name);
+    if (name.startsWith('.') && emitted && commonPathBindings(file) && importLocation(file, name, emitted))
+      createRequire(file).resolve(name);
     return;
   }
   let linked;
@@ -354,10 +368,7 @@ function missingImport(file: string, name: string, require: boolean) {
   } catch {
     return;
   }
-  if (linked) {
-    linkedModules.add(linked);
-    track(file, linked, name);
-  }
+  if (linked) track(file, linked, name);
   return linked;
 }
 function missingModule(error: unknown) {
@@ -385,7 +396,12 @@ export function install() {
   return registerHooks({
     load(url, context, next) {
       if (url.startsWith('file:') && !url.includes('/node_modules/')) {
-        const local = catalogSource(fileURLToPath(url));
+        const file = fileURLToPath(url);
+        const local = catalogSource(file);
+        if (local?.format === 'module' && !new Set(context.conditions).has('import') && workspaceImports(file, local.source)) {
+          nativeSources.add(file);
+          return { ...local, format: 'commonjs', source: compileSource(file, parseSource(file).text, ['imports']) };
+        }
         if (local) return local;
       }
       const loaded = next(url, context);
