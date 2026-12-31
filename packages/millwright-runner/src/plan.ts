@@ -158,11 +158,22 @@ const { values: v, positionals } = parseArgs({
   allowPositionals: true,
 });
 export const defaults = new Map<string, Use>();
-const cleanups: (() => Promise<void>)[] = [];
-export async function finish(report: (error: Error) => void) {
-  for (const cleanup of cleanups.splice(0).reverse()) {
+type Cleanup = { phase: 'global setup' | 'global teardown'; load: () => Promise<() => unknown> };
+const cleanups: Cleanup[] = [];
+export async function finish(report: (error: Error) => void, expired?: number) {
+  for (const { load, phase } of cleanups.splice(0).reverse()) {
     try {
-      await cleanup();
+      const run = await load();
+      const done = Promise.resolve(run());
+      if (!expired) {
+        await done;
+        continue;
+      }
+      const pending = new Promise<false>(resolve => setImmediate(resolve, false));
+      if (!await Promise.race([done.then(() => true), pending])) {
+        report(Error(`Timed out waiting ${expired / 1000}s for the teardown for ${phase} to run`));
+        return;
+      }
     } catch (error) {
       report(errorOf(error));
     }
@@ -601,7 +612,10 @@ async function setup(config: object & Pick<Config, 'globalSetup' | 'globalTeardo
     return;
   }
   for (const path of [config.globalTeardown ?? []].flat().reverse()) {
-    cleanups.push(async () => (await hook(root, path))(config));
+    cleanups.push({ phase: 'global teardown', load: async () => {
+      const callback = await hook(root, path);
+      return () => callback(config);
+    } });
   }
   for (const path of [config.globalSetup ?? []].flat()) {
     if (signal.aborted) return;
@@ -610,7 +624,7 @@ async function setup(config: object & Pick<Config, 'globalSetup' | 'globalTeardo
     const cleanup = await callback(config);
     if (signal.aborted) return;
     if (typeof cleanup === 'function') {
-      cleanups.push(() => cleanup());
+      cleanups.push({ phase: 'global setup', load: async () => () => cleanup() });
     }
   }
 }

@@ -49,7 +49,7 @@ export type Outcome = {
 type CatalogRequest = { kind: 'configure' | 'preflight' | 'discover' | 'resume' } | { kind: 'setup'; vars: NodeJS.ProcessEnv };
 export type Request =
   | CatalogRequest
-  | { kind: 'close' }
+  | { kind: 'close'; expired?: number }
   | { kind: 'drain' }
   | { kind: 'interrupt'; through: number }
   | { kind: 'prepare'; actualWorkers: number }
@@ -389,7 +389,7 @@ async function handle(request: Request, seq: number): Promise<Reply> {
     slots.clear();
     if (request.kind === 'drain') return { kind: 'closed' };
     await pool.close();
-    await finish(unowned => parentPort?.postMessage({ unowned }));
+    await finish(unowned => parentPort?.postMessage({ unowned }), request.expired);
     return { kind: 'closed' };
   }
   if (request.kind === 'attempt') return attempt(request.attempt, seq);

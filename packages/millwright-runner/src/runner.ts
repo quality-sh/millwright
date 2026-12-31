@@ -125,13 +125,15 @@ class Host {
     this.thread.postMessage({ seq, request });
     return pending.promise;
   }
-  async close() {
+  async close(expired?: number) {
     if (this.exited) {
       return;
     }
+    const watchdog = expired ? setTimeout(() => this.fail(Error('Host did not respond to shutdown')), 100) : undefined;
     try {
-      await this.call({ kind: 'close' });
+      await this.call({ kind: 'close', expired });
     } finally {
+      clearTimeout(watchdog);
       this.exited = true;
       await this.thread.terminate();
     }
@@ -387,13 +389,11 @@ async function expire(plan: Plan, createReport: (plan: Plan) => ReturnType<typeo
   if (stopping) return;
   if (reporter) return terminate(1, 'timedout');
   stopping = true;
-  const watchdog = setTimeout(() => void host.thread.terminate(), plan.globalTimeout);
-  await host.close().catch(workerError);
-  clearTimeout(watchdog);
+  await host.close(plan.globalTimeout).catch(workerError);
   reporter = createReport(plan);
   reporter.start();
-  flush();
   reporter.error({ message: `Timed out waiting ${plan.globalTimeout / 1000}s for the ${phase} to run` });
+  flush();
   await Promise.allSettled([reporter.finish(1, 'timedout'), stopServices(), supervisor.close()]);
   process.exit(1);
 }

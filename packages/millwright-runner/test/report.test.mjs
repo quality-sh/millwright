@@ -924,6 +924,24 @@ test('teardown releasing a timed out setup cannot start another setup hook', t =
   assert.match(r.stderr,/Timed out waiting/);
 });
 
+test('a stalled teardown after setup timeout does not report a worker crash', t => {
+  const p = project(t);
+  p.write('playwright.config.cjs', `module.exports={globalSetup:'./setup.cjs',globalTeardown:'./end.cjs'}`);
+  p.write('setup.cjs', `module.exports=()=>new Promise(()=>{})`);
+  p.write('end.cjs', `module.exports=()=>{
+    require('node:fs').appendFileSync('log','teardown;');
+    return new Promise(()=>{});
+  }`);
+  p.write('case.spec.ts', `throw Error('collected after timeout')`);
+  const r = p.run(['--global-timeout=500','--reporter=json']);
+  assert.equal(r.status,1);
+  assert.equal(p.read('log'),'teardown;');
+  const errors = JSON.parse(r.stdout).errors.map(e=>e.message);
+  assert.equal(errors.length,2);
+  assert.match(errors[0],/Timed out waiting 0\.5s for the global setup to run/);
+  assert.match(errors[1],/Timed out waiting 0\.5s for the teardown for global teardown to run/);
+});
+
 test('global timeout cancels retries and finishes reporters exactly once', (t) => {
   const p = project(t);
   p.write(
