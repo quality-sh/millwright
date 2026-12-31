@@ -245,9 +245,10 @@ export function proxyTelemetry(server: () => Promise<string | undefined>) {
     return sample;
   };
 }
+export type Enqueue = (group: Group, kind?: 'retry' | 'remaining') => void;
 export async function schedule(
   plan: Plan,
-  run: (group: Group, slot: number, stop: () => boolean, defer: (retry: Group) => void) => Promise<number>,
+  run: (group: Group, slot: number, stop: () => boolean, defer: Enqueue) => Promise<number>,
   telemetry?: () => Promise<object>,
   retrySlot?: (job: Group, workers: number) => number,
 ) {
@@ -302,8 +303,9 @@ export async function schedule(
           await gate?.send('dispatch', { slot, job: group.key });
           try {
             const pending = [group];
-            const defer = (retry: Group) => {
-              if (queue.url) pending.push(retry);
+            const defer: Enqueue = (retry, kind) => {
+              if (kind === 'remaining') pending.unshift(retry);
+              else if (queue.url) pending.push(retry);
               else if (plan.retryStrategy === 'isolated') queue.isolatedRetries.push(retry);
               else {
                 queue.groups.set(retry.key, retry);
@@ -311,8 +313,8 @@ export async function schedule(
               }
             };
             let failed = 0;
-            for (const job of pending)
-              failed += await run(job, slot, () => stopping || (!!queue.url && queue.stopped), defer);
+            while (pending.length)
+              failed += await run(pending.shift()!, slot, () => stopping || (!!queue.url && queue.stopped), defer);
             return failed;
           } finally {
             await gate?.send('complete', { slot, duration_ms: performance.now() - start });

@@ -10,7 +10,7 @@ import { stripVTControlCharacters } from 'node:util';
 import { report } from './report.ts';
 import { label, catalog, testId, type Event, type Test } from './results.ts';
 import { packed, Supervisor, type Launch } from './engine.ts';
-import { proxyTelemetry, schedule, stopScheduler } from './scheduler.ts';
+import { proxyTelemetry, schedule, stopScheduler, type Enqueue } from './scheduler.ts';
 import { projectPhases, workerEnvironment } from './projects.ts';
 import type { Request, Outcome, Attempt, Reply } from './host.ts';
 import type { Case, Group, Plan } from './plan.ts';
@@ -242,9 +242,9 @@ function phaseDispatcher(strategy: Plan['retryStrategy'], groups: Group[], run: 
   for (const job of groups) adjust(job, 1);
   return async (job, slot, stop, defer) => {
     if (job.tests.every(t => t.skip)) return run(job, slot, stop, defer);
-    const failures = await run(job, slot, stop, retry => {
+    const failures = await run(job, slot, stop, (retry, kind) => {
       adjust(retry, 1);
-      defer(retry);
+      defer(retry, kind);
     });
     const pending = adjust(job, -1);
     if (indices.get(slot)?.key === job.workerKey) {
@@ -447,7 +447,7 @@ async function runPlan(plan: Plan) {
     }
     return count;
   }
-  async function runGroup(job: Group, slot: number, stop: () => boolean, defer: (retry: Group) => void): Promise<number> {
+  async function runGroup(job: Group, slot: number, stop: () => boolean, defer: Enqueue): Promise<number> {
     for (const [i, test] of job.tests.entries()) {
       if (halt(job, stop, plan.maxFailures, failures)) return 0;
       const id = identity(job, i, slot, retryOf(test));
@@ -462,8 +462,8 @@ async function runPlan(plan: Plan) {
     }
     return 0;
   }
-  async function failedAttempt(job: Group, index: number, outcome: Outcome, slot: number,
-    stop: () => boolean, defer: (retry: Group) => void): Promise<number> {
+  function failedAttempt(job: Group, index: number, outcome: Outcome, slot: number,
+    stop: () => boolean, defer: Enqueue) {
     indices.delete(slot);
     const test = job.tests[index];
     let count = Number(retryOf(test) > retries(test, outcome));
@@ -475,8 +475,8 @@ async function runPlan(plan: Plan) {
     const retry = candidates.filter(t => retryOf(t) <= retries(t, outcome));
     if (plan.retryStrategy === 'immediate') remaining.push(...retry);
     else if (retry.length) defer(redispatch(job, retry, `${job.key}:retry:${test.index}:${retryOf(test)}`));
-    if (!remaining.length) return count;
-    return count + await group(redispatch(job, remaining, job.key), slot, stop, defer);
+    if (remaining.length) defer(redispatch(job, remaining, job.key), 'remaining');
+    return count;
   }
   await phases(plan, group, output.tests);
   if (stopping) {

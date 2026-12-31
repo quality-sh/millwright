@@ -706,6 +706,34 @@ test('isolated retries retire redundant workers only when a worker completes a g
   }
 });
 
+test('an all-skipped remainder after a failure keeps the compatible retry slot', t => {
+  const spec = (name,prior) => `import {test} from '@playwright/test';
+    import {existsSync} from 'node:fs';
+    import {setImmediate} from 'node:timers/promises';
+    test('${name}',async({},info)=>{
+      if(info.retry)return;
+      while(!existsSync('${prior}'))await setImmediate();
+      if('${name}'==='c')throw Error('retry');
+    });`;
+  const p = project(t, {
+    'playwright.config.js': `export default {retryStrategy:'isolated',retries:1,workers:4,
+      reporter:[['./reporter.cjs'],['json']]};`,
+    'reporter.cjs': `module.exports=class {
+      onTestEnd(test){require('node:fs').writeFileSync(test.title,'')}
+    }`,
+    'a.spec.js': `import {test} from '@playwright/test';
+      test.describe.configure({retries:0});
+      test('a',()=>{throw Error('a')});
+      test.skip('skip',()=>{});`,
+    'b.spec.js': spec('b','skip'),
+    'c.spec.js': spec('c','b'),
+    'd.spec.js': spec('d','c'),
+  });
+  const r = p.run();
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results.filter(a=>a.retry).map(a=>[a.title,a.workerIndex,a.parallelIndex]),[['c',1,1]]);
+});
+
 test('a fatal pool mismatch tears down worker fixtures without entering remaining suite hooks', t => {
   const p = project(t, {
     'case.spec.js': `import {test as base} from '@playwright/test';
