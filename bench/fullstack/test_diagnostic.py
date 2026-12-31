@@ -7,6 +7,16 @@ import unittest
 
 
 class StockDiagnostic(unittest.TestCase):
+    def test_malformed_worker_timestamps_keep_the_failed_measurement(self):
+        from diagnostic import measure_stock, verified
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'status.log').write_text('1.000 0.050 200 api\n')
+            for records in ([{'status': 'failed'}],
+                            [{'status': 'passed', 'start': []}, {'status': 'failed', 'start': 12}]):
+                result = measure_stock(records, tmp, 137, 8589934592, 2, 3)
+                self.assertFalse(verified(result, records))
+                self.assertEqual((result['memory_peak'], result['oom_kill'], result['oom']), (8589934592, 2, 3))
+
     def test_early_abort_retains_resource_evidence_without_relay_or_discovery(self):
         from diagnostic import measure_stock
         with tempfile.TemporaryDirectory() as tmp:
@@ -89,6 +99,7 @@ class StockDiagnostic(unittest.TestCase):
             self.assertEqual(run().returncode, 0)
             for change in ({'passed': 86}, {'oom_kill': 1}, {'oom': 1}, {'peakOverlap': 2}, {'exit': 137},
                            {'cases': report['cases'][:-1]}, {'outside': {'other:502': 1}}, {'limits': {}},
+                           {'cases': [report['cases'][0] | {'retry': False}, *report['cases'][1:]]},
                            {'memory_peak': True}, {'oom_kill': False}, {'outside': {'api:200': 1}},
                            {'relay': None}, {'relay': report['relay'] | {'errors': {'closed': 1}}}):
                 path.write_text(json.dumps(report | change))
@@ -123,6 +134,7 @@ class StockDiagnostic(unittest.TestCase):
             self.assertFalse(check(items)['complete'])
         self.assertFalse(check(events, 1)['complete'])
         for field in ({'retry': 1}, {'status': 'skipped'}, {'status': 'failed'}, {'title': 'other'},
+                      {'verdict': 'failed'}, {'failure': {'category': 'hook'}},
                       {'duration': 0}, {'end': 3000}, {'end': None}):
             self.assertFalse(check([events[0], rows[0] | field, *events[2:]])['complete'])
         catalog[0] = rows[0]['title'] = 'replacement'

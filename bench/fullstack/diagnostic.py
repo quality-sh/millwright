@@ -38,9 +38,11 @@ def attempts(records):
 
 def clean(records, rows):
     return (len(set(CATALOG)) == len(CATALOG) == len(rows) == 87 and len(records) == len(rows) + 2
+            and set(records[0]) == {'catalog', 'workers'} and isinstance(records[0]['catalog'], list)
             and type(records[0].get('workers')) is int and records[0]['workers'] == 1
             and sorted(records[0].get('catalog', [])) == CATALOG and sorted(r['title'] for r in rows) == CATALOG
-            and records[-1] == {'verdict': 'passed'} and not any(e.get('fatal') for e in records)
+            and records[-1] == {'verdict': 'passed'}
+            and all(set(r) == {'title', 'start', 'end', 'duration', 'retry', 'status'} for r in records[1:-1])
             and all(r['status'] == 'passed' and type(r['retry']) is int and r['retry'] == 0
                     and number(r['duration']) and r['duration'] > 0
                     and number(r['start']) and number(r.get('end')) and r['start'] < r['end'] for r in rows))
@@ -69,14 +71,19 @@ def accounted(data):
 
 
 def verified(data, records):
+    if data.get('complete') is not True:
+        return False
     rows = attempts(records)
     counters = ('passed', 'total', 'peakOverlap', 'memory_peak', 'oom_kill', 'oom', 'exit')
-    return (data['complete'] is True and healthy(data.get('relay')) and data['limits'] == LIMITS
+    return (healthy(data.get('relay')) and data['limits'] == LIMITS
             and all(type(data[k]) is int for k in counters)
             and data['passed'] == data['total'] == len(CATALOG) and data['memory_peak'] > 0
             and data['oom_kill'] == data['oom'] == data['exit'] == 0 and clean(records, rows)
             and data['peakOverlap'] == peak((r['start'], r['end']) for r in rows) == 1
-            and [{k: v for k, v in r.items() if k != 'http'} for r in data['cases']] == rows
+            and len(data['cases']) == len(rows)
+            and all(set(case) == set(row) | {'http'}
+                    and all(type(case[k]) is type(v) and case[k] == v for k, v in row.items())
+                    for case, row in zip(data['cases'], rows))
             and accounted(data))
 
 
