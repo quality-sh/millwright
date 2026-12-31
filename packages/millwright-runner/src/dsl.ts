@@ -157,7 +157,7 @@ export function checkPath(path: string) {
 }
 export interface ActiveTest extends Identity {}
 export class ActiveTest {
-  readonly #entry: string;
+  private readonly entryFile: string;
   createdOutput = false;
   env: NodeJS.ProcessEnv;
   scratch: string;
@@ -171,7 +171,7 @@ export class ActiveTest {
   }
   snapshotSuffix: string = process.platform;
   get snapshotDir() {
-    return resolve(this.project.snapshotDir, relative(this.project.testDir, this.#entry) + '-snapshots');
+    return resolve(this.project.snapshotDir, relative(this.project.testDir, this.entryFile) + '-snapshots');
   }
   snapshotPath(...parts: string[]) {
     const { snapshotPathTemplate: template, snapshotDir, testDir, name } = this.project;
@@ -181,7 +181,7 @@ export class ActiveTest {
     if (parts.some((p) => typeof p !== 'string' || p.split(/[\\/]/).includes('..'))) {
       throw Error('Invalid snapshot path');
     }
-    const testFilePath = relative(testDir, this.#entry),
+    const testFilePath = relative(testDir, this.entryFile),
       file = parse(testFilePath),
       arg = parse(join(...parts));
     const tokens: Record<string, string> = {
@@ -325,7 +325,7 @@ export class ActiveTest {
   }
   config: Omit<Plan, 'groups'>;
   constructor(id: Identity, plan: Plan, env: NodeJS.ProcessEnv, scratch: string, entry = id.file) {
-    this.#entry = entry;
+    this.entryFile = entry;
     this.env = env;
     this.scratch = scratch;
     Object.assign(this, id);

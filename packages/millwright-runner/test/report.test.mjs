@@ -127,6 +127,35 @@ test('two entry files sharing a registration helper keep independent snapshot pa
   assert.equal(read(run.stdout).results.length,2);
 });
 
+test('snapshot access works through a transparent testInfo proxy', t => {
+  const p = project(t);
+  p.write('case.spec.ts',`import {test} from '@playwright/test';
+    test('proxy',({},info)=>{
+      const proxy = new Proxy(info,{});
+      if (proxy.snapshotDir!==info.snapshotDir || proxy.snapshotPath('x.txt')!==info.snapshotPath('x.txt'))
+        throw Error('inconsistent snapshot paths');
+    });`);
+  const run = p.run(['--workers=1','--reporter=json']);
+  assert.equal(run.status,0,run.stderr+JSON.stringify(read(run.stdout).results.map(r=>r.errors)));
+});
+
+test('explicit error frames retain their columns even when pointing at an assignment', t => {
+  const p = project(t);
+  p.write('package.json','{"type":"commonjs"}');
+  p.write('case.spec.js',`const x = 1;
+const {test}=require('@playwright/test');
+test('explicit',()=>{
+  const e=Error('boom');
+  e.stack='Error: boom\\n    at '+__filename+':1:9';
+  throw e;
+});`);
+  const run = p.run(['--workers=1','--reporter=json']);
+  assert.equal(run.status,1);
+  const error = JSON.parse(run.stdout).suites[0].specs[0].tests[0].results[0].error;
+  assert.deepEqual(error.location,{file:resolve(p.cwd,'case.spec.js'),line:1,column:9});
+  assert.match(error.stack,/case\.spec\.js:1:9$/);
+});
+
 test('list diagnostics map assignment operators to their original source position', t => {
   const p = project(t);
   p.write('package.json','{"type":"commonjs"}');

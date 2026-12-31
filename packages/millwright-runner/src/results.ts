@@ -81,7 +81,9 @@ export function diagnostic(error: Diagnostic): Diagnostic {
   const file = match[1].startsWith('file:') ? fileURLToPath(match[1]) : match[1];
   const site = { file, line: Number(match[2]), column: Number(match[3]) };
   const source = sourceLines(file);
-  const location = source ? assignmentSite(site, source) : site;
+  const runtime = /^(TypeError|ReferenceError): /.test(error.stack) &&
+    (error.stack.includes(import.meta.dirname + '/') || error.stack.includes('?mw_slot='));
+  const location = runtime && source ? assignmentSite(site, source) : site;
   if (site !== location)
     frames[first] = frames[first].replace(/:\d+:\d+(?=\)?$)/, `:${location.line}:${location.column}`);
   return { ...error, stack: frames.join('\n'), location, snippet: source && snippet(location, source) };
