@@ -510,10 +510,22 @@ function workerFixture(name: string, first: unknown) {
   const definition = builtinDefinitions.has(name) ? builtinDefinitions.get(name) : first;
   return tuple(definition) && definition[1].scope === 'worker';
 }
-export function workerProfiles() {
+function workerRegistrations(name: string, layers: unknown[], definitions: number, defaults: Use) {
+  const [original, ...overrides] = layers;
+  if (!tuple(original) || !original[1].option) return layers.map(fixtureValue);
+  const configured = Object.hasOwn(defaults, name);
+  const reset = configured && defaults[name] !== undefined ? defaults[name] : original[0];
+  const values = configured && definitions ? [original[0], reset] : [original[0]];
+  overrides.forEach((layer, index) => {
+    const [value, flags] = tuple(layer) ? layer : [layer, undefined];
+    values.push(value === undefined ? reset : value);
+    if (configured && index + 1 < definitions && flags?.option) values.push(reset);
+  });
+  return values;
+}
+export function workerProfiles(defaults: Use = {}) {
   const identities = new Map<unknown, number>();
-  function identity(definition: unknown) {
-    const value = fixtureValue(definition);
+  function identity(value: unknown) {
     if (!identities.has(value)) identities.set(value, identities.size);
     return identities.get(value)!;
   }
@@ -525,7 +537,11 @@ export function workerProfiles() {
     const profile = [];
     for (const name of [...layers.keys()].sort()) {
       const stack = layers.get(name)!;
-      if (workerFixture(name, stack[0])) profile.push([name, stack.map(identity)]);
+      if (!workerFixture(name, stack[0])) continue;
+      const builtin = builtinDefinitions.has(name) ? [builtinDefinitions.get(name)] : [];
+      const count = builtin.length + (spec.definitions.get(name)?.length ?? 0);
+      const values = workerRegistrations(name, [...builtin, ...stack], count, defaults);
+      profile.push([name, values.map(identity)]);
     }
     return JSON.stringify(profile);
   };

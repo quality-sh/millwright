@@ -267,6 +267,42 @@ test('a helper applying test.use once fails only the inconsistent worker group',
   ].join('\n')}]);
 });
 
+test('worker pool identity resolves option resets at discovery and again with project settings', t => {
+  const source = `import {test as base,expect} from '@playwright/test';
+    const t=base.extend({foo:['a',{scope:'worker',option:true}]});
+    const first=t.extend({foo:'a'});
+    const reset=t.extend({foo:undefined});
+    first('first',({foo})=>expect(foo).toBe('a'));
+    reset('reset',({foo})=>expect(foo).toBe('a'));`;
+  for (const configured of [false,true]) {
+    const p = project(t, {
+      'playwright.config.ts': configured ? `export default {use:{foo:'cfg'}};` : `export default {};`,
+      'case.spec.js': source,
+    });
+    const r = p.run('--workers=1','--reporter=json');
+    assert.deepEqual(r.results.map(a=>[a.status,a.workerIndex]),[
+      ['passed',0],configured ? ['failed',-1] : ['passed',0],
+    ]);
+    if (configured) assert.match(r.results[1].errors[0].message,/inconsistent test.use\(\) options/);
+  }
+});
+
+test('worker-only option resets reuse an equivalent explicitly supplied worker value', t => {
+  for (const value of ['a','cfg']) {
+    const p = project(t, {
+      'playwright.config.ts': value === 'cfg' ? `export default {use:{foo:'cfg'}};` : `export default {};`,
+      'case.spec.js': `import {test as base,expect} from '@playwright/test';
+        const t=base.extend({foo:['a',{scope:'worker',option:true}]});
+        const first=t.extend({foo:'${value}'});
+        const reset=t.extend({foo:process.env.TEST_WORKER_INDEX?undefined:'${value}'});
+        first('first',({foo})=>expect(foo).toBe('${value}'));
+        reset('reset',({foo})=>expect(foo).toBe('${value}'));`,
+    });
+    const r = p.run('--workers=1','--reporter=json');
+    assert.deepEqual(r.results.map(a=>[a.status,a.workerIndex]),[['passed',0],['passed',0]]);
+  }
+});
+
 test('a worker profile change within a group fails before the mismatched body', t => {
   const p = project(t, {
     'case.spec.js': `import {test as base} from '@playwright/test';

@@ -63,6 +63,7 @@ class Slot {
   project: string;
   constructor(id: Identity) {
     this.project = id.project.id;
+    this.profile = workerProfiles(defaults.get(this.project));
   }
   scratch?: string;
   async workspace(id: Identity) {
@@ -135,7 +136,7 @@ class Slot {
   catalog = new Map<string, Spec[]>();
   modules = new CommonJS();
   scope = new Scope();
-  private profile = workerProfiles();
+  private readonly profile;
   private workerKey?: string;
   compatible(index: number) {
     const key = this.profile(this.specs[index]);
