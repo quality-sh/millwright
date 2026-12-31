@@ -113,7 +113,7 @@ function json(run: Run) {
     ...run.plan,
     groups: undefined,
     webServer: undefined,
-    error: undefined,
+    errors: undefined,
     version: createRequire(import.meta.url)('playwright-core/package.json').version,
   };
   const suites = project(run.suite.suites.flatMap((s) => s.suites));

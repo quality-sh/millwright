@@ -234,7 +234,7 @@ function segment(job: Group, i: number) {
 }
 async function run() {
   const plan = await start();
-  if (plan.list && !plan.error) {
+  if (plan.list && !plan.errors) {
     return list(plan);
   }
   return runPlan(plan);
@@ -274,10 +274,10 @@ async function runPlan(plan: Plan) {
   }
   const output = (reporter = await report(plan));
   flush();
-  if (plan.error) {
-    output.error({
-      message: plan.error.message,
-      stack: plan.error.message.startsWith('No tests found') ? String(plan.error) : plan.error.stack,
+  if (plan.errors) {
+    for (const error of plan.errors) output.error({
+      message: error.message,
+      stack: error.message.startsWith('No tests found') ? String(error) : error.stack,
     });
     return output.finish(1);
   }

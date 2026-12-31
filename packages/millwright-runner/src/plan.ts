@@ -13,6 +13,7 @@ import { parseArgs } from 'node:util';
 import { minimatch } from 'minimatch';
 import type { Spec, Use, Settings } from './dsl.ts';
 import { collect, source, configurePaths, affected } from './loader.ts';
+import { parameterErrors } from './fixtures.ts';
 export type Case = ReturnType<typeof metadata> & {
   index: number;
   retries: number;
@@ -43,7 +44,7 @@ export type Plan = {
   webServer?: Server | Server[];
   preserveOutput?: string;
   quiet: boolean;
-  error?: Error;
+  errors?: Error[];
   groups: Group[];
   workers: number;
   maxFailures: number;
@@ -656,7 +657,7 @@ export async function discover(): Promise<Plan> {
     exclude = readList(v['test-list-invert']);
     return await collectPlan(config, root);
   } catch (error) {
-    return { ...buildPlan([], root, config), error: error instanceof Error ? error : Error(String(error)) };
+    return { ...buildPlan([], root, config), errors: [error instanceof Error ? error : Error(String(error))] };
   }
 }
 function selectJobs(jobs: Job[], initial: Map<string, Spec[]>, focused: boolean) {
@@ -676,6 +677,8 @@ function selectJobs(jobs: Job[], initial: Map<string, Spec[]>, focused: boolean)
 async function collectPlan(config: Config, root: string) {
   const initial = new Map<string, Spec[]>();
   const jobs = await jobsFor(config, root, initial);
+  const errors = parameterErrors(initial);
+  if (errors.length) return { ...buildPlan([], root, config), errors };
   const focused = [...initial.values()].some((specs) => specs.some((s) => s.suites.some((x) => x.only)));
   if (focused && (config.forbidOnly || v['forbid-only'])) {
     throw Error('Focused tests forbidden');

@@ -20,6 +20,7 @@ import {
   errorOf,
   type ActiveTest,
   type Body,
+  type Spec,
   type Use,
   type Values,
   type Definitions,
@@ -491,6 +492,42 @@ function factory(value: unknown): value is Factory {
 type Flags = { scope?: string; auto?: boolean | 'all-hooks-included'; option?: boolean; timeout?: number; title?: string; box?: boolean };
 function tuple(value: unknown): value is [unknown, Flags] {
   return Array.isArray(value) && value.length === 2 && value[1] !== null && typeof value[1] === 'object';
+}
+const builtinNames = new Set(Object.keys(builtins({})));
+export function parameterErrors(files: Map<string, Spec[]>) {
+  const errors: Error[] = [];
+  const checked = new Set<object>();
+  function report(message: string, { file, line, column }: ReturnType<typeof caller>) {
+    const error = Error(message);
+    error.stack = `${error}\n    at ${file}:${line}:${column}`;
+    errors.push(error);
+  }
+  function parameters(fn: Function, site: ReturnType<typeof caller>) {
+    try {
+      return dependencies(fn, false);
+    } catch (error) {
+      report(errorOf(error).message, site);
+      return [];
+    }
+  }
+  function checkFactory(def: unknown, site: ReturnType<typeof caller>) {
+    const fn = tuple(def) ? def[0] : def;
+    if (!(def instanceof Object) || !factory(fn) || checked.has(def)) return;
+    checked.add(def);
+    parameters(fn, fixtureLocations.get(def) ?? site);
+  }
+  for (const [file, specs] of files) {
+    for (const spec of specs) {
+      const site = { file, line: spec.line, column: spec.column };
+      for (const stack of spec.definitions.values()) stack.forEach(def => checkFactory(def, site));
+      for (const suite of spec.suites) Object.values(suite.use).forEach(def => checkFactory(def, site));
+      for (const name of parameters(spec.body, site)) {
+        if (builtinNames.has(name) || spec.definitions.has(name) || spec.suites.some(s => Object.hasOwn(s.use, name))) continue;
+        report(`Test has unknown parameter "${name}".`, site);
+      }
+    }
+  }
+  return errors;
 }
 function overrideFlags(inherited: Flags | undefined, flags: Flags): Flags {
   return { ...inherited, ...flags, scope: flags.scope ?? inherited?.scope };

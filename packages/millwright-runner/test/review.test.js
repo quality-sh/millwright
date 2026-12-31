@@ -430,6 +430,31 @@ test('invalid TypeScript points to the original source line', t => {
 });
 // @provenance verification: examples
 // @provenance rule: rule_mw_error_locations
+test('fixture parameter errors stop discovery before any test and report each declaration', t => {
+  const p = project(t, {
+    'a.test.ts': `import {test as base} from '@playwright/test';
+      const test = base.extend({unused: async ({...rest}, use) => use(1)});
+      test('valid', () => { throw Error('body executed'); });
+      test('unknown', async ({first, second}) => {});
+      test('identifier', function (abc) {});`,
+  });
+  for (const flags of [[], ['--list'], ['--grep=valid']]) {
+    const report = p.run('--reporter=json', ...flags);
+    assert.equal(report.code, 1);
+    assert.deepEqual(report.results, []);
+    assert.deepEqual(report.errors.map(e => [e.location.line, e.message]), [
+      [2, 'Rest property "...rest" is not supported. List all used fixtures explicitly, separated by comma.'],
+      [4, 'Test has unknown parameter "first".'],
+      [4, 'Test has unknown parameter "second".'],
+      [5, 'First argument must use the object destructuring pattern: abc'],
+    ]);
+    assert.match(report.errors[1].snippet, /async \(\{first, second\}\)/);
+    assert.match(report.errors[3].snippet, /function \(abc\)/);
+  }
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_error_locations
 test('a CommonJS TypeScript config can export a default after an erased import', t => {
   const p = project(t, {
     'package.json': '{}',
