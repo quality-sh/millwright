@@ -256,13 +256,16 @@ type Frame = { id: number; titles: string[]; parent?: Frame; error?: unknown; at
 export const stepContext = new AsyncLocalStorage<Frame>();
 export function tracking(owner = active.getStore()) { return !!(owner?.traceEvents || owner?.reportSteps); }
 export const fixtureLocations = new WeakMap<object, ReturnType<typeof caller>>();
-function extend(definitions: Definitions, extra: Values) {
+function locatedFixtures(extra: Values) {
   const site = collection.getStore() && caller();
   const entries = Object.entries(extra);
   for (const [, value] of entries) {
     if (site && value instanceof Object) fixtureLocations.set(value, site);
   }
-  return define(layers(definitions, new Map(entries.map(([k, v]) => [k, [v]]))));
+  return entries;
+}
+function extend(definitions: Definitions, extra: Values) {
+  return define(layers(definitions, new Map(locatedFixtures(extra).map(([k, v]) => [k, [v]]))));
 }
 function stepLocation(category: string) {
   return tracking() && ['test.step', 'expect'].includes(category) ? caller() : undefined;
@@ -540,6 +543,7 @@ function define(definitions: Definitions) {
       }
     },
     use(options: Use) {
+      locatedFixtures(options);
       Object.assign(suite().use, options);
     },
     beforeEach: hook('beforeEach'),

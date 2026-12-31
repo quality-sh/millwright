@@ -120,7 +120,8 @@ test('internal packed contexts do not inherit the first slot baseURL', async () 
   assert.deepEqual(configs.map(config => config.baseURL), [undefined, undefined]);
 });
 
-// @provenance verifies: rule_mw_pool_crash_respawn
+// @provenance verification: examples
+// @provenance rule: rule_mw_pool_crash_respawn
 test('the supervisor evicts a retiring root before waiting for Chromium', async (t) => {
   const supervisor = new Supervisor();
   t.after(() => supervisor.close());
@@ -137,7 +138,8 @@ test('the supervisor evicts a retiring root before waiting for Chromium', async 
   assert.equal(await observed, 0);
 });
 
-// @provenance verifies: rule_mw_pool_crash_respawn
+// @provenance verification: examples
+// @provenance rule: rule_mw_pool_crash_respawn
 test('a stale pooled gateway is retired before the next context starts', { timeout: 15000 }, async (t) => {
   const stale = createServer().listen(0, '127.0.0.1');
   stale.on('upgrade', (_, socket) => socket.destroy());
@@ -256,7 +258,8 @@ test('reset failure evicts even before a delayed close event', async () => {
   assert.equal(contexts.length, 2);
 });
 
-// @provenance verifies: rule_mw_pack_renderers_origin_isolation
+// @provenance verification: examples
+// @provenance rule: rule_mw_pack_renderers_origin_isolation
 test('unknown frames fail closed during popup setup and recover after guard failure', async () => {
   const targetInfo = { browserContextId: 'packed', targetId: 'parent' };
   const popup = { ...targetInfo, targetId: 'popup', openerId: 'parent' };
@@ -377,7 +380,8 @@ async function run(t, source, workers = 1, flags = [], { isolated = false, expec
   return { ...report, cwd };
 }
 
-// @provenance verifies: rule_mw_packed_facade
+// @provenance verification: examples
+// @provenance rule: rule_mw_packed_facade
 test('packed URL assertions follow the public origin and leave context internals blocked', native, async t => {
   await run(t, `
     import {expect} from '@playwright/test';
@@ -400,6 +404,26 @@ test('packed URL assertions follow the public origin and leave context internals
         assert.ok(error.message.includes(page.url()));
         return true;
       });
+    });`);
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_pack_renderers_origin_isolation
+test('closing a custom packed browser awaits persistent profile cleanup', native, async t => {
+  await run(t, `
+    import {readdirSync} from 'node:fs';
+    import {tmpdir} from 'node:os';
+    test.use({browser: async ({browser, playwright}, use) => {
+      assert.ok(browser.isConnected());
+      const custom = await playwright.chromium.launch();
+      try { await use(custom); } finally { await custom.close(); }
+    }});
+    test('close', async ({page, browser}) => {
+      const profiles = () => readdirSync(tmpdir()).filter(name => name.startsWith('mw-cache-'));
+      assert.equal(profiles().length, 1);
+      await browser.close();
+      assert.ok(page.isClosed());
+      assert.deepEqual(profiles(), []);
     });`);
 });
 
@@ -438,7 +462,8 @@ for (const isolated of [true, false]) {
   });
 }
 
-// @provenance verifies: rule_mw_webdriver_cache
+// @provenance verification: examples
+// @provenance rule: rule_mw_webdriver_cache
 test('isolated manifest scripts execute on the real origin after cache warmup', native, async (t) => {
   const { cwd } = await run(t, `
     for (const name of ['cold', 'warm']) test(name, async ({page}) => {
@@ -451,7 +476,8 @@ test('isolated manifest scripts execute on the real origin after cache warmup', 
   assert.ok(JSON.parse(await readFile(cwd + '/result.stats', 'utf8')).bytes_saved > 0);
 });
 
-// @provenance verifies: rule_mw_packed_facade
+// @provenance verification: examples
+// @provenance rule: rule_mw_packed_facade
 test('shared handles and event sources never return the underlying context', native, async (t) => {
   await run(
     t,
@@ -497,7 +523,8 @@ test('shared handles and event sources never return the underlying context', nat
   });`,
   );
 });
-// @provenance verifies: rule_mw_packed_facade
+// @provenance verification: examples
+// @provenance rule: rule_mw_packed_facade
 test('frame traversal, fluent page methods and popup callbacks stay scoped', native, async (t) => {
   await run(
     t,
@@ -595,7 +622,8 @@ test('ordinary pooled contexts retain network access', native, async (t) => {
   assert.equal(await response.text(), 'ordinary');
   await packed.close();
 });
-// @provenance verifies: rule_mw_packed_facade
+// @provenance verification: examples
+// @provenance rule: rule_mw_packed_facade
 test('property maps preserve packed element ownership', native, async (t) => {
   await run(
     t,
@@ -618,7 +646,8 @@ test('property maps preserve packed element ownership', native, async (t) => {
     });`,
   );
 });
-// @provenance verifies: rule_mw_packed_facade
+// @provenance verification: examples
+// @provenance rule: rule_mw_packed_facade
 test('shared routes reject fetch and HAR updates', native, async (t) => {
   await run(
     t,
@@ -710,7 +739,8 @@ test('warmup honors domcontentloaded and explicit load timeout', native, async (
     `test('hung',async({page})=>{page.setDefaultTimeout(1500);await page.goto('/slow',{waitUntil:'domcontentloaded',timeout:3000});assert.equal(await page.evaluate(()=>document.readyState),'interactive');await assert.rejects(page.goto('/slow',{waitUntil:'load',timeout:500}),/Timeout/);});`,
   );
 });
-// @provenance verifies: rule_mw_pack_renderers_origin_isolation
+// @provenance verification: examples
+// @provenance rule: rule_mw_pack_renderers_origin_isolation
 test('concurrent persistent slots isolate cookie seeds, storage and private responses', native, async (t) => {
   const report = await run(
     t,

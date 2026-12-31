@@ -116,5 +116,5 @@ jobs:
           export MW_CDP_SHIM="$PWD/target/release/mw-cdp-shim"
           export MW_PACKED_PROXY="$PWD/target/release/mw-asset-proxy"
           cd packages/millwright-runner
-          env -u CHROME_BIN node --test bench/v8cc.test.mjs test/packed.test.mjs
+          env -u CHROME_BIN node --test bench/v8cc.test.mjs test/packed.test.js
       - run: node conformance/grid.mjs

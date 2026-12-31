@@ -220,10 +220,19 @@ async function saveImages(info: ActiveTest, failed: boolean, photos: Map<Page, B
   });
 }
 type Provide<T> = (value: T) => Promise<void>;
+function bindPackedRelease(browser: Browser, context: BrowserContext) {
+  const previous = beforeClose.get(browser);
+  const release = () => context.close().finally(previous);
+  beforeClose.set(browser, release);
+  return () => {
+    if (beforeClose.get(browser) !== release) return;
+    if (previous) beforeClose.set(browser, previous);
+    else beforeClose.delete(browser);
+  };
+}
 async function withContext(options: Use, browser: Browser, use: Provide<BrowserContext>, info: ActiveTest) {
   const { config, context, video } = await openContext(options, browser, info);
-  const release = () => context.close();
-  if (packed) beforeClose.set(browser, release);
+  const unbind = packed && bindPackedRelease(browser, context);
   const videos: Video[] = [];
   try {
     if (options.actionTimeout !== undefined) {
@@ -242,7 +251,7 @@ async function withContext(options: Use, browser: Browser, use: Provide<BrowserC
     }
     await use(context);
   } finally {
-    if (beforeClose.get(browser) === release) beforeClose.delete(browser);
+    if (unbind) unbind();
     await step('Close context', 'pw:api', () => context.close());
   }
   const keep = (retain?: boolean) => info.status !== 'skipped' && (!retain || info.status !== info.expectedStatus);
@@ -578,13 +587,11 @@ export class Fixtures {
     }
     for (const [name, value] of Object.entries(overrides)) {
       if (value === undefined) continue;
-      const stack = this.definitions.get(name);
-      if (!stack) {
-        this.definitions.set(name, [value]);
-      } else {
-        const last = stack.at(-1);
-        stack.push(tuple(last) ? [value, last[1]] : value);
-      }
+      const stack = this.definitions.get(name) ?? [];
+      const previous = stack.at(-1);
+      this.registration(name, value, previous, !!stack.length);
+      stack.push(this.configured(name, value, previous, {}));
+      this.definitions.set(name, stack);
     }
   }
   configured(name: string, definition: unknown, previous: unknown, defaults: Use) {
@@ -612,12 +619,13 @@ export class Fixtures {
   }
   registration(name: string, value: unknown, previous: unknown, defined: boolean) {
     const scope = tuple(previous) ? (previous[1].scope ?? 'test') : 'test';
-    if (defined && tuple(value) && value[1].scope && value[1].scope !== scope)
+    const original = this.site(name);
+    if (value instanceof Object) this.sites.set(name, fixtureLocations.get(value));
+    if (defined && tuple(value) && (value[1].scope ?? 'test') !== scope)
       throw this.problem(
-        `Fixture "${name}" has already been registered as a { scope: '${scope}' } fixture defined in ${this.site(name)}.`,
+        `Fixture "${name}" has already been registered as a { scope: '${scope}' } fixture defined in ${original}.`,
         name,
       );
-    if (value instanceof Object) this.sites.set(name, fixtureLocations.get(value));
   }
   layer(name: string, chain: string[]) {
     const defs = this.definitions.get(name);
