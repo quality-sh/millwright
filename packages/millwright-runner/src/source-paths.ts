@@ -1,15 +1,18 @@
-import { statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
 import { basename, dirname, resolve } from 'node:path';
 import { createPathsMatcher, parseTsconfig, type PathsMatcher } from 'get-tsconfig';
+import JSON5 from 'json5';
 
 type Mapping = { allowJs: boolean; match: PathsMatcher };
 const directories = new Map<string, Mapping[]>();
+const validated = new Set<string>();
 let override: string | undefined;
 
 export function configurePaths(path?: string) {
   override = path ? resolve(path) : undefined;
   directories.clear();
+  validated.clear();
 }
 
 function nearestConfig(dir: string) {
@@ -23,9 +26,25 @@ function nearestConfig(dir: string) {
   }
 }
 
+function validate(path: string) {
+  if (validated.has(path)) return;
+  try {
+    JSON5.parse(readFileSync(path, 'utf8'));
+    validated.add(path);
+  } catch (error) {
+    throw Error(`Failed to load tsconfig file at ${path}:\n${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+export function validateSourceConfig(file: string) {
+  const path = override ?? nearestConfig(dirname(file));
+  if (path) validate(path);
+}
+
 function mappings(path: string, seen = new Set<string>()): Mapping[] {
   if (seen.has(path) || !statSync(path, { throwIfNoEntry: false })?.isFile()) return [];
   seen.add(path);
+  validate(path);
   const config = parseTsconfig(path);
   const match = createPathsMatcher({ path, config });
   const allowJs = config.compilerOptions?.allowJs ?? basename(path) === 'jsconfig.json';

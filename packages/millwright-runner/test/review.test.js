@@ -1431,6 +1431,17 @@ test('workspace re-exports preserve named and default imports through local help
   assert.equal(r.results.length,1);
 });
 
+test('a malformed tsconfig fails before a spec can execute', t => {
+  const p = project(t, {
+    'tsconfig.json':`\n      "foo": "bar"\n`,
+    'case.spec.ts':`import {test} from '@playwright/test';test('never',()=>{});`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,1);
+  assert.match(r.errors[0].message,/Failed to load tsconfig file at .*tsconfig\.json:\nJSON5: invalid character ':' at 2:12/);
+  assert.equal(r.results.length,0);
+});
+
 test('jsconfig cannot replace Node builtins with project files', t => {
   const p = project(t, {
     'jsconfig.json':'{"compilerOptions":{"paths":{"path":["./fake.js"]}}}',

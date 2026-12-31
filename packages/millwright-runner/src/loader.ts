@@ -3,7 +3,7 @@ import { compileFunction, constants } from 'node:vm';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { dirname, resolve, isAbsolute, extname, relative, sep } from 'node:path';
 import { lstatSync, realpathSync, statSync, readFileSync } from 'node:fs';
-import { mappedPaths } from './source-paths.ts';
+import { mappedPaths, validateSourceConfig } from './source-paths.ts';
 import { parse, tokenizer } from 'acorn';
 import { transform as transpile } from 'sucrase';
 import { collection, Suite, type Spec } from './dsl.ts';
@@ -583,6 +583,7 @@ function declarationColumns(file: string, specs: Spec[]) {
   }
 }
 export async function collect(file: string, worker: number, modules: CommonJS | null = discoveryModules) {
+  validateSourceConfig(file);
   const specs: Spec[] = [];
   const url = pathToFileURL(file);
   if (modules) url.searchParams.set('mw_slot', String(worker));
