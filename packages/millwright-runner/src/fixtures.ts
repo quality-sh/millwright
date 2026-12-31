@@ -496,7 +496,7 @@ function tuple(value: unknown): value is [unknown, Flags] {
 const builtinNames = new Set(Object.keys(builtins({})));
 export function parameterErrors(files: Map<string, Spec[]>) {
   const errors: Error[] = [];
-  const checked = new Set<object>();
+  const checked = new Set<Definitions>();
   function report(message: string, { file, line, column }: ReturnType<typeof caller>) {
     const error = Error(message);
     error.stack = `${error}\n    at ${file}:${line}:${column}`;
@@ -511,19 +511,25 @@ export function parameterErrors(files: Map<string, Spec[]>) {
     }
   }
   function checkFactory(def: unknown, site: ReturnType<typeof caller>) {
-    if (!(def instanceof Object) || checked.has(def)) return;
-    checked.add(def);
     if (tuple(def)) {
       for (const key of ['auto', 'scope', 'option', 'timeout', 'title', 'box']) Reflect.get(def[1], key);
     }
     const fn = tuple(def) ? def[0] : def;
-    if (factory(fn)) parameters(fn, fixtureLocations.get(def) ?? site);
+    if (factory(fn)) parameters(fn, site);
+  }
+  function checkLayers(layers: Spec['layers'], fallback: ReturnType<typeof caller>) {
+    for (const layer of layers) {
+      for (const [, def] of layer.entries) checkFactory(def, layer.site ?? fallback);
+    }
   }
   for (const [file, specs] of files) {
     for (const spec of specs) {
       const site = { file, line: spec.line, column: spec.column };
-      for (const stack of spec.definitions.values()) stack.forEach(def => checkFactory(def, site));
-      for (const suite of spec.suites) Object.values(suite.use).forEach(def => checkFactory(def, site));
+      if (!checked.has(spec.definitions)) {
+        checked.add(spec.definitions);
+        checkLayers(spec.layers, site);
+      }
+      for (const suite of spec.suites) checkLayers(suite.useLayers, site);
       for (const name of parameters(spec.body, site)) {
         if (builtinNames.has(name) || spec.definitions.has(name) || spec.suites.some(s => Object.hasOwn(s.use, name))) continue;
         report(`Test has unknown parameter "${name}".`, site);
