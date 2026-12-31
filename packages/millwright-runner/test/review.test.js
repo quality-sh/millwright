@@ -459,6 +459,24 @@ test('a pool mismatch during a serial retry preserves attempts for tests outside
   assert.equal(r.code,0);
 });
 
+test('an explicit skip on retry reports a flaky test and keeps its annotation', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+      test('case',({},info)=>{
+        if(!info.retry)throw Error('first');
+        test.skip(true,'not now');
+      });`,
+  });
+  const r = p.run('--workers=1','--retries=1','--reporter=json');
+  assert.equal(r.code,0);
+  const row = r.suites[0].specs[0].tests[0];
+  assert.deepEqual(row.results.map(a=>a.status),['failed','skipped']);
+  assert.equal(row.status,'flaky');
+  assert.equal(row.annotations[0].description,'not now');
+  assert.equal(r.stats.flaky,1);
+  assert.equal(r.stats.unexpected,0);
+});
+
 test('isolated retries keep later tests separate from a fatal serial pool mismatch', t => {
   const p = project(t, {
     'playwright.config.ts': `export default {retryStrategy:'isolated',retries:1};`,
