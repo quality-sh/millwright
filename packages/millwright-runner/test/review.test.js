@@ -582,6 +582,28 @@ test('parallel hook groups divide by shard count before worker count', t => {
   assert.deepEqual(r.results.map(t=>t.title),['case2','case3']);
 });
 
+test('reporting keeps declaration order across hook batches', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test} from '@playwright/test';
+      test.describe.parallel('A',()=>{test.beforeAll(()=>{});test('first',()=>{})});
+      test('second',()=>{});`,
+  });
+  const r = spawnSync(process.execPath, [resolve('src/runner.ts'),'--list'], {cwd:p.cwd,encoding:'utf8',timeout:20000});
+  assert.equal(r.status,0,r.stderr+r.stdout);
+  assert.match(r.stdout,/first[\s\S]*second/);
+});
+
+test('invalid shard totals fail before parallel hook batching', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test} from '@playwright/test';
+      test.describe.parallel('A',()=>{test.beforeAll(()=>{});test('first',()=>{})});`,
+  });
+  const r = spawnSync(process.execPath, [resolve('src/runner.ts'),'--list','--shard=1/Infinity'],
+    {cwd:p.cwd,encoding:'utf8',timeout:5000,killSignal:'SIGKILL'});
+  assert.equal(r.status,1);
+  assert.match(r.stderr+r.stdout,/Invalid integer Infinity/);
+});
+
 test('hook signatures are captured before the test signature', t => {
   const p = project(t, {
     'case.spec.js': `import {test} from '@playwright/test';
