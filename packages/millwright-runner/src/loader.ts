@@ -155,12 +155,10 @@ function modulePackage(file: string) {
 const compiled = new Map<string, ReturnType<typeof transform>>();
 const loadedSources = new Set<string>();
 const nativeSources = new Set<string>();
-let configURL: string | undefined;
 export async function loadConfig(file: string) {
-  const path = realpathSync(file);
-  nativeSources.add(path);
-  configURL = pathToFileURL(path).href;
-  return (await import(configURL)).default;
+  const config = await import(pathToFileURL(file).href);
+  nativeSources.add(realpathSync(file));
+  return config.default;
 }
 function typeOnly(ts: typeof import('typescript'), node: import('typescript').ImportDeclaration | import('typescript').ExportDeclaration) {
   const clause = ts.isImportDeclaration(node) ? node.importClause : node;
@@ -404,7 +402,7 @@ const resolveProject: ResolveHookSync = (name, context, next) => {
 function scopedURL(url: string, parent?: string) {
   if (!parent?.startsWith('file:') || !url.startsWith('file:') || url.includes('/node_modules/')) return url;
   const slot = new URL(parent).searchParams.get('mw_slot');
-  if (!slot || (slot === '-1' && url === configURL)) return url;
+  if (!slot) return url;
   const scoped = new URL(url);
   scoped.searchParams.set('mw_slot', slot);
   return scoped.href;
@@ -562,7 +560,7 @@ function declarationColumns(file: string, specs: Spec[]) {
 export async function collect(file: string, worker: number, modules: CommonJS | null = discoveryModules) {
   const specs: Spec[] = [];
   const url = pathToFileURL(file);
-  if (modules) url.searchParams.set('mw_slot', String(worker));
+  if (modules && worker !== -1) url.searchParams.set('mw_slot', String(worker));
   const root = new Suite();
   root.location.file = file;
   await collection.run({ file, suites: [root], specs }, async () => {

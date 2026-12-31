@@ -1397,6 +1397,22 @@ test('jsconfig cannot replace Node builtins with project files', t => {
   assert.match(r.results[0].errors[0].message,/Received:.*"b"/);
 });
 
+test('direct imports and configuration re-exports share one module instance', t => {
+  const p = project(t, {
+    'shared.js':'export const state={count:0};',
+    'playwright.config.js':`export {state} from './shared.js';export default {};`,
+    'case.spec.js':`import {test,expect} from '@playwright/test';
+      import {state} from './shared.js';
+      import {state as configured} from './playwright.config.js';
+      if (state!==configured) throw Error('duplicate singleton');
+      const count=++state.count;
+      test('identity',()=>expect(count).toBe(1));`,
+  });
+  const r = p.run('--reporter=json','--repeat-each=2','--workers=1');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.equal(r.results.length,2);
+});
+
 test('importing the config reuses its original aliases within each worker', t => {
   const p = project(t, {
     'package.json':'{}',
