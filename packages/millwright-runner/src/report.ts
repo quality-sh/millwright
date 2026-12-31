@@ -77,7 +77,7 @@ function failures(groups: Map<string, Test[]>) {
           console.log(`    Retry #${r.retry} ${'─'.repeat(10)}\n`);
         }
         for (const message of failureDetails(t, r)) {
-          console.log(`    ${message}\n`);
+          console.log(message.replace(/^(?=.)/gm, '    ') + '\n');
         }
       }
     }
@@ -138,7 +138,7 @@ function terminal(name: string, run: Run): Reporter {
     return {
       onStdOut: write('stdout'),
       onStdErr: write('stderr'),
-      onError: e => console.error(formatted(e)),
+      onError: e => console.error(formatted(e, run.plan.rootDir)),
       onEnd: () => list(run.tests),
     };
   let total = run.tests.length;
@@ -174,7 +174,7 @@ function terminal(name: string, run: Run): Reporter {
     onStdOut: write('stdout'),
     onStdErr: write('stderr'),
     onError(e) {
-      console.error(formatted(e));
+      console.error(formatted(e, run.plan.rootDir));
     },
     onEnd() {
       console.log();

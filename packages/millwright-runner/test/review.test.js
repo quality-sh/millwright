@@ -1398,6 +1398,41 @@ test('CommonJS configuration can resolve a typed setup hook without executing it
   assert.equal(r.results.length,1);
 });
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_error_locations
+test('terminal collection errors identify the failing source relative to the test root', t => {
+  const p = project(t, {
+    'playwright.config.js':`export default {testDir:'spec'};`,
+    'spec/case.spec.ts':`import './helpers/value';`,
+    'spec/helpers/value.ts':`\nexport const a=1;\n\nthrow Error('failed import');\n`,
+  });
+  const r = spawnSync(process.execPath,[resolve('src/runner.ts'),'--reporter=list'],{cwd:p.cwd,encoding:'utf8'});
+  assert.equal(r.status,1);
+  assert.ok(r.stderr.includes(`Error: failed import
+
+   at helpers/value.ts:4
+
+  2 | export const a=1;
+  3 |
+> 4 | throw Error('failed import');
+    |       ^`),r.stderr);
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_error_locations
+test('terminal test failures indent the source frame without a collection heading', t => {
+  const p = project(t, {
+    'case.spec.ts':`import {test} from '@playwright/test';
+test('body',()=>{
+  throw Error('boom');
+});`,
+  });
+  const r = spawnSync(process.execPath,[resolve('src/runner.ts'),'--reporter=list'],{cwd:p.cwd,encoding:'utf8'});
+  assert.equal(r.status,1);
+  assert.ok(r.stdout.includes(`    > 3 |   throw Error('boom');\n        |         ^`),r.stdout);
+  assert.doesNotMatch(r.stdout,/at case\.spec\.ts:/);
+});
+
 test('a destructured require binding owns resolve calls', t => {
   const p = project(t, {
     'package.json':'{}',

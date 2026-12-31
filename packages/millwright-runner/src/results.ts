@@ -36,7 +36,7 @@ function snippet({ line, column }: Location, lines: string[]) {
   const frame = lines.slice(start, line + 2).map((text, i) => {
     text = text.slice(0, 300);
     const n = start + i + 1;
-    const prefix = `${String(n).padStart(width)} | `;
+    const prefix = `${String(n).padStart(width)} |${text ? ' ' : ''}`;
     if (n !== line) {
       return `  ${prefix}${text}`;
     }
@@ -117,15 +117,16 @@ export function diagnostic(error: Diagnostic): Diagnostic {
   const source = sourceLines(file);
   return { ...error, stack, location, snippet: source && snippet(location, source) };
 }
-export function formatted(error: Diagnostic) {
+export function formatted(error: Diagnostic, root?: string) {
   if (!error.snippet) {
     return error.stack ?? error.message;
   }
   const [head, ...frames] = (error.stack ?? error.message).split('\n    at ');
-  return [head, error.snippet, frames.map((f) => '    at ' + f).join('\n')].join('\n\n');
+  const site = root && error.location ? [`   at ${relative(root, error.location.file)}:${error.location.line}`] : [];
+  return [head, ...site, error.snippet, frames.map((f) => '    at ' + f).join('\n')].join('\n\n');
 }
 export function failureDetails(test: Test, result: Result) {
-  const messages = result.errors.map(formatted);
+  const messages = result.errors.map(error => formatted(error));
   if (result.status === 'passed' && test.expectedStatus === 'failed')
     messages.unshift('Expected to fail, but passed.');
   if (result.status === 'interrupted') messages.unshift('Test was interrupted.');
