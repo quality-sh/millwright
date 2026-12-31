@@ -102,13 +102,25 @@ function project(nodes: Suite[]): object[] {
     return { ...location, title, file, specs, suites: suites.length ? suites : undefined };
   });
 }
+function bodyOverlap(results: Result[]) {
+  const events = results.flatMap(({ bodyStart, bodyEnd }) =>
+    bodyStart !== undefined && bodyEnd !== undefined && bodyStart < bodyEnd
+      ? [{ at: bodyStart, delta: 1 }, { at: bodyEnd, delta: -1 }] : [],
+  );
+  let live = 0, peak = 0;
+  for (const event of events.sort((a, b) => a.at - b.at || a.delta - b.delta)) {
+    live += event.delta;
+    peak = Math.max(peak, live);
+  }
+  return peak;
+}
 function json(run: Run) {
   const { startTime, duration, status, results, errors } = run;
   const stats = { startTime, duration, expected: 0, unexpected: 0, skipped: 0, flaky: 0 };
   for (const test of run.tests) {
     stats[test.outcome()]++;
   }
-  const peakOverlap = results.reduce((n, r) => Math.max(n, r.peakOverlap), 0);
+  const peakOverlap = results.reduce((n, r) => Math.max(n, r.peakOverlap), run.plan.isolateSelectors ? bodyOverlap(results) : 0);
   const config = {
     ...run.plan,
     groups: undefined,

@@ -724,9 +724,11 @@ export class Fixtures {
     }
     return args;
   }
-  async configureTimeouts() {
+  async configureContext() {
     const action = await this.resolve('actionTimeout', [], false);
     const navigation = await this.resolve('navigationTimeout', [], false);
+    const attribute = await this.resolve('testIdAttribute', [], false);
+    if (typeof attribute === 'string' && attribute) playwright.selectors.setTestIdAttribute(attribute);
     const previous = this.info.contextTimeouts;
     this.local.cleanup.push({
       name: 'context configuration',
@@ -744,7 +746,7 @@ export class Fixtures {
     });
   }
   async auto(scope: 'worker' | 'test') {
-    if (scope === 'test') await this.configureTimeouts();
+    if (scope === 'test') await this.configureContext();
     for (const [name, stack] of this.definitions) {
       const value = stack.at(-1);
       if (tuple(value) && value[1].auto && (value[1].scope ?? 'test') === scope) {
@@ -769,7 +771,7 @@ export class Fixtures {
     hooks.definitions = this.definitions;
     hooks.sites = this.sites;
     try {
-      await hooks.configureTimeouts();
+      await hooks.configureContext();
       return await body(await hooks.args(body, [], false), this.info);
     } finally {
       await hooks.local.close(this.info);

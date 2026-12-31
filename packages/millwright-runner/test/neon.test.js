@@ -68,7 +68,7 @@ test('launch and context fixtures read the resolved option bag, including null a
 test('explicit option fixtures override nested defaults on the actual browser and page', t => {
   configuredProject(t, {
     launchOptions: { channel: 'not-a-browser', headless: false },
-    channel: 'chromium', headless: true,
+    channel: 'chromium-headless-shell', headless: true,
     contextOptions: { locale: 'fr-FR', viewport: { width: 700, height: 500 }, offline: true },
     offline: false,
   }, `

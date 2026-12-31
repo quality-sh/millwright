@@ -34,6 +34,51 @@ function project(t, files) {
 }
 // @provenance verification: examples
 // @provenance rule: rule_mw_virtual_artifact_scoping
+test('concurrent test ID settings stay local to each worker across hooks and nested locators', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {
+      fullyParallel:true, timeout:10000, globalSetup:'./setup.ts', use:{ testIdAttribute:'data-primary,data-alt' }
+    }`,
+    'setup.ts': `import {appendFileSync} from 'node:fs';
+      export default () => {
+        process.env.SETUP_VALUE = 'ready';
+        appendFileSync('setup-log','start');
+        return () => appendFileSync('setup-log','end');
+      }`,
+    'a.spec.ts': `import {test as base, expect} from '@playwright/test';
+      for (const name of ['one', 'two']) {
+        const test = name === 'one' ? base : base.extend({
+          testIdAttribute: async ({},use) => use('data-custom')
+        });
+        test.describe(name, () => {
+          test.beforeEach(async ({ page }) => {
+            await page.setContent('<main><i data-primary="x">one</i><i data-alt="x">alt</i><i data-custom="x">two</i><i data-testid="x">wrong</i></main>');
+          });
+          test('scoped', async ({page}) => {
+            const channel = new BroadcastChannel('both-pages-ready');
+            try {
+              await new Promise(resolve => {
+                channel.onmessage = () => { channel.postMessage('ack'); resolve(); };
+                channel.postMessage('ready');
+              });
+            } finally { channel.close(); }
+            expect(process.env.SETUP_VALUE).toBe('ready');
+            const expected = name === 'one' ? ['one', 'alt'] : ['two'];
+            expect(await page.getByTestId('x').allTextContents()).toEqual(expected);
+            expect(await page.locator('main').getByTestId(/^x$/).allTextContents()).toEqual(expected);
+          });
+        });
+      }`,
+  });
+  const r = p.run('--reporter=json', '--workers=2');
+  assert.equal(r.code, 0, JSON.stringify(r.results));
+  assert.equal(r.results.length, 2);
+  assert.equal(r.peakOverlap, 2);
+  assert.equal(p.read('setup-log'), 'startend');
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_artifact_scoping
 test('action and navigation deadlines follow each test across fixture and manual contexts', t => {
   const p = project(t, {
     'playwright.config.ts': `export default {timeout:90000, use:{trace:'on'}, fullyParallel:true}`,
