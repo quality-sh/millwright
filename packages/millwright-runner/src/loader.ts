@@ -178,11 +178,17 @@ function localSource(file: string) {
 function attributes(url: string, input?: Record<string, string | undefined>) {
   return url.endsWith('.json') && !input?.type ? { importAttributes: { ...input, type: 'json' } } : {};
 }
+function catalogSource(file: string) {
+  const local = localSource(file);
+  if (!local && file.endsWith('.js') && collection.getStore()?.file === file && modulePackage(file) && commonJS(file))
+    return { format: 'commonjs', source: readFileSync(file, 'utf8'), shortCircuit: true };
+  return local;
+}
 export function install() {
   return registerHooks({
     load(url, context, next) {
       if (url.startsWith('file:') && !url.includes('/node_modules/')) {
-        const local = localSource(fileURLToPath(url));
+        const local = catalogSource(fileURLToPath(url));
         if (local) return local;
       }
       const loaded = next(url, context);
