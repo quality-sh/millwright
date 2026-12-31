@@ -322,6 +322,18 @@ test('a setup deadline reports the active fixture timeout after test.setTimeout'
   assert.equal(r.results[0].status,'timedOut');
 });
 
+test('a fixture timeout in afterEach preserves the primary failure and both errors', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base} from '@playwright/test';
+      const test=base.extend({foo:[async({},use)=>new Promise(()=>{}),{timeout:50}]});
+      test.afterEach(({foo})=>{});
+      test('case',()=>{throw Error('primary')});`,
+  });
+  const r = p.run('--reporter=json','--timeout=300');
+  assert.equal(r.results[0].status,'failed');
+  assert.deepEqual(r.results[0].errors.map(e=>e.message),['primary','Fixture "foo" timeout of 50ms exceeded during setup.']);
+});
+
 test('worker pool identity resolves option resets at discovery and again with project settings', t => {
   const source = `import {test as base,expect} from '@playwright/test';
     const t=base.extend({foo:['a',{scope:'worker',option:true}]});

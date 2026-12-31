@@ -271,7 +271,7 @@ export class ActiveTest {
     }
     for (let frame = stepContext.getStore(); frame; frame = frame.parent) frame.error ??= e;
     this.errors.push(errorOf(e));
-    if (this.status !== 'timedOut') {
+    if (this.status === 'passed' || this.status === 'skipped') {
       this.status = e instanceof Deadline ? 'timedOut' : 'failed';
     }
   }
