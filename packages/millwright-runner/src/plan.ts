@@ -11,7 +11,7 @@ import { availableParallelism } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { minimatch } from 'minimatch';
-import type { Spec, Use, Settings } from './dsl.ts';
+import type { Spec, Suite, Use, Settings } from './dsl.ts';
 import { collect, source, configurePaths, affected, needsNativeCache } from './loader.ts';
 import { parameterErrors, workerProfiles } from './fixtures.ts';
 import { environmentSources, prerequisites, stages, workerCapacity } from './projects.ts';
@@ -294,7 +294,7 @@ function listed(list: ReturnType<typeof readList>, [name, file, ...titles]: stri
       parts.every((part, i) => part === titles[i]),
   );
 }
-function selected(spec: Spec, data: ReturnType<typeof metadata>, focused: boolean, project: Project) {
+function selected(spec: Spec, data: ReturnType<typeof metadata>, project: Project) {
   const full = [...data.titlePath, ...data.tags].join(' ');
   const match = (pat: string) => [full, spec.title].some((x) => new RegExp(pat).test(x));
   return (
@@ -302,7 +302,6 @@ function selected(spec: Spec, data: ReturnType<typeof metadata>, focused: boolea
     !matches(full, project.grepInvert) &&
     listed(include, data.titlePath) !== false &&
     !listed(exclude, data.titlePath) &&
-    (!focused || spec.suites.some((s) => s.only)) &&
     (!v.grep || match(v.grep)) &&
     (!v['grep-invert'] || !match(v['grep-invert']))
   );
@@ -333,7 +332,44 @@ function testCase(index: number, spec: Spec, data: ReturnType<typeof metadata>, 
   };
 }
 type IdentifiedProject = Project & { name: string; id: string; configIndex: number };
-type Job = { file: string; project: IdentifiedProject; phase: number; repeat: number; lines: number[]; direct: boolean };
+type Job = { file: string; project: IdentifiedProject; phase: number; repeat: number; lines: number[]; matches: boolean };
+type Selection = Map<Spec, ReturnType<typeof metadata>>;
+function matchingSpecs(job: Job, specs: Spec[]) {
+  const selection: Selection = new Map();
+  for (const spec of specs) {
+    if (job.lines.length && !job.lines.includes(spec.line)) continue;
+    const data = metadata(spec, job.file, job.project);
+    if (selected(spec, data, job.project)) selection.set(spec, data);
+  }
+  return selection;
+}
+function focusedSpecs(specs: Selection) {
+  const narrowed = new Set<Suite>();
+  const focused: Selection = new Map();
+  for (const [spec, data] of specs) {
+    const index = spec.suites.findLastIndex(s => s.only);
+    if (index < 0) continue;
+    focused.set(spec, data);
+    for (const parent of spec.suites.slice(0, index)) narrowed.add(parent);
+  }
+  for (const spec of focused.keys()) {
+    if (narrowed.has(spec.suites.findLast(s => s.only)!)) focused.delete(spec);
+  }
+  return focused;
+}
+function selections(jobs: Job[], initial: Map<string, Spec[]>, forbidOnly: boolean) {
+  const candidates = new Map<Job, Selection>();
+  const focus = new Map<Job, Selection>();
+  for (const job of jobs) {
+    if (!job.matches) continue;
+    const specs = matchingSpecs(job, initial.get(job.file) ?? []);
+    if (specs.size) candidates.set(job, specs);
+    const only = focusedSpecs(specs);
+    if (only.size) focus.set(job, only);
+  }
+  if (focus.size && forbidOnly) throw Error('Focused tests forbidden');
+  return focus.size && !v.list ? focus : candidates;
+}
 function parallelized(project: Project, spec: Spec) {
   return project.fullyParallel || v['fully-parallel'] || spec.suites.some((s) => s.settings.mode === 'parallel');
 }
@@ -358,7 +394,7 @@ function groupedSelection(groups: Group[], projects: IdentifiedProject[], config
   const selected = shard(total > 0 ? batchHooks(groups, total) : groups, projects, config);
   return batchHooks(selected, workers(v.workers ?? config.workers ?? 1));
 }
-function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], focused: boolean, profile: (spec: Spec) => string) {
+function groupsFor({ file, project, phase, repeat }: Job, specs: Spec[], selection: Selection | undefined, profile: (spec: Spec) => string) {
   const profiles = new Map<string, { groups: Group[]; hooked: Group[]; hookBatch: object }>();
   const { id } = project;
   const isolated = needsNativeCache(file);
@@ -402,13 +438,8 @@ function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], 
     return target;
   }
   for (const [index, spec] of specs.entries()) {
-    const data = metadata(spec, file, project);
-    if (
-      (!prerequisite(project) && !selected(spec, data, focused, project)) ||
-      (lines.length && !lines.includes(spec.line))
-    ) {
-      continue;
-    }
+    const data = selection ? selection.get(spec) : metadata(spec, file, project);
+    if (!data) continue;
     const config = settings(spec, project);
     const suite = spec.suites.find((s) => s.settings.mode === 'serial');
     const serial = suite ? specs.findIndex((s) => s.suites.includes(suite)) : -1;
@@ -483,7 +514,6 @@ function order(config: Config) {
     visiting.delete(id);
   }
   const names = projects.map(p => p.name);
-  const direct = new Set<string>();
   const missing: string[] = [];
   if (!v.project) projects.forEach(p => add(p.id));
   for (const pattern of v.project ?? []) {
@@ -492,7 +522,6 @@ function order(config: Config) {
       if (!pattern.includes('*')) missing.push(pattern);
     }
     for (const p of matched) {
-      direct.add(p.id);
       add(p.id);
     }
   }
@@ -509,7 +538,6 @@ function order(config: Config) {
   const deps = new Set([...sorted.values()].flatMap((p) => p.dependencies ?? []));
   return [...sorted.values()].map((p) => ({
     ...p,
-    direct: !v.project || direct.has(p.id),
     dependency: deps.has(p.id),
     cleanup: teardown.has(p.id),
   }));
@@ -644,8 +672,8 @@ async function jobsFor(config: Config, root: string, initial: Map<string, Spec[]
       }
       const matches = paths(cwd).filter(p => includes(p, file));
       const lines = matches.filter(p => p.line).map(p => p.line);
-      const direct = project.direct && (!positions.length || !!matches.length) && (!changed || affected(file, changed));
-      jobs.push({ file, phase, project, repeat: 0, lines, direct });
+      const matched = (!positions.length || !!matches.length) && (!changed || affected(file, changed));
+      jobs.push({ file, phase, project, repeat: 0, lines, matches: matched });
     }
   }
   return { jobs, projects };
@@ -714,35 +742,31 @@ export async function discover(): Promise<Plan> {
     return { ...buildPlan([], root, config), errors: [error instanceof Error ? error : Error(String(error))] };
   }
 }
-function selectJobs({ jobs, projects }: Awaited<ReturnType<typeof jobsFor>>, initial: Map<string, Spec[]>, focused: boolean) {
+function selectJobs({ jobs, projects }: Awaited<ReturnType<typeof jobsFor>>, initial: Map<string, Spec[]>, forbidOnly: boolean) {
   const profile = workerProfiles();
-  function create(job: Job) {
+  function create(job: Job, selection?: Selection) {
     const cli = prerequisite(job.project) ? undefined : v['repeat-each'];
     const repeats = count(cli ?? job.project.repeatEach ?? 1);
     const specs = initial.get(job.file) ?? [];
-    const groups = groupsFor(job, specs, focused, profile);
+    const groups = groupsFor(job, specs, selection, profile);
     for (let repeat = 1; repeat < repeats; repeat++) {
-      groups.push(...groupsFor({ ...job, repeat }, specs, focused, profile));
+      groups.push(...groupsFor({ ...job, repeat }, specs, selection, profile));
     }
     return groups;
   }
   const direct = new Map<Job, Group[]>();
-  for (const job of jobs) {
-    if (job.direct) direct.set(job, create({ ...job, project: { ...job.project, dependency: false, cleanup: false } }));
+  for (const [job, selection] of selections(jobs, initial, forbidOnly)) {
+    direct.set(job, create({ ...job, project: { ...job.project, dependency: false, cleanup: false } }, selection));
   }
   const required = prerequisites(projects, [...direct.values()].flatMap(groups => groups.map(g => g.project)));
-  return jobs.flatMap(job => required.has(job.project.id) ? create({ ...job, lines: [] }) : direct.get(job) ?? []);
+  return jobs.flatMap(job => required.has(job.project.id) ? create(job) : direct.get(job) ?? []);
 }
 async function collectPlan(config: Config, root: string) {
   const initial = new Map<string, Spec[]>();
   const jobs = await jobsFor(config, root, initial);
   const errors = parameterErrors(initial);
   if (errors.length) return { ...buildPlan([], root, config), errors };
-  const focused = [...initial.values()].some((specs) => specs.some((s) => s.suites.some((x) => x.only)));
-  if (focused && (config.forbidOnly || v['forbid-only'])) {
-    throw Error('Focused tests forbidden');
-  }
-  const byWorker = Map.groupBy(selectJobs(jobs, initial, focused), group => group.workerKey);
+  const byWorker = Map.groupBy(selectJobs(jobs, initial, !!(config.forbidOnly || v['forbid-only'])), group => group.workerKey);
   const groups = groupedSelection([...byWorker.values()].flat(), jobs.projects, config);
   if (!groups.length && !v['pass-with-no-tests'] && !v['only-changed'] && !v.shard && !config.shard) {
     throw Error(

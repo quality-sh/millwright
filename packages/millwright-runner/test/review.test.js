@@ -987,6 +987,76 @@ test('a failed fixture cannot be set up again to turn a hook failure into an exp
   }
 });
 
+test('declaration and annotation locations survive a short user stack limit', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+Error.stackTraceLimit=3;
+test('one',{annotation:{type:'issue'}},()=>{});
+Error.stackTraceLimit=0;
+test('two',{annotation:{type:'issue'}},()=>{});
+if (Error.stackTraceLimit!==0) throw Error('stack limit changed');`,
+  });
+  const r = p.run('--reporter=json','case.spec.ts:3','case.spec.ts:5');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.deepEqual(r.suites[0].specs.map(s=>[s.line,s.tests[0].annotations[0].location.line]),[[3,3],[5,5]]);
+});
+
+test('nested focus narrows only the containing suite after grep and line selection', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+test.describe.only('left',()=>{
+  test('ordinary',()=>{});
+  test.describe.only('inner',()=>{
+    test('omitted',()=>{});
+    test.fail.only('expected',()=>{throw Error('known')});
+  });
+  test.only('another',()=>{});
+});
+test.describe.only('right',()=>{test('in suite',()=>{})});
+test('outside',()=>{});`,
+  });
+  function selected(...args) {
+    const r = p.run('--workers=1','--reporter=json',...args);
+    assert.equal(r.code,0,JSON.stringify(r.errors));
+    return r.results.map(a=>a.title);
+  }
+  assert.deepEqual(selected(),['expected','another','in suite']);
+  assert.deepEqual(selected('-g','omitted|ordinary|in suite'),['omitted','in suite']);
+  assert.deepEqual(selected('--forbid-only','-g','outside'),['outside']);
+  assert.deepEqual(selected('case.spec.ts:11'),['outside']);
+});
+
+test('list includes unfocused siblings without running them', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+      test.only('chosen',()=>{throw Error('must not run')});
+      test('ordinary',()=>{});`,
+  });
+  const r = p.run('--list','--reporter=json');
+  assert.equal(r.code,0);
+  assert.deepEqual(r.suites[0].specs.map(s=>s.title),['chosen','ordinary']);
+  assert.deepEqual(r.results,[]);
+  assert.equal(r.stats.skipped,2);
+});
+
+test('focus in a prerequisite participates only when it passes the selection filters', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {projects:[
+      {name:'setup',testMatch:'setup.ts'},{name:'main',dependencies:['setup']},
+    ]}`,
+    'setup.ts': `import {test} from '@playwright/test';test.only('focus',()=>{});test('other',()=>{});`,
+    'case.spec.ts': `import {test} from '@playwright/test';test('main',()=>{});`,
+  });
+  const titles = (...args) => {
+    const r = p.run('--workers=1','--project=main','--reporter=json',...args);
+    assert.equal(r.code,0,JSON.stringify(r.errors));
+    return r.results.map(a=>a.title);
+  };
+  assert.deepEqual(titles(),['focus']);
+  assert.deepEqual(titles('case.spec.ts'),['focus','other','main']);
+  assert.deepEqual(titles('--forbid-only','-g','main'),['focus','other','main']);
+});
+
 test('reused immutable annotations belong to each test declaration in CommonJS and ESM', t => {
   for (const type of ['module','commonjs']) {
     const p = project(t, {

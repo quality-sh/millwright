@@ -122,12 +122,20 @@ function dot(t: Test, r: Result) {
   }
   return t.outcome() === 'flaky' ? '±' : mark(r);
 }
+function list(tests: Test[]) {
+  console.log('Listing tests:');
+  for (const test of tests) console.log(`  ${label(test)}`);
+  const files = new Set(tests.map((t) => t.location.file)).size;
+  console.log(`Total: ${tests.length} test${tests.length === 1 ? '' : 's'} in ${files} file${files === 1 ? '' : 's'}`);
+}
 function terminal(name: string, run: Run): Reporter {
   const write = (stream: 'stdout' | 'stderr') => (chunk: Chunk) => {
     if (!run.plan.quiet) {
       process[stream].write(chunk);
     }
   };
+  if (run.plan.list && !run.plan.errors)
+    return { onStdOut: write('stdout'), onStdErr: write('stderr'), onEnd: () => list(run.tests) };
   let total = run.tests.length;
   const workers = run.plan.metadata.actualWorkers;
   let index = 0;
@@ -255,6 +263,7 @@ function events(reporters: Reporter[], slots: Map<number, Current>) {
 }
 export async function report(plan: Plan) {
   const { suite, tests } = catalog(plan);
+  if (plan.list) for (const test of tests.values()) test.block();
   const run: Run = {
     plan,
     suite,

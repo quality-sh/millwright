@@ -8,7 +8,7 @@ import { Worker } from 'node:worker_threads';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { report } from './report.ts';
-import { label, catalog, testId, type Event, type Test } from './results.ts';
+import { testId, type Event, type Test } from './results.ts';
 import { packed, Supervisor, type Launch } from './engine.ts';
 import { proxyTelemetry, schedule, stopScheduler, type Enqueue } from './scheduler.ts';
 import { projectPhases, workerEnvironment } from './projects.ts';
@@ -330,20 +330,11 @@ function redispatch(job: Group, dispatch: Case[], key: string): Group {
 async function run() {
   const plan = await start();
   if (plan.list && !plan.errors) {
-    return list(plan);
+    reporter = await report(plan);
+    flush();
+    return reporter.finish(hostErrors ? 1 : 0);
   }
   return runPlan(plan);
-}
-function list(plan: Plan) {
-  flush();
-  const tests = catalog(plan).suite.allTests();
-  console.log('Listing tests:');
-  for (const test of tests) {
-    console.log(`  ${label(test)}`);
-  }
-  const files = new Set(tests.map((t) => t.location.file)).size;
-  console.log(`Total: ${tests.length} test${tests.length === 1 ? '' : 's'} in ${files} file${files === 1 ? '' : 's'}`);
-  return hostErrors ? 1 : 0;
 }
 function configureProxy(plan: Plan) {
   const env = process.env;

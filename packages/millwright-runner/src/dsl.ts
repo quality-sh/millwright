@@ -1,5 +1,6 @@
 import type { Plan } from './plan.ts';
 import { pathToFileURL } from 'node:url';
+import { getCallSites } from 'node:util';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { parentPort } from 'node:worker_threads';
 import { mkdirSync, lstatSync } from 'node:fs';
@@ -598,12 +599,10 @@ function definitionsFor(layers: FixtureLayer[]) {
   }
   return { definitions, register };
 }
-function location(file = catalog().file) {
-  const match = new Error().stack
-    ?.split('\n')
-    .find((l) => l.includes(file) || l.includes(pathToFileURL(file).href))
-    ?.match(/:(\d+):(\d+)\)?$/);
-  return { line: Number(match?.[1] ?? 1), column: Number(match?.[2] ?? 1) };
+function location(file: string) {
+  const url = pathToFileURL(file).href;
+  const site = getCallSites().find(s => s.scriptName === file || s.scriptName === url || s.scriptName.startsWith(url + '?'));
+  return { line: site?.lineNumber ?? 1, column: site?.columnNumber ?? 1 };
 }
 export const collection = new AsyncLocalStorage<{ file: string; suites: Suite[]; specs: Spec[] }>();
 function catalog() {
