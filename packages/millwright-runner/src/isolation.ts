@@ -66,9 +66,10 @@ function contextDefaults(target: object, args: unknown[]) {
   checkOptions(args[0]);
   if (!('contexts' in target)) return;
   const use = active.getStore()?.project.use;
-  const baseURL = use?.contextOptions?.baseURL ?? use?.baseURL;
-  const options = args[0];
-  if (baseURL) args[0] = { baseURL, ...(options && typeof options === 'object' ? options : {}) };
+  const baseURL = use?.baseURL ?? use?.contextOptions?.baseURL;
+  if (typeof baseURL !== 'string' || !baseURL) return;
+  const options = args[0] ?? {};
+  if (typeof options === 'object' && !('baseURL' in options)) args[0] = { ...options, baseURL };
 }
 function pageEvent(event: unknown) {
   return event === 'page' || event === 'popup';

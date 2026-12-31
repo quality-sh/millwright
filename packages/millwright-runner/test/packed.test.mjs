@@ -7,16 +7,49 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { Worker } from 'node:worker_threads';
+import { MessageChannel, Worker } from 'node:worker_threads';
 import { chromium } from 'playwright-core';
-import { launchProfile } from '../src/engine.ts';
+import { launchProfile, Supervisor } from '../src/engine.ts';
+import { active } from '../src/dsl.ts';
 import { packedContext, navigate } from '../src/packed.ts';
-import { beforeClose } from '../src/isolation.ts';
+import { beforeClose, protect } from '../src/isolation.ts';
 import { read } from './read.mjs';
 
 const native = { skip: !process.env.MW_CDP_SHIM && !process.env.MW_PACKED_PROXY, timeout: 45000 };
 const options = { baseURL: 'http://127.0.0.1' };
 const origin = 'https://abcd.localhost';
+
+test('internal packed contexts do not inherit the first slot baseURL', async () => {
+  const configs = [];
+  const browser = protect({
+    contexts: () => [],
+    async newContext(config) {
+      configs.push(config);
+      return Object.assign(new EventEmitter(), { async addCookies() {}, async close() {} });
+    },
+  });
+  await active.run({ project: { use: options } }, async () => {
+    for (const trace of [false, true]) await packedContext(browser, { ...options, locale: 'en' }, origin, trace);
+  });
+  assert.deepEqual(configs.map(config => config.baseURL), [undefined, undefined]);
+});
+
+// @provenance verifies: rule_mw_pool_crash_respawn
+test('the supervisor evicts a retiring root before waiting for Chromium', async (t) => {
+  const supervisor = new Supervisor();
+  t.after(() => supervisor.close());
+  const { port1, port2 } = new MessageChannel();
+  const ready = once(port1, 'message');
+  await supervisor.serve({ key: 'shared', port: port2, options: {} });
+  assert.ok((await ready)[0].endpoint);
+  assert.equal(supervisor.roots.size, 1);
+  const observed = new Promise(resolve => port2.once('message', () => resolve(supervisor.roots.size)));
+  const done = once(port1, 'message');
+  port1.postMessage('close');
+  await done;
+  port1.close();
+  assert.equal(await observed, 0);
+});
 
 // @provenance verifies: rule_mw_pool_crash_respawn
 test('a stale pooled gateway is retired before the next context starts', { timeout: 15000 }, async (t) => {
@@ -24,31 +57,53 @@ test('a stale pooled gateway is retired before the next context starts', { timeo
   stale.on('upgrade', (_, socket) => socket.destroy());
   await once(stale, 'listening');
   t.after(() => stale.close());
-  const server = await chromium.launchServer({ headless: true });
-  t.after(() => server.kill());
+  const supervisor = new Supervisor();
+  t.after(() => supervisor.close());
   const client = new URL('../src/client.ts', import.meta.url);
   const worker = new Worker(`
-    import('${client}').then(async ({pool}) => {
-      const browser = await pool.connect('shared', {});
-      const context = await browser.newContext();
-      await context.close();
-      await browser.close();
-    });`, { eval: true });
+    const assert = require('node:assert/strict');
+    Promise.all([import('${client}'), import('${new URL('../src/dsl.ts', import.meta.url)}')])
+      .then(([{pool}, {active}]) => active.run({parallelIndex:0, project:{}}, async () => {
+        await assert.rejects(pool.get(), /invalid launch configuration/);
+        assert.equal(pool.pending.size, 0);
+        for (let i = 0; i < 2; i++) {
+          const [browser, other] = await Promise.all([pool.get(), pool.get()]);
+          assert.equal(browser, other);
+          const context = await browser.newContext();
+          await context.close();
+          await browser.close();
+        }
+        await pool.close();
+        assert.equal(pool.retiring.size, 0);
+        require('node:worker_threads').parentPort.postMessage('complete');
+      }));`, { eval: true });
   t.after(() => worker.terminate());
   let launches = 0;
   let retired = 0;
-  worker.on('message', ({ launch: { port } }) => {
+  let complete = false;
+  worker.on('message', message => {
+    if (message === 'complete') {
+      complete = true;
+      return;
+    }
+    const { port } = message.launch;
     launches++;
-    port.once('message', () => {
-      retired++;
-      port.postMessage('closed');
-    });
-    const endpoint = launches === 1 ? 'ws://127.0.0.1:' + stale.address().port : server.wsEndpoint();
-    port.postMessage({ endpoint });
+    if (launches === 1) {
+      port.postMessage({ error: Error('invalid launch configuration') });
+      return;
+    }
+    port.once('message', () => retired++);
+    if (launches === 3) {
+      port.once('message', () => port.close());
+      port.postMessage({ endpoint: 'ws://127.0.0.1:' + stale.address().port });
+      return;
+    }
+    void supervisor.serve(message.launch);
   });
   assert.deepEqual(await once(worker, 'exit'), [0]);
-  assert.equal(launches, 2);
-  assert.equal(retired, 2);
+  assert.ok(complete);
+  assert.equal(launches, 4);
+  assert.equal(retired, 3);
 });
 
 test('profile requires the headless CBOR shim', async (t) => {

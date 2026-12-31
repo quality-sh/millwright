@@ -1,5 +1,4 @@
 import { MessageChannel, parentPort } from 'node:worker_threads';
-import { once } from 'node:events';
 import {
   chromium as raw,
   firefox as ff,
@@ -16,10 +15,16 @@ const roots = numeric('--roots', 1);
 function launch(options: Launch['options'], key?: string) {
   const { port1, port2 } = new MessageChannel();
   const ready = Promise.withResolvers<{ endpoint: string; origins?: string[] }>();
+  const closed = Promise.withResolvers<void>();
+  port1.once('close', () => {
+    ready.reject(Error('Browser launch channel closed'));
+    closed.resolve();
+  });
   port1.once(
     'message',
     ({ endpoint, origins, error }: { endpoint: string; origins?: string[]; error?: Error }) => {
       if (error) {
+        port1.close();
         ready.reject(error);
       } else {
         ready.resolve({ endpoint, origins });
@@ -28,23 +33,31 @@ function launch(options: Launch['options'], key?: string) {
   );
   parentPort?.postMessage({ launch: { options, key, port: port2 } }, [port2]);
   async function stop() {
+    const acknowledged = () => port1.close();
+    port1.once('message', acknowledged);
     port1.postMessage('close');
-    await once(port1, 'message');
-    port1.close();
+    await closed.promise;
+    port1.off('message', acknowledged);
   }
   let closing: Promise<void> | undefined;
   const close = () => (closing ??= stop());
   return ready.promise.then((data) => ({ ...data, close }));
 }
+class Disconnected extends Error {}
 async function connect(data: Awaited<ReturnType<typeof launch>>, retire = data.close) {
+  let browser: Browser;
   try {
-    const browser = protect(await raw.connect(data.endpoint));
-    browser.once('disconnected', () => void retire());
-    return browser;
+    browser = protect(await raw.connect(data.endpoint));
   } catch (error) {
     await data.close();
     throw error;
   }
+  if (!browser.isConnected()) {
+    await retire();
+    throw new Disconnected('Browser disconnected during connection');
+  }
+  browser.once('disconnected', () => void retire());
+  return browser;
 }
 function browserType(type: BrowserType) {
   return new Proxy(type, {
@@ -101,19 +114,21 @@ class BrowserPool {
     this.origins = data.origins;
     try {
       return await connect(data, () => {
-        const done = data.close().finally(() => this.retiring.delete(key));
+        const done = data.close().catch(() => {}).finally(() => {
+          if (this.retiring.get(key) === done) this.retiring.delete(key);
+        });
         this.retiring.set(key, done);
         return done;
       });
     } catch (error) {
-      if (!retry || !(error instanceof Error) || !/socket hang up|ECONNREFUSED|ECONNRESET/.test(error.message)) {
-        throw error;
-      }
+      const transient = error instanceof Disconnected ||
+        (error instanceof Error && /socket hang up|ECONNREFUSED|ECONNRESET/.test(error.message));
+      if (!retry || !transient) throw error;
       return this.connect(key, options, false);
     }
   }
   // @provenance rule: rule_mw_pool_crash_respawn
-  async get(options: LaunchOptions = {}): Promise<Browser> {
+  async get(options: LaunchOptions = {}, retry = true): Promise<Browser> {
     const key = JSON.stringify([info().parallelIndex % roots, options]);
     let pending = this.pending.get(key);
     if (!pending) {
@@ -131,12 +146,14 @@ class BrowserPool {
       if (this.pending.get(key) === pending) {
         this.pending.delete(key);
       }
-      return this.get(options);
+      if (!retry) throw new Disconnected('Browser disconnected during acquisition');
+      return this.get(options, false);
     }
     return browser;
   }
   async close() {
     await Promise.allSettled([...this.pending.values()].map(async (p) => (await p).close()));
+    await Promise.allSettled(this.retiring.values());
   }
 }
 export const pool = new BrowserPool();

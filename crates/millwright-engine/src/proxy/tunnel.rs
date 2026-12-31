@@ -235,9 +235,79 @@ fn authorities() {
 }
 #[cfg(test)]
 mod tests {
-    use super::{Proxy, StatusCode};
+    use super::{Proxy, SocketAddr, StatusCode, TcpListener, TcpStream};
     use crate::proxy::CacheMode;
     use serde_json::Value;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    async fn connect_http(addr: SocketAddr, target: &str, status: u16) -> BufReader<TcpStream> {
+        let mut socket = BufReader::new(TcpStream::connect(addr).await.unwrap());
+        socket
+            .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        socket.read_line(&mut line).await.unwrap();
+        assert!(
+            line.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{target}: {line}"
+        );
+        loop {
+            line.clear();
+            assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                return socket;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn http_connect_pins_authority_and_inner_host() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap().to_string();
+        let app = axum::Router::new().route("/probe", axum::routing::get(|| async { "forwarded" }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let proxy = Proxy::start(
+            format!("http://{target}").parse().unwrap(),
+            None,
+            CacheMode::Shared,
+        )
+        .await
+        .unwrap();
+        let addr = proxy.listen().await.unwrap();
+        let site = proxy.site();
+        let synthetic = site.local_origin().strip_prefix("http://").unwrap();
+        for other in [
+            addr.to_string(),
+            "127.0.0.1:80".into(),
+            "127.0.0.1:443".into(),
+            target.replace("127.0.0.1", "[::1]"),
+            target.replace("127.0.0.1", "localhost"),
+            synthetic.into(),
+            format!("assets.localhost:{}", proxy.state.port),
+        ] {
+            connect_http(addr, &other, 403).await;
+        }
+        for (host, status) in [
+            (target.clone(), 200),
+            (addr.to_string(), 403),
+            (format!("{target}\r\nHost: {target}"), 403),
+        ] {
+            let mut socket = connect_http(addr, &target, 200).await;
+            socket
+                .write_all(
+                    format!("GET /probe HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut reply = String::new();
+            socket.read_to_string(&mut reply).await.unwrap();
+            assert!(reply.starts_with(&format!("HTTP/1.1 {status} ")), "{reply}");
+            assert_eq!(reply.ends_with("forwarded"), status == 200);
+        }
+    }
+
     #[tokio::test]
     async fn forward_proxy_partitions_encoding_and_never_shares_authorized_bytes() {
         let proxy = Proxy::simulated(
