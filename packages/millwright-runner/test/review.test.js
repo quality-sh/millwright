@@ -987,6 +987,28 @@ test('a failed fixture cannot be set up again to turn a hook failure into an exp
   }
 });
 
+test('runtime modifiers reject predicates and nested declarations before changing expectations', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+      for (const kind of ['skip','fixme','fail','slow']) {
+        test(kind+' condition',()=>test[kind](()=>false));
+        test(kind+' body',()=>test[kind]('nested',()=>{}));
+      }`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.equal(r.code,1);
+  assert.equal(r.stats.unexpected,8);
+  for (const a of r.results) {
+    assert.equal(a.status,'failed');
+    assert.deepEqual(a.annotations,[]);
+    const [kind,form] = a.title.split(' ');
+    assert.equal(a.error.message.split('\n')[0], form === 'condition'
+      ? `Error: test.${kind}() with a function can only be called inside describe block`
+      : 'Error: It looks like you are calling test.skip() inside the test and pass a callback.');
+    assert.equal(a.error.location.line, form === 'condition' ? 3 : 4);
+  }
+});
+
 test('a cached worker setup failure cannot satisfy a second expected failure', t => {
   for (const auto of [false,true]) {
     const p = project(t, {

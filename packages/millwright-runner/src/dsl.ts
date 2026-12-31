@@ -658,6 +658,18 @@ function hook(kind: 'beforeEach' | 'afterEach' | 'beforeAll' | 'afterAll') {
     suite().hooks.push(entry);
   };
 }
+type Modifier = 'skip' | 'fixme' | 'slow' | 'fail';
+function validateRuntimeModifier(type: Modifier, condition: unknown, reason: unknown) {
+  if (typeof condition === 'function')
+    throw Error(`test.${type}() with a function can only be called inside describe block`);
+  if (typeof reason === 'function') throw Error([
+    'It looks like you are calling test.skip() inside the test and pass a callback.',
+    'Pass a condition instead and optional description instead:',
+    `test('my test', async ({ page, isMobile }) => {`,
+    `  test.skip(isMobile, 'This test is not applicable on mobile');`,
+    '});',
+  ].join('\n'));
+}
 function define(layers: FixtureLayer[]) {
   const { definitions, register } = definitionsFor(layers);
   function declare(flags: Partial<Suite>, type?: string) {
@@ -678,8 +690,10 @@ function define(layers: FixtureLayer[]) {
       });
     };
   }
-  function modifier(kind: 'skip' | 'fail' | 'slow', type: string = kind) {
+  function modifier(kind: 'skip' | 'fail' | 'slow', type: Modifier = kind) {
     function apply(condition?: boolean | string | Body, reason?: string | Body | Values, callback?: Body): void {
+      const current = active.getStore();
+      if (current) validateRuntimeModifier(type, condition, reason);
       const annotation = { type, description: typeof reason === 'string' ? reason : undefined, location: caller() };
       const run = () => {
         info().annotations.push(annotation);
@@ -690,7 +704,7 @@ function define(layers: FixtureLayer[]) {
         suite().conditions.push({ predicate: condition, apply: run });
         return;
       }
-      if (typeof condition === 'string' && !active.getStore()) {
+      if (typeof condition === 'string' && !current) {
         const details = typeof reason === 'string' ? {} : (reason ?? {});
         declare({ [kind]: true }, type)(condition, details, callback ?? (() => {}));
         return;
@@ -698,7 +712,6 @@ function define(layers: FixtureLayer[]) {
       if (arguments.length && !condition) {
         return;
       }
-      const current = active.getStore();
       if (!current) {
         suite()[kind] = true;
         suite().annotations.push(annotation);
