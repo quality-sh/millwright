@@ -330,6 +330,8 @@ function hoistImports(text: string) {
       executable = true;
     } else if (!executable) {
       insert = node.end;
+    } else if (node.type === 'ExportAllDeclaration' && !node.exported) {
+      imports.push(`require(${JSON.stringify(node.source.value)})`);
     } else {
       const declaration = text.slice(node.start, node.end);
       const tokens = Array.from(tokenizer(declaration, options), token => {

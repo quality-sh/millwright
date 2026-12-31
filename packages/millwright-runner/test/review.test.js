@@ -1517,6 +1517,21 @@ test('moving a late static import preserves apostrophes in its path', t => {
   assert.equal(r.results.length,1);
 });
 
+test('a local export shadows a late star re-export without delaying its side effects', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'base.mts':`globalThis.ready=true;
+      export const a=0;export const label=()=>require('node:path').basename('/case');`,
+    'helper.ts':`export const a=globalThis.ready ? 42 : -1;export * from './base.mts';`,
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      import {a,label} from './helper';
+      test(label(),()=>expect(a).toBe(42));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify([r.errors,r.results]));
+  assert.equal(r.results.length,1);
+});
+
 test('compiled CommonJS entries and static helpers resolve typed paths without loading them', t => {
   const p = project(t, {
     'package.json':'{}',
