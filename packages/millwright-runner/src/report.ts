@@ -357,19 +357,16 @@ export function report(plan: Plan, loaded: (Reporter | undefined)[], started: nu
       reporters.forEach((r) => r.onTestBegin?.(test, result));
     },
     end,
-    finish(failures: number, interrupted = false) {
-      return (finished ??= finish(failures, interrupted));
+    finish(failures: number, status?: 'timedout' | 'interrupted') {
+      return (finished ??= finish(failures, status));
     },
   };
-  async function finish(failures: number, interrupted: boolean) {
+  async function finish(failures: number, status?: 'timedout' | 'interrupted') {
     for (const { result } of slots.values()) {
       end(result, { ...result, status: 'interrupted', duration: Date.now() - result.startTime.getTime() });
     }
     run.duration = performance.now() - started;
-    run.status = failures ? 'failed' : 'passed';
-    if (interrupted) {
-      run.status = 'interrupted';
-    }
+    run.status = status ?? (failures ? 'failed' : 'passed');
     for (const r of reporters) {
       const override = await r.onEnd?.({
         status: run.status,

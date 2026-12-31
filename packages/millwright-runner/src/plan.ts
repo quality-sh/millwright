@@ -830,7 +830,7 @@ export async function prepareDiscovery() {
   } catch (error) {
     if (error instanceof ConfigurationError) throw error;
     const plan = failedPlan(error);
-    return { plan, outputs: new Set<string>(), preflight: async () => {}, collect: async () => plan };
+    return { plan, outputs: new Set<string>(), preflight: async () => {}, initialize: async () => {}, collect: async () => plan };
   }
   const { config, root, initialize } = loaded;
   shardWeights = parseWeights(process.env.PWTEST_SHARD_WEIGHTS);
@@ -844,11 +844,7 @@ export async function prepareDiscovery() {
     projects = order(config);
     if (!resume && !v.list) await clearOutput(config, root, outputs);
   }
-  async function collect(resume: boolean) {
-    if (!resume) await initialize();
-    return collectPlan(config, root, projects);
-  }
-  return { plan, outputs, preflight, collect };
+  return { plan, outputs, preflight, initialize, collect: () => collectPlan(config, root, projects) };
 }
 function selectJobs({ jobs, projects }: Awaited<ReturnType<typeof jobsFor>>, initial: Map<string, Spec[]>, forbidOnly: boolean) {
   const profile = workerProfiles();

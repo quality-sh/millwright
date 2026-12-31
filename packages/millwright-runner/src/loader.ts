@@ -96,7 +96,7 @@ function project(name: string, parent: string | undefined, require: boolean) {
     if (path) return path;
   }
 }
-function canDeclare(text: string, binding: '__dirname' | '__filename') {
+function canDeclare(text: string, binding: '__dirname' | '__filename' | 'require') {
   try {
     parse(`${text}\n;const ${binding}=0;`, { ecmaVersion: 'latest', sourceType: 'module' });
     return true;
@@ -114,7 +114,7 @@ function syntax(text: string) {
       if (['}', ')', ']'].includes(t)) depth--;
       return depth === 0;
     });
-    const free = !tokens.some((t, i) => t === 'require' && ['const', 'let', 'var', 'import', 'as'].includes(tokens[i - 1]));
+    const free = tokens.includes('require') && canDeclare(text, 'require');
     const require = free && tokens.some((t, i) => t === 'require' && tokens[i + 1] === '(' && tokens[i - 1] !== '.');
     const resolves = free && tokens.some((t, i) => t === 'require' && tokens[i - 1] !== '.' &&
       tokens[i + 1] === '.' && tokens[i + 2] === 'resolve');

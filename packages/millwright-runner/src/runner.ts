@@ -176,13 +176,13 @@ async function closeWorkers() {
 }
 let ready: Promise<Plan>;
 let stopping = false;
-function start(vars?: NodeJS.ProcessEnv) {
-  if (!vars) host = new Host(environment);
-  ready = host.call(vars ? { kind: 'discover', vars } : { kind: 'resume' }).then((reply) => {
+function start(resume = false) {
+  if (resume) host = new Host(environment);
+  ready = host.call({ kind: resume ? 'resume' : 'discover' }).then((reply) => {
     if (reply.kind !== 'plan') {
       throw Error('Expected catalog');
     }
-    if (vars) environment = reply.vars;
+    if (!resume) environment = reply.vars;
     return reply.plan;
   });
   return ready;
@@ -191,7 +191,7 @@ async function execute(attempt: Attempt, begin: () => void, stopped: () => boole
   let started = false;
   try {
     if (host.exited && !stopping) {
-      start();
+      start(true);
     }
     await ready;
     const target = await executionHost(attempt.id);
@@ -348,10 +348,8 @@ async function run() {
   const started = performance.now();
   const createReport = (plan: Plan) => report(plan, loaded, started);
   const plan = await discover(config.plan, createReport);
-  if (!plan.list || plan.errors) {
-    configureProxy(plan);
-    for (const project of plan.projects) projects.set(project.id, project);
-  }
+  if (stopping) return 1;
+  configureProjects(plan);
   const output = createReport(plan);
   if (plan.list && hostErrors) {
     flush();
@@ -365,7 +363,9 @@ async function run() {
   if (!plan.errors && !stopping) await recordArtifacts(plan.configDir, ownedOutputs, config.outputs);
   return status;
 }
-function configureProxy(plan: Plan) {
+function configureProjects(plan: Plan) {
+  if (plan.list && !plan.errors) return;
+  for (const project of plan.projects) projects.set(project.id, project);
   const env = process.env;
   if (!packed && !env.MW_PROXY_BINARY) {
     return;
@@ -382,22 +382,35 @@ function configureProxy(plan: Plan) {
     env.MW_ASSET_PROXY = env.MW_PROXY_BINARY;
   }
 }
+type StartupPhase = 'web server' | 'global setup' | 'load tests';
+async function expire(plan: Plan, createReport: (plan: Plan) => ReturnType<typeof report>, phase: StartupPhase) {
+  if (stopping) return;
+  if (reporter) return terminate(1, 'timedout');
+  stopping = true;
+  const watchdog = setTimeout(() => void host.thread.terminate(), plan.globalTimeout);
+  await host.close().catch(workerError);
+  clearTimeout(watchdog);
+  reporter = createReport(plan);
+  reporter.start();
+  flush();
+  reporter.error({ message: `Timed out waiting ${plan.globalTimeout / 1000}s for the ${phase} to run` });
+  await Promise.allSettled([reporter.finish(1, 'timedout'), stopServices(), supervisor.close()]);
+  process.exit(1);
+}
 async function discover(plan: Plan, createReport: (plan: Plan) => ReturnType<typeof report>): Promise<Plan> {
   if (plan.errors) return plan;
   try {
     await host.call({ kind: 'preflight' });
     const vars = {};
+    let phase: StartupPhase = 'web server';
     if (!plan.list) {
-      if (plan.globalTimeout) setTimeout(() => {
-        if (!reporter) {
-          reporter = createReport(plan);
-          reporter.start();
-        }
-        terminate(1);
-      }, plan.globalTimeout).unref();
+      if (plan.globalTimeout) setTimeout(() => void expire(plan, createReport, phase), plan.globalTimeout).unref();
       for (const server of [plan.webServer ?? []].flat()) await service(server, plan, vars);
     }
-    return await start(vars);
+    phase = 'global setup';
+    await host.call({ kind: 'setup', vars });
+    phase = 'load tests';
+    return stopping ? plan : await start();
   } catch (error) {
     return { ...plan, errors: [error instanceof Error ? error : Error(String(error))] };
   }
@@ -597,7 +610,7 @@ async function shutdown() {
     await supervisor.close();
   }
 }
-function terminate(code: number) {
+function terminate(code: number, status: 'timedout' | 'interrupted' = 'interrupted') {
   if (stopping) {
     return;
   }
@@ -609,7 +622,7 @@ function terminate(code: number) {
     host?.thread.terminate(),
     ...[...isolated.values()].map(w => w.host.thread.terminate()),
     supervisor.close(),
-    reporter?.finish(1, true),
+    reporter?.finish(1, status),
   ]).then(() => process.exit(code));
 }
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {

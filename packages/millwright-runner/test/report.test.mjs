@@ -888,6 +888,25 @@ test('first-failure screenshot respects fullPage and retry', (t) => {
   assert.deepEqual(retry.attachments.map(a => a.name), ['error-context']);
 });
 
+test('a global setup timeout runs teardown without starting discovery or duplicating reporters', (t) => {
+  const p = project(t);
+  p.write('playwright.config.cjs', `module.exports={globalSetup:'./setup.cjs',globalTeardown:'./end.cjs',reporter:'./report.cjs'}`);
+  p.write('setup.cjs', `module.exports=()=>new Promise(()=>{})`);
+  p.write('end.cjs', `module.exports=()=>require('node:fs').appendFileSync('log','teardown;')`);
+  p.write('report.cjs', `const log=s=>require('node:fs').appendFileSync('log',s);
+    module.exports=class{
+      onBegin(){log('begin;')}
+      onError(e){require('node:fs').appendFileSync('errors',e.message)}
+      onEnd(r){log(r.status+';')}
+      onExit(){log('exit;')}
+    }`);
+  p.write('case.spec.ts', `import {appendFileSync} from 'node:fs';appendFileSync('log','collected;')`);
+  const r = p.run(['--global-timeout=500']);
+  assert.equal(r.status,1);
+  assert.equal(p.read('log'),'teardown;begin;timedout;exit;');
+  assert.match(p.read('errors'),/Timed out waiting 0\.5s for the global setup to run/);
+});
+
 test('global timeout cancels retries and finishes reporters exactly once', (t) => {
   const p = project(t);
   p.write(

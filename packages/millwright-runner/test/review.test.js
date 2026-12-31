@@ -1398,6 +1398,18 @@ test('CommonJS configuration can resolve a typed setup hook without executing it
   assert.equal(r.results.length,1);
 });
 
+test('a destructured require binding owns resolve calls', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      const {require}={require:{resolve:()=>42}};
+      test('local',()=>expect(require.resolve()).toBe(42));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.equal(r.results.length,1);
+});
+
 test('resolving a test file does not import it during collection', t => {
   const p = project(t, {
     'package.json':'{}',

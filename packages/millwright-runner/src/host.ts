@@ -46,7 +46,7 @@ export type Outcome = {
   bodyEnd?: number;
   interval?: [number, number];
 };
-type CatalogRequest = { kind: 'configure' | 'preflight' | 'resume' } | { kind: 'discover'; vars: NodeJS.ProcessEnv };
+type CatalogRequest = { kind: 'configure' | 'preflight' | 'discover' | 'resume' } | { kind: 'setup'; vars: NodeJS.ProcessEnv };
 export type Request =
   | CatalogRequest
   | { kind: 'close' }
@@ -357,10 +357,14 @@ async function loadCatalog(request: CatalogRequest): Promise<Reply> {
     discovery = await prepareDiscovery();
     if (request.kind === 'configure') return { kind: 'configured', plan: discovery.plan, outputs: discovery.outputs };
   }
-  if (request.kind === 'discover') Object.assign(process.env, request.vars);
-  else await discovery.preflight(request.kind === 'resume');
+  if (request.kind === 'setup') {
+    Object.assign(process.env, request.vars);
+    await discovery.initialize();
+    return { kind: 'closed' };
+  }
+  if (request.kind !== 'discover') await discovery.preflight(request.kind === 'resume');
   if (request.kind === 'preflight') return { kind: 'closed' };
-  plan = await discovery.collect(request.kind === 'resume');
+  plan = await discovery.collect();
   return { kind: 'plan', plan: reporterPlan(plan), vars: { ...process.env } };
 }
 async function handle(request: Request, seq: number): Promise<Reply> {
