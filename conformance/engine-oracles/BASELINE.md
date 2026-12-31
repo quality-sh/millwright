@@ -2,6 +2,10 @@
 
 ## Lazy Paint
 
+The shim sends one frame request at a time across all pages in a browser. It waits for the reply or session detach. A long animation callback can delay another page's frame. In Chromium 151.0.7922.34, sending a second frame after 500 ms while the first was still running caused `Got overlapping IssueExternalBeginFrame` and GPU process exit 133. The [two-page regression](../../packages/millwright-runner/test/packed.test.js) checks that both callbacks finish and that the GPU process keeps its PID.
+
+### Historical measurements
+
 [Run 52699991048](https://github.com/quality-sh/millwright/actions/runs/52699991048) tested `69144dca5389e7d1cd992e6fd6edac9b5a3b41d9`: **2,687/2,687 stock passes matched (100.00%)**. The downloaded artifacts contain exactly the same passing IDs for stock, the shim and the prior stock baseline (run 52692501323). Both arms skipped 22 and failed seven of 2,716 paired cases, including the shared OOPIF reconnect failure. All 13 cache controls matched; the 18 required cache misses remain.
 
 `65bb20e8eb8a3871d002810b66a83c86a3954832` requests `noDisplayUpdates: true` for normal bursts, network activity, animation and runtime callbacks. Idle pages stop ticking. Display frames cover compositor barriers, outstanding display-dependent commands and active screencasts. A timeout yields the slot without satisfying a barrier. `Another frame is pending` defers a barrier retry to the next tick; a stale reply cannot satisfy the retry.
