@@ -209,6 +209,38 @@ test('invalid project fixture configuration retries the group and honors max fai
   assert.deepEqual(capped.results.map(a=>[a.title,a.status]),[['first','failed']]);
 });
 
+test('exhausting shared teardown time skips dependent cleanup but preserves separate budgets', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base} from '@playwright/test';
+      import {appendFileSync} from 'node:fs';
+      const log=name=>appendFileSync('seen',name+';');
+      const test=base.extend({
+        outer:[async({},use)=>{await use();log('own')},{timeout:2000}],
+        inner:async({outer},use)=>{await use();log('shared')},
+        hung:async({inner},use)=>{await use();log('hung');await new Promise(()=>{})},
+      });
+      test('case',({hung})=>{});`,
+  });
+  const r = p.run('--reporter=json','--timeout=300');
+  assert.equal(r.code,1);
+  assert.equal(r.results[0].status,'timedOut');
+  assert.deepEqual(r.results[0].errors,[{message:'Tearing down "hung" exceeded the test timeout of 300ms.'}]);
+  assert.equal(p.read('seen'),'hung;own;');
+});
+
+test('afterEach timeout consumes the shared fixture budget', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base} from '@playwright/test';
+      import {appendFileSync} from 'node:fs';
+      const test=base.extend({item:async({},use)=>{await use();appendFileSync('seen','cleanup')}});
+      test.afterEach(async()=>{appendFileSync('seen','after');await new Promise(()=>{})});
+      test('case',({item})=>{});`,
+  });
+  const r = p.run('--reporter=json','--timeout=300');
+  assert.equal(r.results[0].status,'timedOut');
+  assert.equal(p.read('seen'),'after');
+});
+
 test('explicit option conflicts fail collection at the overriding declaration', t => {
   for (const [base, override, previous] of [
     ['[1,{option:true}]','[2,{option:false}]',true],

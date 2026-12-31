@@ -64,6 +64,7 @@ async function bounded(info: ActiveTest, task: () => Promise<void>) {
   try {
     await Promise.race([task(), timeout.promise]);
   } catch (e) {
+    if (e instanceof Deadline) info.teardownEnd = 0;
     info.record(e);
   } finally {
     clearTimeout(timer);

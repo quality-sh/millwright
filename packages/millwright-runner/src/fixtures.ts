@@ -690,10 +690,11 @@ function optionValue(value: unknown, inherited: Flags | undefined, original: unk
   return value === undefined && inherited?.option && tuple(original) ? original[0] : value;
 }
 export const fixtureScope = new AsyncLocalStorage<Scope>();
+type Cleanup = { name: string; timeout?: number; resource?: boolean; dispose: () => Promise<void> };
 export class Scope {
   closed = false;
   cache = new Map<string, unknown>();
-  cleanup: { name: string; timeout?: number; dispose: () => Promise<void> }[] = [];
+  cleanup: Cleanup[] = [];
   disconnected() {
     for (const [key, value] of this.cache) {
       if (
@@ -747,6 +748,7 @@ export class Scope {
     this.cleanup.push({
       name: title,
       timeout: flags.timeout,
+      resource: name === 'context:0' || name === 'request:0',
       dispose: flags.box ? dispose : () => step(`Fixture "${title}"`, 'fixture', dispose),
     });
     this.cache.set(name, provided.value);
@@ -754,25 +756,41 @@ export class Scope {
   }
   async close(info: ActiveTest, worker = false) {
     this.closed = true;
-    const until = Date.now() + info.teardownBudget();
-    for (const { dispose, name, timeout: limit } of this.cleanup.splice(0).reverse()) {
-      const timeout = Promise.withResolvers<never>();
-      const message =
-        worker || limit !== undefined
-          ? `Fixture "${name}" timeout of ${limit ?? info.timeout}ms exceeded during teardown.`
-          : `Tearing down "${name}" exceeded the test timeout of ${info.timeout}ms.`;
-      const ms = limit ?? (info.timeout && Math.max(1, until - Date.now()));
-      const timer = ms ? setTimeout(() => timeout.reject(new Deadline(message)), ms) : undefined;
-      try {
-        await Promise.race([dispose(), timeout.promise]);
-      } catch (error) {
-        info.record(errorOf(error));
-      } finally {
-        clearTimeout(timer);
+    let remaining = info.teardownEnd === undefined ? info.timeout : info.teardownEnd - Date.now();
+    for (const entry of this.cleanup.splice(0).reverse()) {
+      if (worker || entry.timeout !== undefined) {
+        await this.dispose(entry, info, entry.timeout ?? info.timeout, true);
+        continue;
       }
+      if (info.timeout && remaining <= 0) {
+        if (entry.resource) await this.dispose(entry, info, info.timeout, false);
+        continue;
+      }
+      const start = performance.now();
+      const timedOut = await this.dispose(entry, info, info.timeout && remaining, false);
+      remaining = timedOut ? 0 : remaining - (performance.now() - start);
     }
     this.cleanup = [];
     this.cache.clear();
+  }
+  private async dispose({dispose, name}: Cleanup, info: ActiveTest, ms: number, independent: boolean) {
+    const timeout = Promise.withResolvers<never>();
+    const message = independent
+      ? `Fixture "${name}" timeout of ${ms}ms exceeded during teardown.`
+      : `Tearing down "${name}" exceeded the test timeout of ${info.timeout}ms.`;
+    let expired = false;
+    const timer = ms ? setTimeout(() => {
+      expired = true;
+      timeout.reject(new Deadline(message));
+    }, ms) : undefined;
+    try {
+      await Promise.race([dispose(), timeout.promise]);
+    } catch (error) {
+      info.record(errorOf(error));
+    } finally {
+      clearTimeout(timer);
+    }
+    return expired;
   }
 }
 export class Fixtures {
@@ -951,6 +969,7 @@ export class Fixtures {
     const previous = this.info.contextTimeouts;
     this.local.cleanup.push({
       name: 'context configuration',
+      timeout: 0,
       dispose: async () => {
         if (previousAttribute !== undefined) playwright.selectors.setTestIdAttribute(previousAttribute);
         this.info.contextTimeouts = previous;
