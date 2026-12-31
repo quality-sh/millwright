@@ -46,9 +46,13 @@ module.exports = class {
   }
   onTestEnd(test, result) {
     const { duration, retry, status } = result;
-    const after = result.steps?.find(step => step.category === 'hook' && step.title === 'After Hooks');
-    const end = after && +after.startTime + after.duration;
-    emit({ title: identity(test), start: +result.startTime, end, duration, retry, status,
+    const cleanupSteps = result.steps?.filter(step => step.category === 'hook' &&
+      ['After Hooks', 'Worker Cleanup'].includes(step.title)) ?? [];
+    const last = cleanupSteps.at(-1);
+    const measured = last && Number.isFinite(+last.startTime) && Number.isFinite(last.duration) && last.duration >= 0;
+    const end = measured ? +last.startTime + last.duration : +result.startTime + duration;
+    emit({ title: identity(test), start: +result.startTime, end, estimatedEnd: measured ? undefined : true,
+      duration, retry, status,
       failure: status === 'failed' || status === 'timedOut' ? failure(test, result) : undefined });
   }
   onEnd({ status }) {

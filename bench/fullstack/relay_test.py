@@ -48,8 +48,13 @@ class Relay(unittest.TestCase):
         location / { return 200 "$connection:$connection_requests:$http_connection:$http_upgrade"; }
     }
 '''))
-        self.nginx = subprocess.Popen(['nginx', '-e', 'stderr', '-p', tmp.name, '-c', path],
-                                      cwd=root, pass_fds=(fd,), env=dict(os.environ, NGINX=f'{fd};'))
+        cmd = ['nginx', '-e', 'stderr', '-p', tmp.name, '-c', path]
+        if diagnostic:
+            cmd = ['bash', '-ec', 'source "$1"; shift; "$@" & pid=$!; read -r; drain_relay "$pid"',
+                   'relay', Path(__file__).with_name('drain.sh').resolve(), *cmd]
+        self.nginx = subprocess.Popen(cmd, cwd=root, pass_fds=(fd,), stdin=subprocess.PIPE,
+                                      env=dict(os.environ, NGINX=f'{fd};', MW_RELAY_DIR=tmp.name))
+        self.addCleanup(self.nginx.stdin.close)
         self.addCleanup(self.nginx.wait, timeout=5)
         self.addCleanup(self.nginx.terminate)
 
@@ -95,7 +100,9 @@ class Relay(unittest.TestCase):
         self.start(diagnostic=True)
         for path in ('/login-redirect', '/rotate-redirect', '/unrelated', '/api/user/auth-tokens/rotate'):
             self.request(path=path+'?private')
-        self.finish()
+        self.nginx.communicate(input=b'\n', timeout=8)
+        self.assertEqual(self.nginx.returncode, 0)
+        self.assertTrue((self.root / 'drained').exists())
         log = (self.root / 'status.log').read_text()
         self.assertNotIn('private', log)
         self.assertEqual([line.split()[3:] for line in log.splitlines()],

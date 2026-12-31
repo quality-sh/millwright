@@ -5,7 +5,10 @@ here="$GITHUB_WORKSPACE/bench/fullstack"
 ulimit -n 16384
 if [[ ${MW_STOCK_DIAGNOSTIC:-0} == 1 ]]; then
   [[ $ARM == stock && $W == 1 ]]
+  source "$here/drain.sh"
   python3 "$here/relay.py" 2>/dev/null &
+  relay_pid=$!
+  trap 'drain_relay "$relay_pid"' EXIT
 else
   python3 "$here/relay.py" &
 fi
@@ -23,7 +26,11 @@ fi
 cd "$RUNNER_TEMP/web"
 export NODE_PATH="$PWD/node_modules" MW_SUT_ORIGIN="$RELAY" MW_ROOTS=1 MW_RENDERER_LIMIT=8 MW_REQUIRE_CBOR=1
 export MW_ASSET_MANIFEST=/tmp/tunnel-handoff/build.sha256
-trap 'rm -f auth.json playwright/.auth/grafanaAPICredentials.json' EXIT
+finish_web() {
+  rm -f auth.json playwright/.auth/grafanaAPICredentials.json
+  if [[ -n ${relay_pid:-} ]]; then drain_relay "$relay_pid"; fi
+}
+trap finish_web EXIT
 GRAFANA_ADMIN_PASSWORD=$(openssl pkeyutl -decrypt -inkey "$RUNNER_TEMP/bench.key" -pkeyopt rsa_padding_mode:oaep \
   -in /tmp/tunnel-handoff/session.enc)
 echo "::add-mask::$GRAFANA_ADMIN_PASSWORD"

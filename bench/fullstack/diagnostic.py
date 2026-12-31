@@ -4,9 +4,10 @@ import json
 from pathlib import Path
 import re
 import sys
+from uuid import UUID
 
 from relay import healthy
-from score import LIMITS, events, invalid_number, number, peak
+from score import GRAFANA, LIMITS, events, invalid_number, number, peak
 
 
 CATALOG = json.loads(Path(__file__).with_name('grafana-catalog.json').read_text())
@@ -50,11 +51,16 @@ def clean(records, rows):
 
 def summarize(records, lines, exit_code, oom):
     rows = attempts(records)
-    outside = correlate(rows, lines)
+    try:
+        outside = correlate(rows, lines)
+    except (OSError, ValueError):
+        return dict(complete=False, passed=sum(r['status'] == 'passed' for r in rows),
+                    total=len(CATALOG), cases=rows, evidence_error=True)
     passed = sum(row['status'] == 'passed' for row in rows)
     overlap = peak((r['start'], r.get('end')) for r in rows)
     complete = (not exit_code and not oom and overlap == 1 and clean(records, rows)
-                and all(r['http'] for r in rows))
+                and all(r['http'] for r in rows)
+                and not any(':5' in key for counts in [outside, *(r['http'] for r in rows)] for key in counts))
     return dict(complete=complete, passed=passed, total=len(CATALOG), peakOverlap=overlap,
                 cases=rows, outside=outside)
 
@@ -76,6 +82,9 @@ def verified(data, records):
     rows = attempts(records)
     counters = ('passed', 'total', 'peakOverlap', 'memory_peak', 'oom_kill', 'oom', 'exit')
     return (healthy(data.get('relay')) and data['limits'] == LIMITS
+            and data.get('relay_drained') is True
+            and all(type(data['rss_peak_bytes'].get(k)) is int and data['rss_peak_bytes'][k] > 0
+                    for k in ('chromium', 'node'))
             and all(type(data[k]) is int for k in counters)
             and data['passed'] == data['total'] == len(CATALOG) and data['memory_peak'] > 0
             and data['oom_kill'] == data['oom'] == data['exit'] == 0 and clean(records, rows)
@@ -87,13 +96,36 @@ def verified(data, records):
             and accounted(data))
 
 
+def status_lines(relay_dir):
+    with (Path(relay_dir) / 'status.log').open() as lines:
+        for line in lines:
+            if not line.endswith('\n'):
+                raise ValueError('Truncated HTTP diagnostic record')
+            yield line
+
+
 def measure_stock(events, relay_dir, exit_code, memory_peak, kills, oom):
     try:
-        with (Path(relay_dir) / 'status.log').open() as lines:
-            result = summarize(events, lines, exit_code, kills or oom)
+        result = summarize(events, status_lines(relay_dir), exit_code, kills or oom)
     except (OSError, ValueError, TypeError, KeyError):
         result = dict(complete=False, passed=0, total=len(CATALOG), cases=[], evidence_error=True)
     return dict(result, memory_peak=memory_peak, oom_kill=kills, oom=oom, exit=exit_code)
+
+
+def invalid_reason(root, data):
+    try:
+        if UUID((root/'boot').read_text().strip()) == UUID((root/'runner-boot').read_text().strip()):
+            return 'application and runner share a boot ID'
+        if (root/'integrity').read_text().splitlines() != [
+                f'1 stock {phase} {GRAFANA} clean' for phase in ('before', 'after')]:
+            return 'incorrect source integrity checks'
+    except (OSError, ValueError):
+        return 'missing or malformed VM or source evidence'
+    if data.get('relay_drained') is not True or not healthy(data.get('relay')):
+        return 'relay shutdown, transport or HTTP failure'
+    if not verified(data, events(root / '1-stock.json.events')):
+        return 'failed attempts or inconsistent case or resource evidence'
+    return None
 
 
 if __name__ == '__main__':
@@ -103,7 +135,9 @@ if __name__ == '__main__':
         data = json.loads((root / '1-stock.json').read_text(), parse_constant=invalid_number)
         print(f"Passed: {data['passed']}/{data['total']}; memory.peak: {data['memory_peak']} bytes; "
               f"oom_kill: {data['oom_kill']}; exit: {data['exit']}")
-        ok = verified(data, events(root / '1-stock.json.events'))
+        reason = invalid_reason(root, data)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
-        sys.exit('Missing or invalid stock diagnostic measurements')
-    sys.exit(not ok)
+        reason = 'missing or malformed measurements'
+    if reason:
+        print(f'Invalid stock diagnostic: {reason}.')
+        sys.exit(1)

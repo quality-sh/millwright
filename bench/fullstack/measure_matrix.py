@@ -39,8 +39,9 @@ def run(relay_dir):
     relay = evidence(Path(relay_dir))
     if diagnostic:
         result = measure_stock(records, relay_dir, proc.returncode, int(read('memory.peak')), kills, oom)
-        result.update(limits=limits, relay=relay)
-        if not peaks['chromium'] or not peaks['node'] or not verified(result, records):
+        result.update(limits=limits, relay=relay, rss_peak_bytes=peaks,
+                      relay_drained=(Path(relay_dir) / 'drained').is_file())
+        if not verified(result, records):
             result['complete'] = False
         file.write_text(json.dumps(result))
         return

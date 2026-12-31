@@ -72,6 +72,7 @@ def configuration(peers, secret, diagnostic):
 '''
     return '''
 daemon off;
+worker_shutdown_timeout 5s;
 pid nginx.pid;
 error_log relay-errors.log error;
 events { worker_connections 8192; }
@@ -120,4 +121,7 @@ if __name__ == '__main__':
     peers = sorted({f'{addr[0]}:443' for *_, addr in addresses})
     config = Path(root) / 'nginx.conf'
     config.write_text(configuration(peers, secret, os.environ.get('MW_STOCK_DIAGNOSTIC') == '1'))
-    subprocess.run(['/usr/sbin/nginx', '-e', 'stderr', '-p', root, '-c', config], check=True)
+    command = ['/usr/sbin/nginx', '-e', 'stderr', '-p', root, '-c', str(config)]
+    if os.environ.get('MW_STOCK_DIAGNOSTIC') == '1':
+        os.execv(command[0], command)
+    subprocess.run(command, check=True)
