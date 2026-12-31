@@ -1059,6 +1059,22 @@ test('shared cleanup breaks phase ties in declaration order even for hoisted dep
   assert.deepEqual(r.results.map(t=>t.status),Array(4).fill('passed'));
 });
 
+test('worker metadata persists within one virtual worker and resets on retry', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {retries:1,metadata:{},projects:[{name:'a',metadata:{}}]}`,
+    'case.spec.js': `import {test,expect} from '@playwright/test';
+      const objects = info => [info.config.metadata,info.project.metadata,info.config.projects[0].metadata];
+      test('set',({},info)=>{for(const m of objects(info)) m.value='private'});
+      test('reset',({},info)=>{
+        expect(objects(info).map(m=>m.value)).toEqual(Array(3).fill(info.retry?undefined:'private'));
+        if(!info.retry) throw Error('intentional retry');
+      });`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.deepEqual(r.results.map(t=>t.status),['passed','failed','passed']);
+  assert.match(r.results[1].error.message,/intentional retry/);
+});
+
 for (const mode of ['restored','published','unchanged']) {
   test(`dependent worker config and metadata reflect the ${mode} environment`, t => {
     const p = project(t, {
