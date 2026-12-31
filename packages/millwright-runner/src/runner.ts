@@ -176,12 +176,13 @@ async function closeWorkers() {
 }
 let ready: Promise<Plan>;
 let stopping = false;
-function start(resume = false) {
-  if (resume) host = new Host();
-  ready = host.call({ kind: resume ? 'resume' : 'discover' }).then((reply) => {
+function start(vars?: NodeJS.ProcessEnv) {
+  if (!vars) host = new Host(environment);
+  ready = host.call(vars ? { kind: 'discover', vars } : { kind: 'resume' }).then((reply) => {
     if (reply.kind !== 'plan') {
       throw Error('Expected catalog');
     }
+    if (vars) environment = reply.vars;
     return reply.plan;
   });
   return ready;
@@ -190,7 +191,7 @@ async function execute(attempt: Attempt, begin: () => void, stopped: () => boole
   let started = false;
   try {
     if (host.exited && !stopping) {
-      start(true);
+      start();
     }
     await ready;
     const target = await executionHost(attempt.id);
@@ -343,8 +344,8 @@ async function run() {
   host = new Host();
   const config = await host.call({ kind: 'configure' });
   if (config.kind !== 'configured') throw Error('Expected runner configuration');
-  const loaded = await loadReporters(config.reporter);
-  const plan = await start();
+  const loaded = await loadReporters(config.plan.reporter);
+  const plan = await discover(config.plan, loaded);
   if (!plan.list || plan.errors) {
     configureProxy(plan);
     for (const project of plan.projects) projects.set(project.id, project);
@@ -379,12 +380,25 @@ function configureProxy(plan: Plan) {
     env.MW_ASSET_PROXY = env.MW_PROXY_BINARY;
   }
 }
-async function setup(plan: Plan) {
-  const vars = {};
-  for (const server of [plan.webServer ?? []].flat()) await service(server, plan, vars);
-  const setup = await host.call({ kind: 'setup', vars });
-  if (setup.kind !== 'environment') throw Error('Expected worker environment');
-  environment = setup.vars;
+async function discover(plan: Plan, loaded: Awaited<ReturnType<typeof loadReporters>>): Promise<Plan> {
+  if (plan.errors) return plan;
+  try {
+    await host.call({ kind: 'preflight' });
+    const vars = {};
+    if (!plan.list) {
+      if (plan.globalTimeout) setTimeout(() => {
+        if (!reporter) {
+          reporter = report(plan, loaded);
+          reporter.start();
+        }
+        terminate(1);
+      }, plan.globalTimeout).unref();
+      for (const server of [plan.webServer ?? []].flat()) await service(server, plan, vars);
+    }
+    return await start(vars);
+  } catch (error) {
+    return { ...plan, errors: [error instanceof Error ? error : Error(String(error))] };
+  }
 }
 async function runPlan(plan: Plan, output: Awaited<ReturnType<typeof report>>) {
   if (plan.errors) {
@@ -392,18 +406,7 @@ async function runPlan(plan: Plan, output: Awaited<ReturnType<typeof report>>) {
       message: error.message,
       stack: error.message.startsWith('No tests found') ? String(error) : error.stack,
     });
-    return output.finish(1);
-  }
-  if (plan.globalTimeout) {
-    setTimeout(() => terminate(1), plan.globalTimeout).unref();
-  }
-  try {
-    await setup(plan);
-  } catch (e) {
-    output.error({
-      message: e instanceof Error ? e.message : String(e),
-      stack: e instanceof Error ? e.stack : undefined,
-    });
+    await host.close().catch(workerError);
     return output.finish(1);
   }
   let failures = 0;

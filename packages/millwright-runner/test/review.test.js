@@ -1384,14 +1384,83 @@ test('relative directory packages use Node main resolution only for static Commo
   assert.match(esm.errors[0].message,/Directory import/);
 });
 
-test('collection state is isolated from global setup modules', t => {
+test('global setup runs before collection even for modules imported by config', t => {
   const p = project(t, {
-    'playwright.config.js':`export default {globalSetup:'./setup.js'};`,
+    'playwright.config.js':`import './shared.js';export default {globalSetup:'./setup.js'};`,
     'setup.js':`import {state} from './shared.js';
       export default ()=>{if(state.loaded) throw Error('already loaded');};`,
     'shared.js':'export const state={loaded:false};',
     'case.spec.js':`import {test} from '@playwright/test';import {state} from './shared.js';
       state.loaded=true;test('scope',()=>{});`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.equal(r.results.length,1);
+});
+
+test('global teardown sees discovery state and reports failure after a passing test', t => {
+  const p = project(t, {
+    'playwright.config.js':`export default {globalSetup:'./setup.js',globalTeardown:'./teardown.js'};`,
+    'shared.js':'export const state={loaded:false};',
+    'setup.js':`import {state} from './shared.js';
+      export default ()=>{if(state.loaded) throw Error('setup came too late');};`,
+    'teardown.js':`import {state} from './shared.js';
+      export default ()=>{if(state.loaded) throw Error('cleanup failed');};`,
+    'case.spec.js':`import {test} from '@playwright/test';import {state} from './shared.js';
+      state.loaded=true;test('scope',()=>{});`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results.map(result=>result.status),['passed']);
+  assert.equal(r.errors.length,1);
+  assert.match(r.errors[0].message,/cleanup failed/);
+});
+
+test('all global cleanup errors reach reporters in teardown order', t => {
+  const p = project(t, {
+    'playwright.config.js':`export default {globalSetup:['./a.js','./b.js'],globalTeardown:['./c.js','./d.js']};`,
+    'case.spec.js':`import {test} from '@playwright/test';test('x',()=>{});`,
+    'a.js':`export default ()=>()=>{throw Error('failure-a')};`,
+    'b.js':`export default ()=>()=>{throw Error('failure-b')};`,
+    'c.js':`export default ()=>{throw Error('failure-c')};`,
+    'd.js':`export default ()=>{throw Error('failure-d')};`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.errors.map(e=>e.message.match(/failure-(\w)/)?.[1]),['b','a','c','d']);
+});
+
+test('setup can generate tests and cleanup runs after collection errors', t => {
+  const p = project(t, {
+    'playwright.config.js':`export default {globalSetup:'./setup.js'};`,
+    'setup.js':`import {writeFileSync} from 'node:fs';export default ()=>{
+      writeFileSync('generated.spec.js',"throw Error('collection failed')");
+      return ()=>writeFileSync('cleanup','done');
+    };`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,1);
+  assert.match(r.errors[0].message,/collection failed/);
+  assert.equal(p.read('cleanup'),'done');
+});
+
+test('relative packages try typed mains before native index and preserve sibling defaults', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'a/package.json':'{"main":"src"}',
+    'a/src.ts':'export default 17;',
+    'a/index.js':'module.exports=0;',
+    'b/package.json':'{}',
+    'b/index.tsx':'export default 42;',
+    'b/index.jsx':'export default 0;',
+    'c/package.json':'{}',
+    'c/index.jsx':'export default 11;',
+    'page.ts':'export default 23;',
+    'data.json':'{"ok":true}',
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      import a from './a';import b from './b';import c from './c';
+      import v from './page';import d from './data.json';
+      test('packages',()=>expect([a,b,c,v,d.ok]).toEqual([17,42,11,23,true]));`,
   });
   const r = p.run('--reporter=json');
   assert.equal(r.code,0,JSON.stringify(r.errors));

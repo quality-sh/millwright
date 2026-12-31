@@ -85,14 +85,14 @@ export function source(base: string, mapped = false) {
   if (!mapped && isFile(resolve(base,'package.json'))) return;
   return (mapped ? mappedMain(base) : undefined) ?? sourceFile(resolve(base, 'index'));
 }
-function project(name: string, parent: string | undefined) {
+function project(name: string, parent: string | undefined, require: boolean) {
   if (!parent?.startsWith('file:') || parent.includes('/node_modules/') || name.includes(':')) {
     return;
   }
   const file = fileURLToPath(parent);
   const mapped = !relativeSpecifier(name) && !isAbsolute(name);
   for (const base of mapped ? mappedPaths(file, name) : [resolve(dirname(file), name)]) {
-    const path = source(base, mapped);
+    const path = source(base, mapped) ?? (require && !mapped ? typedDirectory(base) : undefined);
     if (path) {
       track(file, path, name);
       return path;
@@ -155,15 +155,9 @@ function modulePackage(file: string) {
 const compiled = new Map<string, ReturnType<typeof transform>>();
 const loadedSources = new Set<string>();
 const nativeSources = new Set<string>();
-const configSources = new Set<string>();
 export async function loadConfig(file: string) {
   const config = await import(pathToFileURL(file).href);
-  const root = realpathSync(file);
-  nativeSources.add(root);
-  configSources.add(root);
-  for (const parent of configSources) {
-    for (const child of dependenciesOf(parent)) configSources.add(child);
-  }
+  nativeSources.add(realpathSync(file));
   return config.default;
 }
 function typeOnly(ts: typeof import('typescript'), node: import('typescript').ImportDeclaration | import('typescript').ExportDeclaration) {
@@ -375,15 +369,24 @@ function linkedSubpath(file: string, name: string) {
     if (statSync(path, { throwIfNoEntry: false })?.isFile()) return realpathSync(path);
   }
 }
+const requireExtensions = ['.js', '.json', '.node', '.ts', '.cts', '.tsx', '.jsx'];
+function requireFile(base: string) {
+  return requireExtensions.map(suffix => base + suffix).find(isFile);
+}
 function typedDirectory(base: string) {
   const manifest = resolve(base, 'package.json');
-  if (!isFile(manifest)) return;
-  const { main } = JSON.parse(readFileSync(manifest, 'utf8'));
-  const entry = typeof main === 'string' && main ? resolve(base, main) : undefined;
-  const paths = entry ? [entry, resolve(entry, 'index')] : [];
-  paths.push(resolve(base, 'index'));
-  for (const path of paths) {
-    if (isFile(path + '.ts')) return path + '.ts';
+  if (!isFile(manifest) || requireFile(base)) return;
+  try {
+    const { main } = JSON.parse(readFileSync(manifest, 'utf8'));
+    if (typeof main === 'string' && main) {
+      const entry = resolve(base, main);
+      if (isFile(entry)) return;
+      const target = requireFile(entry) ?? requireFile(resolve(entry, 'index'));
+      if (target) return target;
+    }
+    return requireFile(resolve(base, 'index'));
+  } catch {
+    return;
   }
 }
 function missingImport(file: string, name: string, require: boolean) {
@@ -396,7 +399,7 @@ function missingImport(file: string, name: string, require: boolean) {
   }
   let linked;
   try {
-    linked = relativeSpecifier(name) ? typedDirectory(resolve(dirname(file), name)) : linkedSubpath(file, name);
+    linked = linkedSubpath(file, name);
   } catch {
     return;
   }
@@ -414,12 +417,13 @@ const resolveProject: ResolveHookSync = (name, context, next) => {
       : next(jsxRuntime, context);
   }
   const parent = context.parentURL;
-  const path = project(name, parent);
+  const require = !new Set(context.conditions).has('import');
+  const path = project(name, parent, require);
   try {
     return next(path ?? name, context);
   } catch (error) {
     if (path || !parent?.startsWith('file:') || parent.includes('/node_modules/') || !missingModule(error)) throw error;
-    const linked = missingImport(fileURLToPath(parent), name, !new Set(context.conditions).has('import'));
+    const linked = missingImport(fileURLToPath(parent), name, require);
     if (linked) return next(linked, context);
     throw error;
   }
@@ -427,7 +431,7 @@ const resolveProject: ResolveHookSync = (name, context, next) => {
 function scopedURL(url: string, parent?: string) {
   if (!parent?.startsWith('file:') || !url.startsWith('file:') || url.includes('/node_modules/')) return url;
   const slot = new URL(parent).searchParams.get('mw_slot');
-  if (!slot || (slot === '-1' && configSources.has(fileURLToPath(url)))) return url;
+  if (!slot) return url;
   const scoped = new URL(url);
   scoped.searchParams.set('mw_slot', slot);
   return scoped.href;
@@ -586,7 +590,7 @@ export async function collect(file: string, worker: number, modules: CommonJS | 
   validateSourceConfig(file);
   const specs: Spec[] = [];
   const url = pathToFileURL(file);
-  if (modules) url.searchParams.set('mw_slot', String(worker));
+  if (modules && worker !== -1) url.searchParams.set('mw_slot', String(worker));
   const root = new Suite();
   root.location.file = file;
   await collection.run({ file, suites: [root], specs }, async () => {

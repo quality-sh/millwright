@@ -760,7 +760,7 @@ test('a@b @tag',async({},i)=>{expect(process.env.KEY).toBe(String(i.workerIndex)
   assert.deepEqual(spec.tags, ['tag']);
 });
 
-test('discovery rejects focused tests before setup and flushes list output', (t) => {
+test('setup failures precede focus validation and list mode bypasses setup', (t) => {
   const p = project(t);
   p.write('playwright.config.cjs', `module.exports={globalSetup:'./setup.js',forbidOnly:true}`);
   p.write('setup.js', `export default ()=>{throw Error('setup ran')}`);
@@ -769,8 +769,13 @@ test('discovery rejects focused tests before setup and flushes list output', (t)
     `import {test} from '@playwright/test';console.log('collecting');test.only('focus',()=>{});`,
   );
   const r = p.run([]);
-  assert.match(r.stderr, /Focused tests forbidden/);
-  assert.match(r.stdout, /collecting/);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /setup ran/);
+  assert.doesNotMatch(r.stdout, /collecting/);
+  p.write('setup.js', `export default ()=>{}`);
+  const focused = p.run([]);
+  assert.match(focused.stderr, /Focused tests forbidden/);
+  assert.match(focused.stdout, /collecting/);
   p.write('playwright.config.cjs', `module.exports={}`);
   assert.match(p.run(['--list']).stdout, /collecting/);
 });

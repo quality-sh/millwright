@@ -24,7 +24,7 @@ import { exitedWorkers, isolateEnv, loadingEnv } from './isolation.ts';
 import { pool } from './client.ts';
 import { registerTestIds } from './test-ids.ts';
 import { Artifacts, Fixtures, Scope, fixtureScope, prepareFixtures, workerProfiles } from './fixtures.ts';
-import { prepareDiscovery, initialize, finish, defaults, reporterPlan, workerPlan, type Case, type Plan } from './plan.ts';
+import { prepareDiscovery, finish, defaults, reporterPlan, workerPlan, type Case, type Plan } from './plan.ts';
 
 export type Attempt = { id: Identity; entry: string; test: Case; next: number; selected?: number[] };
 export type Outcome = {
@@ -46,17 +46,18 @@ export type Outcome = {
   bodyEnd?: number;
   interval?: [number, number];
 };
+type CatalogRequest = { kind: 'configure' | 'preflight' | 'resume' } | { kind: 'discover'; vars: NodeJS.ProcessEnv };
 export type Request =
-  | { kind: 'configure' | 'discover' | 'close' | 'resume' | 'drain' }
+  | CatalogRequest
+  | { kind: 'close' }
+  | { kind: 'drain' }
   | { kind: 'interrupt'; through: number }
   | { kind: 'prepare'; actualWorkers: number }
-  | { kind: 'setup'; vars: NodeJS.ProcessEnv }
   | { kind: 'attempt'; attempt: Attempt };
-export type Reply = { kind: 'plan'; plan: Plan } | { kind: 'result'; outcome: Outcome } | { kind: 'closed' }
-  | { kind: 'configured'; reporter: Plan['reporter']; outputs: Set<string> }
+export type Reply = { kind: 'plan'; plan: Plan; vars: NodeJS.ProcessEnv } | { kind: 'result'; outcome: Outcome } | { kind: 'closed' }
+  | { kind: 'configured'; plan: Plan; outputs: Set<string> }
   | { kind: 'cancelled' }
-  | { kind: 'invalid'; message: string }
-  | { kind: 'environment'; vars: NodeJS.ProcessEnv };
+  | { kind: 'invalid'; message: string };
 const bodies = new Set<ActiveTest>();
 const running = new Set<ActiveTest>();
 let cancelledThrough = 0;
@@ -350,27 +351,23 @@ function outputOwner() {
   }
   return owner?.attemptId;
 }
-async function loadCatalog(kind: 'configure' | 'discover' | 'resume'): Promise<Reply> {
-  if (kind !== 'discover') {
+async function loadCatalog(request: CatalogRequest): Promise<Reply> {
+  if (request.kind === 'configure' || request.kind === 'resume') {
     await registerTestIds();
     discovery = await prepareDiscovery();
-    if (kind === 'configure') return { kind: 'configured', reporter: discovery.reporter, outputs: discovery.outputs };
+    if (request.kind === 'configure') return { kind: 'configured', plan: discovery.plan, outputs: discovery.outputs };
   }
-  plan = await discovery.collect(kind === 'resume');
-  return { kind: 'plan', plan: reporterPlan(plan) };
+  if (request.kind === 'discover') Object.assign(process.env, request.vars);
+  else await discovery.preflight(request.kind === 'resume');
+  if (request.kind === 'preflight') return { kind: 'closed' };
+  plan = await discovery.collect(request.kind === 'resume');
+  return { kind: 'plan', plan: reporterPlan(plan), vars: { ...process.env } };
 }
 async function handle(request: Request, seq: number): Promise<Reply> {
   if (request.kind === 'interrupt') {
     cancelledThrough = request.through;
     for (const info of running) if (info.attemptId <= cancelledThrough) info.stop();
     return { kind: 'closed' };
-  }
-  if (request.kind === 'configure' || request.kind === 'discover' || request.kind === 'resume')
-    return loadCatalog(request.kind);
-  if (request.kind === 'setup') {
-    Object.assign(process.env, request.vars);
-    await initialize();
-    return { kind: 'environment', vars: { ...process.env } };
   }
   if (request.kind === 'prepare') {
     native = true;
@@ -381,15 +378,16 @@ async function handle(request: Request, seq: number): Promise<Reply> {
     plan.metadata.actualWorkers = request.actualWorkers;
     return { kind: 'closed' };
   }
-  if (request.kind !== 'attempt') {
+  if (request.kind === 'close' || request.kind === 'drain') {
     await Promise.all([...slots.values()].map((s) => s.dispose()));
     slots.clear();
     if (request.kind === 'drain') return { kind: 'closed' };
     await pool.close();
-    await finish();
+    await finish(unowned => parentPort?.postMessage({ unowned }));
     return { kind: 'closed' };
   }
-  return attempt(request.attempt, seq);
+  if (request.kind === 'attempt') return attempt(request.attempt, seq);
+  return loadCatalog(request);
 }
 async function loadGroup({id, entry}: Attempt) {
   let slot = slots.get(id.parallelIndex);

@@ -158,9 +158,13 @@ const { values: v, positionals } = parseArgs({
 });
 export const defaults = new Map<string, Use>();
 const cleanups: (() => Promise<void>)[] = [];
-export async function finish() {
-  for (const cleanup of cleanups.reverse()) {
-    await cleanup();
+export async function finish(report: (error: Error) => void) {
+  for (const cleanup of cleanups.splice(0).reverse()) {
+    try {
+      await cleanup();
+    } catch (error) {
+      report(errorOf(error));
+    }
   }
 }
 function count(value: string | number) {
@@ -591,7 +595,7 @@ async function setup(config: object & Pick<Config, 'globalSetup' | 'globalTeardo
   if (v.list) {
     return;
   }
-  for (const path of [config.globalTeardown ?? []].flat()) {
+  for (const path of [config.globalTeardown ?? []].flat().reverse()) {
     cleanups.push(async () => (await hook(root, path))(config));
   }
   for (const path of [config.globalSetup ?? []].flat()) {
@@ -601,7 +605,6 @@ async function setup(config: object & Pick<Config, 'globalSetup' | 'globalTeardo
     }
   }
 }
-export let initialize: () => Promise<void>;
 export async function workerPlan() {
   const { root, config } = await configure();
   for (const project of order(config)) defaults.set(project.id, projectUse(project));
@@ -640,8 +643,7 @@ async function configure() {
       use: mergedUse(config, p),
     })),
   };
-  initialize = () => setup(full, root);
-  return { root, config: browserConfig(config) };
+  return { root, config: browserConfig(config), initialize: () => setup(full, root) };
 }
 function configureOptions(config: Config, root: string) {
   if (config.workers !== undefined && !/^-?\d+%?$/.test(String(config.workers)))
@@ -817,24 +819,25 @@ export async function prepareDiscovery() {
   } catch (error) {
     if (error instanceof ConfigurationError) throw error;
     const plan = failedPlan(error);
-    return { reporter: plan.reporter, outputs: new Set<string>(), collect: async () => plan };
+    return { plan, outputs: new Set<string>(), preflight: async () => {}, collect: async () => plan };
   }
-  const { config, root } = loaded;
+  const { config, root, initialize } = loaded;
   shardWeights = parseWeights(process.env.PWTEST_SHARD_WEIGHTS);
   const outputs = selectedOutputs(config, root);
-  return { reporter: reporters(root, config), outputs, collect: (resume: boolean) => discover(config, root, resume, outputs) };
-}
-async function discover(config: Config, root: string, resume: boolean, outputs: Set<string>): Promise<Plan> {
-  try {
+  const plan = buildPlan([], root, config);
+  let projects: IdentifiedProject[];
+  async function preflight(resume: boolean) {
     if (v['repeat-each'] !== undefined) count(v['repeat-each']);
     include = readList(v['test-list']);
     exclude = readList(v['test-list-invert']);
-    const projects = order(config);
+    projects = order(config);
     if (!resume && !v.list) await clearOutput(config, root, outputs);
-    return await collectPlan(config, root, projects);
-  } catch (error) {
-    return failedPlan(error, root, config);
   }
+  async function collect(resume: boolean) {
+    if (!resume) await initialize();
+    return collectPlan(config, root, projects);
+  }
+  return { plan, outputs, preflight, collect };
 }
 function selectJobs({ jobs, projects }: Awaited<ReturnType<typeof jobsFor>>, initial: Map<string, Spec[]>, forbidOnly: boolean) {
   const profile = workerProfiles();
