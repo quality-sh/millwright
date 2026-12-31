@@ -44,6 +44,27 @@ test.describe('nested', () => {
   assert.equal(json.suites[0].suites[0].specs[0].tests[0].results.length, 2);
 });
 
+test('boxed fixtures clean up without adding teardown steps to the reporter', t => {
+  const p = project(t);
+  p.write('a.spec.ts', `import {test as base} from '@playwright/test';
+    import {appendFileSync} from 'node:fs';
+    const test = base.extend({
+      hidden:[async ({},use) => { await use(1); appendFileSync('closed','hidden'); }, {box:true}],
+      self:[async ({},use) => { await use(2); appendFileSync('closed','self'); }, {box:'self'}],
+      visible:async ({}, use) => use(3),
+    });
+    test('steps', ({baseURL, browserName, hidden, self, visible}) => {});`);
+  p.write('steps.cjs', `module.exports = class {
+    onStepBegin(t,r,s) {
+      if (s.category === 'fixture') require('node:fs').appendFileSync('steps', s.title+';');
+    }
+  }`);
+  const r = p.run(['--reporter=./steps.cjs']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(p.read('closed'), 'selfhidden');
+  assert.equal(p.read('steps'), 'Fixture "visible";Fixture "visible";');
+});
+
 test('reporters receive ordered steps and both streams without contaminating stdout', (t) => {
   const p = project(t);
   p.write(

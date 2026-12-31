@@ -552,7 +552,7 @@ export class Scope {
     this.cleanup.push({
       name: title,
       timeout: flags.timeout,
-      dispose: () => step(`Fixture "${title}"`, 'fixture', dispose),
+      dispose: flags.box ? dispose : () => step(`Fixture "${title}"`, 'fixture', dispose),
     });
     this.cache.set(name, value);
     return value;
