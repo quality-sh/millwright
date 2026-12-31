@@ -3,11 +3,12 @@ use super::{decode, encode, BrowserBeginFrameScheduler};
 use crate::process;
 use anyhow::{bail, ensure, Result};
 use bytes::Bytes;
-use futures_util::{stream, StreamExt};
+use futures_util::{stream, FutureExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
     env,
+    io::ErrorKind,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     time::Duration,
 };
@@ -133,8 +134,11 @@ fn frames(
     format: Format,
 ) -> impl stream::Stream<Item = Result<Vec<u8>>> {
     stream::try_unfold(BufReader::new(reader), move |mut reader| async move {
-        if reader.fill_buf().await?.is_empty() {
-            return Ok(None);
+        match reader.fill_buf().await {
+            Ok([]) => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => return Ok(None),
+            Err(e) => return Err(e.into()),
+            Ok(_) => {}
         }
         let frame = read(&mut reader, format).await?;
         Ok(Some((frame, reader)))
@@ -263,9 +267,12 @@ impl Outbox {
 
     async fn write_some(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> std::io::Result<()> {
         if let Some(frame) = self.queued.front_mut() {
-            let written = writer.write_buf(frame).await?;
+            let written = match writer.write_buf(frame).await {
+                Err(e) if e.kind() == ErrorKind::Interrupted => return Ok(()),
+                result => result?,
+            };
             if written == 0 {
-                return Err(std::io::ErrorKind::WriteZero.into());
+                return Err(ErrorKind::WriteZero.into());
             }
             self.bytes -= written;
             if frame.is_empty() {
@@ -294,10 +301,18 @@ async fn relay_streams(
     let mut clock = time::interval(Duration::from_millis(16));
     clock.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut closing = false;
-    while !closing || to_chrome.bytes != 0 || to_pw.bytes != 0 {
+    while !closing || to_pw.bytes != 0 {
         let both_saturated = to_chrome.bytes >= high_water && to_pw.bytes >= high_water;
+        let mut chrome_msg = None;
         tokio::select! {
-            result = to_chrome.write_some(&mut w), if to_chrome.bytes != 0 => { result?; continue; }
+            result = to_chrome.write_some(&mut w), if !closing && to_chrome.bytes != 0 => {
+                match result {
+                    Err(e) if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => {
+                        chrome_msg = Some(from_chrome.next().now_or_never().ok_or(e)?);
+                    }
+                    result => { result?; continue; }
+                }
+            }
             result = to_pw.write_some(&mut out), if to_pw.bytes != 0 => { result?; continue; }
             _ = clock.tick(), if !closing && controlled && scheduler.active() => scheduler.tick(),
             cmd = from_pw.next(), if !closing && (to_chrome.bytes < high_water || both_saturated) => {
@@ -318,15 +333,25 @@ async fn relay_streams(
                 }
             }
             msg = from_chrome.next(), if !closing && (to_pw.bytes < high_water || both_saturated) => {
-                let Some(mut bytes) = msg.transpose()? else { closing = true; continue };
-                if format == Format::Cbor {
-                    let Some(json) = transcode(&bytes)? else {continue};
-                    bytes = json;
-                }
-                if (!controlled && factor.is_none()) || forward_reply(&mut scheduler, &bytes, &mut to_chrome, format, factor)? {
-                    bytes.push(0);
-                    to_pw.push(bytes);
-                }
+                chrome_msg = Some(msg);
+            }
+        }
+        if let Some(msg) = chrome_msg {
+            let Some(mut bytes) = msg.transpose()? else {
+                closing = true;
+                continue;
+            };
+            if format == Format::Cbor {
+                let Some(json) = transcode(&bytes)? else {
+                    continue;
+                };
+                bytes = json;
+            }
+            if (!controlled && factor.is_none())
+                || forward_reply(&mut scheduler, &bytes, &mut to_chrome, format, factor)?
+            {
+                bytes.push(0);
+                to_pw.push(bytes);
             }
         }
         while let Some(cmd) = scheduler.next() {
@@ -562,6 +587,69 @@ mod relay_tests {
             events.read_to_end(&mut received).await?;
             task.await??;
             assert_eq!(received, event);
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn chrome_close_flushes_events_with_commands_pending() -> Result<()> {
+        time::timeout(Duration::from_secs(2), async {
+            let (mut pw, input) = UnixStream::pair()?;
+            let (mut chrome, io) = UnixStream::pair()?;
+            let (out, mut events) = tokio::io::duplex(128);
+            let task = tokio::spawn(relay_streams(
+                io,
+                input,
+                out,
+                Format::Json,
+                None,
+                true,
+                HIGH_WATER,
+            ));
+            burst(&mut pw, Format::Json, false, 300).await?;
+            let mut expected = Vec::new();
+            burst(&mut expected, Format::Json, true, 3).await?;
+            chrome.write_all(&expected).await?;
+            let mut received = vec![events.read_u8().await?];
+            drop(chrome);
+            events.read_to_end(&mut received).await?;
+            task.await??;
+            assert_eq!(received, expected);
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn playwright_eof_stops_writes_to_stalled_chrome() -> Result<()> {
+        time::timeout(Duration::from_secs(2), async {
+            let (mut pw, input) = UnixStream::pair()?;
+            let (mut chrome, io) = UnixStream::pair()?;
+            let (out, mut events) = tokio::io::duplex(128);
+            let task = tokio::spawn(relay_streams(
+                io,
+                input,
+                out,
+                Format::Json,
+                None,
+                true,
+                1024 * 1024,
+            ));
+            burst(&mut pw, Format::Json, false, 200).await?;
+            let mut data = Vec::new();
+            burst(&mut data, Format::Json, true, 500).await?;
+            chrome.writable().await?;
+            let write = chrome.write_all(&data);
+            tokio::pin!(write);
+            assert!(futures_util::poll!(&mut write).is_pending());
+            let mut received = vec![events.read_u8().await?];
+            assert!(futures_util::poll!(&mut write).is_pending());
+            pw.shutdown().await?;
+            events.read_to_end(&mut received).await?;
+            task.await??;
+            assert_eq!(received.last(), Some(&0));
+            assert_eq!(received, data[..received.len()]);
             Ok(())
         })
         .await?
