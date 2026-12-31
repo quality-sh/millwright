@@ -987,6 +987,64 @@ test('a failed fixture cannot be set up again to turn a hook failure into an exp
   }
 });
 
+test('reused immutable annotations belong to each test declaration in CommonJS and ESM', t => {
+  for (const type of ['module','commonjs']) {
+    const p = project(t, {
+      'package.json': JSON.stringify({type}),
+      'case.spec.ts': `import {test} from '@playwright/test';
+const issue=Object.freeze({type:'issue',description:'abc'});
+test('one',{annotation:issue},()=>{});
+test('two',{annotation:issue},()=>{});
+test.skip('three',{annotation:issue},()=>{});
+test('four',{annotation:{type:'link',location:{file:'other',line:1,column:2}}},()=>{});`,
+    });
+    const r = p.run('--workers=1','--reporter=json');
+    assert.equal(r.code,0,JSON.stringify(r.errors));
+    const column = type === 'module' ? 1 : 5;
+    assert.deepEqual(r.suites[0].specs.map(s=>s.tests[0].annotations.map(a=>[a.type,a.location.line,a.location.column])),[
+      [['issue',3,column]], [['issue',4,column]], [['issue',5,6],['skip',5,6]], [['link',6,column]],
+    ]);
+  }
+});
+
+test('a skip after a modifier failure leaves the original error unexpected', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test as base} from '@playwright/test';
+      const test=base.extend({item:1});
+      test.skip(({item})=>{throw Error('boom')});
+      test.fail(({item})=>true);
+      test.beforeEach(()=>test.skip());
+      test('case',()=>{});`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.equal(r.code,1);
+  assert.equal(r.stats.unexpected,1);
+  assert.equal(r.suites[0].specs[0].tests[0].expectedStatus,'skipped');
+  assert.equal(r.results[0].status,'failed');
+  assert.deepEqual(r.results[0].errors,[{message:'boom'}]);
+  assert.deepEqual(r.results[0].annotations.map(a=>a.type),['fail','skip']);
+});
+
+test('caught skip and fixme change the expectation immediately and take priority over fail', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+      for(const method of ['skip','fixme']) for(const owner of ['test','info'])
+        test(owner+method,({},info)=>{
+          try {(owner==='test'?test:info)[method](true,'stop')} catch {}
+          console.log(info.status,info.expectedStatus);
+          test.fail();
+          throw Error('oops');
+        });`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.equal(r.code,1);
+  assert.equal(r.stats.unexpected,4);
+  for (const spec of r.suites[0].specs) {
+    assert.equal(spec.tests[0].expectedStatus,'skipped');
+    assert.equal(spec.tests[0].results[0].stdout[0].text.trim(),'passed skipped');
+  }
+});
+
 test('modifier deadlines use the registration and continue hooks with remaining time', t => {
   for (const [type,params,events] of [
     ['skip','{}',['beforeAll','afterAll']],

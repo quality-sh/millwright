@@ -207,16 +207,20 @@ export class ActiveTest {
     mkdirSync(dirname(target), { recursive: true });
     return target;
   }
+  markSkipped(reason?: string): never {
+    this.expectedStatus = 'skipped';
+    throw new Skip(reason);
+  }
   skip(condition = true, reason?: string) {
     if (condition) {
       this.annotations.push({ type: 'skip', description: reason, location: caller() });
-      throw new Skip(reason);
+      this.markSkipped(reason);
     }
   }
   fixme(condition = true, reason?: string) {
     if (condition) {
       this.annotations.push({ type: 'fixme', description: reason, location: caller() });
-      throw new Skip(reason);
+      this.markSkipped(reason);
     }
   }
   slowed = false;
@@ -229,7 +233,7 @@ export class ActiveTest {
     }
   }
   fail(condition = true) {
-    if (condition) {
+    if (condition && this.expectedStatus !== 'skipped') {
       this.expectedStatus = 'failed';
     }
   }
@@ -614,11 +618,12 @@ function suite() {
 }
 function annotated(flags: Partial<Suite>, details: unknown, type?: string) {
   const data = metadata(details);
-  for (const a of data.annotations) a.location ??= caller();
+  const location = caller();
+  data.annotations = data.annotations.map(a => ({ ...a, location }));
   if (flags.skip) type ??= 'skip';
   if (flags.fail) type ??= 'fail';
-  if (type) data.annotations.push({ type, location: caller() });
-  return data;
+  if (type) data.annotations.push({ type, location });
+  return { ...data, location };
 }
 function describeAs(flags: Partial<Suite>, type?: string) {
   return (name: string | (() => void), details?: Values | (() => void), callback?: () => void) => {
@@ -627,7 +632,6 @@ function describeAs(flags: Partial<Suite>, type?: string) {
     suites.push(
       Object.assign(new Suite(), flags, {
         settings: { ...flags.settings },
-        location: location(),
         ...annotated(flags, details, type),
         title: typeof name === 'string' ? name : '',
       }),
@@ -692,13 +696,15 @@ function define(layers: FixtureLayer[]) {
         throw Error('Missing test body');
       }
       const state = catalog();
+      const entry = Object.assign(new Suite(), flags, annotated(flags, details, type));
       state.specs.push({
         title,
-        ...location(),
+        line: entry.location.line,
+        column: entry.location.column,
         body,
         definitions,
         register,
-        suites: [...state.suites, Object.assign(new Suite(), flags, annotated(flags, details, type))],
+        suites: [...state.suites, entry],
       });
     };
   }
@@ -709,7 +715,7 @@ function define(layers: FixtureLayer[]) {
       const annotation = { type, description: typeof reason === 'string' ? reason : undefined, location: caller() };
       const run = () => {
         info().annotations.push(annotation);
-        if (kind === 'skip') throw new Skip(annotation.description);
+        if (kind === 'skip') info().markSkipped(annotation.description);
         info()[kind]();
       };
       if (typeof condition === 'function') {

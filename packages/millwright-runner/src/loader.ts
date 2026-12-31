@@ -314,7 +314,10 @@ function declarationColumns(file: string, specs: Spec[]) {
   const local = localSource(file);
   if (local?.format !== 'module') return;
   const calls = importedCalls(file, local.source);
-  for (const spec of specs) spec.column += calls.get(`${spec.line}:${spec.column}`) ?? 0;
+  for (const spec of specs) {
+    spec.column += calls.get(`${spec.line}:${spec.column}`) ?? 0;
+    spec.suites.at(-1)!.location.column = spec.column;
+  }
 }
 export async function collect(file: string, worker: number, modules: CommonJS | null = discoveryModules) {
   const specs: Spec[] = [];
