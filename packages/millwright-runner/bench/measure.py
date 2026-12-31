@@ -126,9 +126,11 @@ if __name__ == '__main__':
     proxy = json.loads(stats.read_text()) if stats.exists() else {}
     oom = counter('memory.events','oom_kill')
     ready = min(peaks.values()) > 0 and (arm in ('A', 'P') or cached(proxy))
-    if arm == 'J':
+    if arm in ('J', 'F', 'H'):
         trace = Path(str(file)+'.joint')
-        ready = ready and trace.exists() and json.loads(trace.read_text())['done'] == result['total']
+        data = json.loads(trace.read_text()) if trace.exists() else {}
+        ready = (ready and data.get('arm') == arm and data.get('done') == result['total']
+                 and data.get('passed') == result['passed'])
     valid = qualified(result, child.returncode, oom, ready)
     result.update(suite=env.get('MW_SUITE','scale'),arm=arm,W=w,chromium='151.0.7922.34',playwright='1.62.1',elapsed_s=elapsed,rss_peak_bytes=peaks,
                   memory_peak=int(read('memory.peak')),oom_kill=oom,cpu_s=counter('cpu.stat','usage_usec')/1e6,

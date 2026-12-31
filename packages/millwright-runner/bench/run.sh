@@ -34,8 +34,11 @@ test -x "$MW_BIN/millwright-sched"
 test -s "$MW_BIN/joint.wasm"
 export MILLWRIGHT_SCHED="$MW_BIN/millwright-sched" MW_SUITE=joint
 for W in 32 64 128; do
-  arms='D J'
-  if [[ $W == 64 ]]; then arms='J D'; fi
+  case "$W" in
+    32) arms='D F J H' ;;
+    64) arms='H J F D' ;;
+    128) arms='J D H F' ;;
+  esac
   for ARM in $arms; do
     export W ARM BENCH_CGROUP="/sys/fs/cgroup/mw-$GITHUB_RUN_ID-$W-$ARM" MW_RESULT="/tmp/mw-results/$W-$ARM.json"
     sudo mkdir "$BENCH_CGROUP"
@@ -52,9 +55,13 @@ python3 - <<'PY'
 import json
 from pathlib import Path
 rows = [json.loads(p.read_text()) for p in Path('/tmp/mw-results').glob('*.json')]
-expected = {(w,a) for w in (32,64,128) for a in 'DJ'}
+expected = {(w,a) for w in (32,64,128) for a in 'DJFH'}
 assert len({r['catalog_hash'] for r in rows}) == 1 and all(r['catalog_hash'] and r['catalog'] == 129 for r in rows)
-assert all(Path(f"/tmp/mw-results/{w}-J.json.joint").exists() for w in (32,64,128))
+for w, arm in expected:
+    if arm != 'D':
+        trace = json.loads(Path(f"/tmp/mw-results/{w}-{arm}.json.joint").read_text())
+        assert trace['arm'] == arm and trace['done'] == 129
+        assert trace['initial'] == (8 if arm == 'J' else 4)
 assert {(r['W'],r['arm']) for r in rows} == expected
 assert all(r['body_peak'] > 0 for r in rows), "No test body reached"
 for row in rows:

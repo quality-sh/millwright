@@ -55,7 +55,7 @@ class Admission {
           throw Error(line);
         }
         this.target = reply.target_workers ?? this.target;
-        if (env.ARM !== 'J') shadow?.limit(this.target);
+        if (!usesBenchmarkPolicy()) shadow?.limit(this.target);
         if (env.MW_RESULT && ['init', 'sample', 'stats'].includes(first.cmd)) {
           this.curve.push(JSON.stringify({ at: Date.now(), cmd: first.cmd, ...reply }));
         }
@@ -94,12 +94,15 @@ type BenchmarkPolicy = {
   target: number;
   full(): boolean;
   reserve(ready: Map<string, Group>): Group | undefined;
-  complete(group: Group): void;
+  complete(group: Group, success: boolean): void;
   sample(): void;
   finish(): void;
 };
+function usesBenchmarkPolicy() {
+  return env.MW_SUITE === 'joint' && ['J', 'F', 'H'].includes(env.ARM ?? '');
+}
 async function benchmarkPolicy(plan: Plan): Promise<BenchmarkPolicy | undefined> {
-  if (env.MW_SUITE !== 'joint' || env.ARM !== 'J') return;
+  if (!usesBenchmarkPolicy()) return;
   if (env.MILLWRIGHT_COORDINATOR_URL || flags.includes('--adaptive')) {
     throw Error('Joint benchmark requires local scheduling without AIMD');
   }
@@ -270,6 +273,7 @@ export async function schedule(
         return;
       }
       const { group, id } = lease;
+      let success = false;
       active++;
       const count = await queue
         .execute(group, id, async () => {
@@ -287,6 +291,7 @@ export async function schedule(
             let failed = 0;
             for (const job of pending)
               failed += await run(job, slot, () => stopping || (!!queue.url && queue.stopped), defer);
+            success = failed === 0;
             return failed;
           } finally {
             await gate?.send('complete', { slot, duration_ms: performance.now() - start });
@@ -294,7 +299,7 @@ export async function schedule(
         })
         .finally(() => {
           active--;
-          policy?.complete(group);
+          policy?.complete(group, success);
           if (queue.url || queue.groups.size || !active) wake();
         });
       failures += count;

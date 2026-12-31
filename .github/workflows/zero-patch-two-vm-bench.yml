@@ -1,9 +1,9 @@
-name: Strict two-VM Grafana packed AIMD and frozen joint control
+name: Strict two-VM Grafana packed AIMD, joint and completion feedback
 on:
   workflow_dispatch:
     inputs:
       shadow:
-        description: Record pressure and lifecycle traces for both policies
+        description: Record pressure and lifecycle traces for all four policies
         type: boolean
         default: false
 concurrency: { group: mw-bench-named-tunnel, cancel-in-progress: false }

@@ -36,7 +36,7 @@ async function main() {
   process.exitCode = code ?? 1;
 }
 function invocation(env) {
-  assert.ok(env.MW_SUITE === 'joint' && ['D', 'J'].includes(ARM));
+  assert.ok(env.MW_SUITE === 'joint' && ['D', 'J', 'F', 'H'].includes(ARM));
   Object.assign(env, { MW_SUT_ORIGIN: TARGET_URL, MW_ROOTS: '1', MW_RENDERER_LIMIT: '8', MW_REQUIRE_CBOR: '1' });
   const args = [join(__dirname, '../../millwright/bin/millwright.mjs'), 'test'];
   args.push('--pack-renderers');

@@ -29,13 +29,19 @@ function sensors(dir) {
     return Number(match[1]);
   };
   let last = psi();
+  const usage = () => Number(/^usage_usec (\d+)$/m.exec(read('cpu.stat'))?.[1]);
+  let previous = usage();
   return { cores, sample(ms) {
     const total = psi();
+    const current = usage();
+    const cpu = (current - previous) / (ms * 1000 * cores);
+    if (!Number.isFinite(cpu) || cpu < 0) throw Error('Invalid CPU reading');
+    previous = current;
     const memory = Number(read('memory.current')) / limit;
     if (total < last || !Number.isFinite(memory) || ms <= 0) throw Error('Invalid benchmark reading');
     const stall = Math.min(1, (total - last) / (ms * 1000));
     last = total;
-    return { memory, stall };
+    return { memory, stall, cpu };
   } };
 }
 
@@ -47,11 +53,13 @@ export async function createPolicy(plan, env, now = () => performance.now()) {
   const { instance } = await WebAssembly.instantiate(readFileSync(join(env.MW_BIN, 'joint.wasm')));
   const rust = instance.exports;
   const sensor = sensors(env.BENCH_CGROUP);
-  const initial = rust.start(sensor.cores, plan.workers);
+  const trained = ['F', 'H'].includes(env.ARM);
+  const initial = (trained ? rust.pilot : rust.start)(sensor.cores, plan.workers);
   const running = new Map();
   const samples = [];
   const start = now();
   let last = start, done = 0, moves = 0, local = 0;
+  let passed = 0, total = 0;
   return {
     target: initial,
     full() { return running.size >= this.target; },
@@ -72,24 +80,31 @@ export async function createPolicy(plan, env, now = () => performance.now()) {
       running.set(group, at);
       return group;
     },
-    complete(group) {
+    complete(group, success = true) {
+      const since = running.get(group);
       if (!running.delete(group)) throw Error('Unknown benchmark completion');
+      if (success) {
+        passed++;
+        total += (now() - since) / 1000;
+      }
       if (browser.has(group)) local--;
       done++;
     },
     sample(at = now()) {
-      const { stall, memory } = sensor.sample(at - last);
+      const { stall, memory, cpu } = sensor.sample(at - last);
       last = at;
       let age = 0;
       for (const [group, since] of running) age = Math.max(age, (at - since) / group.tests[0].timeout);
       const ms = at - start;
-      this.target = rust.target(plan.workers, Math.floor(ms / 1000), this.target, running.size, done, memory, age, stall);
-      samples.push({ ms, stall, memory, age, done, active: running.size, target: this.target });
+      this.target = trained
+        ? rust.feedback(plan.workers, ms / 1000, this.target, running.size, passed, memory, age, cpu, total, env.ARM === 'F')
+        : rust.target(plan.workers, Math.floor(ms / 1000), this.target, running.size, done, memory, age, stall);
+      samples.push({ ms, stall, cpu, memory, age, done, passed, total, active: running.size, target: this.target });
     },
     finish() {
       if (running.size || done !== plan.groups.length) throw Error('Incomplete benchmark queue');
       writeFileSync(env.MW_RESULT + '.joint', JSON.stringify({
-        initial, cores: sensor.cores, scan_ms, done, browser: browser.size, moves, samples,
+        arm: env.ARM, initial, cores: sensor.cores, scan_ms, done, passed, browser: browser.size, moves, samples,
       }));
     },
   };

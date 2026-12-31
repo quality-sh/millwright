@@ -1,10 +1,45 @@
 #[path = "../../../bench/scheduling-lab/joint/controller.rs"]
 mod controller;
+#[path = "../../../bench/scheduling-lab/productive/controller.rs"]
+mod productive;
 use controller::{Controller, Reading};
 use std::cell::RefCell;
 
 thread_local! {
     static POLICY: RefCell<Controller> = RefCell::default();
+    static FEEDBACK: RefCell<productive::Controller> = RefCell::default();
+}
+
+#[no_mangle]
+pub extern "C" fn pilot(cores: f64, limit: usize) -> usize {
+    productive::Controller::start(cores, limit)
+}
+
+#[no_mangle]
+pub extern "C" fn feedback(
+    limit: usize,
+    now: f64,
+    width: usize,
+    active: usize,
+    done: usize,
+    memory: f64,
+    age: f64,
+    cpu: f64,
+    total: f64,
+    compare: bool,
+) -> usize {
+    let reading = productive::Reading {
+        limit,
+        now,
+        width,
+        active,
+        done,
+        memory,
+        age,
+        cpu,
+        total,
+    };
+    FEEDBACK.with(|controller| controller.borrow_mut().target(reading, compare))
 }
 
 #[no_mangle]

@@ -23,11 +23,44 @@ function fixture(t) {
   pressure(0, 0);
   writeFileSync(join(dir, 'memory.max'), '1000');
   writeFileSync(join(dir, 'cpu.max'), '100000 100000');
+  writeFileSync(join(dir, 'cpu.stat'), 'usage_usec 0\n');
   execFileSync('rustc', ['--target=wasm32-unknown-unknown', '--edition=2021', '--crate-type=cdylib',
     '-O', 'bench/joint.rs', '-o', join(dir, 'joint.wasm')]);
   const env = { MW_SUITE: 'joint', ARM: 'J', BENCH_CGROUP: dir, MW_RESULT: join(dir, 'run'), MW_BIN: dir };
   return { env, groups, pressure, dir };
 }
+
+test('trained arms use finished durations to undo an unproductive width increase', async t => {
+  const { env, groups, dir } = fixture(t);
+  const { createPolicy } = await import('./joint.mjs');
+  for (const arm of ['F', 'H']) {
+    env.ARM = arm;
+    let time = 0;
+    const policy = await createPolicy({ groups, workers: 5 }, env, () => time);
+    assert.equal(policy.target, 1);
+    const ready = new Map(groups.map(g => [g.key, g]));
+    const reserve = () => {
+      const group = policy.reserve(ready);
+      ready.delete(group.key);
+      return group;
+    };
+    const first = reserve();
+    time = 3000;
+    policy.complete(first);
+    policy.sample();
+    assert.equal(policy.target, 2);
+    const a = reserve(), b = reserve();
+    time = 9000;
+    policy.complete(a);
+    policy.complete(b);
+    policy.sample();
+    assert.equal(policy.target, arm === 'F' ? 1 : 3);
+    writeFileSync(join(dir, 'cpu.stat'), 'usage_usec 1\n');
+    policy.sample(10000);
+    writeFileSync(join(dir, 'cpu.stat'), 'usage_usec 0\n');
+    assert.throws(() => policy.sample(11000), /reading/);
+  }
+});
 
 // @provenance verifies: rule_mw_sched_safety_invariants
 test('built runner reserves complementary groups synchronously, drains, and never duplicates leases', async t => {
