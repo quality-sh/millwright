@@ -3,7 +3,7 @@ const { stripVTControlCharacters } = require('node:util');
 const emit = event => appendFileSync(process.env.MW_RESULT + '.events', JSON.stringify(event) + '\n');
 const identity = test => `${test.location.file.split('/e2e-playwright/').pop()}:${test.title}`;
 
-function failedStep(steps) {
+function failedStep(steps = []) {
   for (const step of steps) {
     const nested = failedStep(step.steps);
     if (nested || step.error) return nested ?? step;

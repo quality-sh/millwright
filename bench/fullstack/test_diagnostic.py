@@ -7,10 +7,16 @@ import unittest
 
 
 class StockDiagnostic(unittest.TestCase):
-    def test_changing_one_discovered_identity_does_not_redefine_the_catalog(self):
-        from diagnostic import validate_catalog
-        with self.assertRaisesRegex(ValueError, 'Grafana catalog'):
-            validate_catalog([f'other{i}' for i in range(87)])
+    def test_early_abort_retains_resource_evidence_without_relay_or_discovery(self):
+        from diagnostic import measure_stock
+        with tempfile.TemporaryDirectory() as tmp:
+            for contents in (None, 'broken'):
+                if contents:
+                    (Path(tmp) / 'status.log').write_text(contents)
+                data = measure_stock([], Path(tmp), 137, 8589934592, 2, 3)
+                self.assertFalse(data['complete'])
+                self.assertEqual((data['memory_peak'], data['oom_kill'], data['oom']), (8589934592, 2, 3))
+                self.assertEqual(data['total'], 87)
 
     def test_failure_evidence_contains_counts_and_location_without_error_text(self):
         root = Path(__file__).resolve().parents[2]
@@ -50,12 +56,12 @@ class StockDiagnostic(unittest.TestCase):
 
     def test_correctness_requires_the_whole_clean_catalog_and_never_earns_throughput(self):
         from diagnostic import summarize
-        catalog = [f'case{i}' for i in range(87)]
+        catalog = json.loads(Path(__file__).with_name('grafana-catalog.json').read_text())
         rows = [dict(start=i * 2000, duration=1000, title=t, status='passed', retry=0)
                 for i, t in enumerate(catalog)]
         events = [{'catalog': catalog, 'workers': 1}, *rows, {'verdict': 'passed'}]
         def check(items, oom=0):
-            return summarize(catalog, items, ['0.500 0.100 200 api'], 0, oom)
+            return summarize(items, ['0.500 0.100 200 api'], 0, oom)
         good = check(events)
         self.assertTrue(good['complete'])
         self.assertNotIn('tests_min', good)
@@ -67,3 +73,5 @@ class StockDiagnostic(unittest.TestCase):
         for field in ({'retry': 1}, {'status': 'skipped'}, {'status': 'failed'}, {'title': 'other'},
                       {'duration': 3000}):
             self.assertFalse(check([events[0], rows[0] | field, *events[2:]])['complete'])
+        catalog[0] = rows[0]['title'] = 'replacement'
+        self.assertFalse(check(events)['complete'])

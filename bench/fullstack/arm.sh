@@ -30,10 +30,7 @@ echo "::add-mask::$GRAFANA_ADMIN_PASSWORD"
 printf %s "$GRAFANA_ADMIN_PASSWORD" | node "$here/login.cjs"
 export GRAFANA_ADMIN_PASSWORD
 if [[ ${MW_STOCK_DIAGNOSTIC:-0} == 1 ]]; then
-  stock=(node node_modules/@playwright/test/cli.js test --workers=1 --retries=0 --reporter="$here/diagnostic.cjs")
-  MW_RESULT="$MW_RESULT.list" "${stock[@]}" --list >/dev/null 2>&1
-  python3 -B "$here/diagnostic.py" --catalog < "$MW_RESULT.list.events" > "$(dirname "$MW_RESULT")/catalog.json"
-  "${stock[@]}" >/dev/null 2>&1
+  node node_modules/@playwright/test/cli.js test --workers=1 --retries=0 --reporter="$here/diagnostic.cjs" >/dev/null 2>&1
   exit 0
 fi
 args=(node_modules/@playwright/test/cli.js test)

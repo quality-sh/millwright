@@ -7,7 +7,7 @@ import tempfile
 import time
 
 from score import expected_catalog, score
-from diagnostic import summarize
+from diagnostic import measure_stock
 
 here = Path(__file__).resolve().parent
 sys.path.insert(0, str(here.parents[1] / 'packages/millwright-runner/bench'))
@@ -48,11 +48,8 @@ def run(relay_dir):
     kills = counter('memory.events', 'oom_kill')
     oom = counter('memory.events', 'oom')
     if diagnostic:
-        catalog = json.loads((file.parent / 'catalog.json').read_text())
-        with (Path(relay_dir) / 'status.log').open() as lines:
-            result = summarize(catalog, records, lines, proc.returncode, kills or oom)
-        result.update(limits=limits, memory_peak=int(read('memory.peak')), oom_kill=kills, oom=oom,
-                      exit=proc.returncode)
+        result = measure_stock(records, relay_dir, proc.returncode, int(read('memory.peak')), kills, oom)
+        result['limits'] = limits
         if not peaks['chromium'] or not peaks['node']:
             result['complete'] = False
         file.write_text(json.dumps(result))
