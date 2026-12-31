@@ -962,6 +962,35 @@ test('configured setup and teardown repeats survive the command line override fo
   assert.deepEqual(report.config.projects.map(p => p.repeatEach), [2,1,2]);
 });
 
+test('only selected projects get CLI repeats and pull in their own prerequisites', t => {
+  const spec = `import {test} from '@playwright/test'; test('ok',()=>{});`;
+  const p = project(t, {
+    'playwright.config.ts': `export default {projects:[
+      {name:'setup',testMatch:'**/seed.spec.ts',teardown:'clean'},
+      {name:'main',testMatch:'**/main.spec.ts',dependencies:['setup']},
+      {name:'clean',testMatch:'**/clean.spec.ts'},
+      {name:'other',testMatch:'**/other.spec.ts'},
+    ]}`,
+    'seed.spec.ts': spec, 'main.spec.ts': spec, 'other.spec.ts': spec, 'clean.spec.ts': spec,
+  });
+  function check(files, names, repeats) {
+    const r = p.run(...files, '--workers=1', '--reporter=json', '--repeat-each=2');
+    assert.equal(r.code, 0, JSON.stringify(r.errors));
+    assert.deepEqual(r.results.map(t => t.project.name), names);
+    assert.deepEqual(r.config.projects.map(p => p.repeatEach), repeats);
+  }
+  check(['other.spec.ts'], ['other','other'], [1,1,1,2]);
+  check(['clean.spec.ts'], ['clean','clean'], [1,1,2,1]);
+  check(['seed.spec.ts','other.spec.ts'], ['setup','setup','other','other','clean'], [2,1,1,2]);
+  check(['main.spec.ts'], ['setup','main','main','clean'], [1,2,1,1]);
+});
+
+test('invalid repeat count still produces a structured discovery failure without files', t => {
+  const r = project(t, {}).run('--pass-with-no-tests','--reporter=json','--repeat-each=abc');
+  assert.equal(r.code, 1);
+  assert.match(r.errors[0].message,/Invalid integer abc/);
+});
+
 test('a statically skipped parallel group never loads a worker or consumes its index', t => {
   const p = project(t, {
     'a.spec.ts': `import {test} from '@playwright/test';

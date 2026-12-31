@@ -327,7 +327,7 @@ function testCase(index: number, spec: Spec, data: ReturnType<typeof metadata>, 
   };
 }
 type IdentifiedProject = Project & { name: string; id: string };
-type Job = { file: string; project: IdentifiedProject; phase: number; repeat: number; lines: number[] };
+type Job = { file: string; project: IdentifiedProject; phase: number; repeat: number; lines: number[]; direct: boolean };
 function parallelized(project: Project, spec: Spec) {
   return project.fullyParallel || v['fully-parallel'] || spec.suites.some((s) => s.settings.mode === 'parallel');
 }
@@ -433,6 +433,7 @@ function order(config: Config) {
     }
   }
   const names = projects.map(p => p.name);
+  const direct = new Set<string>();
   const missing: string[] = [];
   if (!v.project) projects.forEach(p => add(p.id, []));
   for (const pattern of v.project ?? []) {
@@ -440,7 +441,10 @@ function order(config: Config) {
     if (!matched.length) {
       if (!pattern.includes('*')) missing.push(pattern);
     }
-    matched.forEach(p => add(p.id, []));
+    for (const p of matched) {
+      direct.add(p.id);
+      add(p.id, []);
+    }
   }
   const quote = (items: string[]) => items.map((name) => JSON.stringify(name)).join(', ');
   if (missing.length || (!sorted.size && v.project)) {
@@ -454,6 +458,7 @@ function order(config: Config) {
   const deps = new Set([...sorted.values()].flatMap((p) => p.dependencies ?? []));
   return [...sorted.values()].map((p) => ({
     ...p,
+    direct: !v.project || direct.has(p.id),
     dependency: deps.has(p.id),
     cleanup: teardown.has(p.id),
   }));
@@ -576,6 +581,7 @@ function baseURL(config: Config) {
 }
 async function jobsFor(config: Config, root: string, initial: Map<string, Spec[]>) {
   const jobs: Job[] = [];
+  const changed = v['only-changed'] ? changes(root, v['only-changed']) : undefined;
   for (const [phase, project] of order(config).entries()) {
     project.rootDir = projectPaths(config, root).testDir;
     const cwd = resolve(root, project.testDir ?? '.');
@@ -584,27 +590,13 @@ async function jobsFor(config: Config, root: string, initial: Map<string, Spec[]
       if (!initial.has(file)) {
         initial.set(file, await collect(file, -1));
       }
-      const lines = paths(cwd)
-        .filter((p) => includes(p, file) && p.line)
-        .map((p) => p.line);
-      jobs.push({ file, phase, project, repeat: 0, lines });
+      const matches = paths(cwd).filter(p => includes(p, file));
+      const lines = matches.filter(p => p.line).map(p => p.line);
+      const direct = project.direct && (!positions.length || !!matches.length) && (!changed || affected(file, changed));
+      jobs.push({ file, phase, project, repeat: 0, lines, direct });
     }
   }
-  return v['only-changed'] ? changedJobs(jobs, changes(root, v['only-changed'])) : jobs;
-}
-function changedJobs(jobs: Job[], changed: Set<string>) {
-  const selected = jobs.filter((job) => affected(job.file, changed));
-  const dependencies = new Set(selected.flatMap((job) => job.project.dependencies ?? []));
-  const active = new Set(selected);
-  for (const job of jobs.toReversed()) {
-    if (active.has(job) || dependencies.has(job.project.id)) {
-      if (job.project.teardown) {
-        dependencies.add(job.project.teardown);
-      }
-      job.project.dependencies?.forEach((name) => dependencies.add(name));
-    }
-  }
-  return jobs.filter((job) => active.has(job) || dependencies.has(job.project.id));
+  return jobs;
 }
 function changes(cwd: string, ref: string) {
   const git = (...args: string[]) =>
@@ -654,6 +646,7 @@ export async function discover(): Promise<Plan> {
     root = process.cwd();
   try {
     ({ config, root } = await configure());
+    if (v['repeat-each'] !== undefined) count(v['repeat-each']);
     include = readList(v['test-list']);
     exclude = readList(v['test-list-invert']);
     return await collectPlan(config, root);
@@ -673,17 +666,17 @@ function selectJobs(jobs: Job[], initial: Map<string, Spec[]>, focused: boolean)
     }
     return groups;
   }
-  const groups = jobs.flatMap(create);
-  const prerequisites = new Set(jobs.filter((j) => prerequisite(j.project)).map((j) => j.phase));
-  if (groups.some((g) => !prerequisites.has(g.phase))) {
-    return groups;
+  const direct = new Map<Job, Group[]>();
+  for (const job of jobs) {
+    if (job.direct) direct.set(job, create({ ...job, project: { ...job.project, dependency: false, cleanup: false } }));
   }
-  return jobs
-    .filter(({ file, project }) => {
-      const inputs = paths(resolve(project.rootDir ?? '.', project.testDir ?? '.'));
-      return !inputs.length || inputs.some((p) => includes(p, file));
-    })
-    .flatMap((job) => create({ ...job, project: { ...job.project, dependency: false } }));
+  const required = new Set<string>();
+  for (const job of jobs.toReversed()) {
+    if (!direct.get(job)?.length && !required.has(job.project.id)) continue;
+    for (const id of job.project.dependencies ?? []) required.add(id);
+    if (job.project.teardown) required.add(job.project.teardown);
+  }
+  return jobs.flatMap(job => required.has(job.project.id) ? create({ ...job, lines: [] }) : direct.get(job) ?? []);
 }
 async function collectPlan(config: Config, root: string) {
   const initial = new Map<string, Spec[]>();
