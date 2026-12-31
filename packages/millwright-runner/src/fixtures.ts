@@ -541,10 +541,13 @@ export function parameterErrors(files: Map<string, Spec[]>) {
     }
   }
   function checkFactory(def: unknown, site: ReturnType<typeof caller>) {
-    const fn = tuple(def) ? def[0] : def;
-    if (!(def instanceof Object) || !factory(fn) || checked.has(def)) return;
+    if (!(def instanceof Object) || checked.has(def)) return;
     checked.add(def);
-    parameters(fn, fixtureLocations.get(def) ?? site);
+    if (tuple(def)) {
+      for (const key of ['auto', 'scope', 'option', 'timeout', 'title', 'box']) Reflect.get(def[1], key);
+    }
+    const fn = tuple(def) ? def[0] : def;
+    if (factory(fn)) parameters(fn, fixtureLocations.get(def) ?? site);
   }
   for (const [file, specs] of files) {
     for (const spec of specs) {
