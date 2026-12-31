@@ -3,7 +3,7 @@ import { compileFunction, constants } from 'node:vm';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { dirname, resolve, isAbsolute, extname, relative, sep } from 'node:path';
 import { lstatSync, realpathSync, statSync, readFileSync } from 'node:fs';
-import { getTsconfig, createPathsMatcher, parseTsconfig } from 'get-tsconfig';
+import { mappedPaths } from './source-paths.ts';
 import { parse, tokenizer } from 'acorn';
 import { transform as transpile } from 'sucrase';
 import { collection, Suite, type Spec } from './dsl.ts';
@@ -14,12 +14,6 @@ const core = new URL('./browser.' + import.meta.url.split('.').at(-1), import.me
 const playwrightTest = import.meta.resolve('@playwright/test');
 const jsxRuntime = createRequire(playwrightTest).resolve('playwright/jsx-runtime');
 import './browser.ts';
-const matchers = new Map<string, ReturnType<typeof createPathsMatcher>>();
-let tsconfig: string | undefined;
-export function configurePaths(path?: string) {
-  tsconfig = path ? resolve(path) : undefined;
-  matchers.clear();
-}
 const imports = new Map<string, Map<string, string>>();
 const files = new Map<string, boolean>();
 function track(from: string, path: string, name: string) {
@@ -59,16 +53,6 @@ export function affected(file: string, changed: Set<string>, seen = new Set<stri
 function relativeSpecifier(name: string) {
   return /^\.\.?(?:[/\\]|$)/.test(name);
 }
-function candidates(name: string, dir: string) {
-  if (relativeSpecifier(name) || isAbsolute(name)) {
-    return [resolve(dir, name)];
-  }
-  if (!matchers.has(dir)) {
-    const ts = tsconfig ? { path: tsconfig, config: parseTsconfig(tsconfig) } : getTsconfig(dir);
-    matchers.set(dir, ts ? createPathsMatcher(ts) : null);
-  }
-  return matchers.get(dir)?.(name) ?? [];
-}
 const extensions = ['.js', '.ts', '.jsx', '.tsx', '.cjs', '.mjs', '.cts', '.mts'];
 const substitutes = new Map([
   ['.js', ['.jsx', '.ts', '.tsx']], ['.jsx', ['.tsx']], ['.cjs', ['.cts']], ['.mjs', ['.mts']],
@@ -105,10 +89,12 @@ function project(name: string, parent: string | undefined) {
   if (!parent?.startsWith('file:') || parent.includes('/node_modules/') || name.includes(':')) {
     return;
   }
-  for (const base of candidates(name, dirname(fileURLToPath(parent)))) {
-    const path = source(base, !relativeSpecifier(name) && !isAbsolute(name));
+  const file = fileURLToPath(parent);
+  const mapped = !relativeSpecifier(name) && !isAbsolute(name);
+  for (const base of mapped ? mappedPaths(file, name) : [resolve(dirname(file), name)]) {
+    const path = source(base, mapped);
     if (path) {
-      track(fileURLToPath(parent), path, name);
+      track(file, path, name);
       return path;
     }
   }
@@ -278,13 +264,24 @@ function parseSource(file: string) {
   const parsed = syntax(text);
   return { text: parsed?.esm ? stripStylesheets(file, text) : text, parsed, decorated, common: transforms.includes('imports') };
 }
-function workspaceImports(file: string, text: string) {
-  if (!text.includes('/')) return false;
+function needsRequire(file: string, name: string) {
+  if (relativeSpecifier(name) || isAbsolute(name)) {
+    const base = resolve(dirname(file), name);
+    return isFile(resolve(base, 'package.json')) && !sourceFile(base);
+  }
+  if (name.includes(':') || name === '@playwright/test' || name === 'playwright/test') return false;
+  for (const candidate of mappedPaths(file, name)) {
+    const path = source(candidate, true);
+    if (path) return path.endsWith('.json') || (commonPathBindings(path) && !!syntax(readFileSync(path, 'utf8'))?.assignment);
+  }
+  return !!linkedSubpath(file, name);
+}
+function requiresBindings(file: string, text: string) {
   try {
     const tree = parse(text, { ecmaVersion: 'latest', sourceType: 'module' });
     for (const node of tree.body) {
       if (node.type !== 'ImportDeclaration' && node.type !== 'ExportNamedDeclaration' && node.type !== 'ExportAllDeclaration') continue;
-      if (node.source && linkedSubpath(file, String(node.source.value))) return true;
+      if (node.source && needsRequire(file, String(node.source.value))) return true;
     }
   } catch {
     return false;
@@ -303,7 +300,7 @@ function scriptSource(file: string, { text, parsed, decorated }: ReturnType<type
 }
 function transform(file: string) {
   const source = parseSource(file);
-  if (source.common || (source.parsed?.esm && commonPathBindings(file) && workspaceImports(file, source.text))) {
+  if (source.common || (source.parsed?.esm && commonPathBindings(file) && requiresBindings(file, source.text))) {
     nativeSources.add(file);
     const text = source.common ? source.text : compileSource(file, source.text, ['imports']);
     return { format: 'commonjs', source: text, shortCircuit: true };
@@ -404,7 +401,7 @@ export function install() {
       if (url.startsWith('file:') && !url.includes('/node_modules/')) {
         const file = fileURLToPath(url);
         const local = catalogSource(file);
-        if (local?.format === 'module' && !new Set(context.conditions).has('import') && workspaceImports(file, local.source)) {
+        if (local?.format === 'module' && !new Set(context.conditions).has('import') && requiresBindings(file, local.source)) {
           nativeSources.add(file);
           return { ...local, format: 'commonjs', source: compileSource(file, parseSource(file).text, ['imports']) };
         }

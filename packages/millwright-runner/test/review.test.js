@@ -1351,6 +1351,20 @@ test('CommonJS entry imports are checked after file selection and before grep', 
   assert.equal(r.errors[0].message,'Error: test file "a.spec.cjs" should not import test file "b.spec.cjs"');
 });
 
+test('relative CommonJS package mains support named JSON imports', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'lib/package.json':'{"main":"data.json"}',
+    'lib/data.json':'{"answer":42}',
+    'lib/index.ts':'export const answer=0;',
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      import {answer} from './lib';test('main',()=>expect(answer).toBe(42));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.equal(r.results.length,1);
+});
+
 test('relative directory packages use Node main resolution only for static CommonJS imports', t => {
   const p = project(t, {
     'package.json':'{}',
@@ -1368,6 +1382,49 @@ test('relative directory packages use Node main resolution only for static Commo
   const esm = p.run('--reporter=json','case.spec.mts');
   assert.equal(esm.code,1);
   assert.match(esm.errors[0].message,/Directory import/);
+});
+
+test('TypeScript paths do not redirect JavaScript without allowJs', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'tsconfig.json':'{"compilerOptions":{"paths":{"alias/*":["./shared/*"]}}}',
+    'shared/item.ts':'module.exports={answer:42};',
+    'case.spec.js':`import {test,expect} from '@playwright/test';
+      const {answer}=require('alias/item');test('alias',()=>expect(answer).toBe(42));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,1);
+  assert.match(r.errors[0].message,/Cannot find module 'alias\/item'/);
+});
+
+test('a nearer jsconfig supplies paths for JavaScript and TypeScript', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'tsconfig.json':'{"compilerOptions":{"allowJs":true,"paths":{"alias/*":["./other/*"]}}}',
+    'other/item.ts':'export const answer=0;',
+    'app/jsconfig.json':'{"compilerOptions":{"paths":{"alias/*":["./shared/*"]}}}',
+    'app/shared/item.ts':'module.exports={answer:42};',
+    'app/one.spec.js':`import {test,expect} from '@playwright/test';
+      const {answer}=require('alias/item');test('js',()=>expect(answer).toBe(42));`,
+    'app/two.spec.ts':`import {test,expect} from '@playwright/test';
+      import {answer} from 'alias/item';test('ts',()=>expect(answer).toBe(42));`,
+  });
+  const r = p.run('--reporter=json','--workers=1');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.equal(r.results.length,2);
+});
+
+test('project references supply fallback paths relative to each referenced file', t => {
+  const p = project(t, {
+    'tsconfig.json':'{"references":[{"path":"./missing.json"},{"path":"./cfg/tests.json"}]}',
+    'cfg/tests.json':'{"references":[{"path":"../tsconfig.json"}],"compilerOptions":{"paths":{"alias/*":["../shared/*"]}}}',
+    'shared/item.ts':'export const answer=42;',
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      import {answer} from 'alias/item';test('ref',()=>expect(answer).toBe(42));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.equal(r.results.length,1);
 });
 
 test('baseUrl applies to dotted package names but never to relative paths', t => {

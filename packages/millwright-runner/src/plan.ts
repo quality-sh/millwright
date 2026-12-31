@@ -13,7 +13,8 @@ import { parseArgs } from 'node:util';
 import { minimatch } from 'minimatch';
 import { errorOf, type Spec, type Suite, type Use, type Settings } from './dsl.ts';
 import { clearDirectories, packageRoot } from './output.ts';
-import { collect, source, configurePaths, affected, entryImportErrors, needsNativeCache } from './loader.ts';
+import { collect, source, affected, entryImportErrors, needsNativeCache } from './loader.ts';
+import { configurePaths } from './source-paths.ts';
 import { parameterErrors, workerProfiles } from './fixtures.ts';
 import { environmentSources, prerequisites, stages, workerCapacity } from './projects.ts';
 export type Case = ReturnType<typeof metadata> & {
