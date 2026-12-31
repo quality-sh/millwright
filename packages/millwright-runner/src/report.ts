@@ -283,8 +283,10 @@ export async function report(plan: Plan) {
     steps.clear();
 
     Object.assign(result, outcome, { errors, error: errors[0] });
-    test.expectedStatus = result.expectedStatus;
-    test.annotations = result.annotations;
+    if (result.workerIndex !== -1 || result.status !== 'skipped') {
+      test.expectedStatus = result.expectedStatus;
+      test.annotations = result.annotations;
+    }
     run.results.push(result);
     slots.delete(id.attemptId);
     reporters.forEach((r) => r.onTestEnd?.(test, result));

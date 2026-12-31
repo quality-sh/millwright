@@ -504,6 +504,29 @@ test('a skipped final serial retry cannot erase a failure or unblock dependent p
   }
 });
 
+test('a workerless serial skip preserves the last explicit skip and its annotation', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+      test.describe.configure({mode:'serial',retries:3});
+      test('a',({},info)=>{if(info.retry===2)throw Error('on second retry')});
+      test.describe('inner',()=>{
+        test.describe.configure({retries:2});
+        test('b',({},info)=>{
+          if(!info.retry)throw Error('initial');
+          test.skip(true,'skipped on retry');
+        });
+      });
+      test('c',({},info)=>{if(info.retry===1)throw Error('first retry')});`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  const b = r.suites[0].suites[0].specs[0].tests[0];
+  assert.deepEqual(b.results.map(a=>[a.status,a.workerIndex]),[['failed',0],['skipped',1],['skipped',-1]]);
+  assert.equal(b.expectedStatus,'skipped');
+  assert.equal(b.annotations[0].description,'skipped on retry');
+  assert.equal(r.stats.flaky,3);
+  assert.equal(r.code,0);
+});
+
 test('fail-on-flaky-tests fails the final run without consuming max failures', t => {
   const p = project(t, {
     'case.spec.ts': `import {test} from '@playwright/test';
