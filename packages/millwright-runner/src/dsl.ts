@@ -65,7 +65,7 @@ export class TimeBudget {
   private elapsed = 0;
   private expired = false;
   private rearm?: () => void;
-  private reject?: (error: unknown) => void;
+  private pending?: PromiseWithResolvers<never>;
   private timer?: NodeJS.Timeout;
   private start?: number;
   private limit: number;
@@ -82,9 +82,12 @@ export class TimeBudget {
     return this.limit ? Math.max(1, Math.ceil(this.limit - this.duration)) : 0;
   }
   interrupt(error: unknown) {
-    if (!this.reject) return false;
-    this.reject(error);
+    if (!this.pending) return false;
+    this.pending.reject(error);
     return true;
+  }
+  get deadline() {
+    return this.pending?.promise;
   }
   slow() {
     this.setTimeout(this.limit * 3);
@@ -106,7 +109,7 @@ export class TimeBudget {
   }
   async run<T>(task: () => Promise<T>, describe: (ms: number) => string, site?: ReturnType<typeof caller>) {
     const timeout = Promise.withResolvers<never>();
-    this.reject = timeout.reject;
+    this.pending = timeout;
     this.rearm = () => {
       clearTimeout(this.timer);
       if (!this.limit || this.start === undefined) return;
@@ -123,7 +126,7 @@ export class TimeBudget {
     } finally {
       this.pause();
       this.rearm = undefined;
-      this.reject = undefined;
+      this.pending = undefined;
     }
   }
 }
@@ -260,6 +263,9 @@ export class ActiveTest {
   deadline = Promise.withResolvers<never>();
   private separate?: TimeBudget;
   private beforeInterrupt?: PromiseWithResolvers<never>;
+  get setupDeadline() {
+    return (this.separate ?? this.teardown)?.deadline ?? (this.beforeInterrupt ?? this.deadline).promise;
+  }
   bodyExpired = false;
   async beforeEach<T>(run: () => Promise<T>) {
     this.beforeInterrupt = Promise.withResolvers<never>();

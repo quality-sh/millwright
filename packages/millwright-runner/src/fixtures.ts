@@ -974,10 +974,10 @@ export class Fixtures {
     const previous = this.info.fixture;
     this.info.fixture = title;
     try {
-      if (!budget) return await start();
+      if (!budget) return await Promise.race([start(), this.info.setupDeadline]);
       return await this.info.independent(start, budget);
     } catch (e) {
-      if (e instanceof Deadline) {
+      if (budget && e instanceof Deadline) {
         e.message = `Fixture "${title}" timeout of ${e.limit}ms exceeded during setup.`;
         throw this.problem(e, key);
       }

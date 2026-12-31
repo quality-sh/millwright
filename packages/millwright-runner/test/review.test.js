@@ -1171,6 +1171,25 @@ test.describe('group',()=>{
   }
 });
 
+test('automatic setup released in cleanup cannot resume the expired hook or its dependencies', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test as base} from '@playwright/test';import fs from 'node:fs';
+      let release;
+      const log=s=>fs.appendFileSync('events',s+';');
+      const test=base.extend({
+        item:[async({},use)=>{log('setup');await new Promise(r=>release=r);await use(1);log('dispose')},{auto:true}],
+        dependency:async({},use)=>{log('dependency');await use(1)},
+      });
+      test.beforeEach(({dependency})=>log('late'));
+      test.afterEach(async()=>{log('after');release();await new Promise(r=>setImmediate(r))});
+      test('active',()=>log('body'));`,
+  });
+  const r = p.run('--timeout=300','--reporter=json');
+  assert.equal(r.code,1);
+  assert.equal(p.read('events'),'setup;after;dispose;');
+  assert.deepEqual(r.results[0].errors,[{message:'Test timeout of 300ms exceeded while running "beforeEach" hook.'}]);
+});
+
 test('a timed-out beforeEach released by cleanup cannot start another hook', t => {
   const p = project(t, {
     'case.spec.ts': `import {test} from '@playwright/test';
