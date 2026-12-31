@@ -200,6 +200,69 @@ test('extend and mergeTests reject swapped argument types during collection', t 
   }
 });
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_artifact_scoping
+test('a callable then fixture stays data in factories, hooks and test bodies', t => {
+  configuredProject(t, {}, `
+    const test = base.extend({
+      then: async ({},use) => use(() => { throw Error('called as a promise'); }),
+      copy: async ({then},use) => use(then),
+    });
+    test.beforeEach(({then, copy}) => expect(copy).toBe(then));
+    test('function', ({then}) => expect(typeof then).toBe('function'));
+  `);
+});
+
+test('a promise passed to use retains its identity and settles only when the test resolves it', t => {
+  configuredProject(t, {}, `
+    const deferred = Promise.withResolvers();
+    const test = base.extend({
+      pending: [async ({},use) => use(deferred.promise), {scope:'worker'}],
+      copy: async ({pending},use) => use(pending),
+    });
+    test('consumer', async ({pending, copy}) => {
+      expect(pending).toBe(deferred.promise);
+      expect(copy).toBe(pending);
+      deferred.resolve(42);
+      expect(await pending).toBe(42);
+    });
+    test.setTimeout(1500);
+  `);
+});
+
+test('worker fixture info excludes the current test while test fixtures receive TestInfo', t => {
+  configuredProject(t, {}, `
+    const test = base.extend({
+      worker: [async ({},use,info) => use(info), {scope:'worker'}],
+      current: async ({},use,info) => use(info),
+    });
+    test('scope', ({worker, current}, info) => {
+      expect(Object.keys(worker).sort()).toEqual(['config','parallelIndex','project','workerIndex']);
+      expect(worker.project).toBe(info.project);
+      expect(current).toBe(info);
+    });
+  `);
+});
+
+test('all-hooks-included fixtures use a fresh scope for each suite hook', t => {
+  const { run, cwd } = project(t, `
+    import {appendFileSync} from 'node:fs';
+    const log = text => appendFileSync('log', text);
+    const test = base.extend({
+      perHook:[async ({},use) => { log('['); await use(); log(']'); },{auto:'all-hooks-included'}],
+      regular:[async ({},use) => { log('('); await use(); log(')'); },{auto:true}],
+    });
+    test.beforeAll(() => log('start'));
+    test.beforeEach(() => log('before'));
+    test('body', () => log('test'));
+    test.afterEach(() => log('after'));
+    test.afterAll(() => log('end'));
+  `);
+  const r = run();
+  assert.equal(r.code, 0, JSON.stringify(r.results));
+  assert.equal(readFileSync(join(cwd, 'log'),'utf8'), '[start][(beforetestafter)][end]');
+});
+
 test('configured worker option feeds a dependent worker fixture', (t) => {
   workerOption(t, `
     t1('configured', ({ provisioningRootDir, pluginConfig }) => {

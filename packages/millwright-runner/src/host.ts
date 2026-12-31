@@ -187,7 +187,7 @@ class Slot {
     let bodyEnd: number | undefined;
     const run = async () => {
       if (typeof fixtures.options.trace === 'function') throw Error('"trace" option cannot be a function');
-      const args = await step('Before Hooks', 'hook', async () => {
+      const { params } = await step('Before Hooks', 'hook', async () => {
         return Promise.race([
           this.before(spec, fixtures, entered).then(() => fixtures.args(spec.body, [], false)),
           info.deadline.promise,
@@ -199,7 +199,7 @@ class Slot {
       bodyStart = Date.now();
       bodies.add(info);
       peakOverlap = Math.max(peakOverlap, bodies.size);
-      await spec.body(args, info);
+      await spec.body(params, info);
       await new Promise<void>((r) => setImmediate(r));
     };
     if (test.skip) {
