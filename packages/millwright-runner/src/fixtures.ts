@@ -16,6 +16,7 @@ import {
   hookInfo,
   stepContext,
   fixtureLocations,
+  overridesFor,
   Deadline,
   errorOf,
   type ActiveTest,
@@ -24,6 +25,7 @@ import {
   type Use,
   type Values,
   type Definitions,
+  type FixtureList,
 } from './dsl.ts';
 import { pool, firefox, webkit, launchDefaults } from './client.ts';
 import { contextDefaults } from './defaults.ts';
@@ -494,9 +496,6 @@ function tuple(value: unknown): value is [unknown, Flags] {
   return Array.isArray(value) && value.length === 2 && value[1] !== null && typeof value[1] === 'object';
 }
 const builtinDefinitions = new Map(Object.entries(builtins({})));
-export function overridesFor(spec: Spec) {
-  return spec.suites.reduce<Use>((use, s) => ({ ...use, ...s.use }), {});
-}
 function fixtureValue(definition: unknown) {
   return tuple(definition) ? definition[0] : definition;
 }
@@ -553,7 +552,7 @@ export function parameterErrors(files: Map<string, Spec[]>) {
     const fn = tuple(def) ? def[0] : def;
     if (factory(fn)) parameters(fn, site);
   }
-  function checkLayers(layers: Spec['layers'], fallback: ReturnType<typeof caller>) {
+  function checkLayers(layers: FixtureList, fallback: ReturnType<typeof caller>) {
     for (const layer of layers) {
       for (const [, def] of layer.entries) checkFactory(def, layer.site ?? fallback);
       for (const def of Object.values(layer.source)) if (tuple(def)) Reflect.get(def[1], 'option');
@@ -566,9 +565,9 @@ export function parameterErrors(files: Map<string, Spec[]>) {
         checked.add(spec.definitions);
         checkLayers(spec.layers, site);
       }
-      for (const suite of spec.suites) checkLayers(suite.useLayers, site);
+      const overrides = overridesFor(spec, layers => checkLayers(layers, site));
       for (const name of parameters(spec.body, site)) {
-        if (builtinDefinitions.has(name) || spec.definitions.has(name) || spec.suites.some(s => Object.hasOwn(s.use, name))) continue;
+        if (builtinDefinitions.has(name) || spec.definitions.has(name) || Object.hasOwn(overrides, name)) continue;
         report(`Test has unknown parameter "${name}".`, site);
       }
     }

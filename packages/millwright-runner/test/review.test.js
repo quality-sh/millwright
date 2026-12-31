@@ -481,6 +481,30 @@ test('option selection reads the fixture object after registration', t => {
   assert.match(r.stdout,/valid/);
 });
 
+test('test.use reads each getter for registration and option selection per test', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test,expect} from '@playwright/test';
+      let reads=0;
+      test.use({get value(){if(++reads>4)throw Error('extra');return reads}});
+      test('first',({value})=>expect(value).toBe(1));
+      test('second',({value})=>expect(value).toBe(3));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.deepEqual(r.results.map(t=>t.status),['passed','passed']);
+});
+
+test('each test.use layer completes option selection before the next getter', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+      let n=0;
+      test.use({get a(){return ++n}});
+      test.use({get b(){if(n!==2)throw Error('order');return 0}});
+      test('valid',()=>{});`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+});
+
 test('a shared factory has only one parameter diagnostic across registrations', t => {
   const p = project(t, {
     'case.spec.ts': `import {test as base} from '@playwright/test';
