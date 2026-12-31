@@ -329,7 +329,7 @@ export class ActiveTest {
           const error = new Deadline(this.timeoutMessage(), this.timeout);
           const site = this.hook?.location;
           if (site) error.stack = `${error}\n    at ${site.file}:${site.line}:${site.column}`;
-          this.deadline.reject(error);
+          (this.beforeInterrupt ?? this.deadline).reject(error);
         },
         this.remaining,
       );

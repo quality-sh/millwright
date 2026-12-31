@@ -63,6 +63,12 @@ export function formatted(error: Diagnostic) {
   const [head, ...frames] = (error.stack ?? error.message).split('\n    at ');
   return [head, error.snippet, frames.map((f) => '    at ' + f).join('\n')].join('\n\n');
 }
+export function failureDetails(test: Test, result: Result) {
+  const messages = result.errors.map(formatted);
+  if (result.status === 'passed' && test.expectedStatus === 'failed')
+    messages.unshift('Expected to fail, but passed.');
+  return messages;
+}
 export type Chunk = string | Buffer;
 export type Event =
   | { kind: 'output'; stream: 'stdout' | 'stderr'; chunk: string | Uint8Array; attemptId?: number }

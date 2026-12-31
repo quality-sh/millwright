@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import type { Plan } from './plan.ts';
 import {
   label,
+  failureDetails,
   formatted,
   type Suite,
   type Test,
@@ -136,10 +137,13 @@ function cdata(text: string) {
   return `<![CDATA[${text.replaceAll(']]>', ']]]]><![CDATA[>')}]]>`;
 }
 function details(test: Test) {
-  return test.results.flatMap((r) => r.errors.map(formatted)).join('\n');
+  return test.results.flatMap(r => failureDetails(test, r)).join('\n');
 }
 function problem(test: Test) {
-  const error = test.results.at(-1)?.error;
+  const last = test.results.at(-1);
+  if (last?.status === 'passed' && test.expectedStatus === 'failed')
+    return { tag: 'failure', type: 'FAILURE', message: label(test) };
+  const error = last?.error;
   const message = stripVTControlCharacters(error?.message ?? label(test));
   const matcher = message.match(/expect\([^\n]*?\)\.(?:not\.)?(\w+)/);
   const tag = matcher ? 'failure' : 'error';

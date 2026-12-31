@@ -159,7 +159,9 @@ test('short',()=>{});test('next',async ()=>{process.stdout.write('e9','hex');awa
   const report = JSON.parse(r.stdout);
   assert.equal(report.results, undefined);
   assert.deepEqual(report.suites[0].specs[1].tests[0].results[0].stdout, [{ buffer: '6Q==' }]);
-  assert.match(p.read('events'), /^short:Before Hooks;.*end;exit;$/);
+  assert.equal(p.read('events'),
+    'short:beforeEach hook;short:Before Hooks;short:After Hooks;short:Worker Cleanup;'+
+    'next:beforeEach hook;next:Before Hooks;next:After Hooks;end;exit;');
   assert.doesNotMatch(p.read('events'), /next:late/);
 });
 
@@ -454,6 +456,10 @@ test('unexpected passes have a terminal explanation without a fabricated excepti
   const [result] = read(json.stdout).results;
   assert.equal(result.status,'passed');
   assert.deepEqual(result.errors,[]);
+  const xml = p.run(['--reporter=junit']);
+  assert.equal(xml.status,1);
+  assert.match(xml.stdout,/<testsuites [^>]*failures="1"[^>]*errors="0"/);
+  assert.match(xml.stdout,/<failure [^>]*type="FAILURE">[\s\S]*Expected to fail, but passed\.[\s\S]*<\/failure>/);
 });
 
 test('an exit during afterAll reports the worker exit code on the active test', t => {
