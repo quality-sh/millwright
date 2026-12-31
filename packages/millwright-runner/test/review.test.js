@@ -1063,6 +1063,108 @@ test('only dependent projects and owning cleanup receive worker environment chan
   assert.doesNotMatch(JSON.stringify(r.config), /from-worker|from-child/);
 });
 
+test('shared cleanup applies setup changes in phase order before loading worker config', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {use:{baseURL:process.env.PROJECT_URL},projects:[
+      {name:'last',dependencies:['first'],teardown:'clean'},
+      {name:'peer',teardown:'clean'},{name:'first'},{name:'clean'}
+    ]}`,
+    'case.spec.ts': `import {test,expect} from '@playwright/test';
+      test('url',({baseURL},info)=>{
+        const name=info.project.name;
+        const expected={last:'first',clean:'last'}[name];
+        expect([baseURL,process.env.PROJECT_URL]).toEqual([expected,expected]);
+        process.env.PROJECT_URL=name;
+      });`,
+  });
+  const r = p.run('--workers=2','--reporter=json');
+  assert.deepEqual(r.results.map(t=>t.status),Array(4).fill('passed'));
+});
+
+test('shared cleanup breaks phase ties in declaration order even for hoisted dependencies', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {projects:[
+      {name:'dependent',dependencies:['b']},{name:'a',teardown:'clean'},
+      {name:'b',teardown:'clean'},{name:'clean'}
+    ]}`,
+    'case.spec.ts': `import {test,expect} from '@playwright/test';
+      test('value',({},info)=>{
+        if(info.project.name==='clean') expect(process.env.PUBLISHED).toBe('b');
+        process.env.PUBLISHED=info.project.name;
+      });`,
+  });
+  const r = p.run('--workers=2','--reporter=json');
+  assert.deepEqual(r.results.map(t=>t.status),Array(4).fill('passed'));
+});
+
+for (const mode of ['restored','published','unchanged']) {
+  test(`dependent worker config and metadata reflect the ${mode} environment`, t => {
+    const p = project(t, {
+      'playwright.config.ts': `if(process.env.TEST_WORKER_INDEX==='1')process.env.AT_START='worker';
+        export default {projects:[{name:'seed'},{name:'consumer',dependencies:['seed'],
+          metadata:{value:process.env.TRANSFER}}]}`,
+      'case.spec.js': `import {test,expect} from '@playwright/test';
+        test('env',({},info)=>{
+          const mode='${mode}';
+          if(info.project.name==='seed'){
+            const original={...process.env};
+            if(mode!=='unchanged') process.env.TRANSFER='value';
+            if(mode==='restored') process.env=original;
+          } else {
+            const expected=mode==='published'?'value':undefined;
+            expect([info.project.metadata.value,process.env.TRANSFER,process.env.AT_START])
+              .toEqual([expected,expected,'worker']);
+          }
+        });`,
+    });
+    const r = p.run('--workers=1','--reporter=json');
+    assert.deepEqual(r.results.map(t=>t.status),['passed','passed']);
+    assert.deepEqual(r.config.projects.find(p=>p.name==='consumer').metadata,{});
+  });
+}
+
+test('a config write on first worker startup reaches dependent workers', t => {
+  const p = project(t, {
+    'playwright.config.ts': `if(process.env.TEST_WORKER_INDEX==='0') process.env.FIRST_VALUE='ready';
+      export default {projects:[{name:'seed'},{name:'consumer',dependencies:['seed']}]}`,
+    'case.spec.ts': `import {test,expect} from '@playwright/test';
+      test('config',()=>expect(process.env.FIRST_VALUE).toBe('ready'));`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.deepEqual(r.results.map(t=>t.status),['passed','passed']);
+});
+
+for (const failure of ['exit','teardown','assertion']) {
+  test(`worker ${failure} failure blocks dependents and preserves only published changes`, t => {
+    const p = project(t, {
+      'playwright.config.ts': `export default {projects:[{name:'seed',teardown:'clean'},
+        {name:'consumer',dependencies:['seed']},{name:'clean'}]}`,
+      'case.spec.ts': `import {test as base,expect} from '@playwright/test';
+        const test=base.extend({w:[async({},use,info)=>{
+          await use(1);
+          if(info.project.name==='seed'){
+            process.env.PUBLISH='during-teardown';
+            if('${failure}'==='teardown') throw Error('worker failed');
+          }
+        },{scope:'worker'}]});
+        test('inspect',({w},info)=>{
+          if(info.project.name==='seed'){
+            process.env.PUBLISH='before-stop';
+            if('${failure}'==='exit') process.exit(1);
+            if('${failure}'==='assertion') throw Error('failed');
+          } else {
+            expect(info.project.name).toBe('clean');
+            expect(process.env.PUBLISH).toBe(${{exit:'undefined',teardown:"'before-stop'",assertion:"'during-teardown'"}[failure]});
+          }
+        });`,
+    });
+    const r = p.run('--workers=1','--reporter=json');
+    assert.equal(r.code, 1);
+    assert.deepEqual(r.results.map(t=>t.status),[failure==='teardown'?'passed':'failed','passed']);
+    if (failure==='teardown') assert.match(r.errors[0].message,/worker failed/);
+  });
+}
+
 test('one failing cleanup cannot stop another project cleanup at max failures', t => {
   const p = project(t, {
     'playwright.config.ts': `export default {maxFailures:1,projects:[

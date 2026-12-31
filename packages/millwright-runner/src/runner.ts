@@ -181,7 +181,6 @@ async function execute(attempt: Attempt): Promise<Outcome> {
     }
     await ready;
     const target = await executionHost(attempt.id);
-    if (!separate) attempt.inherited = inherited.get(attempt.id.project.id);
     const reply = await target.call({ kind: 'attempt', attempt });
     if (reply.kind !== 'result') {
       throw Error('Expected outcome');
@@ -440,6 +439,7 @@ async function saveLast(plan: Plan, tests: Test[], failures: number) {
 }
 async function phases(plan: Plan, group: Parameters<typeof schedule>[1]) {
   const failed = new Set<string>();
+  const producers = new Set(plan.groups.flatMap(g => g.envFrom));
   const telemetry = proxyTelemetry(async () => (await supervisor.proxy)?.server);
   for (const batch of projectPhases(plan)) {
     if (stopping) {
@@ -457,7 +457,8 @@ async function phases(plan: Plan, group: Parameters<typeof schedule>[1]) {
       return false;
     });
     if (!groups.length) continue;
-    separate = groups.some(g => g.isolated || g.workerKey !== groups[0].workerKey);
+    separate = groups.some(g => g.isolated || g.workerKey !== groups[0].workerKey ||
+      producers.has(g.project) || g.envFrom.length > 0);
     const workers = process.env.MILLWRIGHT_COORDINATOR_URL ?
       Math.min(plan.workers, groups[0].workerLimit ?? plan.workers) : plan.workers;
     try {
@@ -470,6 +471,7 @@ async function phases(plan: Plan, group: Parameters<typeof schedule>[1]) {
     } finally {
       await closeWorkers();
       if (!separate && !host.exited) await host.call({kind:'drain'}).catch(workerError);
+      if (hostErrors) for (const g of groups) failed.add(g.project);
     }
   }
 }

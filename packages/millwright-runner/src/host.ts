@@ -17,14 +17,13 @@ import {
 import { install, collect, CommonJS } from './loader.ts';
 import { join } from 'node:path';
 import { mkdir, mkdtemp, rm, rmdir } from 'node:fs/promises';
-import { isolateEnv, loadingEnv } from './isolation.ts';
+import { exitedWorkers, isolateEnv, loadingEnv } from './isolation.ts';
 import { pool } from './client.ts';
-import { workerEnvironment } from './projects.ts';
 import { registerTestIds } from './test-ids.ts';
 import { Artifacts, Fixtures, Scope, fixtureScope, overridesFor } from './fixtures.ts';
 import { discover, initialize, finish, defaults, reporterPlan, workerPlan, type Case, type Plan } from './plan.ts';
 
-export type Attempt = { id: Identity; test: Case; next: number; inherited?: NodeJS.ProcessEnv };
+export type Attempt = { id: Identity; test: Case; next: number };
 export type Outcome = {
   status: Status;
   expectedStatus: Status;
@@ -67,18 +66,15 @@ async function bounded(info: ActiveTest, task: () => Promise<void>) {
     clearTimeout(timer);
   }
 }
+const nativeEnv = process.env;
+let workerStart: NodeJS.ProcessEnv | undefined;
 class Slot {
   reported?: number;
   artifacts = new Artifacts();
-  start: NodeJS.ProcessEnv;
-  env: NodeJS.ProcessEnv;
+  env = { ...process.env };
   project: string;
-  constructor({ id, inherited }: Attempt) {
+  constructor({ id }: Attempt) {
     this.project = id.project.id;
-    this.start = workerEnvironment(process.env, inherited);
-    this.start.TEST_WORKER_INDEX = String(id.workerIndex);
-    this.start.TEST_PARALLEL_INDEX = String(id.parallelIndex);
-    this.env = { ...this.start };
   }
   scratch?: string;
   async workspace(id: Identity) {
@@ -109,11 +105,15 @@ class Slot {
 
   // @provenance rule: rule_mw_virtual_produced_env
   async dispose() {
-    const keys = new Set([...Object.keys(this.start), ...Object.keys(this.env)]);
-    const changed = [...keys].filter(key => this.start[key] !== this.env[key]);
-    const produced = Object.fromEntries(changed.map(key => [key, this.env[key]]));
+    const start = workerStart;
+    if (start && !exitedWorkers.has(this.env)) {
+      const current = process.env;
+      const keys = new Set([...Object.keys(start), ...Object.keys(current)]);
+      const changed = [...keys].filter(key => start[key] !== current[key]);
+      const produced = Object.fromEntries(changed.map(key => [key, current[key]]));
+      if (changed.length) parentPort?.postMessage({ project: this.project, produced });
+    }
     await this.close();
-    if (changed.length) parentPort?.postMessage({ project: this.project, produced });
     if (this.scratch) {
       await rm(this.scratch, { recursive: true, force: true });
     }
@@ -307,6 +307,8 @@ async function handle(request: Request): Promise<Reply> {
   }
   if (request.kind === 'prepare') {
     native = true;
+    process.env = nativeEnv;
+    workerStart = { ...process.env };
     await registerTestIds();
     plan = await workerPlan();
     plan.metadata.actualWorkers = request.actualWorkers;
@@ -324,7 +326,7 @@ async function handle(request: Request): Promise<Reply> {
 }
 async function attempt(task: Attempt): Promise<Reply> {
   const { id } = task;
-  id.project.repeatEach = plan.projects.find(p => p.id === id.project.id)!.repeatEach;
+  id.project = plan.projects.find(p => p.id === id.project.id)!;
   let slot = slots.get(id.parallelIndex);
   if (slot?.last?.workerIndex !== id.workerIndex) {
     await slot?.dispose();

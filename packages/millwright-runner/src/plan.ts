@@ -331,7 +331,7 @@ function testCase(index: number, spec: Spec, data: ReturnType<typeof metadata>, 
     fail: spec.suites.some((s) => s.fail),
   };
 }
-type IdentifiedProject = Project & { name: string; id: string };
+type IdentifiedProject = Project & { name: string; id: string; configIndex: number };
 type Job = { file: string; project: IdentifiedProject; phase: number; repeat: number; lines: number[]; direct: boolean };
 function parallelized(project: Project, spec: Spec) {
   return project.fullyParallel || v['fully-parallel'] || spec.suites.some((s) => s.settings.mode === 'parallel');
@@ -385,12 +385,12 @@ function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], 
 }
 function identified(config: Config): IdentifiedProject[] {
   const used = new Set<string>();
-  return (config.projects ?? [{}]).map(p => {
+  return (config.projects ?? [{}]).map((p, configIndex) => {
     const name = p.name ?? config.name ?? '';
     let id = name;
     for (let n = 1; used.has(id); n++) id = name + n;
     used.add(id);
-    return { ...p, name, id };
+    return { ...p, name, id, configIndex };
   });
 }
 function linkedProjects(config: Config) {
@@ -631,7 +631,7 @@ function shard(groups: Group[], projects: IdentifiedProject[], config: Config) {
   const included = projects.filter(p => active.has(p.id));
   const levels = stages(included);
   const result = groups.filter(g => selected.has(g) || (!g.direct && active.has(g.project)));
-  const sources = environmentSources(included, new Set(result.map(g => g.project)));
+  const sources = environmentSources(included, new Set(result.map(g => g.project)), levels);
   const ancestors = new Map<string, string[]>();
   for (const p of included) {
     const deps = p.dependencies ?? [];

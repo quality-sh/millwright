@@ -4,6 +4,7 @@ import type { BrowserContextOptions, Browser, Page, BrowserContext } from 'playw
 import { active, step, caller, tracking, type ActiveTest } from './dsl.ts';
 import { testIdAttribute, testIdSelector } from './test-ids.ts';
 export const loadingEnv = new AsyncLocalStorage<NodeJS.ProcessEnv>();
+export const exitedWorkers = new WeakSet<NodeJS.ProcessEnv>();
 export function isolateEnv() {
   const exit = process.exit;
   process.exit = (code): never => {
@@ -12,6 +13,7 @@ export function isolateEnv() {
       return exit(code);
     }
     const error = Error(`Worker exited unexpectedly (${code ?? 0})`);
+    exitedWorkers.add(owner.env);
     owner.deadline.reject(error);
     throw error;
   };
