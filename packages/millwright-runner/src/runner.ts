@@ -527,7 +527,7 @@ function runFailed(plan: Plan, tests: Test[], failures: number) {
 async function saveLast(plan: Plan, tests: Test[], failed: boolean) {
   const last = join(plan.outputDir, '.last-run.json');
   const failedTests = tests.filter((t) => t.outcome() === 'unexpected').map((t) => t.id);
-  await writeReport(last, JSON.stringify({ status: failed ? 'failed' : 'passed', failedTests }));
+  await writeReport(last, JSON.stringify({ status: failed ? 'failed' : 'passed', failedTests }), [plan.outputDir]);
 }
 function unresolved(test: Test) {
   return test.results.length > 0 && !test.ok();

@@ -1,7 +1,7 @@
 import { read } from './read.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
@@ -118,6 +118,32 @@ test('unrelated files added alongside external output during a run are not runne
   assert.equal(second.status,1);
   assert.match(second.stderr,/unrecognized files/);
   assert.equal(p.read(file),'keep');
+});
+
+test('nested external project roots validate their shared intermediate directories on rerun', t => {
+  const p=project(t);
+  const dir=mkdtempSync(resolve('external-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const projects=['one','two'].map((name,i)=>({name,outputDir:i?resolve(dir,'sub/second'):dir}));
+  p.write('playwright.config.ts',`export default ${JSON.stringify({projects})}`);
+  p.write('a.spec.ts',`import {test} from '@playwright/test';
+    import {writeFileSync} from 'node:fs';
+    test('x',({},info)=>writeFileSync(info.outputPath('bundle.js'),'export default 42'));`);
+  for(let i=0;i<2;i++){
+    const r=p.run(['--reporter=list','--workers=1']);
+    assert.equal(r.status,0,r.stderr+r.stdout);
+  }
+});
+
+test('a configured report outside test output can use a linked reports directory', t => {
+  const p=project(t);
+  const dir=mkdtempSync(resolve(p.cwd,'dest-'));
+  symlinkSync(dir,resolve(p.cwd,'reports'),'dir');
+  p.write('playwright.config.ts',`export default {reporter:[['json',{outputFile:'reports/results.json'}]]};`);
+  p.write('a.spec.ts',`import {test} from '@playwright/test';test('x',()=>{});`);
+  const r=p.run([]);
+  assert.equal(r.status,0,r.stderr+r.stdout);
+  assert.equal(JSON.parse(p.read(resolve(dir,'results.json'))).stats.expected,1);
 });
 
 test('report files in a cleared external output root are recognized on rerun', t => {

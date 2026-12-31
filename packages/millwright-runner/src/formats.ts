@@ -213,5 +213,5 @@ export async function publish(run: Run, name: string, file?: string) {
     console.log(text);
     return;
   }
-  await writeReport(file, text);
+  await writeReport(file, text, run.plan.projects.map(p => p.outputDir));
 }

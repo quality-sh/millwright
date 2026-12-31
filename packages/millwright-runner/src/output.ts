@@ -43,11 +43,12 @@ function cacheDirectory() {
 const cache = cacheDirectory();
 const reports = new Map<string, string>();
 
-export async function writeReport(file: string, text: string) {
-  checkPath(file);
+export async function writeReport(file: string, text: string, outputs: string[]) {
+  const managed = local(outputs, file);
+  if (managed) checkPath(file);
   await mkdir(dirname(file), { recursive: true });
   await writeFile(file, text);
-  reports.set(file, stamp(file));
+  if (managed) reports.set(file, stamp(file));
 }
 
 function manifest(dir: string) {
@@ -74,8 +75,15 @@ async function remember(dir: string, stamps: string[]) {
   await rename(stage, manifest(dir));
 }
 
-function reportStamps(output: string, external: boolean) {
+function reportStamps(output: string, external: boolean, selected: Set<string>) {
   const stamps: string[] = [];
+  if (external) {
+    for (const child of selected) {
+      if (!child.startsWith(output + sep) || !existsSync(child)) continue;
+      checkPath(child);
+      for (let dir = child; dir !== output; dir = dirname(dir)) stamps.push(stamp(dir));
+    }
+  }
   for (const [file, value] of reports) {
     if (!file.startsWith(output + sep) || (!external && !sourceEntry(file))) continue;
     stamps.push(value);
@@ -90,7 +98,7 @@ export async function recordArtifacts(root: string, attempts: Set<string>, selec
   for (const output of selected) if (!groups.has(output)) groups.set(output, []);
   for (const [output, dirs] of groups) {
     const external = !local(folders, output);
-    const stamps = reportStamps(output, external);
+    const stamps = reportStamps(output, external, selected);
     for (const dir of dirs) {
       if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue;
       checkPath(dir);
