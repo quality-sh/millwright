@@ -70,3 +70,49 @@ every arm, with zero OOM kills in each cgroup.
 | 32 | 325754880 | 327442432 | 364634112 |
 | 64 | 327266304 | 326234112 | 365146112 |
 | 128 | 328310784 | 326844416 | 365170688 |
+
+## Follow-up: cross the runner revisions and workloads
+
+[Run 52865343426](https://github.com/quality-sh/millwright/actions/runs/52865343426)
+at [295657f](https://github.com/quality-sh/millwright/commit/295657ffbc452f2801a52761c8bc2fd1e9bfbfd9)
+used `joint=true`, `diagnose=true`. All arms shared a new VM pair, with
+the same versions, Grafana image and cgroup limits as above. All 15 runs
+scored **zero valid tests/min**: none achieved full overlap and a clean suite.
+
+S and M use the earlier packed V8 branch
+[064a217](https://github.com/quality-sh/millwright/commit/064a2173af9195cf8729fdf5492be62583fa2c64)
+with shadow telemetry. N, D and J use the lab's PR #4-based runner with
+the fixture correction, before PR #5. These are two different runner
+stacks, not two successive releases. S and N use the original single case
+128 times with a 30 s test timeout. M, D and J use the three cases 43
+times each with 90 s. Catalogs matched within each workload. Only J uses
+the joint rule; all other arms use their respective AIMD implementations.
+
+| Arm | Cap | Pass | Peak attempts | Peak bodies | Wall s | memory.peak bytes | oom_kill |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| S | 32 | 128/128 | 15 | 14 | 108.39 | 4917178368 | 0 |
+| S | 64 | 128/128 | 12 | 11 | 105.50 | 5075111936 | 0 |
+| S | 128 | 128/128 | 12 | 11 | 102.03 | 5257875456 | 0 |
+| N | 32 | 39/128 | 30 | 30 | 80.16 | 5297033216 | 0 |
+| N | 64 | 85/128 | 25 | 25 | 150.98 | 4420780032 | 0 |
+| N | 128 | 80/128 | 31 | 31 | 84.88 | 5424431104 | 0 |
+| M | 32 | 129/129 | 13 | 13 | 99.60 | 5442473984 | 0 |
+| M | 64 | 129/129 | 11 | 10 | 107.68 | 4573818880 | 0 |
+| M | 128 | 129/129 | 11 | 11 | 108.38 | 5391876096 | 0 |
+| D | 32 | 87/129 | 27 | 27 | 153.53 | 4245991424 | 0 |
+| D | 64 | 59/129 | 27 | 27 | 87.29 | 4377489408 | 0 |
+| D | 128 | 99/129 | 16 | 16 | 193.50 | 3191009280 | 0 |
+| J | 32 | 61/129 | 16 | 15 | 91.83 | 3695079424 | 0 |
+| J | 64 | 68/129 | 16 | 16 | 84.51 | 3526553600 | 0 |
+| J | 128 | 61/129 | 17 | 16 | 91.69 | 3700432896 | 0 |
+
+The earlier stack passed 771/771. The trial AIMD stack passed 204/384 on
+the original case and 245/387 on the expanded workload. Its lead over J
+on the expanded workload reversed the previous ordering. Neither the new
+cases nor J were necessary for failures. On the single case alone N had
+62 closed-target errors creating contexts, 36 waiting for responses, 63
+errors mentioning cookie cleanup and 19 timeouts at 30 s. Simultaneous
+failures are consistent with loss of a shared browser connection. No
+process-exit evidence established the initiating event. The two stacks
+also differ in warmup, storage isolation, admission and resource sensing.
+This comparison cannot attribute those failures to a particular PR.
