@@ -337,6 +337,32 @@ async function run(t, source, workers = 1, flags = [], { isolated = false, expec
   return { ...report, cwd };
 }
 
+// @provenance verifies: rule_mw_packed_facade
+test('packed URL assertions follow the public origin and leave context internals blocked', native, async t => {
+  await run(t, `
+    import {expect} from '@playwright/test';
+    test.use({baseURL:baseURL+'/folder/'});
+    test('url', async ({page}) => {
+      await page.goto('start');
+      assert.throws(()=>page.context()._options, /Unsupported packed context/);
+      await expect(page).toHaveURL(/^http:\\/\\/127\\.0\\.0\\.1:\\d+\\/folder\\/start$/);
+      await expect(page).toHaveURL('START',{ignoreCase:true});
+      await expect(page).not.toHaveURL(/START$/i,{ignoreCase:false});
+      await assert.rejects(expect(page).not.toHaveURL(/start$/,{timeout:100}),/toHaveURL/);
+      const changed = expect(page).toHaveURL(url=>url.origin===baseURL && url.hash==='#ready');
+      await page.evaluate(()=>location.hash='ready');
+      await changed;
+      await expect(page).not.toHaveURL(/missing/);
+      await expect(page).toHaveURL(baseURL+'/folder/start#ready');
+      await assert.rejects(expect(page, 'wrong destination').toHaveURL('missing',{timeout:100}), error=>{
+        assert.ok(error.message.includes('wrong destination'));
+        assert.ok(error.message.includes('missing'));
+        assert.ok(error.message.includes(page.url()));
+        return true;
+      });
+    });`);
+});
+
 test('closing a packed worker closes only its own pages', native, async t => {
   await run(t, `
     import {writeFileSync,existsSync} from 'node:fs';

@@ -8,6 +8,7 @@ import type { Page, Locator } from 'playwright-core';
 import { PNG } from 'pngjs';
 import pixelmatch from 'pixelmatch';
 import { active, info, step, tracking, type ActiveTest } from './dsl.ts';
+import { packedURL } from './packed-url.ts';
 const update = flags.includes('--update-snapshots') || flags.includes('-u');
 
 type Matcher = { isNot: boolean };
@@ -280,12 +281,14 @@ function matchers(
   check?: Probe,
   negated = false,
   message?: unknown,
+  timeout?: number,
 ): object {
   return new Proxy(target, {
     get(receiver, key) {
-      const value = method(receiver, key, subject, check, negated);
+      const url = key === 'toHaveURL' ? packedURL(subject, negated, message, timeout) : undefined;
+      const value = url ?? method(receiver, key, subject, check, negated);
       if (typeof value === 'object' && value) {
-        return matchers(value, subject, owner, check, negated || key === 'not', message);
+        return matchers(value, subject, owner, check, negated || key === 'not', message, timeout);
       }
       if (typeof value !== 'function') {
         return value;
@@ -335,6 +338,7 @@ function wrapped<T extends Function>(target: T, soft = false, timeout?: number):
       polling ? probe(args) : undefined,
       false,
       args[1],
+      ms,
     );
   }
   return new Proxy(target, {

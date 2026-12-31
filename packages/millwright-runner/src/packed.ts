@@ -11,6 +11,7 @@ import {
 import { limit, launchProfile } from './engine.ts';
 import { beforeClose, protect } from './isolation.ts';
 import { active } from './dsl.ts';
+import { registerURL } from './packed-url.ts';
 
 const shared = new WeakMap<Browser, Map<string, Promise<BrowserContext>>>();
 type Warmup = { ready: Promise<void>; remaining: number; control: CDPSession; close: () => Promise<void> };
@@ -306,9 +307,10 @@ function pageFor(
   base = sut,
 ) {
   const bind = eventHandlers(scoped, ready, context);
+  const visible = (url: string) => address(url, site, sut);
   const handles = {
     context: () => context,
-    url: () => address(page.url(), site, sut),
+    url: () => visible(page.url()),
     routeFromHAR(har: string, opts?: Parameters<Page['routeFromHAR']>[1]) {
       if (!dedicated && opts?.update) throw Error('Unsupported packed page operation: routeFromHAR');
       return page.routeFromHAR(har, dedicated ? opts : { ...opts, update: false });
@@ -316,7 +318,7 @@ function pageFor(
     goto: (path: string, opts?: Parameters<Page['goto']>[1]) =>
       scoped(navigate(page, site, pool, address(new URL(path, base).href, sut, site), opts)),
   };
-  return new Proxy(page, {
+  const facade = new Proxy(page, {
     get(target, key) {
       if (!dedicated && (key === 'request' || key === 'clock'))
         throw Error(`Unsupported packed page operation: ${key}`);
@@ -338,6 +340,8 @@ function pageFor(
       };
     },
   });
+  registerURL(facade, { page, base, visible });
+  return facade;
 }
 function fresh(origin: string) {
   const url = new URL(origin);
