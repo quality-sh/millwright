@@ -595,7 +595,7 @@ async function hook(root: string, path: string) {
   if (typeof callback !== 'function') throw Error(`${relative(process.cwd(), file)}: file must export a single function.`);
   return callback;
 }
-async function setup(config: object & Pick<Config, 'globalSetup' | 'globalTeardown'>, root: string) {
+async function setup(config: object & Pick<Config, 'globalSetup' | 'globalTeardown'>, root: string, signal: AbortSignal) {
   process.env.PLAYWRIGHT_TEST = '1';
   if (v.list) {
     return;
@@ -604,7 +604,11 @@ async function setup(config: object & Pick<Config, 'globalSetup' | 'globalTeardo
     cleanups.push(async () => (await hook(root, path))(config));
   }
   for (const path of [config.globalSetup ?? []].flat()) {
-    const cleanup = await (await hook(root, path))(config);
+    if (signal.aborted) return;
+    const callback = await hook(root, path);
+    if (signal.aborted) return;
+    const cleanup = await callback(config);
+    if (signal.aborted) return;
     if (typeof cleanup === 'function') {
       cleanups.push(() => cleanup());
     }
@@ -654,7 +658,7 @@ async function configure() {
       use: mergedUse(config, p),
     })),
   };
-  return { root, config: browserConfig(config), initialize: () => setup(full, root) };
+  return { root, config: browserConfig(config), initialize: (signal: AbortSignal) => setup(full, root, signal) };
 }
 function configureOptions(config: Config, root: string) {
   if (config.workers !== undefined && !/^-?\d+%?$/.test(String(config.workers)))

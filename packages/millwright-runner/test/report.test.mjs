@@ -907,6 +907,23 @@ test('a global setup timeout runs teardown without starting discovery or duplica
   assert.match(p.read('errors'),/Timed out waiting 0\.5s for the global setup to run/);
 });
 
+test('teardown releasing a timed out setup cannot start another setup hook', t => {
+  const p = project(t);
+  p.write('playwright.config.cjs', `module.exports={globalSetup:['./a.cjs','./b.cjs'],globalTeardown:'./end.cjs'}`);
+  p.write('a.cjs', `require('./b.cjs');module.exports=()=>new Promise(resolve=>global.release=resolve)`);
+  p.write('b.cjs', `module.exports=()=>require('node:fs').appendFileSync('log','late;')`);
+  p.write('end.cjs', `module.exports=async()=>{
+    global.release();
+    await new Promise(resolve=>setImmediate(resolve));
+    require('node:fs').appendFileSync('log','cleanup;');
+  }`);
+  p.write('case.spec.ts', `throw Error('collected after timeout')`);
+  const r = p.run(['--global-timeout=500']);
+  assert.equal(r.status,1);
+  assert.equal(p.read('log'),'cleanup;');
+  assert.match(r.stderr,/Timed out waiting/);
+});
+
 test('global timeout cancels retries and finishes reporters exactly once', (t) => {
   const p = project(t);
   p.write(

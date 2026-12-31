@@ -342,6 +342,7 @@ class Slot {
 }
 let plan: Plan;
 let discovery: Awaited<ReturnType<typeof prepareDiscovery>>;
+const setup = new AbortController();
 const slots = new Map<number, Slot>();
 function outputOwner() {
   const owner = active.getStore(),
@@ -359,7 +360,7 @@ async function loadCatalog(request: CatalogRequest): Promise<Reply> {
   }
   if (request.kind === 'setup') {
     Object.assign(process.env, request.vars);
-    await discovery.initialize();
+    await discovery.initialize(setup.signal);
     return { kind: 'closed' };
   }
   if (request.kind !== 'discover') await discovery.preflight(request.kind === 'resume');
@@ -383,6 +384,7 @@ async function handle(request: Request, seq: number): Promise<Reply> {
     return { kind: 'closed' };
   }
   if (request.kind === 'close' || request.kind === 'drain') {
+    if (request.kind === 'close') setup.abort();
     await Promise.all([...slots.values()].map((s) => s.dispose()));
     slots.clear();
     if (request.kind === 'drain') return { kind: 'closed' };
