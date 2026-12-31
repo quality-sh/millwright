@@ -257,9 +257,23 @@ type Frame = { id: number; titles: string[]; parent?: Frame; error?: unknown; at
 export const stepContext = new AsyncLocalStorage<Frame>();
 export function tracking(owner = active.getStore()) { return !!(owner?.traceEvents || owner?.reportSteps); }
 export const fixtureLocations = new WeakMap<object, ReturnType<typeof caller>>();
+export type FixtureFlags = { scope?: string; auto?: boolean | 'all-hooks-included'; option?: boolean; timeout?: number; title?: string; box?: boolean };
+export function tuple(value: unknown): value is [unknown, FixtureFlags] {
+  return Array.isArray(value) && value.length === 2 && value[1] !== null && typeof value[1] === 'object';
+}
+function registeredValue(value: unknown) {
+  if (!tuple(value)) return value;
+  const flags: FixtureFlags = {};
+  for (const key of ['auto', 'scope', 'option', 'timeout', 'title', 'box'] as const) {
+    const setting = value[1][key];
+    if (setting !== undefined) Reflect.set(flags, key, setting);
+  }
+  return [value[0], flags];
+}
 function locatedFixtures(extra: Values, site = collection.getStore() && caller()) {
   const entries = Object.entries(extra);
-  for (const [, value] of entries) {
+  for (const entry of entries) {
+    const value = entry[1] = registeredValue(entry[1]);
     if (site && value instanceof Object) fixtureLocations.set(value, site);
   }
   return { source: extra, entries, site };
@@ -391,10 +405,11 @@ function readLayers(layers: FixtureLayer[], add: (key: string, value: unknown) =
       const layer = locatedFixtures(source, site);
       for (const [key, value] of layer.entries) add(key, value);
       yield layer;
+      for (const def of Object.values(source)) if (tuple(def)) Reflect.get(def[1], 'option');
     }
   }
   if (validate) validate(registrations());
-  else for (const layer of registrations()) Object.values(layer.source);
+  else for (const layer of registrations()) void layer;
 }
 export function overridesFor(spec: Spec, validate?: (layers: FixtureList) => void) {
   if (spec.overrides) return spec.overrides;
