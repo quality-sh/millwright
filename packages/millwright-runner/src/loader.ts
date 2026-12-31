@@ -155,6 +155,13 @@ function modulePackage(file: string) {
 const compiled = new Map<string, ReturnType<typeof transform>>();
 const loadedSources = new Set<string>();
 const nativeSources = new Set<string>();
+let configURL: string | undefined;
+export async function loadConfig(file: string) {
+  const path = realpathSync(file);
+  nativeSources.add(path);
+  configURL = pathToFileURL(path).href;
+  return (await import(configURL)).default;
+}
 function typeOnly(ts: typeof import('typescript'), node: import('typescript').ImportDeclaration | import('typescript').ExportDeclaration) {
   const clause = ts.isImportDeclaration(node) ? node.importClause : node;
   if (!clause || clause.isTypeOnly) return !!clause;
@@ -394,6 +401,14 @@ const resolveProject: ResolveHookSync = (name, context, next) => {
     throw error;
   }
 };
+function scopedURL(url: string, parent?: string) {
+  if (!parent?.startsWith('file:') || !url.startsWith('file:') || url.includes('/node_modules/')) return url;
+  const slot = new URL(parent).searchParams.get('mw_slot');
+  if (!slot || (slot === '-1' && url === configURL)) return url;
+  const scoped = new URL(url);
+  scoped.searchParams.set('mw_slot', slot);
+  return scoped.href;
+}
 export function install() {
   installSourceLocations(loadedSources);
   return registerHooks({
@@ -423,16 +438,11 @@ export function install() {
         return { url: core, shortCircuit: true };
       }
       const resolved = resolveProject(name, context, next);
-      const result = { ...resolved, ...attributes(resolved.url, context.importAttributes) };
-      const slot = context.parentURL?.startsWith('file:')
-        ? new URL(context.parentURL).searchParams.get('mw_slot')
-        : null;
-      if (slot && result.url.startsWith('file:') && !result.url.includes('/node_modules/')) {
-        const url = new URL(result.url);
-        url.searchParams.set('mw_slot', slot);
-        return { ...result, url: url.href };
-      }
-      return result;
+      return {
+        ...resolved,
+        ...attributes(resolved.url, context.importAttributes),
+        url: scopedURL(resolved.url, context.parentURL),
+      };
     },
   });
 }

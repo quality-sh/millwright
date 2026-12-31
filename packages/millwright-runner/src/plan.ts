@@ -8,12 +8,11 @@ import { createRequire } from 'node:module';
 import { glob } from 'node:fs/promises';
 import { dirname, resolve, relative, basename, sep } from 'node:path';
 import { availableParallelism } from 'node:os';
-import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { minimatch } from 'minimatch';
 import { errorOf, type Spec, type Suite, type Use, type Settings } from './dsl.ts';
 import { clearDirectories, packageRoot } from './output.ts';
-import { collect, source, affected, entryImportErrors, needsNativeCache } from './loader.ts';
+import { collect, source, affected, entryImportErrors, loadConfig, needsNativeCache } from './loader.ts';
 import { configurePaths } from './source-paths.ts';
 import { parameterErrors, workerProfiles } from './fixtures.ts';
 import { environmentSources, prerequisites, stages, workerCapacity } from './projects.ts';
@@ -623,7 +622,7 @@ async function configure() {
   configurePaths(v.tsconfig);
   const file =
     v.config ?? ['ts', 'js', 'mjs', 'cjs', 'mts'].map((ext) => `playwright.config.${ext}`).find((p) => existsSync(p));
-  const loaded = file ? (await import(pathToFileURL(file).href)).default : {};
+  const loaded = file ? await loadConfig(file) : {};
   const config: Config = loaded?.default ?? loaded;
   if (file) validateTimeouts(file, config);
   const root = file ? dirname(resolve(file)) : process.cwd();

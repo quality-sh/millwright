@@ -1384,6 +1384,40 @@ test('relative directory packages use Node main resolution only for static Commo
   assert.match(esm.errors[0].message,/Directory import/);
 });
 
+test('jsconfig cannot replace Node builtins with project files', t => {
+  const p = project(t, {
+    'jsconfig.json':'{"compilerOptions":{"paths":{"path":["./fake.js"]}}}',
+    'fake.js':`export const basename=()=>'wrong';`,
+    'case.spec.js':`import {test,expect} from '@playwright/test';import {basename} from 'path';
+      test('builtin',()=>expect(basename('a/b')).toBe('wrong'));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,1);
+  assert.equal(r.results[0].status,'failed');
+  assert.match(r.results[0].errors[0].message,/Received:.*"b"/);
+});
+
+test('importing the config reuses its original aliases within each worker', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'tsconfig.json':'{"compilerOptions":{"paths":{"alias":["./config-values"]}}}',
+    'tests.json':'{"compilerOptions":{"paths":{"alias":["./test-values"]}}}',
+    'config-values.ts':'export const configValue=17;',
+    'test-values.ts':'export const testValue=42;',
+    'playwright.config.ts':`export {configValue} from 'alias';
+      export const state={count:0};
+      export default {testDir:'./tests',tsconfig:'./tests.json'};`,
+    'tests/case.spec.ts':`import {test,expect} from '@playwright/test';
+      import {configValue,state} from '../playwright.config';
+      import {testValue} from 'alias';
+      const count=++state.count;
+      test('scope',()=>expect([configValue,testValue,count]).toEqual([17,42,1]));`,
+  });
+  const r = p.run('--reporter=json','--repeat-each=2','--workers=1');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.equal(r.results.length,2);
+});
+
 test('TypeScript paths do not redirect JavaScript without allowJs', t => {
   const p = project(t, {
     'package.json':'{}',

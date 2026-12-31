@@ -1,4 +1,5 @@
 import { statSync } from 'node:fs';
+import { isBuiltin } from 'node:module';
 import { basename, dirname, resolve } from 'node:path';
 import { createPathsMatcher, parseTsconfig, type PathsMatcher } from 'get-tsconfig';
 
@@ -37,6 +38,7 @@ function mappings(path: string, seen = new Set<string>()): Mapping[] {
 }
 
 export function mappedPaths(file: string, name: string) {
+  if (isBuiltin(name)) return [];
   const key = override ?? dirname(file);
   let paths = directories.get(key);
   if (!paths) {
