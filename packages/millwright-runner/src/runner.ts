@@ -5,7 +5,8 @@ import { spawnSync } from 'node:child_process';
 import { writeFile, mkdir } from 'node:fs/promises';
 import { checkPath, workerExit } from './dsl.ts';
 import { Worker } from 'node:worker_threads';
-import { join } from 'node:path';
+import { join, relative, sep } from 'node:path';
+import { safeName, shortTitle } from './artifact-names.ts';
 import { stripVTControlCharacters } from 'node:util';
 import { report } from './report.ts';
 import { diagnostic, formatted, testId, type Event, type Test } from './results.ts';
@@ -269,18 +270,17 @@ function identity(job: Group, i: number, parallelIndex: number, retry: number): 
   const workerIndex = workerFor(job, parallelIndex);
   const { title, titlePath, tags, annotations, expectTimeout, location } = job.tests[i];
   const project = projects.get(job.project)!;
-  const file = titlePath[1].replace(/(\.(spec|test))?\.[^.]+$/, '');
+  const entry = job.file.replace(/\.(spec|test)\.([jt]sx?|[cm][jt]s)$/, '');
+  const file = relative(project.testDir, entry).replaceAll(sep, '-');
   const name = [
-    file,
-    ...titlePath.slice(2),
-    job.project,
+    shortTitle(`${file}-${safeName(titlePath.slice(2).join(' '))}`, 60),
+    safeName(job.project),
     retry ? `retry${retry}` : '',
     job.repeat ? `repeat${job.repeat}` : '',
   ]
     .filter(Boolean)
-    .join('-')
-    .replace(/[^\w-]+/g, '-');
-  const base = join(project.outputDir, name.slice(0, 180) || 'test');
+    .join('-');
+  const base = join(project.outputDir, name);
   let outputDir = base;
   while (outputs.has(outputDir)) {
     const count = (outputs.get(base) ?? 0) + 1;

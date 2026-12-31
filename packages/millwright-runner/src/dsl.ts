@@ -7,7 +7,7 @@ import { parentPort } from 'node:worker_threads';
 import { mkdirSync, lstatSync } from 'node:fs';
 import { copyFile } from 'node:fs/promises';
 import { expect } from './expect.ts';
-import { dirname, resolve, sep, parse, relative, isAbsolute } from 'node:path';
+import { dirname, resolve, sep, parse, relative, isAbsolute, join } from 'node:path';
 import type { BrowserContextOptions, LaunchOptions } from 'playwright-core';
 
 export type Values = Record<string, unknown>;
@@ -374,7 +374,15 @@ export class ActiveTest {
     }
   }
   outputPath(...parts: string[]) {
-    return parts.join('') ? inside(this.outputDir, ...parts) : this.outputDir;
+    const joined = join(...parts);
+    const path = resolve(this.outputDir, joined);
+    if (path === this.outputDir) {
+      checkPath(path);
+      return path;
+    }
+    if (!path.startsWith(this.outputDir + sep))
+      throw Error(`The outputPath is not allowed outside of the parent directory. Please fix the defined path.\n\n\toutputPath: ${joined}`);
+    return inside(this.outputDir, joined);
   }
   private copies = 0;
   addAttachment(item: Attachment) {

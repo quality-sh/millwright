@@ -1049,6 +1049,39 @@ test('sanitized snapshot names keep separate failure evidence even after path pr
   assert.equal(p.read('test-results/case-clash/a-b-1-actual.txt'),'second');
 });
 
+test('output directories retain Unicode and shorten the entry and title before adding worker suffixes', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'playwright.config.ts':`export default {name:'Web_Kit',repeatEach:2};`,
+    'one_2.spec.ts': `import {test} from '@playwright/test';
+      import {appendFileSync} from 'node:fs';
+      import {basename} from 'node:path';
+      for(const title of ['こんにちは世界','Trim '+ 'a'.repeat(101) +' end']) test(title,({},info)=>{
+        appendFileSync('seen',basename(info.outputDir)+'\\n');
+      });`,
+  });
+  const r = p.run('--reporter=json','--workers=1');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  const long = 'one_2-Trim-aaaaaaaaaaaaaaa-4f99e-aaaaaaaaaaaaaaaaaaaaaaa-end-Web-Kit';
+  assert.deepEqual(p.read('seen').trim().split('\n').sort(),[
+    'one_2-こんにちは世界-Web-Kit','one_2-こんにちは世界-Web-Kit-repeat1',long,long+'-repeat1',
+  ].sort());
+});
+
+test('outputPath joins segments before checking containment and identifies the rejected path', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test,expect} from '@playwright/test';
+      test('paths',({},info)=>{
+        expect(()=>info.outputPath('..','foo')).toThrow(
+          'The outputPath is not allowed outside of the parent directory. Please fix the defined path.\\n\\n\\toutputPath: ../foo');
+        expect(info.outputPath('a','..')).toBe(info.outputDir);
+        expect(info.outputPath('a','/b')).toBe(info.outputDir+'/a/b');
+      });`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.results[0]?.errors));
+});
+
 test('renaming a native assignment error preserves the mapped position', t => {
   const p = project(t,{
     'package.json':'{"type":"commonjs"}',
