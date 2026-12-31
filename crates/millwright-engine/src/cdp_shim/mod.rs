@@ -273,12 +273,38 @@ mod regression {
         q.event(&json!({"id":frame["id"]}));
         assert_eq!(q.next().unwrap()["id"], 1);
     }
+    // @provenance verification: examples
+    // @provenance rule: rule_mw_render_callbacks
+    #[tokio::test(start_paused = true)]
+    async fn slow_animation_keeps_the_browser_frame_slot_until_ack() {
+        let mut q = Scheduler::default();
+        q.event(&json!({"method":"Target.attachedToTarget","params":{"sessionId":"a","targetInfo":{"type":"page"}}}));
+        q.tick();
+        let frame = q.next().unwrap();
+        q.queue(cmd("b", "HeadlessExperimental.beginFrame", 2));
+        advance(Duration::from_secs(10)).await;
+        q.tick();
+        assert!(q.next().is_none());
+        q.complete(frame["id"].as_i64().unwrap());
+        assert_eq!(q.next().unwrap()["id"], 2);
+        advance(Duration::from_secs(10)).await;
+        q.tick();
+        assert!(q.next().is_none());
+        q.complete(2);
+        assert_eq!(q.next().unwrap()["sessionId"], "a");
+    }
     #[tokio::test(start_paused = true)]
     async fn watchdog_and_busy_reply_do_not_release_capture() {
         let mut q = Scheduler::default();
         q.queue(cmd("a", "Page.captureScreenshot", 3));
         let first = q.next().unwrap();
         advance(Duration::from_millis(501)).await;
+        q.tick();
+        assert!(q.next().is_none());
+        q.event(
+            &json!({"id":first["id"],"error":{"code":-32000,"message":"Another frame is pending"}}),
+        );
+        assert!(q.next().is_none());
         q.tick();
         let retry = q.next().unwrap();
         assert_eq!(retry["method"], "HeadlessExperimental.beginFrame");
@@ -296,18 +322,20 @@ mod regression {
     #[tokio::test(start_paused = true)]
     async fn stalled_target_yields() {
         let mut q = Scheduler::default();
-        for sid in ["a", "a", "b"] {
-            q.queue(cmd(sid, "Page.captureScreenshot", 1));
-        }
+        q.queue(cmd("a", "Page.captureScreenshot", 1));
         let first = q.next().unwrap();
         advance(Duration::from_secs(2)).await;
         q.tick();
+        assert_eq!(q.queue(cmd("b", "Runtime.evaluate", 2)).unwrap()["id"], 2);
+        q.queue(cmd("b", "Page.captureScreenshot", 3));
+        assert!(q.next().is_none());
+        q.detach("a");
         let next = q.next().unwrap();
         assert_eq!(next["sessionId"], "b");
         q.complete(first["id"].as_i64().unwrap());
         assert!(q.next().is_none());
-        q.detach("b");
-        assert!(q.next().is_some());
+        q.complete(next["id"].as_i64().unwrap());
+        assert_eq!(q.next().unwrap()["id"], 3);
     }
     #[tokio::test(start_paused = true)]
     async fn finite_animation() {

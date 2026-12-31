@@ -16,6 +16,9 @@ function gpuDiagnostic(message: string) {
 }
 
 function diagnostic(line: string) {
+  if (/^\[[\d:/.+-]+:ERROR:(?:content\/gpu\/)?gpu_child_thread\.cc[:(]\d{1,7}\)?\] Mojo error in GPU process: Received bad user message: Got overlapping IssueExternalBeginFrame\b/.test(line)) {
+    return { event: 'gpu-frame-overlap' };
+  }
   const gpu = /^\[[\d:/.+-]+:(?:ERROR|WARNING):(?:content\/browser\/gpu\/)?gpu_process_host\.cc[:(]\d{1,7}\)?\] /.exec(line);
   if (gpu) return gpuDiagnostic(line.slice(gpu[0].length));
   const signal = /^Received signal (\d+)/.exec(line);

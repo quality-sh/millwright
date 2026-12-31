@@ -121,6 +121,42 @@ test('Chrome pipe EOF preserves the child exit status before notifying Playwrigh
   assert.ok(events.some(r => r.event === 'chrome-exit' && r.code === 42 && r.signal === null), JSON.stringify(events));
 });
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_render_callbacks
+test('a slow animation frame cannot crash the GPU when a sibling requests a frame', native, async t => {
+  const supervisor = new Supervisor();
+  t.after(() => supervisor.close());
+  const {port1, port2} = new MessageChannel();
+  t.after(() => port1.close());
+  const ready = once(port1, 'message');
+  await supervisor.serve({key: 'frames', options: {}, port: port2});
+  const [{endpoint}] = await ready;
+  const browser = await chromium.connect(endpoint);
+  t.after(() => browser.close());
+  const {server} = await supervisor.roots.get('frames').ready;
+  const errors = [];
+  const lines = createInterface({input: server.process().stderr});
+  lines.on('line', line => {
+    if (/Got overlapping IssueExternalBeginFrame|GPU process exited unexpectedly/.test(line)) errors.push(line);
+  });
+  const session = await browser.newBrowserCDPSession();
+  const gpu = async () => (await session.send('SystemInfo.getProcessInfo')).processInfo.find(p => p.type === 'GPU').id;
+  const [slow, sibling] = await Promise.all([browser.newPage(), browser.newPage()]);
+  const original = await gpu();
+  const entered = slow.waitForEvent('console', m => m.text() === 'frame started');
+  const rendering = slow.evaluate(() => new Promise(resolve => requestAnimationFrame(() => {
+    console.log('frame started');
+    const end = performance.now() + 900;
+    while (performance.now() < end) document.body.offsetWidth;
+    resolve('done');
+  })));
+  await entered;
+  const callback = sibling.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve('ready'))));
+  assert.deepEqual(await Promise.all([rendering, callback]), ['done', 'ready']);
+  assert.deepEqual(errors, []);
+  assert.equal(await gpu(), original);
+});
+
 test('a GPU process exit is recorded even when the Chromium browser survives', native, async t => {
   const dir = await mkdtemp(resolve('mw-events-'));
   const path = dir + '/events';
@@ -171,6 +207,8 @@ test('browser diagnostics distinguish an unexpected exit from a last-client shut
     const closed = once(server, 'close');
     if (key === 'crash') {
       child.stderr.emit('data', Buffer.from(
+        '[123:ERROR:content/gpu/gpu_child_thread.cc:69] Mojo error in GPU process: Received bad user message: Got overlapping IssueExternalBeginFrame secret\n' +
+        '[123:ERROR:CONSOLE:1] Mojo error in GPU process: Received bad user message: Got overlapping IssueExternalBeginFrame secret\n' +
         '[123:ERROR:content/browser/gpu/gpu_process_host.cc:1029] GPU process launch failed: error_code=-12 secret\n' +
         '[123:ERROR:content/browser/gpu/gpu_process_host.cc:631] GPU process failed to initialize. secret\n' +
         '[123:WARNING:content/browser/gpu/gpu_process_host.cc:1057] Reinitialized the GPU process after a crash. secret\n' +
@@ -187,6 +225,7 @@ test('browser diagnostics distinguish an unexpected exit from a last-client shut
   assert.ok(rows.every(r=>Number.isInteger(r.at) && r.pid > 0));
   assert.ok(rows.some(r=>r.event==='fatal' && r.source==='file.cc' && r.line===22));
   assert.deepEqual(rows.filter(r => r.event.startsWith('gpu-')).map(r => [r.event, r.code]), [
+    ['gpu-frame-overlap', undefined],
     ['gpu-launch-failed', -12], ['gpu-init-failed', undefined], ['gpu-restarted', undefined],
   ]);
   assert.ok(rows.some(r=>r.event==='chrome-signal' && r.signal===6));

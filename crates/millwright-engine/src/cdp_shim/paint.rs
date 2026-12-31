@@ -6,7 +6,6 @@ struct Flight {
     barrier: bool,
     id: i64,
     session: String,
-    deadline: Instant,
 }
 struct Job {
     ticks: u8,
@@ -109,31 +108,24 @@ impl BrowserBeginFrameScheduler {
             || !self.deferred.is_empty()
             || self.pages.values().any(Activity::active)
     }
-    fn retry(&mut self, busy: bool) {
+    fn defer_busy_frame(&mut self) {
         let flight = self.flight.take().unwrap();
         let sid = flight.session;
         if flight.barrier {
             self.queues.get_mut(&sid).unwrap()[0].ticks += 1;
             self.ready.retain(|s| s != &sid);
-            if busy {
-                self.deferred.push(sid);
-            } else {
-                self.ready.push_back(sid);
-            }
+            self.deferred.push(sid);
         }
     }
     pub fn reply(&mut self, id: i64, busy: bool) {
         if busy && self.flight.as_ref().is_some_and(|f| f.id == id) {
-            self.retry(true);
+            self.defer_busy_frame();
         }
         self.complete(id);
     }
     pub fn tick(&mut self) {
         let now = Instant::now();
         self.ready.extend(self.deferred.drain(..));
-        if self.flight.as_ref().is_some_and(|f| f.deadline <= now) {
-            self.retry(false);
-        }
         for (sid, a) in &mut self.pages {
             a.animations.retain(|_, t| *t > now);
             if a.active()
@@ -275,6 +267,7 @@ impl BrowserBeginFrameScheduler {
         None
     }
     // @provenance rule: rule_mw_render_capture
+    // @provenance rule: rule_mw_render_callbacks
     pub fn next(&mut self) -> Option<Command> {
         if self.flight.is_some() {
             return None;
@@ -319,7 +312,6 @@ impl BrowserBeginFrameScheduler {
                 barrier,
                 id: message["id"].as_i64()?,
                 session: sid,
-                deadline: Instant::now() + Duration::from_millis(500),
             });
         }
         Some(message)
