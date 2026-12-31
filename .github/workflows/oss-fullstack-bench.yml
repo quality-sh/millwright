@@ -75,8 +75,10 @@ jobs:
             timeout 35 tail --pid="$pid" -f /dev/null || kill -KILL "$pid" || true
           fi
           rm -f "$RUNNER_TEMP/mw-password"
+          sudo systemctl stop nginx || true
           sudo systemctl stop mw-cart.service || true
-          docker rm -fv grafana maria
+          rm -rf -- "$RUNNER_TEMP/mw-shop"
+          docker rm -fv grafana maria || true
   bench-runner:
     runs-on: ubuntu-24.04
     timeout-minutes: 200

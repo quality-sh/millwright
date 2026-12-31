@@ -4,7 +4,8 @@ cd "$RUNNER_TEMP"
 password=$(cat mw-password)
 echo "::add-mask::$password"
 if [[ $cell != 16-stock && $cell != 1-stock ]]; then
-  sudo systemctl stop nginx mw-cart.service
+  sudo systemctl stop nginx
+  sudo systemctl stop mw-cart.service || test "$(systemctl show -p LoadState --value mw-cart.service)" = not-found
   docker rm -fv grafana maria
   rm -rf -- mw-shop
 fi
@@ -41,17 +42,24 @@ mv mw-shop/root/cart/install mw-shop/installer
 sudo systemd-run --quiet --collect --unit=mw-cart --uid="$(id -u)" --gid="$(id -g)" \
   --setenv=PHP_CLI_SERVER_WORKERS=16 /usr/bin/php8.3 -d "session.save_path=$PWD/mw-shop/sessions" \
   -S 127.0.0.1:3200 -t "$PWD/mw-shop/root"
+php=$(systemctl show -p InvocationID --value mw-cart.service)
+[[ $php =~ ^[0-9a-f]{32}$ ]]
+printf 'add_header X-MW-PHP %s;\nadd_header Cache-Control "private, no-store";\n' "$php" |
+  sudo tee /etc/nginx/mw-cart >/dev/null
 printf 'add_header X-MW-Site %s;\nadd_header Cache-Control "private, no-store";\n' "$site" |
   sudo tee /etc/nginx/mw-site >/dev/null
 sudo systemctl start nginx
 curl -fsS --retry 30 --retry-all-errors --retry-delay 1 http://127.0.0.1:3000/api/health | jq -e '.database=="ok" and .version=="12.4.0"'
-curl -fsS http://127.0.0.1:3000/cart/ | grep -i 'Your Store' > /dev/null
+curl -fsS --retry 30 --retry-all-errors --retry-delay 1 --max-time 10 \
+  http://127.0.0.1:3000/cart/ -o mw-shop/home
+grep -qi 'Your Store' mw-shop/home
 sudo systemctl is-active --quiet mw-cart.service
+test "$(systemctl show -p InvocationID --value mw-cart.service)" = "$php"
 volume() {
   docker inspect "$1" | jq -er --arg path "$2" '.[0].Mounts[] | select(.Destination==$path and .Type=="volume") | .Name'
 }
 jq -n --arg cell "$cell" --arg boot "$(cat /proc/sys/kernel/random/boot_id)" \
   --arg attempt "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --arg commit "$GITHUB_SHA" \
-  --arg grafana "$grafana" --arg maria "$maria" --arg site "$(cat mw-shop/site)" \
+  --arg grafana "$grafana" --arg maria "$maria" --arg site "$(cat mw-shop/site)" --arg php "$php" \
   --arg sqlite "$(volume "$grafana" /var/lib/grafana)" --arg mysql "$(volume "$maria" /var/lib/mysql)" \
   '$ARGS.named' > "$cell.ready"

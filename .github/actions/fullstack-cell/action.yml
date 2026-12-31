@@ -20,6 +20,7 @@ runs:
         if-no-files-found: error
     - shell: bash
       env:
+        CF_BENCH_AUTH: ''
         GH_TOKEN: ${{ github.token }}
         CELL: ${{ inputs.cell }}
         SIDE: ${{ github.job == 'app-host' && 'app' || 'runner' }}
@@ -31,6 +32,8 @@ runs:
       run: bash bench/fullstack/run.sh "$CELL"
     - if: github.job == 'bench-runner'
       uses: actions/upload-artifact@v4
+      env:
+        CF_BENCH_AUTH: ''
       with:
         name: complete-${{ github.run_attempt }}-${{ inputs.cell }}
         path: /tmp/mw-results/${{ inputs.cell }}.ready
