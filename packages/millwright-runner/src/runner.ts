@@ -176,10 +176,11 @@ function nextIndex(group: Group, i: number) {
 }
 const projects = new Map<string, Plan['projects'][number]>();
 const outputs = new Map<string, number>();
-const indices = new Map<number, number>();
+const indices = new Map<number, { key: string; index: number }>();
 function identity(job: Group, i: number, parallelIndex: number, retry: number): Identity {
-  const workerIndex = indices.get(parallelIndex) ?? worker++;
-  indices.set(parallelIndex, workerIndex);
+  const previous = indices.get(parallelIndex);
+  const workerIndex = previous?.key === job.workerKey ? previous.index : worker++;
+  indices.set(parallelIndex, { key: job.workerKey, index: workerIndex });
   const { title, titlePath, tags, annotations, expectTimeout, line, column } = job.tests[i];
   const project = projects.get(job.project)!;
   const file = titlePath[1].replace(/(\.(spec|test))?\.[^.]+$/, '');

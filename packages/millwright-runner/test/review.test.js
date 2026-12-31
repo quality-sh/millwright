@@ -717,6 +717,58 @@ test('strict entry points and launch server lifecycle', (t) => {
   const r = p.run('--strict-isolation', '--reporter=json', '--timeout=4000');
   assert.equal(r.code, 0, JSON.stringify(r.results));
 });
+test('worker fixture groups reuse compatible files and restart incompatible workers in one slot', t => {
+  const p = project(t, {
+    'a.test.ts': `import {test, expect} from '@playwright/test';
+      let touched = false;
+      test('base', () => { touched = true; });
+      const worker = test.extend({value: ['one', {scope:'worker'}]});
+      const changed = worker.extend({value: 'two'});
+      worker('extended', ({value}, info) => {
+        expect(value).toBe('one');
+        expect(touched).toBe(false);
+        expect(process.env.TEST_WORKER_INDEX).toBe(String(info.workerIndex));
+      });
+      changed('override', ({value}) => expect(value).toBe('two'));
+      worker('same', ({value}) => expect(value).toBe('one'));`,
+    'b.test.ts': `import {test} from '@playwright/test';
+      test.extend({unit:1})('local', ({unit}) => test.expect(unit).toBe(1));`,
+  });
+  const report = p.run('--workers=1', '--reporter=json');
+  assert.equal(report.code, 0, JSON.stringify(report.results));
+  assert.deepEqual(report.results.map(r => [r.title, r.workerIndex, r.parallelIndex]), [
+    ['base', 0, 0], ['local', 0, 0], ['extended', 1, 0], ['same', 1, 0], ['override', 2, 0],
+  ]);
+});
+
+test('parallel siblings do not join an earlier default group with the same fixtures', t => {
+  const p = project(t, {
+    'a.test.ts': `import {test} from '@playwright/test';
+      test('regular', () => {});
+      test.describe.parallel('parallel', () => {
+        test('first', () => {});
+        test('second', () => {});
+      });`,
+  });
+  const report = p.run('--workers=3', '--reporter=json');
+  assert.equal(report.code, 0, JSON.stringify(report.results));
+  assert.equal(new Set(report.results.map(r => r.parallelIndex)).size, 3);
+});
+
+test('each repeat starts a fresh worker even on the same parallel slot', t => {
+  const p = project(t, {
+    'a.test.ts': `import {test, expect} from '@playwright/test';
+      let visits = 0;
+      test('repeat', ({}, info) => {
+        expect(visits++).toBe(0);
+        expect(info.workerIndex).toBe(info.repeatEachIndex);
+      });`,
+  });
+  const report = p.run('--workers=1', '--repeat-each=2', '--reporter=json');
+  assert.equal(report.code, 0, JSON.stringify(report.results));
+  assert.deepEqual(report.results.map(r => r.workerIndex), [0, 1]);
+});
+
 test('relative selection, NodeNext, CJS reporter, setup and worker reuse', (t) => {
   const spec = `import {test} from '../helper.js';test('live',({shared})=>{if(!shared)throw Error('missing')})`;
   const p = project(t, {

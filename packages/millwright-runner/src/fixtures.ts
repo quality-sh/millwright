@@ -493,7 +493,33 @@ type Flags = { scope?: string; auto?: boolean | 'all-hooks-included'; option?: b
 function tuple(value: unknown): value is [unknown, Flags] {
   return Array.isArray(value) && value.length === 2 && value[1] !== null && typeof value[1] === 'object';
 }
-const builtinNames = new Set(Object.keys(builtins({})));
+const builtinDefinitions = new Map(Object.entries(builtins({})));
+function workerFixture(name: string, first: unknown) {
+  const definition = builtinDefinitions.has(name) ? builtinDefinitions.get(name) : first;
+  return tuple(definition) && definition[1].scope === 'worker';
+}
+export function workerProfiles() {
+  const identities = new Map<unknown, number>();
+  function identity(definition: unknown) {
+    const value = tuple(definition) ? definition[0] : definition;
+    if (!identities.has(value)) identities.set(value, identities.size);
+    return identities.get(value)!;
+  }
+  return (spec: Spec) => {
+    const layers = new Map(spec.definitions);
+    for (const suite of spec.suites) {
+      for (const [name, value] of Object.entries(suite.use)) {
+        layers.set(name, [...(layers.get(name) ?? []), value]);
+      }
+    }
+    const profile = [];
+    for (const name of [...layers.keys()].sort()) {
+      const stack = layers.get(name)!;
+      if (workerFixture(name, stack[0])) profile.push([name, stack.map(identity)]);
+    }
+    return JSON.stringify(profile);
+  };
+}
 export function parameterErrors(files: Map<string, Spec[]>) {
   const errors: Error[] = [];
   const checked = new Set<object>();
@@ -522,7 +548,7 @@ export function parameterErrors(files: Map<string, Spec[]>) {
       for (const stack of spec.definitions.values()) stack.forEach(def => checkFactory(def, site));
       for (const suite of spec.suites) Object.values(suite.use).forEach(def => checkFactory(def, site));
       for (const name of parameters(spec.body, site)) {
-        if (builtinNames.has(name) || spec.definitions.has(name) || spec.suites.some(s => Object.hasOwn(s.use, name))) continue;
+        if (builtinDefinitions.has(name) || spec.definitions.has(name) || spec.suites.some(s => Object.hasOwn(s.use, name))) continue;
         report(`Test has unknown parameter "${name}".`, site);
       }
     }

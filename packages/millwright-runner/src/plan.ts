@@ -13,7 +13,7 @@ import { parseArgs } from 'node:util';
 import { minimatch } from 'minimatch';
 import type { Spec, Use, Settings } from './dsl.ts';
 import { collect, source, configurePaths, affected } from './loader.ts';
-import { parameterErrors } from './fixtures.ts';
+import { parameterErrors, workerProfiles } from './fixtures.ts';
 export type Case = ReturnType<typeof metadata> & {
   index: number;
   retries: number;
@@ -25,6 +25,7 @@ export type Case = ReturnType<typeof metadata> & {
   serial: number;
 };
 export type Group = {
+  workerKey: string;
   retry?: number;
   file: string;
   key: string;
@@ -332,13 +333,13 @@ function parallelized(project: Project, spec: Spec) {
 function prerequisite(project: Project) {
   return project.cleanup || project.dependency;
 }
-function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], focused: boolean) {
+function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], focused: boolean, profile: (spec: Spec) => string) {
   const groups: Group[] = [];
   const { id } = project;
-  const serials = new Map<object, Group>();
-  let normal: Group | undefined;
-  function group(index: number) {
+  const shared = new Map<string, Group>();
+  function group(index: number, workerKey: string) {
     const g: Group = {
+      workerKey,
       file,
       key: `${id}:${relative(project.rootDir ?? process.cwd(), file)}#${repeat}:${index}`,
       tests: [],
@@ -363,15 +364,10 @@ function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], 
     const suite = spec.suites.find((s) => s.settings.mode === 'serial');
     const serial = suite ? specs.findIndex((s) => s.suites.includes(suite)) : -1;
     const parallel = parallelized(project, spec);
-    let target: Group;
-    if (!parallel) {
-      target = normal ??= group(index);
-    } else if (suite) {
-      target = serials.get(suite) ?? group(index);
-      serials.set(suite, target);
-    } else {
-      target = group(index);
-    }
+    const workerKey = `${phase}:${repeat}:${profile(spec)}`;
+    const key = `${workerKey}:${parallel ? serial : 'default'}`;
+    const target = shared.get(key) ?? group(index, workerKey);
+    if (!parallel || suite) shared.set(key, target);
     target.tests.push(testCase(index, spec, data, config, serial));
   }
   return groups;
@@ -661,7 +657,8 @@ export async function discover(): Promise<Plan> {
   }
 }
 function selectJobs(jobs: Job[], initial: Map<string, Spec[]>, focused: boolean) {
-  const create = (job: Job) => groupsFor(job, initial.get(job.file) ?? [], focused);
+  const profile = workerProfiles();
+  const create = (job: Job) => groupsFor(job, initial.get(job.file) ?? [], focused, profile);
   const groups = jobs.flatMap(create);
   const prerequisites = new Set(jobs.filter((j) => prerequisite(j.project)).map((j) => j.phase));
   if (groups.some((g) => !prerequisites.has(g.phase))) {
@@ -683,7 +680,8 @@ async function collectPlan(config: Config, root: string) {
   if (focused && (config.forbidOnly || v['forbid-only'])) {
     throw Error('Focused tests forbidden');
   }
-  const groups = shard(selectJobs(jobs, initial, focused), config);
+  const byWorker = Map.groupBy(selectJobs(jobs, initial, focused), group => group.workerKey);
+  const groups = shard([...byWorker.values()].flat(), config);
   if (!groups.length && !v['pass-with-no-tests'] && !v['only-changed'] && !v.shard && !config.shard) {
     throw Error(
       'No tests found' +
