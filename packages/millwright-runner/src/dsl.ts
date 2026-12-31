@@ -73,7 +73,10 @@ export class TimeBudget {
     return this.expired || (this.limit > 0 && this.elapsed >= this.limit);
   }
   get duration() {
-    return this.elapsed;
+    return this.elapsed + (this.start === undefined ? 0 : performance.now() - this.start);
+  }
+  get remaining() {
+    return this.limit ? Math.max(1, Math.ceil(this.limit - this.duration)) : 0;
   }
   slow() {
     this.setTimeout(this.limit * 3);
@@ -98,13 +101,12 @@ export class TimeBudget {
     this.rearm = () => {
       clearTimeout(this.timer);
       if (!this.limit || this.start === undefined) return;
-      const remaining = this.limit - this.elapsed - (performance.now() - this.start);
       this.timer = setTimeout(() => {
         this.expired = true;
         const error = new Deadline(describe(this.limit), this.limit);
         if (site) error.stack = `${error}\n    at ${site.file}:${site.line}:${site.column}`;
         timeout.reject(error);
-      }, Math.ceil(remaining));
+      }, this.remaining);
     };
     this.resume();
     try {
@@ -242,6 +244,11 @@ export class ActiveTest {
   }
   deadline = Promise.withResolvers<never>();
   private separate?: TimeBudget;
+  get remaining() {
+    const budget = this.separate ?? this.teardown;
+    if (budget) return budget.remaining;
+    return this.timeout ? Math.max(1, Math.ceil(this.timeout + this.budgetStart - performance.now())) : 0;
+  }
   async independent<T>(fn: () => Promise<T>, timeout: number | TimeBudget) {
     const start = performance.now(), running = !!this.timer;
     const outer = this.separate;
@@ -283,7 +290,7 @@ export class ActiveTest {
           if (site) error.stack = `${error}\n    at ${site.file}:${site.line}:${site.column}`;
           this.deadline.reject(error);
         },
-        Math.ceil(ms + this.budgetStart - performance.now()),
+        this.remaining,
       );
     }
   }

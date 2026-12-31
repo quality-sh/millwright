@@ -269,6 +269,18 @@ test('suite hook deadlines do not replace the timeout visible through testInfo',
   const r = p.run();
   assert.equal(r.code,0,JSON.stringify(r.results));
 });
+test('toPass uses the active hook deadline while testInfo exposes the test timeout', t => {
+  const p = project(t, `
+    test.describe.configure({timeout:100});
+    test.beforeAll(async({},info)=>{
+      expect(info.timeout).toBe(100);
+      let n=0;
+      await expect(()=>expect(++n).toBe(2)).toPass({intervals:[300]});
+    });
+    test('body',()=>{});`, '{timeout:1500}');
+  const r = p.run();
+  assert.equal(r.code,0,JSON.stringify(r.results));
+});
 test('worker fixture and separately timed fixture keep their setup budgets for teardown', t => {
   for (const flags of ["scope:'worker'",'timeout:300']) {
     const p = project(t, `

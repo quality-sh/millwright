@@ -253,7 +253,7 @@ function method(
   if (key === 'toPass' && typeof subject === 'function') {
     return (options: object = {}) =>
       Reflect.apply(Reflect.get(receiver, key), receiver, [
-        { timeout: Math.max(1, info().timeout - info().duration), ...info().project.toPass, ...options },
+        { timeout: info().remaining, ...info().project.toPass, ...options },
       ]);
   }
   if (key === 'toBeOK' && check) {
