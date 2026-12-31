@@ -1,8 +1,8 @@
 import { Module, registerHooks, createRequire, findPackageJSON, type ResolveHookSync } from 'node:module';
 import { compileFunction, constants } from 'node:vm';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { dirname, resolve, isAbsolute, extname, relative } from 'node:path';
-import { statSync, readFileSync } from 'node:fs';
+import { dirname, resolve, isAbsolute, extname, relative, sep } from 'node:path';
+import { lstatSync, realpathSync, statSync, readFileSync } from 'node:fs';
 import { getTsconfig, createPathsMatcher, parseTsconfig } from 'get-tsconfig';
 import { parse, tokenizer } from 'acorn';
 import { transform as transpile } from 'sucrase';
@@ -11,6 +11,8 @@ import { installSourceLocations } from './results.ts';
 import './entry.ts';
 const entry = new URL('./entry.' + import.meta.url.split('.').at(-1), import.meta.url).href;
 const core = new URL('./browser.' + import.meta.url.split('.').at(-1), import.meta.url).href;
+const playwrightTest = import.meta.resolve('@playwright/test');
+const jsxRuntime = createRequire(playwrightTest).resolve('playwright/jsx-runtime');
 import './browser.ts';
 const matchers = new Map<string, ReturnType<typeof createPathsMatcher>>();
 let tsconfig: string | undefined;
@@ -209,7 +211,7 @@ function compileSource(file: string, text: string, transforms: ('typescript' | '
   try {
     return transpile(text, {
       transforms, disableESTransforms: true, filePath: file, preserveDynamicImport: true,
-      jsxRuntime: 'automatic', jsxImportSource: 'playwright', production: true,
+      jsxRuntime: 'automatic', jsxImportSource: 'millwright:playwright', production: true,
     }).code;
   } catch (error) {
     const loc = syntaxLocation(error);
@@ -293,20 +295,62 @@ function catalogSource(file: string) {
     return { format: 'commonjs', source: readFileSync(file, 'utf8'), shortCircuit: true };
   return local;
 }
+const linkedModules = new Set<string>();
+function linkedPackage(file: string, pkg: string) {
+  for (const dir of createRequire(file).resolve.paths(pkg) ?? []) {
+    const link = resolve(dir, pkg);
+    const stat = lstatSync(link, { throwIfNoEntry: false });
+    if (!stat) continue;
+    if (!stat.isSymbolicLink()) return;
+    const root = realpathSync(link);
+    if (root.split(sep).includes('node_modules')) return;
+    const manifest = resolve(root, 'package.json');
+    if (statSync(manifest, { throwIfNoEntry: false }) && JSON.parse(readFileSync(manifest, 'utf8')).exports != null) return;
+    return root;
+  }
+}
+function linkedSubpath(file: string, name: string) {
+  const parts = name.split('/');
+  const depth = name.startsWith('@') ? 2 : 1;
+  if (parts.length <= depth || /[:#?\\]/.test(name) || parts.some(part => !part || part === '.' || part === '..')) return;
+  const root = linkedPackage(file, parts.slice(0, depth).join('/'));
+  if (!root) return;
+  const path = resolve(root, ...parts.slice(depth)) + '.ts';
+  if (statSync(path, { throwIfNoEntry: false })?.isFile()) return realpathSync(path);
+}
+function missingImport(file: string, name: string, require: boolean) {
+  if (!require) {
+    const emitted = compiled.get(file)?.source;
+    if (!emitted || !(linkedModules.has(file) || commonPathBindings(file)) || !importLocation(file, name, emitted)) return;
+  }
+  if (name.startsWith('.')) {
+    if (!require) createRequire(file).resolve(name);
+    return;
+  }
+  const linked = linkedSubpath(file, name);
+  if (linked) {
+    linkedModules.add(linked);
+    track(file, linked, name);
+  }
+  return linked;
+}
 function missingModule(error: unknown) {
-  return error instanceof Error && 'code' in error && error.code === 'ERR_MODULE_NOT_FOUND';
+  return error instanceof Error && 'code' in error && (error.code === 'ERR_MODULE_NOT_FOUND' || error.code === 'MODULE_NOT_FOUND');
 }
 const resolveProject: ResolveHookSync = (name, context, next) => {
+  if (name === 'millwright:playwright/jsx-runtime') {
+    return new Set(context.conditions).has('import')
+      ? next('playwright/jsx-runtime', { ...context, parentURL: playwrightTest })
+      : next(jsxRuntime, context);
+  }
   const parent = context.parentURL;
   const path = project(name, parent);
   try {
     return next(path ?? name, context);
   } catch (error) {
-    if (path || !name.startsWith('.') || !parent?.startsWith('file:') || !missingModule(error)) throw error;
-    const file = fileURLToPath(parent);
-    const emitted = compiled.get(file)?.source;
-    if (emitted && commonPathBindings(file) && importLocation(file, name, emitted))
-      createRequire(file).resolve(name);
+    if (path || !parent?.startsWith('file:') || parent.includes('/node_modules/') || !missingModule(error)) throw error;
+    const linked = missingImport(fileURLToPath(parent), name, !new Set(context.conditions).has('import'));
+    if (linked) return next(linked, context);
     throw error;
   }
 };
@@ -424,7 +468,7 @@ export class CommonJS {
   }
 }
 export function needsNativeCache(file: string) {
-  return nativeEntry(file) || affected(file, nativeSources);
+  return nativeEntry(file) || (nativeSources.size > 0 && affected(file, nativeSources));
 }
 function nativeEntry(file: string) {
   return /\.(?:cts|tsx?|jsx)$/.test(file) && localSource(file)?.format === 'commonjs';

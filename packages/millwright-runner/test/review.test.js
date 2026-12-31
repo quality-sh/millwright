@@ -3,15 +3,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { spawnSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { Supervisor } from '../src/engine.ts';
 import { Zip } from '../src/zip.ts';
 import Reporter from '../bench/reporter.cjs';
 
-function project(t, files) {
-  mkdirSync('evidence', { recursive: true });
-  const cwd = mkdtempSync(resolve('evidence/review-'));
+function project(t, files, parent = 'evidence') {
+  mkdirSync(parent, { recursive: true });
+  const cwd = mkdtempSync(resolve(parent,'review-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   for (const [name, data] of Object.entries({ 'package.json':'{"type":"module"}', ...files })) {
     const path = resolve(cwd, name);
@@ -1350,9 +1351,47 @@ test('CommonJS entry imports are checked after file selection and before grep', 
   assert.equal(r.errors[0].message,'Error: test file "a.spec.cjs" should not import test file "b.spec.cjs"');
 });
 
+test('CommonJS loads chained workspace TypeScript subpaths through real package links', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'app/node_modules/@local/.keep':'',
+    'packages/core/node_modules/@local/.keep':'',
+    'packages/core/package.json':'{"name":"@local/core","type":"module"}',
+    'packages/core/src/values.ts':`export {answer} from '@local/shared/src/data.utils';`,
+    'packages/shared/package.json':'{"name":"@local/shared","type":"module"}',
+    'packages/shared/src/data.utils.ts':`export const answer:number=42;`,
+    'app/tests/case.spec.ts':`import {test,expect} from '@playwright/test';
+      import {answer} from '@local/core/src/values';
+      test('linked',()=>expect(answer).toBe(42));`,
+    'app/tests/native.spec.cts':`const {test,expect}=require('@playwright/test');
+      const {answer}=require('@local/core/src/values');
+      test('required',()=>expect(answer).toBe(42));`,
+    'app/tests/module.spec.mts':`import {answer} from '@local/core/src/values';console.log(answer);`,
+    'app/tests/dynamic.spec.ts':`import {test,expect} from '@playwright/test';
+      test('dynamic',async()=>await expect(import('@local/core/src/values')).rejects.toMatchObject({code:'ERR_MODULE_NOT_FOUND'}));`,
+  });
+  symlinkSync(resolve(p.cwd,'packages/core'),resolve(p.cwd,'app/node_modules/@local/core'),'dir');
+  symlinkSync(resolve(p.cwd,'packages/shared'),resolve(p.cwd,'packages/core/node_modules/@local/shared'),'dir');
+  const run = file => p.run('--reporter=json','--workers=1',file);
+  for (const file of ['case.spec.ts','native.spec.cts','dynamic.spec.ts']) {
+    const r = run(file);
+    assert.equal(r.code,0,JSON.stringify([file,r.errors,r.results]));
+    assert.equal(r.results.length,1);
+  }
+  const esm = run('module.spec.mts');
+  assert.equal(esm.code,1);
+  assert.match(esm.errors[0].message,/Cannot find module/);
+  writeFileSync(resolve(p.cwd,'packages/core/package.json'),'{"name":"@local/core","type":"module","exports":{".":"./src/values.ts"}}');
+  const blocked = run('case.spec.ts');
+  assert.equal(blocked.code,1);
+  assert.match(blocked.errors[0].message,/not defined by "exports"/);
+});
+
 test('top-level TSX uses Playwright JSX values without a global React binding', t => {
   const p = project(t, {
     'package.json':'{}',
+    'tsconfig.json':'{"compilerOptions":{"paths":{"playwright/jsx-runtime":["./shadow.ts"]}}}',
+    'shadow.ts':`throw Error('project alias must not replace the generated JSX runtime');`,
     'case.spec.tsx':`import {test,expect} from '@playwright/test';
       const node = <section id="info">Hello <b>world</b></section>;
       test('element',()=>expect(node).toEqual({__pw_type:'jsx',type:'section',props:{
@@ -1378,7 +1417,7 @@ test('required JSX fragments retain CommonJS exports and worker-local state', t 
           children:{__pw_type:'jsx',type:'span',props:{children:'label'}}
         }});
       });`,
-  });
+  }, tmpdir());
   const r = p.run('--reporter=json','--workers=1');
   assert.equal(r.code,0,JSON.stringify([r.errors,r.results]));
   assert.equal(r.results.length,1);
