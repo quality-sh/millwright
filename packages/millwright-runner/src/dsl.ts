@@ -270,14 +270,6 @@ function registeredValue(value: unknown) {
   }
   return [value[0], flags];
 }
-function locatedFixtures(extra: Values, site = collection.getStore() && caller()) {
-  const entries = Object.entries(extra);
-  for (const entry of entries) {
-    const value = entry[1] = registeredValue(entry[1]);
-    if (site && value instanceof Object) fixtureLocations.set(value, site);
-  }
-  return { source: extra, entries, site };
-}
 type FixtureLayer = { source: Values; site?: ReturnType<typeof caller> };
 const fixtureLayers = new WeakMap<object, FixtureLayer[]>();
 function extend(layers: FixtureLayer[], extra: Values) {
@@ -398,13 +390,16 @@ export type Spec = {
   register: (validate?: (layers: FixtureList) => void) => void;
   overrides?: Use;
 };
-export type FixtureList = Iterable<ReturnType<typeof locatedFixtures>>;
+export type FixtureList = Iterable<{ name: string; value: unknown; site?: ReturnType<typeof caller> }>;
 function readLayers(layers: FixtureLayer[], add: (key: string, value: unknown) => void, validate?: (layers: FixtureList) => void) {
   function* registrations() {
     for (const {source, site} of layers) {
-      const layer = locatedFixtures(source, site);
-      for (const [key, value] of layer.entries) add(key, value);
-      yield layer;
+      for (const [name, definition] of Object.entries(source)) {
+        const value = registeredValue(definition);
+        if (site && value instanceof Object) fixtureLocations.set(value, site);
+        add(name, value);
+        yield {name, value, site};
+      }
       for (const def of Object.values(source)) if (tuple(def)) Reflect.get(def[1], 'option');
     }
   }
@@ -413,7 +408,7 @@ function readLayers(layers: FixtureLayer[], add: (key: string, value: unknown) =
 }
 export function overridesFor(spec: Spec, validate?: (layers: FixtureList) => void) {
   if (spec.overrides) return spec.overrides;
-  spec.register();
+  spec.register(validate);
   const entries: [string, unknown][] = [];
   for (const suite of spec.suites) {
     if (!suite.useLayers.length) continue;

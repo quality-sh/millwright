@@ -459,7 +459,14 @@ function expression(fn: Function) {
   const prop = expr.type === 'ObjectExpression' ? expr.properties[0] : undefined;
   return prop?.type === 'Property' ? prop.value : expr;
 }
+const signatures = new WeakMap<Function, string[]>();
 function dependencies(fn: Function, builtin: boolean) {
+  if (builtin) return parseDependencies(fn, true);
+  const names = signatures.get(fn) ?? parseDependencies(fn, false);
+  signatures.set(fn, names);
+  return names;
+}
+function parseDependencies(fn: Function, builtin: boolean) {
   const value = expression(fn);
   if (!value || (value.type !== 'FunctionExpression' && value.type !== 'ArrowFunctionExpression')) {
     return [];
@@ -597,27 +604,33 @@ function fixtureCycles(pool: Map<string, Registration>, report: (message: string
   for (const node of roots) if (!node.boxed) visit(node, false);
   if (!failed) for (const node of roots) if (node.boxed) visit(node, true);
 }
+export function prepareFixtures(spec: Spec) {
+  overridesFor(spec, registrations => {
+    for (const {value} of registrations) {
+      const fn = fixtureValue(value);
+      if (factory(fn)) dependencies(fn, false);
+    }
+  });
+  dependencies(spec.body, false);
+}
 export function parameterErrors(files: Map<string, Spec[]>) {
   const errors: Error[] = [];
+  const invalid = new Set<Function>();
   const pools = new Map<Definitions, Map<string, Registration>>();
-  const signatures = new Map<Function, string[]>();
   function report(message: string, { file, line, column }: ReturnType<typeof caller>) {
     const error = Error(message);
     error.stack = `${error}\n    at ${file}:${line}:${column}`;
     errors.push(error);
   }
-  function parseParameters(fn: Function, site: ReturnType<typeof caller>) {
+  function parameters(fn: Function, site: ReturnType<typeof caller>) {
+    if (invalid.has(fn)) return [];
     try {
       return dependencies(fn, false);
     } catch (error) {
+      invalid.add(fn);
       report(errorOf(error).message, site);
       return [];
     }
-  }
-  function parameters(fn: Function, site: ReturnType<typeof caller>) {
-    const names = signatures.get(fn) ?? parseParameters(fn, site);
-    signatures.set(fn, names);
-    return names;
   }
   function register(pool: Map<string, Registration>, name: string, def: unknown, site: FixtureSite) {
     const base = pool.get(name);
@@ -629,9 +642,7 @@ export function parameterErrors(files: Map<string, Spec[]>) {
   }
   function extendPool(parent: Map<string, Registration>, layers: FixtureList, fallback: FixtureSite) {
     const pool = new Map(parent);
-    for (const layer of layers) {
-      for (const [name, def] of layer.entries) register(pool, name, def, layer.site ?? fallback);
-    }
+    for (const {name, value, site} of layers) register(pool, name, value, site ?? fallback);
     fixtureCycles(pool, report);
     return pool;
   }
