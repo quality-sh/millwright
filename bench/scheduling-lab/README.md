@@ -8,7 +8,9 @@ The [two-VM Grafana trial](grafana-joint.md) loaded the frozen Rust rule
 only for an opt-in benchmark. On the working packed V8 runner, both policies
 passed 387/387 attempts. Joint scheduling increased overlap and took 3.7%
 longer overall. Neither policy reached the requested concurrency.
-Start with the [joint controller](joint/controller.rs) and [paired results](joint.md).
+The [completion feedback experiment](productive.md) retrains width with a
+cost for slowing down individual attempts and tests whether undoing a
+width increase helps. The [joint ranker](joint/controller.rs) stays frozen.
 The Rust module has no external dependencies or Cargo workspace changes.
 The lab's historical loopback and low-width probes are mechanism checks,
 not qualifying Millwright performance benchmarks. For live measurements
@@ -35,6 +37,15 @@ that use raw Actions events need the downloads documented in their
 experiment notes. Run commands in those notes from this directory.
 Some scripts overwrite generated reports; use a scratch checkout for
 reproduction.
+
+## Experiment 12: completion feedback
+
+[Method and results](productive.md) · [Rust rule](productive/controller.rs) ·
+[Paired simulations](productive/report.json)
+
+On 400 new simulated queues the retrained rule finished 24 more suites
+than the previous joint rule. It took 6.1% longer on their common successes.
+Turning off just the rollback check improved simulated wall time by about 1%.
 
 ## Experiment 10: joint discovery of concurrency and job selection
 

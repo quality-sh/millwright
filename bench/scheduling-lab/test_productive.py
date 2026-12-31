@@ -11,6 +11,19 @@ def reading(now, done, width, **changes):
 
 
 class ProductiveTest(unittest.TestCase):
+    def test_replay_distinguishes_rollback_from_a_safety_cut(self):
+        from productive_live import replay
+        samples = [dict(ms=t, passed=done, total=total, active=active, cpu=.4,
+                        memory=mem, age=.1, target=target)
+                   for t, done, total, active, mem, target in
+                   [(6000, 4, 12, 4, .4, 5), (14000, 9, 32, 5, .4, 4),
+                    (15000, 10, 36, 4, .8, 2)]]
+        trace = dict(arm='F', initial=4, cores=4, samples=samples)
+        self.assertEqual(replay(trace, 32), dict(changes=3, rollbacks=1))
+        trace['arm'] = 'H'
+        with self.assertRaisesRegex(ValueError, 'target'):
+            replay(trace, 32)
+
     def test_back_out_a_losing_probe_but_keep_genuine_gains(self):
         for done, expected in [(12, 8), (16, 13)]:
             c = p.Feedback(p.Rule())
