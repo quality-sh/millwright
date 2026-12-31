@@ -3,7 +3,7 @@ use super::{decode, encode, BrowserBeginFrameScheduler};
 use crate::process;
 use anyhow::{bail, ensure, Result};
 use bytes::Bytes;
-use futures_util::{stream, FutureExt, StreamExt};
+use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
@@ -301,21 +301,24 @@ async fn relay_streams(
     let mut clock = time::interval(Duration::from_millis(16));
     clock.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut closing = false;
+    let mut chrome_write_closed = false;
     while !closing || to_pw.bytes != 0 {
         let both_saturated = to_chrome.bytes >= high_water && to_pw.bytes >= high_water;
-        let mut chrome_msg = None;
+        let can_send = !closing && !chrome_write_closed;
         tokio::select! {
-            result = to_chrome.write_some(&mut w), if !closing && to_chrome.bytes != 0 => {
+            result = to_chrome.write_some(&mut w), if can_send && to_chrome.bytes != 0 => {
                 match result {
                     Err(e) if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => {
-                        chrome_msg = Some(from_chrome.next().now_or_never().ok_or(e)?);
+                        chrome_write_closed = true;
+                        to_chrome = Outbox::default();
                     }
-                    result => { result?; continue; }
+                    result => result?,
                 }
+                continue;
             }
             result = to_pw.write_some(&mut out), if to_pw.bytes != 0 => { result?; continue; }
-            _ = clock.tick(), if !closing && controlled && scheduler.active() => scheduler.tick(),
-            cmd = from_pw.next(), if !closing && (to_chrome.bytes < high_water || both_saturated) => {
+            _ = clock.tick(), if can_send && controlled && scheduler.active() => scheduler.tick(),
+            cmd = from_pw.next(), if can_send && (to_chrome.bytes < high_water || both_saturated) => {
                 let Some(mut bytes) = cmd.transpose()? else { closing = true; continue };
                 if format == Format::Json && (!controlled || memchr::memmem::find(&bytes,b"sessionId").is_none()) {
                     bytes.push(0);
@@ -333,29 +336,27 @@ async fn relay_streams(
                 }
             }
             msg = from_chrome.next(), if !closing && (to_pw.bytes < high_water || both_saturated) => {
-                chrome_msg = Some(msg);
-            }
-        }
-        if let Some(msg) = chrome_msg {
-            let Some(mut bytes) = msg.transpose()? else {
-                closing = true;
-                continue;
-            };
-            if format == Format::Cbor {
-                let Some(json) = transcode(&bytes)? else {
+                let Some(mut bytes) = msg.transpose()? else {
+                    closing = true;
                     continue;
                 };
-                bytes = json;
-            }
-            if (!controlled && factor.is_none())
-                || forward_reply(&mut scheduler, &bytes, &mut to_chrome, format, factor)?
-            {
-                bytes.push(0);
-                to_pw.push(bytes);
+                if format == Format::Cbor {
+                    let Some(json) = transcode(&bytes)? else { continue };
+                    bytes = json;
+                }
+                let writer = can_send.then_some(&mut to_chrome);
+                if (!controlled && factor.is_none())
+                    || forward_reply(&mut scheduler, &bytes, writer, format, factor)?
+                {
+                    bytes.push(0);
+                    to_pw.push(bytes);
+                }
             }
         }
-        while let Some(cmd) = scheduler.next() {
-            to_chrome.push(command(format, &cmd)?);
+        if can_send {
+            while let Some(cmd) = scheduler.next() {
+                to_chrome.push(command(format, &cmd)?);
+            }
         }
     }
     Ok(())
@@ -363,7 +364,7 @@ async fn relay_streams(
 fn forward_reply(
     scheduler: &mut BrowserBeginFrameScheduler,
     bytes: &[u8],
-    writer: &mut Outbox,
+    writer: Option<&mut Outbox>,
     format: Format,
     factor: Option<f64>,
 ) -> Result<bool> {
@@ -382,7 +383,7 @@ fn forward_reply(
             scheduler.event(&event);
             return Ok(id > -1000000);
         }
-        if let Some(sid) = scheduler.event(&event) {
+        if let (Some(sid), Some(writer)) = (scheduler.event(&event), writer) {
             for (method, params) in setup_commands(factor) {
                 let message =
                     json!({"sessionId":sid,"id":scheduler.id(),"method":method,"params":params});
@@ -615,6 +616,46 @@ mod relay_tests {
             drop(chrome);
             events.read_to_end(&mut received).await?;
             task.await??;
+            assert_eq!(received, expected);
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn chrome_write_close_waits_for_buffered_events() -> Result<()> {
+        time::timeout(Duration::from_secs(2), async {
+            let (mut pw, input) = tokio::io::duplex(8192);
+            let (mut chrome, io) = UnixStream::pair()?;
+            let (out, mut events) = tokio::io::duplex(128);
+            let relay = relay_streams(io, input, out, Format::Json, None, true, 1024);
+            tokio::pin!(relay);
+            tokio::select! {
+                result = &mut relay => { result?; bail!("premature exit"); }
+                result = async {
+                    burst(&mut pw, Format::Json, false, 1).await?;
+                    verify(&mut chrome, Format::Json, false, 1).await?;
+                    burst(&mut chrome, Format::Json, true, 1).await?;
+                    verify(&mut events, Format::Json, true, 1).await
+                } => result?,
+            }
+            let mut expected = Vec::new();
+            for i in 0..256 {
+                send(
+                    &mut expected,
+                    Format::Json,
+                    &json!({"method":"Runtime.consoleAPICalled","params":{"index":i}}),
+                )
+                .await?;
+            }
+            chrome.write_all(&expected).await?;
+            burst(&mut pw, Format::Json, false, 1).await?;
+            drop(chrome);
+            let mut received = Vec::new();
+            tokio::try_join!(&mut relay, async {
+                events.read_to_end(&mut received).await?;
+                Ok(())
+            })?;
             assert_eq!(received, expected);
             Ok(())
         })
