@@ -93,10 +93,7 @@ function project(name: string, parent: string | undefined, require: boolean) {
   const mapped = !relativeSpecifier(name) && !isAbsolute(name);
   for (const base of mapped ? mappedPaths(file, name) : [resolve(dirname(file), name)]) {
     const path = source(base, mapped) ?? (require && !mapped ? typedDirectory(base) : undefined);
-    if (path) {
-      track(file, path, name);
-      return path;
-    }
+    if (path) return path;
   }
 }
 function canDeclare(text: string, binding: '__dirname' | '__filename') {
@@ -117,14 +114,16 @@ function syntax(text: string) {
       if (['}', ')', ']'].includes(t)) depth--;
       return depth === 0;
     });
-    const require =
-      tokens.some((t, i) => t === 'require' && tokens[i + 1] === '(' && tokens[i - 1] !== '.') &&
-      !tokens.some((t, i) => t === 'require' && ['const', 'let', 'var', 'import', 'as'].includes(tokens[i - 1]));
+    const free = !tokens.some((t, i) => t === 'require' && ['const', 'let', 'var', 'import', 'as'].includes(tokens[i - 1]));
+    const require = free && tokens.some((t, i) => t === 'require' && tokens[i + 1] === '(' && tokens[i - 1] !== '.');
+    const resolves = free && tokens.some((t, i) => t === 'require' && tokens[i - 1] !== '.' &&
+      tokens[i + 1] === '.' && tokens[i + 2] === 'resolve');
     const esm = tokens.some((t, i) => t === 'export' || (t === 'import' && tokens[i + 1] !== '('));
     const index = tokens.findIndex((t, i) => top[i] && t === 'module' &&
       tokens[i - 1] !== '.' && tokens[i - 1] !== '=>' && tokens.slice(i + 1, i + 4).join('') === '.exports=');
     return {
       require,
+      resolves,
       esm,
       dirname: tokens.includes('__dirname') && canDeclare(text, '__dirname'),
       filename: tokens.includes('__filename') && canDeclare(text, '__filename'),
@@ -134,11 +133,24 @@ function syntax(text: string) {
     return;
   }
 }
+export function projectRequire(url: string) {
+  const require = createRequire(url);
+  const native = require.resolve;
+  require.resolve = Object.assign((name: string, options?: { paths?: string[] }) => {
+    const path = options ? undefined : project(name, url, true);
+    return native(path ?? name, options);
+  }, { paths: native.paths });
+  return require;
+}
 function preamble(file: string, parsed: ReturnType<typeof syntax>) {
-  let prelude = parsed?.require
-    ? `import {createRequire as mwCreateRequire} from 'node:module';const require=mwCreateRequire(import.meta.url);`
-    : '';
-  if (parsed && (parsed.dirname || parsed.filename) && (parsed.assignment || commonPathBindings(file))) {
+  if (!parsed) return '';
+  let prelude = '';
+  if (parsed.resolves && commonPathBindings(file)) {
+    prelude = `import {projectRequire as mwCreateRequire} from ${JSON.stringify(import.meta.url)};const require=mwCreateRequire(import.meta.url);`;
+  } else if (parsed.require) {
+    prelude = `import {createRequire as mwCreateRequire} from 'node:module';const require=mwCreateRequire(import.meta.url);`;
+  }
+  if ((parsed.dirname || parsed.filename) && (parsed.assignment || commonPathBindings(file))) {
     if (parsed.dirname) prelude += 'const __dirname=import.meta.dirname;';
     if (parsed.filename) prelude += 'const __filename=import.meta.filename;';
   }
@@ -410,6 +422,11 @@ function missingModule(error: unknown) {
   return error instanceof Error && 'code' in error &&
     (error.code === 'ERR_MODULE_NOT_FOUND' || error.code === 'MODULE_NOT_FOUND' || error.code === 'ERR_UNSUPPORTED_DIR_IMPORT');
 }
+function projectImport(name: string, parent: string | undefined, require: boolean) {
+  const path = project(name, parent, require);
+  if (path && parent) track(fileURLToPath(parent), path, name);
+  return path;
+}
 const resolveProject: ResolveHookSync = (name, context, next) => {
   if (name === 'millwright:playwright/jsx-runtime') {
     return new Set(context.conditions).has('import')
@@ -418,7 +435,7 @@ const resolveProject: ResolveHookSync = (name, context, next) => {
   }
   const parent = context.parentURL;
   const require = !new Set(context.conditions).has('import');
-  const path = project(name, parent, require);
+  const path = projectImport(name, parent, require);
   try {
     return next(path ?? name, context);
   } catch (error) {
@@ -429,6 +446,7 @@ const resolveProject: ResolveHookSync = (name, context, next) => {
   }
 };
 function scopedURL(url: string, parent?: string) {
+  if (url === import.meta.url) return url;
   if (!parent?.startsWith('file:') || !url.startsWith('file:') || url.includes('/node_modules/')) return url;
   const slot = new URL(parent).searchParams.get('mw_slot');
   if (!slot) return url;

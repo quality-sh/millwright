@@ -9,6 +9,7 @@ import { glob } from 'node:fs/promises';
 import { dirname, resolve, relative, basename, sep } from 'node:path';
 import { availableParallelism } from 'node:os';
 import { parseArgs } from 'node:util';
+import { pathToFileURL } from 'node:url';
 import { minimatch } from 'minimatch';
 import { errorOf, type Spec, type Suite, type Use, type Settings } from './dsl.ts';
 import { clearDirectories, packageRoot } from './output.ts';
@@ -588,10 +589,14 @@ function order(config: Config) {
   }));
 }
 async function hook(root: string, path: string) {
-  const module = await import(source(resolve(root, path)) ?? path);
-  return module.default?.default ?? module.default;
+  const file = source(resolve(root, path)) ?? createRequire(resolve(root, 'package.json')).resolve(path);
+  const module = await import(pathToFileURL(file).href);
+  const callback = module.default?.default ?? module.default;
+  if (typeof callback !== 'function') throw Error(`${relative(process.cwd(), file)}: file must export a single function.`);
+  return callback;
 }
 async function setup(config: object & Pick<Config, 'globalSetup' | 'globalTeardown'>, root: string) {
+  process.env.PLAYWRIGHT_TEST = '1';
   if (v.list) {
     return;
   }
@@ -620,15 +625,21 @@ function validateTimeouts(file: string, config: Config) {
   validate(config, 'config');
   config.projects?.forEach((p, index) => validate(p, `config.projects[${index}]`));
 }
+function configLocation() {
+  const path = resolve(v.config || '.');
+  if (!existsSync(path)) throw Error(`${path} does not exist`);
+  if (!statSync(path).isDirectory()) return { file: path, root: dirname(path) };
+  const file = ['ts', 'js', 'mts', 'mjs', 'cts', 'cjs']
+    .map(ext => resolve(path, `playwright.config.${ext}`)).find(file => existsSync(file));
+  return { file, root: path };
+}
 async function configure() {
   if (v.tsconfig && !existsSync(v.tsconfig)) throw Error(`--tsconfig "${v.tsconfig}" does not exist`);
   configurePaths(v.tsconfig);
-  const file =
-    v.config ?? ['ts', 'js', 'mjs', 'cjs', 'mts'].map((ext) => `playwright.config.${ext}`).find((p) => existsSync(p));
+  const { file, root } = configLocation();
   const loaded = file ? await loadConfig(file) : {};
   const config: Config = loaded?.default ?? loaded;
   if (file) validateTimeouts(file, config);
-  const root = file ? dirname(resolve(file)) : process.cwd();
   if (v['fast-headless']) {
     process.env.MILLWRIGHT_FAST_HEADLESS = '1';
   }

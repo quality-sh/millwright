@@ -345,12 +345,14 @@ async function run() {
   const config = await host.call({ kind: 'configure' });
   if (config.kind !== 'configured') throw Error('Expected runner configuration');
   const loaded = await loadReporters(config.plan.reporter);
-  const plan = await discover(config.plan, loaded);
+  const started = performance.now();
+  const createReport = (plan: Plan) => report(plan, loaded, started);
+  const plan = await discover(config.plan, createReport);
   if (!plan.list || plan.errors) {
     configureProxy(plan);
     for (const project of plan.projects) projects.set(project.id, project);
   }
-  const output = report(plan, loaded);
+  const output = createReport(plan);
   if (plan.list && hostErrors) {
     flush();
     return 1;
@@ -380,7 +382,7 @@ function configureProxy(plan: Plan) {
     env.MW_ASSET_PROXY = env.MW_PROXY_BINARY;
   }
 }
-async function discover(plan: Plan, loaded: Awaited<ReturnType<typeof loadReporters>>): Promise<Plan> {
+async function discover(plan: Plan, createReport: (plan: Plan) => ReturnType<typeof report>): Promise<Plan> {
   if (plan.errors) return plan;
   try {
     await host.call({ kind: 'preflight' });
@@ -388,7 +390,7 @@ async function discover(plan: Plan, loaded: Awaited<ReturnType<typeof loadReport
     if (!plan.list) {
       if (plan.globalTimeout) setTimeout(() => {
         if (!reporter) {
-          reporter = report(plan, loaded);
+          reporter = createReport(plan);
           reporter.start();
         }
         terminate(1);

@@ -50,7 +50,7 @@ interface Reporter {
 }
 function duration(ms: number) {
   if (ms < 1000) {
-    return `${ms}ms`;
+    return `${Math.round(ms)}ms`;
   }
   return `${(ms / 1000).toFixed(1)}s`;
 }
@@ -269,7 +269,7 @@ function events(reporters: Reporter[], slots: Map<number, Current>) {
     }
   };
 }
-export function report(plan: Plan, loaded: (Reporter | undefined)[]) {
+export function report(plan: Plan, loaded: (Reporter | undefined)[], started: number) {
   const { suite, tests } = catalog(plan);
   if (plan.list) for (const test of tests.values()) test.block();
   const run: Run = {
@@ -278,7 +278,7 @@ export function report(plan: Plan, loaded: (Reporter | undefined)[]) {
     tests: suite.allTests(),
     results: [],
     errors: [],
-    startTime: new Date(),
+    startTime: new Date(performance.timeOrigin + started),
     duration: 0,
     status: 'passed',
   };
@@ -365,7 +365,7 @@ export function report(plan: Plan, loaded: (Reporter | undefined)[]) {
     for (const { result } of slots.values()) {
       end(result, { ...result, status: 'interrupted', duration: Date.now() - result.startTime.getTime() });
     }
-    run.duration = Date.now() - run.startTime.getTime();
+    run.duration = performance.now() - started;
     run.status = failures ? 'failed' : 'passed';
     if (interrupted) {
       run.status = 'interrupted';

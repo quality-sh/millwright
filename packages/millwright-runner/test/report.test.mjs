@@ -760,6 +760,23 @@ test('a@b @tag',async({},i)=>{expect(process.env.KEY).toBe(String(i.workerIndex)
   assert.deepEqual(spec.tags, ['tag']);
 });
 
+test('reporter run timing includes global setup and collection', (t) => {
+  const p = project(t);
+  p.write('playwright.config.cjs', `module.exports={globalSetup:'./setup.cjs',reporter:'./report.cjs'}`);
+  p.write('setup.cjs', `module.exports=()=>{require('node:fs').writeFileSync('start',String(Date.now()))}`);
+  p.write('report.cjs', `module.exports=class {onEnd({startTime,duration}){
+    const fs=require('node:fs');
+    const setup=Number(fs.readFileSync('start','utf8'));
+    fs.writeFileSync('measured',JSON.stringify([startTime.getTime(),setup,duration]));
+    if(startTime.getTime()>setup)return {status:'failed'};
+  }}`);
+  p.write('a.spec.ts', `import {test} from '@playwright/test';test('ok',()=>{})`);
+  const r = p.run([]);
+  const [start,setup,duration] = JSON.parse(p.read('measured'));
+  assert.ok(start <= setup && setup <= start+duration, JSON.stringify({start,setup,duration}));
+  assert.equal(r.status,0);
+});
+
 test('setup failures precede focus validation and list mode bypasses setup', (t) => {
   const p = project(t);
   p.write('playwright.config.cjs', `module.exports={globalSetup:'./setup.js',forbidOnly:true}`);

@@ -1384,6 +1384,95 @@ test('relative directory packages use Node main resolution only for static Commo
   assert.match(esm.errors[0].message,/Directory import/);
 });
 
+test('CommonJS configuration can resolve a typed setup hook without executing it', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'playwright.config.ts':`export default {globalSetup:require.resolve('./auth')};`,
+    'auth.ts':`if(process.env.PLAYWRIGHT_TEST!=='1')throw Error('executed during configuration');
+      export default ()=>{process.env.AUTH='ok'};`,
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      test('auth',()=>expect(process.env.AUTH).toBe('ok'));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.equal(r.results.length,1);
+});
+
+test('resolving a test file does not import it during collection', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      const file=require.resolve('./other.spec');test('case',()=>expect(file).toMatch(/other\\.spec\\.ts$/));`,
+    'other.spec.ts':`import {test} from '@playwright/test';test('other',()=>{});`,
+  });
+  const r = p.run('--reporter=json','--workers=1');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.equal(r.results.length,2);
+});
+
+test('native ESM configuration has no implicit require.resolve', t => {
+  const p = project(t, {
+    'playwright.config.mjs':`export default {globalSetup:require.resolve('./auth.js')};`,
+    'auth.js':`export default ()=>{};`,
+    'case.spec.js':`import {test} from '@playwright/test';test('ok',()=>{});`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,1);
+  assert.match(r.errors[0].message,/require is not defined/);
+});
+
+test('a config directory resolves setup packages from its own dependency tree', t => {
+  const p = project(t, {
+    'nested/playwright.config.cts':`module.exports={globalSetup:'my-setup'};`,
+    'nested/node_modules/my-setup/index.js':`module.exports=()=>{process.env.SETUP_SOURCE='nested'};`,
+    'nested/case.spec.ts':`import {test,expect} from '@playwright/test';
+      test('scope',()=>expect(process.env.SETUP_SOURCE).toBe('nested'));`,
+    'outside.spec.ts':`throw Error('wrong root');`,
+  });
+  const r = p.run('--config=nested','--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.equal(r.results.length,1);
+});
+
+test('a directory without a config is the root for test discovery', t => {
+  const p = project(t, {
+    'nested/case.spec.js':`import {test} from '@playwright/test';test('nested',()=>{});`,
+    'outside.spec.ts':`throw Error('wrong root');`,
+  });
+  const r = p.run('--config=nested','--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.equal(r.results.length,1);
+});
+
+test('a non-function global hook reports its path and prevents collection', t => {
+  const p = project(t, {
+    'playwright.config.js':`export default {globalSetup:'./hooks/setup.ts'};`,
+    'hooks/setup.ts':'export default 42;',
+    'case.spec.ts':`throw Error('unexpected collection');`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,1);
+  assert.equal(r.errors.length,1);
+  assert.match(r.errors[0].message,/hooks[/\\]setup\.ts: file must export a single function\./);
+});
+
+test('the Playwright test environment spans global setup, collection and teardown', t => {
+  const p = project(t, {
+    'playwright.config.js':`if(!process.env.TEST_WORKER_INDEX)delete process.env.PLAYWRIGHT_TEST;
+      export default {globalSetup:'./setup.js',globalTeardown:'./teardown.js'};`,
+    'setup.js':`import {appendFileSync} from 'node:fs';
+      export default ()=>{appendFileSync('seen','setup:'+process.env.PLAYWRIGHT_TEST+';')};`,
+    'teardown.js':`import {appendFileSync} from 'node:fs';
+      export default ()=>{appendFileSync('seen','cleanup:'+process.env.PLAYWRIGHT_TEST+';')};`,
+    'case.spec.js':`import {test,expect} from '@playwright/test';import {appendFileSync} from 'node:fs';
+      if(!process.env.TEST_WORKER_INDEX)appendFileSync('seen','collect:'+process.env.PLAYWRIGHT_TEST+';');
+      test('ok',()=>expect(process.env.PLAYWRIGHT_TEST).toBe('1'));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(p.read('seen'),'setup:1;collect:1;cleanup:1;');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+});
+
 test('global setup runs before collection even for modules imported by config', t => {
   const p = project(t, {
     'playwright.config.js':`import './shared.js';export default {globalSetup:'./setup.js'};`,
