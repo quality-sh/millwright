@@ -1,0 +1,1346 @@
+[
+  {
+    "rule": {
+      "start": 2,
+      "seconds": 3,
+      "wave": 0.5,
+      "busy": 0.85,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.35
+    },
+    "train": 1.6957244178610602,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2.5,
+      "seconds": 3,
+      "wave": 0.5,
+      "busy": 0.95,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.6810615234964998,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2.5,
+      "seconds": 6,
+      "wave": 1,
+      "busy": 0.85,
+      "gain": 0,
+      "slowdown": 0.05,
+      "step": 1,
+      "age": 0.3
+    },
+    "train": 1.6666630209782891,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 4,
+      "wave": 0.5,
+      "busy": 0.85,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.7370275453264596,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 3,
+      "wave": 0.25,
+      "busy": 0.95,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.7195734753099727,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 3,
+      "seconds": 3,
+      "wave": 0.5,
+      "busy": 0.95,
+      "gain": 0.05,
+      "slowdown": 0.1,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.6347648617046135,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 3,
+      "wave": 0.5,
+      "busy": 0.95,
+      "gain": 0.05,
+      "slowdown": 0.1,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.7186825882850703,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2.5,
+      "seconds": 4,
+      "wave": 0.5,
+      "busy": 0.85,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.6630048491376055,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2.5,
+      "seconds": 2,
+      "wave": 0.5,
+      "busy": 0.85,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.6913128733930578,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 3,
+      "wave": 0.5,
+      "busy": 0.85,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.7191080745367795,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 4,
+      "wave": 0.5,
+      "busy": 0.8,
+      "gain": 0,
+      "slowdown": 0.05,
+      "step": 1,
+      "age": 0.35
+    },
+    "train": 1.6364071268461307,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 3,
+      "wave": 0.5,
+      "busy": 0.85,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.5,
+      "age": 0.2
+    },
+    "train": 1.7261544812368466,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 3,
+      "wave": 1,
+      "busy": 0.95,
+      "gain": 0.2,
+      "slowdown": 0.1,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.7147867991117838,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 6,
+      "wave": 1,
+      "busy": 0.85,
+      "gain": 0.2,
+      "slowdown": 0.05,
+      "step": 0.25,
+      "age": 0.3
+    },
+    "train": 1.7372540650857384,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2.5,
+      "seconds": 3,
+      "wave": 1,
+      "busy": 0.95,
+      "gain": 0.1,
+      "slowdown": 0.1,
+      "step": 1,
+      "age": 0.35
+    },
+    "train": 1.6482825850532865,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 3,
+      "wave": 0.5,
+      "busy": 0.85,
+      "gain": 0.2,
+      "slowdown": 0.2,
+      "step": 0.5,
+      "age": 0.2
+    },
+    "train": 1.7231794020604077,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2.5,
+      "seconds": 4,
+      "wave": 1,
+      "busy": 0.95,
+      "gain": 0.1,
+      "slowdown": 0.05,
+      "step": 1,
+      "age": 0.35
+    },
+    "train": 1.6428222852712608,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 3,
+      "wave": 1,
+      "busy": 0.95,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.7147881517859755,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 4,
+      "wave": 0.25,
+      "busy": 0.85,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.7356268643866397,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "seconds": 3,
+      "wave": 0.25,
+      "busy": 0.85,
+      "gain": 0.2,
+      "slowdown": 0.1,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.6995571296193326,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 3,
+      "seconds": 4,
+      "wave": 0.5,
+      "busy": 0.85,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.618018494385883,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 3,
+      "wave": 1,
+      "busy": 0.95,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.35
+    },
+    "train": 1.7535604452984122,
+    "validation": 1.8163326527874717
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 3,
+      "wave": 0.25,
+      "busy": 0.95,
+      "gain": 0.2,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.45
+    },
+    "train": 1.686075757289683,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 3,
+      "seconds": 3,
+      "wave": 1,
+      "busy": 0.75,
+      "gain": 0.05,
+      "slowdown": 0.3,
+      "step": 0.5,
+      "age": 0.35
+    },
+    "train": 1.63545988733038,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "seconds": 4,
+      "wave": 0.25,
+      "busy": 0.85,
+      "gain": 0.2,
+      "slowdown": 0.1,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.6864769517698588,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 3,
+      "wave": 0.25,
+      "busy": 0.85,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.5,
+      "age": 0.2
+    },
+    "train": 1.726298203706022,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 3,
+      "wave": 0.5,
+      "busy": 0.85,
+      "gain": 0.2,
+      "slowdown": 0.2,
+      "step": 0.5,
+      "age": 0.45
+    },
+    "train": 1.6554696915873706,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 3,
+      "wave": 0.5,
+      "busy": 0.9,
+      "gain": 0.2,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.7232396989008194,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 3,
+      "seconds": 3,
+      "wave": 1,
+      "busy": 0.85,
+      "gain": 0.1,
+      "slowdown": 0.05,
+      "step": 0.125,
+      "age": 0.35
+    },
+    "train": 1.6309725986603858,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 6,
+      "wave": 0.5,
+      "busy": 0.9,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.5,
+      "age": 0.2
+    },
+    "train": 1.693145031356608,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 3,
+      "seconds": 3,
+      "wave": 0.5,
+      "busy": 0.85,
+      "gain": 0.05,
+      "slowdown": 0.05,
+      "step": 0.5,
+      "age": 0.2
+    },
+    "train": 1.6325910336345377,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 3,
+      "wave": 0.25,
+      "busy": 0.65,
+      "gain": 0.05,
+      "slowdown": 0.05,
+      "step": 0.5,
+      "age": 0.2
+    },
+    "train": 1.6993138809283124,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 3,
+      "wave": 0.5,
+      "busy": 0.9,
+      "gain": 0.05,
+      "slowdown": 0.1,
+      "step": 0.5,
+      "age": 0.2
+    },
+    "train": 1.7277036954689275,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 3,
+      "wave": 0.25,
+      "busy": 0.95,
+      "gain": 0.1,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.7197742340085234,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2.5,
+      "seconds": 6,
+      "wave": 0.25,
+      "busy": 0.65,
+      "gain": 0.1,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.635357830936203,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2.5,
+      "seconds": 4,
+      "wave": 0.25,
+      "busy": 0.8,
+      "gain": 0.2,
+      "slowdown": 0.3,
+      "step": 1,
+      "age": 0.3
+    },
+    "train": 1.6378116887199243,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "seconds": 3,
+      "wave": 1,
+      "busy": 0.9,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.35
+    },
+    "train": 1.6900613444355073,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "seconds": 3,
+      "wave": 0.5,
+      "busy": 0.95,
+      "gain": 0,
+      "slowdown": 0.2,
+      "step": 0.125,
+      "age": 0.2
+    },
+    "train": 1.7258388835964091,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "seconds": 3,
+      "wave": 0.5,
+      "busy": 0.65,
+      "gain": 0.1,
+      "slowdown": 0.3,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.7096886977834198,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 3,
+      "wave": 0.5,
+      "busy": 0.65,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.5,
+      "age": 0.2
+    },
+    "train": 1.696575679232014,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 6,
+      "wave": 0.5,
+      "busy": 0.95,
+      "gain": 0.05,
+      "slowdown": 0.05,
+      "step": 0.5,
+      "age": 0.35
+    },
+    "train": 1.7071373175009543,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 6,
+      "wave": 0.25,
+      "busy": 0.85,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 1,
+      "age": 0.2
+    },
+    "train": 1.7095660614873556,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 4,
+      "wave": 0.25,
+      "busy": 0.9,
+      "gain": 0.1,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.738012548886236,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 2,
+      "wave": 0.25,
+      "busy": 0.95,
+      "gain": 0.1,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.74525121212054,
+    "validation": 1.7542412782811716
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 3,
+      "wave": 0.25,
+      "busy": 0.85,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.125,
+      "age": 0.2
+    },
+    "train": 1.748999248107523,
+    "validation": 1.7369579281884975
+  },
+  {
+    "rule": {
+      "start": 2,
+      "seconds": 2,
+      "wave": 0.25,
+      "busy": 0.8,
+      "gain": 0.1,
+      "slowdown": 0.2,
+      "step": 1,
+      "age": 0.3
+    },
+    "train": 1.6785297366732697,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 4,
+      "wave": 0.25,
+      "busy": 0.85,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.7040584338900224,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "seconds": 2,
+      "wave": 0.25,
+      "busy": 0.9,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.5,
+      "age": 0.2
+    },
+    "train": 1.728832627250552,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "seconds": 6,
+      "wave": 0.5,
+      "busy": 0.95,
+      "gain": 0,
+      "slowdown": 0.05,
+      "step": 0.25,
+      "age": 0.3
+    },
+    "train": 1.725985636029277,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 3,
+      "seconds": 6,
+      "wave": 0.25,
+      "busy": 0.9,
+      "gain": 0,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.3
+    },
+    "train": 1.6093642285659886,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 3,
+      "wave": 0.5,
+      "busy": 0.85,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.5,
+      "age": 0.45
+    },
+    "train": 1.6077453108964008,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 4,
+      "wave": 0.25,
+      "busy": 0.75,
+      "gain": 0.1,
+      "slowdown": 0.05,
+      "step": 0.5,
+      "age": 0.2
+    },
+    "train": 1.6993925717413352,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 4,
+      "wave": 0.5,
+      "busy": 0.85,
+      "gain": 0.05,
+      "slowdown": 0.3,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.7399097819406542,
+    "validation": 1.7287131698141307
+  },
+  {
+    "rule": {
+      "start": 2,
+      "seconds": 4,
+      "wave": 0.25,
+      "busy": 0.85,
+      "gain": 0.1,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.688392103976669,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 3,
+      "wave": 1,
+      "busy": 0.9,
+      "gain": 0.05,
+      "slowdown": 0.1,
+      "step": 0.5,
+      "age": 0.2
+    },
+    "train": 1.7216612569719456,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2.5,
+      "seconds": 3,
+      "wave": 0.5,
+      "busy": 0.9,
+      "gain": 0.05,
+      "slowdown": 0.1,
+      "step": 0.125,
+      "age": 0.3
+    },
+    "train": 1.6749813313584574,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 4,
+      "wave": 0.5,
+      "busy": 0.9,
+      "gain": 0.05,
+      "slowdown": 0.3,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.741543313230747,
+    "validation": 1.7303918172572341
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 3,
+      "wave": 0.25,
+      "busy": 0.8,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.5,
+      "age": 0.2
+    },
+    "train": 1.7181301701805822,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 4,
+      "wave": 1,
+      "busy": 0.9,
+      "gain": 0.1,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.7330553535144837,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2.5,
+      "seconds": 2,
+      "wave": 1,
+      "busy": 0.9,
+      "gain": 0.05,
+      "slowdown": 0.1,
+      "step": 0.5,
+      "age": 0.2
+    },
+    "train": 1.6869443000358622,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 3,
+      "seconds": 3,
+      "wave": 0.25,
+      "busy": 0.9,
+      "gain": 0.2,
+      "slowdown": 0.3,
+      "step": 0.125,
+      "age": 0.2
+    },
+    "train": 1.6354399635659604,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 4,
+      "wave": 1,
+      "busy": 0.9,
+      "gain": 0.1,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.35
+    },
+    "train": 1.765160588344689,
+    "validation": 1.8048695501042724
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 6,
+      "wave": 1,
+      "busy": 0.85,
+      "gain": 0.2,
+      "slowdown": 0.05,
+      "step": 0.25,
+      "age": 0.35
+    },
+    "train": 1.7249566481066894,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 6,
+      "wave": 0.25,
+      "busy": 0.75,
+      "gain": 0.05,
+      "slowdown": 0.3,
+      "step": 1,
+      "age": 0.35
+    },
+    "train": 1.6132254494269869,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 2,
+      "wave": 0.25,
+      "busy": 0.8,
+      "gain": 0.2,
+      "slowdown": 0.3,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.7367598934613433,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 3,
+      "wave": 0.5,
+      "busy": 0.85,
+      "gain": 0.1,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.7507889486101018,
+    "validation": 1.7403766393878337
+  },
+  {
+    "rule": {
+      "start": 2.5,
+      "seconds": 2,
+      "wave": 0.25,
+      "busy": 0.9,
+      "gain": 0,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.35
+    },
+    "train": 1.679185777603493,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 2,
+      "wave": 0.5,
+      "busy": 0.8,
+      "gain": 0.2,
+      "slowdown": 0.1,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.7290949295115372,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 2,
+      "wave": 0.5,
+      "busy": 0.65,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.45
+    },
+    "train": 1.6454050077075522,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 3,
+      "seconds": 2,
+      "wave": 1,
+      "busy": 0.85,
+      "gain": 0,
+      "slowdown": 0.05,
+      "step": 0.5,
+      "age": 0.2
+    },
+    "train": 1.6367774831639224,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 3,
+      "wave": 1,
+      "busy": 0.8,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.35
+    },
+    "train": 1.7353385809925694,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 3,
+      "seconds": 3,
+      "wave": 0.5,
+      "busy": 0.9,
+      "gain": 0.05,
+      "slowdown": 0.3,
+      "step": 0.125,
+      "age": 0.35
+    },
+    "train": 1.643666323019778,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 4,
+      "wave": 0.25,
+      "busy": 0.85,
+      "gain": 0,
+      "slowdown": 0.3,
+      "step": 1,
+      "age": 0.2
+    },
+    "train": 1.706103697613901,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 3,
+      "wave": 0.25,
+      "busy": 0.85,
+      "gain": 0.05,
+      "slowdown": 0.05,
+      "step": 0.125,
+      "age": 0.2
+    },
+    "train": 1.7442327801092659,
+    "validation": 1.7322415696446272
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 3,
+      "wave": 0.25,
+      "busy": 0.85,
+      "gain": 0.05,
+      "slowdown": 0.05,
+      "step": 1,
+      "age": 0.2
+    },
+    "train": 1.719298351285294,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 3,
+      "wave": 0.5,
+      "busy": 0.75,
+      "gain": 0.1,
+      "slowdown": 0.1,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.7301760979610368,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 2,
+      "wave": 0.25,
+      "busy": 0.8,
+      "gain": 0.2,
+      "slowdown": 0.3,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.7488517448715506,
+    "validation": 1.7667267561284248
+  },
+  {
+    "rule": {
+      "start": 3,
+      "seconds": 3,
+      "wave": 1,
+      "busy": 0.9,
+      "gain": 0.1,
+      "slowdown": 0.05,
+      "step": 0.25,
+      "age": 0.3
+    },
+    "train": 1.625956764723675,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 3,
+      "wave": 0.5,
+      "busy": 0.95,
+      "gain": 0.1,
+      "slowdown": 0.2,
+      "step": 1,
+      "age": 0.2
+    },
+    "train": 1.7503667707259656,
+    "validation": 1.7653302175268553
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 3,
+      "wave": 0.25,
+      "busy": 0.85,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.749903604320383,
+    "validation": 1.742447297683664
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 3,
+      "wave": 0.5,
+      "busy": 0.8,
+      "gain": 0.1,
+      "slowdown": 0.3,
+      "step": 1,
+      "age": 0.3
+    },
+    "train": 1.6923498628950366,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 3,
+      "wave": 0.25,
+      "busy": 0.85,
+      "gain": 0.1,
+      "slowdown": 0.05,
+      "step": 0.125,
+      "age": 0.2
+    },
+    "train": 1.7439040928312153,
+    "validation": 1.7322578914941607
+  },
+  {
+    "rule": {
+      "start": 2,
+      "seconds": 4,
+      "wave": 0.5,
+      "busy": 0.85,
+      "gain": 0.05,
+      "slowdown": 0.3,
+      "step": 0.5,
+      "age": 0.2
+    },
+    "train": 1.7129535030360201,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "seconds": 3,
+      "wave": 0.5,
+      "busy": 0.85,
+      "gain": 0.1,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.7221199634671678,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2.5,
+      "seconds": 3,
+      "wave": 0.25,
+      "busy": 0.95,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.35
+    },
+    "train": 1.6699975429928522,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 3,
+      "wave": 0.25,
+      "busy": 0.65,
+      "gain": 0.1,
+      "slowdown": 0.2,
+      "step": 0.5,
+      "age": 0.2
+    },
+    "train": 1.7010297169869493,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 6,
+      "wave": 0.5,
+      "busy": 0.9,
+      "gain": 0.05,
+      "slowdown": 0.3,
+      "step": 0.125,
+      "age": 0.2
+    },
+    "train": 1.710942483721282,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 6,
+      "wave": 0.25,
+      "busy": 0.9,
+      "gain": 0.05,
+      "slowdown": 0.3,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.7165561633830315,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1.5,
+      "seconds": 4,
+      "wave": 0.5,
+      "busy": 0.9,
+      "gain": 0.05,
+      "slowdown": 0.3,
+      "step": 0.5,
+      "age": 0.2
+    },
+    "train": 1.7102918474451183,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "seconds": 2,
+      "wave": 0.25,
+      "busy": 0.8,
+      "gain": 0.2,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.2
+    },
+    "train": 1.7198436860017536,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 3,
+      "wave": 1,
+      "busy": 0.85,
+      "gain": 0.2,
+      "slowdown": 0.05,
+      "step": 0.125,
+      "age": 0.2
+    },
+    "train": 1.7287460417222822,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "seconds": 4,
+      "wave": 1,
+      "busy": 0.9,
+      "gain": 0.1,
+      "slowdown": 0.05,
+      "step": 0.25,
+      "age": 0.35
+    },
+    "train": 1.7089454532310495,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 4,
+      "wave": 0.25,
+      "busy": 0.85,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.125,
+      "age": 0.2
+    },
+    "train": 1.7302639690787092,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2,
+      "seconds": 6,
+      "wave": 0.5,
+      "busy": 0.9,
+      "gain": 0.2,
+      "slowdown": 0.05,
+      "step": 0.5,
+      "age": 0.2
+    },
+    "train": 1.6985369015657508,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 2.5,
+      "seconds": 6,
+      "wave": 0.25,
+      "busy": 0.75,
+      "gain": 0,
+      "slowdown": 0.05,
+      "step": 0.125,
+      "age": 0.45
+    },
+    "train": 1.652419506359713,
+    "validation": null
+  },
+  {
+    "rule": {
+      "start": 1,
+      "seconds": 4,
+      "wave": 0.5,
+      "busy": 0.9,
+      "gain": 0.05,
+      "slowdown": 0.2,
+      "step": 0.25,
+      "age": 0.35
+    },
+    "train": 1.6976374801924845,
+    "validation": null
+  }
+]
