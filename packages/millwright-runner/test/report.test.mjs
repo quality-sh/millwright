@@ -486,12 +486,13 @@ test('stackless exceptions retain their names and colon-prefixed messages in JUn
 test('a custom exception name crosses the worker boundary as text', t => {
   const p = project(t);
   p.write('a.spec.ts', `import {test} from '@playwright/test';
-    test.fail('x',()=>{throw Object.assign(Error('boom'),{name:{toString:()=> 'DatabaseError'}})});`);
-  const r = p.run(['--reporter=json']);
+    for (const [title,name] of [['custom',{toString:()=> 'DatabaseError'}],['array',[]],['empty','']])
+      test.fail(title,()=>{throw Object.assign(Error('boom'),{name})});`);
+  const r = p.run(['--workers=1','--reporter=json']);
   assert.equal(r.status, 0, r.stdout);
-  const [result] = read(r.stdout).results;
-  assert.equal(result.status, 'failed');
-  assert.equal(result.error.message, 'DatabaseError: boom');
+  assert.deepEqual(read(r.stdout).results.map(a=>[a.status,a.error.message]),[
+    ['failed','DatabaseError: boom'], ['failed',': boom'], ['failed','boom'],
+  ]);
 });
 
 test('reporters preserve message lines that resemble stack frames', t => {

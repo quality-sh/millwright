@@ -29,7 +29,7 @@ export type Outcome = {
   status: Status;
   expectedStatus: Status;
   errors: {
-    name?: string;
+    prefix?: string;
     message: string;
     stack?: string;
     location?: { file: string; line: number; column: number };
@@ -309,7 +309,7 @@ class Slot {
       interval,
       expectedStatus: info.expectedStatus,
       errors: info.errors.map(({ name, message, stack }) => ({
-        name: name ? String(name) : undefined,
+        prefix: name ? name + ': ' : '',
         message: String(message),
         stack,
       })),
