@@ -27,6 +27,11 @@ impl Upstream for Fixture {
             let content = if path.ends_with(".js") {
                 fixture = fixture.header("content-type", "application/javascript");
                 "window.loaded=true;".repeat(2048)
+            } else if path == "/app" {
+                fixture = fixture
+                    .header("content-type", "text/html")
+                    .header("etag", "\"app\"");
+                r#"<script src="/app.js"></script>"#.into()
             } else if path == "/root-base" {
                 fixture = fixture.header("content-type", "text/html");
                 r#"<base href="/"><script>const text='<script src="bundle.js">'</script><!-- <script src="bundle.js"> --><script type="text/javascript" src="bundle.js"></script>"#.into()

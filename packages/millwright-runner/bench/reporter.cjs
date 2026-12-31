@@ -40,13 +40,14 @@ module.exports = class Reporter {
       emit({ attemptKey: attemptKey(test, result), slot: result.parallelIndex, bodyEnd: +step.startTime });
     }
   }
-  onTestEnd(test, result) {
+  onTestEnd(test, result, details) {
     const { status, duration, retry, parallelIndex: slot, bodyStart, bodyEnd } = result;
     emit({
       attemptKey: attemptKey(test, result),
       slot,
       title: test.title,
       diagnostic: diagnostic(result.errors?.[0]),
+      ...details,
       status,
       duration,
       retry,

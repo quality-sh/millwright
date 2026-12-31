@@ -40,27 +40,33 @@ async fn dispatch(
         let authority = req.uri().authority().ok_or(StatusCode::BAD_REQUEST)?;
         let port = authority.port_u16().ok_or(StatusCode::BAD_REQUEST)?;
         let host = authority.host();
-        let origin = origin("https", authority.as_str())?;
+        let scheme = s.origin.scheme();
+        let origin = origin(scheme, authority.as_str())?;
         let pinned = origin == s.origin.origin().ascii_serialization();
         let synthetic = s.hosts.lock().unwrap().contains(&origin)
             || origin == format!("https://assets.localhost:{}", s.port);
-        if pinned || synthetic {
-            let tls = s.tls.clone().ok_or(StatusCode::FORBIDDEN)?;
+        if pinned || (scheme == "https" && synthetic) {
+            let tls = s.tls.clone();
             let upgrade = hyper::upgrade::on(&mut req);
             tokio::spawn(async move {
                 let Ok(stream) = upgrade.await else { return };
-                let Ok(Ok(tls)) = timeout(CONNECT, tls.accept(TokioIo::new(stream))).await else {
-                    return;
-                };
                 let app = Router::new().fallback(move |req: Request<Body>| async move {
-                    if !matches_host(req.headers(), &origin) {
+                    if !matches_host(req.headers(), s.origin.scheme(), &origin) {
                         return Err(StatusCode::FORBIDDEN);
                     }
                     forward(State(s), req).await
                 });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(TokioIo::new(tls), TowerToHyperService::new(app))
-                    .await;
+                let http = hyper::server::conn::http1::Builder::new();
+                let service = TowerToHyperService::new(app);
+                if let Some(tls) = tls {
+                    let Ok(Ok(stream)) = timeout(CONNECT, tls.accept(TokioIo::new(stream))).await
+                    else {
+                        return;
+                    };
+                    let _ = http.serve_connection(TokioIo::new(stream), service).await;
+                } else {
+                    let _ = http.serve_connection(stream, service).await;
+                }
             });
         } else {
             let endpoint = external(host, port).await?;
@@ -143,11 +149,11 @@ pub(super) fn origin(scheme: &str, authority: &str) -> std::result::Result<Strin
         .origin()
         .ascii_serialization())
 }
-fn matches_host(h: &HeaderMap, expected: &str) -> bool {
+fn matches_host(h: &HeaderMap, scheme: &str, expected: &str) -> bool {
     h.get_all("host").iter().count() == 1
         && h.get("host")
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| origin("https", v).ok())
+            .and_then(|v| origin(scheme, v).ok())
             .as_deref()
             == Some(expected)
 }
@@ -220,8 +226,9 @@ async fn tunnel<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 fn authorities() {
     let mut h = HeaderMap::new();
     h.insert("host", "EXAMPLE.org:443".parse().unwrap());
-    assert!(matches_host(&h, "https://example.org"));
-    assert!(!matches_host(&h, "https://other.example.org"));
+    assert!(matches_host(&h, "https", "https://example.org"));
+    assert!(!matches_host(&h, "https", "https://other.example.org"));
+    assert!(!matches_host(&h, "http", "http://example.org"));
     for ip in ["169.254.169.254", "fe80::1", "::ffff:127.0.0.1"] {
         assert!(!routable(ip.parse().unwrap()));
     }

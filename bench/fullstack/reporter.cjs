@@ -13,7 +13,11 @@ module.exports = class extends Reporter {
     super.onError(error);
   }
   onTestEnd(test, result) {
+    const details = result.status === 'passed' || result.status === 'skipped' ? undefined : {
+      error: (result.error ?? result.errors?.[0])?.message?.split('\n', 1)[0]?.slice(0, 240),
+      errors: result.errors?.length ?? Number(!!result.error),
+    };
     super.onTestEnd({ id: test.id, outputDir: test.outputDir, repeatEachIndex: test.repeatEachIndex,
-                      title: identity(test) }, result);
+                      title: identity(test) }, result, details);
   }
 };

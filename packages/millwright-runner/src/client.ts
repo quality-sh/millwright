@@ -34,16 +34,12 @@ function launch(options: Launch['options'], key?: string) {
   }
   let closing: Promise<void> | undefined;
   const close = () => (closing ??= stop());
-  return ready.promise.then((data) => ({ ...data, close, release: () => port1.close() }));
+  return ready.promise.then((data) => ({ ...data, close }));
 }
-async function connect(data: Awaited<ReturnType<typeof launch>>, key?: string) {
+async function connect(data: Awaited<ReturnType<typeof launch>>, retire = data.close) {
   try {
     const browser = protect(await raw.connect(data.endpoint));
-    if (key) {
-      data.release();
-    } else {
-      browser.once('disconnected', () => void data.close());
-    }
+    browser.once('disconnected', () => void retire());
     return browser;
   } catch (error) {
     await data.close();
@@ -97,11 +93,24 @@ export const request = new Proxy(api, {
 });
 class BrowserPool {
   pending = new Map<string, Promise<Browser>>();
+  retiring = new Map<string, Promise<void>>();
   origins?: string[];
-  async connect(key: string, options: LaunchOptions) {
+  async connect(key: string, options: LaunchOptions, retry = true): Promise<Browser> {
+    await this.retiring.get(key);
     const data = await launch(options, key);
     this.origins = data.origins;
-    return connect(data, key);
+    try {
+      return await connect(data, () => {
+        const done = data.close().finally(() => this.retiring.delete(key));
+        this.retiring.set(key, done);
+        return done;
+      });
+    } catch (error) {
+      if (!retry || !(error instanceof Error) || !/socket hang up|ECONNREFUSED|ECONNRESET/.test(error.message)) {
+        throw error;
+      }
+      return this.connect(key, options, false);
+    }
   }
   // @provenance rule: rule_mw_pool_crash_respawn
   async get(options: LaunchOptions = {}): Promise<Browser> {
