@@ -519,7 +519,7 @@ test('isolated retries prefer a compatible worker then the first free slot', t =
   }
 });
 
-test('isolated retries cannot reuse a redundant worker released before the failure', t => {
+test('isolated retries retire redundant workers only when a worker completes a group', t => {
   const spec = (name,prior) => `import {test} from '@playwright/test';
     import {existsSync} from 'node:fs';
     import {setImmediate} from 'node:timers/promises';
@@ -528,21 +528,24 @@ test('isolated retries cannot reuse a redundant worker released before the failu
       ${prior ? `while(!existsSync('${prior}'))await setImmediate();` : ''}
       if('${name}'==='b')throw Error('retry');
     });`;
-  const p = project(t, {
-    'playwright.config.js': `export default {retryStrategy:'isolated',retries:1,workers:3,
-      reporter:[['./reporter.cjs'],['json']]};`,
-    'reporter.cjs': `module.exports=class {
-      onTestEnd(test){require('node:fs').writeFileSync(test.title,'')}
-    }`,
-    'a.spec.js': spec('a'),
-    'b.spec.js': spec('b','a'),
-    'c.spec.js': spec('c','b'),
-  });
-  const r = p.run();
-  assert.equal(r.code,0);
-  assert.deepEqual(r.results.map(a=>[a.title,a.workerIndex,a.parallelIndex]),[
-    ['a',0,0],['b',1,1],['c',2,2],['b',2,2],
-  ]);
+  for (const skipped of [false,true]) {
+    const files = {
+      'playwright.config.js': `export default {retryStrategy:'isolated',retries:1,workers:4,
+        reporter:[['./reporter.cjs'],['json']]};`,
+      'reporter.cjs': `module.exports=class {
+        onTestEnd(test){require('node:fs').writeFileSync(test.title,'')}
+      }`,
+      'a.spec.js': spec('a',skipped ? 'd' : undefined),
+      'b.spec.js': spec('b','a'),
+      'c.spec.js': spec('c','b'),
+    };
+    if (skipped) files['d.spec.js'] = `import {test} from '@playwright/test';
+      test.describe.skip('s',()=>{test('d',()=>{})});`;
+    const r = project(t,files).run();
+    assert.equal(r.code,0);
+    assert.deepEqual(r.results.filter(a=>a.retry).map(a=>[a.title,a.workerIndex,a.parallelIndex]),
+      skipped ? [['b',0,0]] : [['b',2,2]]);
+  }
 });
 
 test('a fatal pool mismatch tears down worker fixtures without entering remaining suite hooks', t => {

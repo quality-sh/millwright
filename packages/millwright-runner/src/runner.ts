@@ -263,12 +263,13 @@ function phaseDispatcher(strategy: Plan['retryStrategy'], groups: Group[], run: 
   }
   for (const job of groups) adjust(job, 1);
   return async (job, slot, stop, defer) => {
+    if (job.tests.every(t => t.skip)) return run(job, slot, stop, defer);
     const failures = await run(job, slot, stop, retry => {
       adjust(retry, 1);
       defer(retry);
     });
     const pending = adjust(job, -1);
-    if (indices.get(slot)?.key === job.workerKey && !job.tests.every(t => t.skip)) {
+    if (indices.get(slot)?.key === job.workerKey) {
       const compatible = [...indices.values()].filter(w => w.key === job.workerKey);
       if (compatible.length > pending) indices.delete(slot);
     }
