@@ -25,6 +25,7 @@ import {
   type Use,
   type Values,
   type Definitions,
+  type FixtureList,
 } from './dsl.ts';
 import { pool, firefox, webkit, launchDefaults } from './client.ts';
 import { contextDefaults } from './defaults.ts';
@@ -524,7 +525,7 @@ export function parameterErrors(files: Map<string, Spec[]>) {
     const fn = tuple(def) ? def[0] : def;
     if (factory(fn)) parameters(fn, site);
   }
-  function checkLayers(layers: Spec['layers'], fallback: ReturnType<typeof caller>) {
+  function checkLayers(layers: FixtureList, fallback: ReturnType<typeof caller>) {
     for (const layer of layers) {
       for (const [, def] of layer.entries) checkFactory(def, layer.site ?? fallback);
       for (const def of Object.values(layer.source)) if (tuple(def)) Reflect.get(def[1], 'option');
