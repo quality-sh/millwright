@@ -18,7 +18,7 @@ import {
   fixtureLocations,
   overridesFor,
   Deadline,
-  TeardownBudget,
+  TimeBudget,
   errorOf,
   type ActiveTest,
   type Body,
@@ -729,7 +729,7 @@ function optionValue(value: unknown, inherited: Flags | undefined, original: unk
   return value === undefined && inherited?.option && tuple(original) ? original[0] : value;
 }
 export const fixtureScope = new AsyncLocalStorage<Scope>();
-type Cleanup = { name: string; timeout?: number; resource?: boolean; dispose: () => Promise<void> };
+type Cleanup = { name: string; budget?: TimeBudget; resource?: boolean; dispose: () => Promise<void> };
 export class Scope {
   closed = false;
   cache = new Map<string, unknown>();
@@ -749,7 +749,7 @@ export class Scope {
     }
     return false;
   }
-  async start(name: string, fn: Factory, args: Values, info: ActiveTest, flags: Flags) {
+  async start(name: string, fn: Factory, args: Values, info: ActiveTest, flags: Flags, budget?: TimeBudget) {
     const ready = Promise.withResolvers<Provided>();
     const release = Promise.withResolvers<void>();
     let called = false;
@@ -786,25 +786,23 @@ export class Scope {
     const title = flags.title ?? name.split(':')[0];
     this.cleanup.push({
       name: title,
-      timeout: flags.timeout,
+      budget,
       resource: name === 'context:0' || name === 'request:0',
       dispose: flags.box ? dispose : () => step(`Fixture "${title}"`, 'fixture', dispose),
     });
     this.cache.set(name, provided.value);
     return provided;
   }
-  async close(info: ActiveTest, worker = false) {
+  async close(info: ActiveTest) {
     this.closed = true;
-    const shared = info.teardown ?? new TeardownBudget(info.timeout);
+    const shared = info.teardown ?? new TimeBudget(info.timeout);
     for (const entry of this.cleanup.splice(0).reverse()) {
-      const independent = worker || entry.timeout !== undefined;
-      const budget = independent || (entry.resource && shared.exhausted)
-        ? new TeardownBudget(entry.timeout ?? info.timeout) : shared;
+      const budget = entry.budget ?? (entry.resource && shared.exhausted ? new TimeBudget(info.timeout) : shared);
       if (budget.exhausted) continue;
       const previous = info.teardown;
       info.teardown = budget;
       try {
-        await budget.run(entry.dispose, ms => independent
+        await budget.run(entry.dispose, ms => entry.budget
           ? `Fixture "${entry.name}" timeout of ${ms}ms exceeded during teardown.`
           : `Tearing down "${entry.name}" exceeded the test timeout of ${ms}ms.`);
       } catch (error) {
@@ -943,14 +941,15 @@ export class Fixtures {
   async setup(scope: Scope, key: string, value: Factory, args: Values, flags: Flags) {
     const name = key.split(':')[0],
       title = flags.title ?? name;
-    const run = () => scope.start(key, value, args, this.info, flags);
+    const timeout = flags.timeout ?? (scope === this.worker ? this.info.project.timeout : undefined);
+    const budget = timeout === undefined ? undefined : new TimeBudget(timeout);
+    const run = () => scope.start(key, value, args, this.info, flags, budget);
     const start = () => (flags.box ? run() : step(`Fixture "${title}"`, 'fixture', run, this.sites.get(name)));
     const previous = this.info.fixture;
     this.info.fixture = title;
     try {
-      const timeout = flags.timeout ?? (scope === this.worker ? this.info.project.timeout : undefined);
-      if (timeout === undefined) return await start();
-      return await this.info.independent(start, timeout);
+      if (!budget) return await start();
+      return await this.info.independent(start, budget);
     } catch (e) {
       if (e instanceof Deadline) {
         e.message = `Fixture "${title}" timeout of ${e.limit}ms exceeded during setup.`;
@@ -984,7 +983,7 @@ export class Fixtures {
     const previous = this.info.contextTimeouts;
     this.local.cleanup.push({
       name: 'context configuration',
-      timeout: 0,
+      budget: new TimeBudget(0),
       dispose: async () => {
         if (previousAttribute !== undefined) playwright.selectors.setTestIdAttribute(previousAttribute);
         this.info.contextTimeouts = previous;

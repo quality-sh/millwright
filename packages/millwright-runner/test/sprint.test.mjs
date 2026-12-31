@@ -252,9 +252,40 @@ test('inactive main deadline stays cleared after independent hook', async (t) =>
   clearTimeout(info.timer);
   assert.equal(info.timer, undefined);
 });
-test('beforeAll slow survives nested fixture budgets', (t) => {
-  const p = project(t, `test.beforeAll(()=>test.slow());test('slow',({},i)=>expect(i.timeout).toBe(3000))`);
+test('beforeAll slow applies to the hook without changing the body timeout', (t) => {
+  const p = project(t, `test.beforeAll(()=>test.slow());test('slow',({},i)=>expect(i.timeout).toBe(1000))`);
   assert.equal(p.run('--timeout=1000').code, 0);
+});
+test('suite hook deadlines do not replace the timeout visible through testInfo', t => {
+  const p = project(t, `
+    test.describe.configure({timeout:600});
+    test.beforeAll(({},info)=>{
+      expect(info.timeout).toBe(600);
+      test.setTimeout(250);
+      expect(info.timeout).toBe(600);
+    });
+    test('body',({},info)=>expect(info.timeout).toBe(600));
+    test.afterAll(({},info)=>expect(info.timeout).toBe(600));`, '{timeout:200}');
+  const r = p.run();
+  assert.equal(r.code,0,JSON.stringify(r.results));
+});
+test('worker fixture and separately timed fixture keep their setup budgets for teardown', t => {
+  for (const flags of ["scope:'worker'",'timeout:300']) {
+    const p = project(t, `
+      const local=test.extend({item:[async({},use)=>{
+        test.setTimeout(100);
+        await use(1);
+        await new Promise(()=>{});
+      },{${flags}}]});
+      local.describe.configure({timeout:600});
+      local('case',({item})=>{});`, '{timeout:200}');
+    const r = p.run();
+    assert.equal(r.code,1);
+    const worker = flags.startsWith('scope');
+    assert.equal(r.results[0].status,worker?'passed':'timedOut');
+    const [error] = worker ? r.errors : r.results[0].errors;
+    assert.match(error.message,/Fixture "item" timeout of 100ms exceeded during teardown\./);
+  }
 });
 test('slow in afterEach triples the active teardown timeout', t => {
   const p = project(t, `test.afterEach(()=>{test.slow();return new Promise(()=>{})});

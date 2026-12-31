@@ -59,10 +59,12 @@ export class Deadline extends Error {
     this.limit = limit;
   }
 }
-export class TeardownBudget {
+export class TimeBudget {
   private elapsed = 0;
   private expired = false;
   private rearm?: () => void;
+  private timer?: NodeJS.Timeout;
+  private start?: number;
   private limit: number;
   constructor(timeout: number) {
     this.limit = timeout;
@@ -80,26 +82,36 @@ export class TeardownBudget {
     this.limit = ms;
     this.rearm?.();
   }
-  async run(task: () => Promise<void>, describe: (ms: number) => string) {
-    const start = performance.now();
+  pause() {
+    if (this.start === undefined) return;
+    clearTimeout(this.timer);
+    this.elapsed += performance.now() - this.start;
+    this.start = undefined;
+  }
+  resume() {
+    if (this.start !== undefined || !this.rearm) return;
+    this.start = performance.now();
+    this.rearm();
+  }
+  async run<T>(task: () => Promise<T>, describe: (ms: number) => string, site?: ReturnType<typeof caller>) {
     const timeout = Promise.withResolvers<never>();
-    let timer: NodeJS.Timeout | undefined;
     this.rearm = () => {
-      clearTimeout(timer);
-      if (!this.limit) return;
-      const remaining = this.limit - this.elapsed - (performance.now() - start);
-      timer = setTimeout(() => {
+      clearTimeout(this.timer);
+      if (!this.limit || this.start === undefined) return;
+      const remaining = this.limit - this.elapsed - (performance.now() - this.start);
+      this.timer = setTimeout(() => {
         this.expired = true;
-        timeout.reject(new Deadline(describe(this.limit), this.limit));
+        const error = new Deadline(describe(this.limit), this.limit);
+        if (site) error.stack = `${error}\n    at ${site.file}:${site.line}:${site.column}`;
+        timeout.reject(error);
       }, Math.ceil(remaining));
     };
-    this.rearm();
+    this.resume();
     try {
-      await Promise.race([task(), timeout.promise]);
+      return await Promise.race([task(), timeout.promise]);
     } finally {
-      this.elapsed += performance.now() - start;
+      this.pause();
       this.rearm = undefined;
-      clearTimeout(timer);
     }
   }
 }
@@ -191,7 +203,8 @@ export class ActiveTest {
   slow(condition = true) {
     if (condition && !this.slowed) {
       this.slowed = true;
-      if (this.teardown && !this.separate) this.teardown.slow();
+      const budget = this.separate ?? this.teardown;
+      if (budget) budget.slow();
       else this.setTimeout(this.timeout * 3);
     }
   }
@@ -222,28 +235,26 @@ export class ActiveTest {
     const hook = this.hook ? ` while running "${this.hook.kind}" hook` : '';
     return `Test timeout of ${timeout}ms exceeded${hook || reason}.`;
   }
-  teardown?: TeardownBudget;
+  teardown?: TimeBudget;
   beginTeardown() {
     const limit = this.project.timeout;
-    return this.teardown = new TeardownBudget(limit && this.timeout ? Math.max(limit, this.timeout) : 0);
+    return this.teardown = new TimeBudget(limit && this.timeout ? Math.max(limit, this.timeout) : 0);
   }
   deadline = Promise.withResolvers<never>();
-  separate?: PromiseWithResolvers<never>;
-  async independent<T>(fn: () => Promise<T>, timeout: number) {
-    const previous = this.timeout,
-      start = performance.now(),
-      origin = this.budgetStart;
-    const outer = this.separate, running = !!this.timer, slowed = this.slowed;
-    this.budgetStart = start;
-    this.separate = Promise.withResolvers<never>();
-    this.setTimeout(timeout);
+  private separate?: TimeBudget;
+  async independent<T>(fn: () => Promise<T>, timeout: number | TimeBudget) {
+    const start = performance.now(), running = !!this.timer;
+    const outer = this.separate;
+    const paused = outer ?? this.teardown;
+    this.clearTimer();
+    paused?.pause();
+    this.separate = typeof timeout === 'number' ? new TimeBudget(timeout) : timeout;
     try {
-      return await Promise.race([fn(), this.separate.promise]);
+      return await this.separate.run(fn, ms => this.timeoutMessage(ms), this.hook?.location);
     } finally {
       this.separate = outer;
-      this.budgetStart = origin + performance.now() - start;
-      this.clearTimer();
-      this.timeout = this.slowed && !slowed ? previous * 3 : previous;
+      paused?.resume();
+      if (!paused) this.budgetStart += performance.now() - start;
       if (running) this.setTimeout(this.timeout);
     }
   }
@@ -259,7 +270,8 @@ export class ActiveTest {
     this.timer = undefined;
   }
   setTimeout(ms: number) {
-    if (this.teardown && !this.separate) return this.teardown.setTimeout(ms);
+    const budget = this.separate ?? this.teardown;
+    if (budget) return budget.setTimeout(ms);
     this.clearTimer();
     this.timeout = ms;
     if (ms > 0) {
@@ -269,7 +281,7 @@ export class ActiveTest {
           const error = new Deadline(this.timeoutMessage(), this.timeout);
           const site = this.hook?.location;
           if (site) error.stack = `${error}\n    at ${site.file}:${site.line}:${site.column}`;
-          (this.separate ?? this.deadline).reject(error);
+          this.deadline.reject(error);
         },
         Math.ceil(ms + this.budgetStart - performance.now()),
       );

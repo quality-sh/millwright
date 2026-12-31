@@ -103,7 +103,7 @@ class Slot {
       await active.run(info, async () => {
         await this.after(fixtures, [...this.opened.keys()].reverse(), 'afterAll');
         this.opened.clear();
-        await this.scope.close(info, true);
+        await this.scope.close(info);
         info.clearTimer();
         if (this.reported !== undefined) {
           const errors = info.errors.slice(this.reported);
