@@ -26,6 +26,8 @@ import {
   type Values,
   type Definitions,
   type FixtureList,
+  type FixtureFlags as Flags,
+  tuple,
 } from './dsl.ts';
 import { pool, firefox, webkit, launchDefaults } from './client.ts';
 import { contextDefaults } from './defaults.ts';
@@ -492,10 +494,6 @@ type Provided = { value: unknown };
 function factory(value: unknown): value is Factory {
   return typeof value === 'function';
 }
-type Flags = { scope?: string; auto?: boolean | 'all-hooks-included'; option?: boolean; timeout?: number; title?: string; box?: boolean };
-function tuple(value: unknown): value is [unknown, Flags] {
-  return Array.isArray(value) && value.length === 2 && value[1] !== null && typeof value[1] === 'object';
-}
 const builtinDefinitions = new Map(Object.entries(builtins({})));
 function fixtureValue(definition: unknown) {
   return tuple(definition) ? definition[0] : definition;
@@ -622,15 +620,9 @@ export function parameterErrors(files: Map<string, Spec[]>) {
   }
   function register(pool: Map<string, Registration>, name: string, def: unknown, site: FixtureSite) {
     const base = pool.get(name);
-    let worker = base?.worker ?? false;
-    let boxed = false;
-    if (tuple(def)) {
-      Reflect.get(def[1], 'auto');
-      const scope = def[1].scope;
-      if (scope !== undefined) worker = scope === 'worker';
-      for (const key of ['option', 'timeout', 'title']) Reflect.get(def[1], key);
-      boxed = !!def[1].box;
-    }
+    const flags = tuple(def) ? def[1] : undefined;
+    const worker = flags?.scope === undefined ? base?.worker ?? false : flags.scope === 'worker';
+    const boxed = !!flags?.box;
     const fn = fixtureValue(def);
     pool.set(name, {name, site, base, worker, boxed, deps: factory(fn) ? parameters(fn, site) : []});
   }
@@ -638,7 +630,6 @@ export function parameterErrors(files: Map<string, Spec[]>) {
     const pool = new Map(parent);
     for (const layer of layers) {
       for (const [name, def] of layer.entries) register(pool, name, def, layer.site ?? fallback);
-      for (const def of Object.values(layer.source)) if (tuple(def)) Reflect.get(def[1], 'option');
     }
     fixtureCycles(pool, report);
     return pool;
