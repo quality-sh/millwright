@@ -175,7 +175,7 @@ class Slot {
         await fixtures.invoke(fn, kind);
       } catch (error) {
         if (error instanceof Skip || exitedWorkers.has(fixtures.info.env)) throw failure ?? error;
-        if (kind === 'beforeEach' && error instanceof Deadline) throw error;
+        if (fixtures.info.bodyExpired) throw error;
         fixtures.info.record(error);
         failure ??= new HookFailure(errorOf(error).message);
       }

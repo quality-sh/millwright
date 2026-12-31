@@ -944,6 +944,84 @@ test('beforeEach failures continue nested hooks and a skip stops setup but permi
   assert.equal(p.read('events'),'inner;cleanup;cleanup;');
 });
 
+test('soft errors during beforeAll fixture teardown fail the test without blocking the suite', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test as base,expect} from '@playwright/test';
+      import {appendFileSync} from 'node:fs';
+      const test=base.extend({item:async({},use,info)=>{
+        await use(1);
+        if(!info.workerIndex)expect.soft(1).toBe(2);
+      }});
+      test.beforeAll(({item})=>{});
+      test('first',()=>appendFileSync('events','first;'));
+      test('second',()=>appendFileSync('events','second;'));`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results.map(a=>[a.status,a.workerIndex]),[['failed',0],['passed',1]]);
+  assert.equal(p.read('events'),'first;second;');
+});
+
+test('a failed fixture cannot be set up again to turn a hook failure into an expected failure', t => {
+  for (const [kind,scope] of [['beforeEach','test'],['beforeAll','worker']]) {
+    const p = project(t, {
+      'case.spec.ts': `import {test as base} from '@playwright/test';
+        import {appendFileSync} from 'node:fs';
+        const note=s=>appendFileSync('events',s+';');
+        let calls=0;
+        const test=base.extend({
+          bad:[async({},use)=>{note('setup');if(!calls++)throw Error('setup');await use(1)},{scope:'${scope}'}],
+          dep:async({bad},use)=>{note('dep');await use(bad)},
+          other:async({},use)=>{note('other');await use(2)},
+        });
+        test.${kind}(({bad})=>{});
+        test.${kind}(({dep,other})=>test.fail());
+        test.${kind}(()=>note('later'));
+        test.afterEach(({bad})=>note('after'));
+        test('first',()=>note('body'));`,
+    });
+    const r = p.run('--reporter=json');
+    assert.equal(r.code,1);
+    assert.deepEqual(r.results[0].errors,[{message:'setup'}]);
+    assert.equal(p.read('events'),'setup;other;later;');
+  }
+});
+
+test('a timed out fixture does not restart or exhaust the beforeEach deadline', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test as base} from '@playwright/test';
+      import {appendFileSync} from 'node:fs';
+      const note=s=>appendFileSync('events',s+';');
+      const test=base.extend({pending:[async({},use)=>{note('setup');await new Promise(()=>{})},{timeout:100}]});
+      test.beforeEach(({pending})=>note('first'));
+      test.beforeEach(({pending})=>note('second:'+pending));
+      test.beforeEach(()=>note('later'));
+      test.afterEach(({pending})=>note('after:'+pending));
+      test('case',()=>note('body'));`,
+  });
+  const r = p.run('--reporter=json','--timeout=500');
+  assert.equal(r.code,1);
+  assert.equal(r.results[0].status,'timedOut');
+  assert.deepEqual(r.results[0].errors,[{message:'Fixture "pending" timeout of 100ms exceeded during setup.'}]);
+  assert.equal(p.read('events'),'setup;second:null;later;after:null;');
+});
+
+test('an unhandled beforeEach rejection is recorded once before the remaining hooks run', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+      import {appendFileSync} from 'node:fs';
+      const note=s=>appendFileSync('events',s+';');
+      test.beforeEach(async()=>{Promise.reject(Error('setup'));await new Promise(()=>{})});
+      test.beforeEach(({},i)=>note('later:'+i.errors.length));
+      test.afterEach(()=>note('cleanup'));
+      test('case',()=>note('body'));`,
+  });
+  const r = p.run('--reporter=json','--timeout=500');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results[0].errors,[{message:'setup'}]);
+  assert.equal(p.read('events'),'later:1;cleanup;');
+});
+
 test('an afterEach exit is reported once and prevents the following hook', t => {
   const p = project(t, {
     'case.spec.ts': `import {test} from '@playwright/test';

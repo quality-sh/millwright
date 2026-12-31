@@ -729,6 +729,8 @@ function optionValue(value: unknown, inherited: Flags | undefined, original: unk
   return value === undefined && inherited?.option && tuple(original) ? original[0] : value;
 }
 export const fixtureScope = new AsyncLocalStorage<Scope>();
+const failedFixture = Symbol('failed fixture');
+class FailedDependency extends Error {}
 type Cleanup = { name: string; budget?: TimeBudget; resource?: boolean; dispose: () => Promise<void> };
 export class Scope {
   closed = false;
@@ -750,6 +752,7 @@ export class Scope {
     return false;
   }
   async start(name: string, fn: Factory, args: Values, info: ActiveTest, flags: Flags, budget?: TimeBudget) {
+    this.cache.set(name, null);
     const ready = Promise.withResolvers<Provided>();
     const release = Promise.withResolvers<void>();
     let called = false;
@@ -773,7 +776,10 @@ export class Scope {
       ),
     );
     done.then(() => ready.reject(Error(`use() was not called in fixture "${name.split(':')[0]}"`)), ready.reject);
-    const provided = await ready.promise;
+    const provided = await ready.promise.catch(error => {
+      if (!this.closed) this.cache.set(name, failedFixture);
+      throw error;
+    });
     const dispose = async () => {
       if (setupStep && !flags.box) Object.assign(setupStep, stepContext.getStore());
       release.resolve();
@@ -811,15 +817,18 @@ export class Scope {
   async close(info: ActiveTest, hookBudget?: TimeBudget) {
     this.closed = true;
     const shared = hookBudget ?? info.teardown ?? new TimeBudget(info.timeout);
+    let failure: Error | undefined;
     for (const entry of this.cleanup.splice(0).reverse()) {
       try {
         await this.dispose(entry, info, shared, !!hookBudget);
       } catch (error) {
+        failure ??= errorOf(error);
         info.record(errorOf(error));
       }
     }
     this.cleanup = [];
     this.cache.clear();
+    return failure;
   }
 }
 export class Fixtures {
@@ -934,7 +943,9 @@ export class Fixtures {
     }
     const scope = worker ? this.worker : this.local;
     if (scope.cache.has(key)) {
-      return { value: scope.cache.get(key) };
+      const cached = scope.cache.get(key);
+      if (cached === failedFixture) throw new FailedDependency(name);
+      return { value: cached };
     }
     if (value === fromContext || value === fromLaunch) {
       const fallback = await this.fallback(name, [...chain, key], value === fromLaunch);
@@ -970,10 +981,17 @@ export class Fixtures {
   async args(fn: Function, chain: string[], worker: boolean) {
     const params: Values = {};
     const names = fixtureDependencies(fn, chain.at(-1));
+    let blocked: FailedDependency | undefined;
     for (const name of names) {
-      const { value } = await this.resolve(name, chain, worker);
-      Object.defineProperty(params, name, { value, writable: true, enumerable: true, configurable: true });
+      try {
+        const { value } = await this.resolve(name, chain, worker);
+        Object.defineProperty(params, name, { value, writable: true, enumerable: true, configurable: true });
+      } catch (error) {
+        if (!(error instanceof FailedDependency)) throw error;
+        blocked ??= error;
+      }
     }
+    if (blocked) throw blocked;
     return { params };
   }
   async configureLaunch() {
@@ -1026,15 +1044,20 @@ export class Fixtures {
         const run = () => this.runHook(body, kind.endsWith('All'));
         if (kind === 'afterEach' && this.info.teardown)
           return this.info.teardown.run(run, ms => this.info.timeoutMessage(ms), hook?.location);
-        const task = run();
-        return kind === 'beforeEach' ? Promise.race([task, this.info.deadline.promise]) : task;
+        return kind === 'beforeEach' ? this.info.beforeEach(run) : run();
       }, hook?.location);
     } finally {
       this.info.hook = undefined;
     }
   }
+  private async callHook(body: Body) {
+    const args = await this.args(body, [], false).catch(error => {
+      if (!(error instanceof FailedDependency)) throw error;
+    });
+    if (args) return body(args.params, this.info);
+  }
   async runHook(body: Body, worker: boolean) {
-    if (!worker) return body((await this.args(body, [], false)).params, this.info);
+    if (!worker) return this.callHook(body);
     const hooks = new Fixtures(this.worker, this.info, new Map(), this.options);
     hooks.definitions = this.definitions;
     hooks.sites = this.sites;
@@ -1042,9 +1065,8 @@ export class Fixtures {
     return this.info.independent(async () => {
       await hooks.configureLaunch();
       await hooks.auto('suite');
-      const {params} = await hooks.args(body, [], false);
       try {
-        return await body(params, this.info);
+        return await hooks.callHook(body);
       } catch (error) {
         if (!budget.exhausted) throw error;
         this.info.record(error);

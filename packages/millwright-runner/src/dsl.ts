@@ -258,25 +258,37 @@ export class ActiveTest {
   }
   deadline = Promise.withResolvers<never>();
   private separate?: TimeBudget;
+  private beforeInterrupt?: PromiseWithResolvers<never>;
+  bodyExpired = false;
+  async beforeEach<T>(run: () => Promise<T>) {
+    this.beforeInterrupt = Promise.withResolvers<never>();
+    try {
+      return await Promise.race([run(), this.deadline.promise, this.beforeInterrupt.promise]);
+    } finally {
+      this.beforeInterrupt = undefined;
+    }
+  }
   interrupt(error: unknown) {
-    if (!(this.separate ?? this.teardown)?.interrupt(error)) this.deadline.reject(error);
+    if (!(this.separate ?? this.teardown)?.interrupt(error)) (this.beforeInterrupt ?? this.deadline).reject(error);
   }
   get remaining() {
     const budget = this.separate ?? this.teardown;
     if (budget) return budget.remaining;
     return this.timeout ? Math.max(1, Math.ceil(this.timeout + this.budgetStart - performance.now())) : 0;
   }
-  private async finishHook<T>(task: Promise<T>, cleanup: () => Promise<void>) {
+  private async finishHook<T>(task: Promise<T>, cleanup: () => Promise<Error | undefined>) {
     const [outcome] = await Promise.allSettled([task]);
     this.separate = undefined;
-    const first = this.errors.length;
     if (outcome.status === 'rejected') this.record(outcome.reason);
-    await cleanup();
-    if (this.errors.length > first) throw new HookFailure(this.errors[first].message);
-    if (outcome.status === 'rejected') throw outcome.reason;
+    const failure = await cleanup();
+    if (outcome.status === 'rejected') {
+      if (outcome.reason instanceof Skip && !failure) throw outcome.reason;
+      throw new HookFailure(errorOf(outcome.reason).message);
+    }
+    if (failure) throw new HookFailure(failure.message);
     return outcome.value;
   }
-  async independent<T>(fn: () => Promise<T>, timeout: number | TimeBudget, cleanup?: () => Promise<void>) {
+  async independent<T>(fn: () => Promise<T>, timeout: number | TimeBudget, cleanup?: () => Promise<Error | undefined>) {
     const start = performance.now(), running = !!this.timer;
     const outer = this.separate;
     const paused = outer ?? this.teardown;
@@ -313,6 +325,7 @@ export class ActiveTest {
       this.timer = setTimeout(
         () => {
           this.timer = undefined;
+          this.bodyExpired = true;
           const error = new Deadline(this.timeoutMessage(), this.timeout);
           const site = this.hook?.location;
           if (site) error.stack = `${error}\n    at ${site.file}:${site.line}:${site.column}`;
