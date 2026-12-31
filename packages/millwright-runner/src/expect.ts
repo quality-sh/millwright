@@ -338,8 +338,7 @@ function call(target: Function, key: string, args: unknown[]): Function {
   }
   return value;
 }
-const overridesToPass = new WeakSet<Function>();
-function wrapped<T extends Function>(target: T, soft = false, timeout?: number, customToPass = false): T {
+function wrapped<T extends Function>(target: T, soft = false, timeout?: number): T {
   function invoke(args: unknown[], polling = false) {
     const owner = soft ? info() : undefined;
     const ms = timeout ?? active.getStore()?.expectTimeout;
@@ -348,7 +347,7 @@ function wrapped<T extends Function>(target: T, soft = false, timeout?: number, 
     return matchers(
       Reflect.apply(receiver, configured, args),
       args[0],
-      customToPass,
+      Object.hasOwn(configured, 'toPass'),
       owner,
       polling ? probe(args) : undefined,
       false,
@@ -356,30 +355,27 @@ function wrapped<T extends Function>(target: T, soft = false, timeout?: number, 
       ms,
     );
   }
-  const result = new Proxy(target, {
+  return new Proxy(target, {
     apply: (_, __, args) => invoke(args),
     get(obj, key) {
       if (key === 'soft') {
-        return wrapped(obj, true, timeout, customToPass);
+        return wrapped(obj, true, timeout);
       }
       if (key === 'poll') {
         return (...args: unknown[]) => invoke(args, true);
       }
       if (key === 'extend') {
-        return (extensions: object) => wrapped(call(obj, key, [extensions]), soft, timeout,
-          customToPass || Object.hasOwn(extensions, 'toPass'));
+        return (...args: unknown[]) => wrapped(call(obj, key, args), soft, timeout);
       }
       if (key === 'configure') {
         return ({ soft: flag = soft, timeout: ms = timeout, ...opts } = {}) =>
-          wrapped(call(obj, key, [opts]), flag, ms, customToPass);
+          wrapped(call(obj, key, [opts]), flag, ms);
       }
       return Reflect.get(obj, key);
     },
   });
-  if (customToPass) overridesToPass.add(result);
-  return result;
 }
 export const expect = wrapped(real);
 export function mergeExpects(...args: Parameters<typeof merge>) {
-  return wrapped(merge(...args), false, undefined, args.some(arg => overridesToPass.has(arg)));
+  return wrapped(merge(...args));
 }

@@ -294,6 +294,19 @@ test('toPass reserves the last 250ms of the active hook even with a longer match
   assert.equal(r.results[0].status,'failed');
   assert.match(r.results[0].error.message,/Received: +1/);
 });
+test('a non-enumerable toPass property does not override the built-in deadline', t => {
+  const p = project(t, `
+    const x=expect.extend(Object.defineProperty({},'toPass',{value(){throw Error('wrong matcher')}}));
+    test.beforeAll(async()=>{
+      let n=0;
+      await x(()=>expect(++n).toBe(2)).toPass({intervals:[850]});
+    });
+    test('body',()=>{});`, '{timeout:1000}');
+  const r = p.run();
+  assert.equal(r.code,1);
+  assert.equal(r.results[0].status,'failed');
+  assert.match(r.results[0].error.message,/Received: +1/);
+});
 test('custom toPass matchers receive function subjects and original options unchanged', t => {
   const p = project(t, `
     import {mergeExpects} from '@playwright/test';
