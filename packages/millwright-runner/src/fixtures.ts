@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 import { Zip } from './zip.ts';
 import { createHash } from 'node:crypto';
 import playwright from './browser.ts';
+import { testIdAttribute } from './test-ids.ts';
 import type { Video } from 'playwright-core';
 import { request, type Browser, type BrowserContext, type Page, type BrowserContextOptions } from 'playwright-core';
 import { parse } from 'acorn';
@@ -728,11 +729,15 @@ export class Fixtures {
     const action = await this.resolve('actionTimeout', [], false);
     const navigation = await this.resolve('navigationTimeout', [], false);
     const attribute = await this.resolve('testIdAttribute', [], false);
-    if (typeof attribute === 'string' && attribute) playwright.selectors.setTestIdAttribute(attribute);
+    const previousAttribute = testIdAttribute() ?? 'data-testid';
+    if (typeof attribute === 'string') playwright.selectors.setTestIdAttribute(attribute);
     const previous = this.info.contextTimeouts;
     this.local.cleanup.push({
       name: 'context configuration',
-      dispose: async () => { this.info.contextTimeouts = previous; },
+      dispose: async () => {
+        playwright.selectors.setTestIdAttribute(previousAttribute);
+        this.info.contextTimeouts = previous;
+      },
     });
     this.info.contextTimeouts = {
       action: typeof action === 'number' ? action : 0,

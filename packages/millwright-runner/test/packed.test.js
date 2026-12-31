@@ -665,6 +665,28 @@ test('closing a custom packed browser awaits persistent profile cleanup', native
     });`);
 });
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_pack_renderers_origin_isolation
+test('mixed test ID attributes share one packed profile', native, async t => {
+  await run(t, `
+    import {readdirSync} from 'node:fs';
+    for (const name of ['one', 'two']) {
+      const scoped = test.extend({testIdAttribute: 'data-' + name});
+      scoped(name, async ({page}) => {
+        await page.setContent('<i data-one="x">one</i><i data-two="x">two</i>');
+        const channel = new BroadcastChannel('packed-ready');
+        try {
+          await new Promise(resolve => {
+            channel.onmessage = () => { channel.postMessage('ack'); resolve(); };
+            channel.postMessage('ready');
+          });
+        } finally { channel.close(); }
+        assert.deepEqual(await page.getByTestId('x').allTextContents(), [name]);
+        assert.equal(readdirSync(process.env.TMPDIR).filter(n=>n.startsWith('mw-cache-')).length, 1);
+      });
+    }`, 2);
+});
+
 test('closing a packed worker closes only its own pages', native, async t => {
   await run(t, `
     import {writeFileSync,existsSync} from 'node:fs';

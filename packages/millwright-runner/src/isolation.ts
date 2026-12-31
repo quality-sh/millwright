@@ -2,6 +2,7 @@ import { flags } from './flags.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { BrowserContextOptions, Browser, Page, BrowserContext } from 'playwright-core';
 import { active, step, caller, tracking, type ActiveTest } from './dsl.ts';
+import { testIdAttribute, testIdSelector } from './test-ids.ts';
 export const loadingEnv = new AsyncLocalStorage<NodeJS.ProcessEnv>();
 export function isolateEnv() {
   const exit = process.exit;
@@ -130,10 +131,15 @@ function output(method: string, event: unknown, result: unknown, target: object)
     const owner = active.getStore()?.workerIndex;
     return result.filter((v) => method === 'pages' || owners.get(v) === owner).map(wrap);
   }
+  if (['frames', 'childFrames', 'all'].includes(method)) return collectionResult(result);
   return objectResult(result);
 }
+function collectionResult(result: unknown): unknown {
+  if (result instanceof Promise) return result.then(collectionResult);
+  return Array.isArray(result) ? result.map(objectResult) : result;
+}
 function objectResult(result: unknown) {
-  if (result instanceof Object && 'elementHandle' in result && 'locator' in result) return wrap(result);
+  if (result instanceof Object && 'getByTestId' in result && 'locator' in result) return wrap(result);
   return result instanceof Object ? (facades.get(result) ?? result) : result;
 }
 export const beforeClose = new WeakMap<object, () => Promise<void>>();
@@ -219,6 +225,12 @@ function wrap(target: object): object {
           contextDefaults(obj, args);
         }
         const invoke = () => {
+          if (key === 'getByTestId' && 'locator' in obj && typeof obj.locator === 'function') {
+            const attribute = testIdAttribute();
+            const id = args[0];
+            if (attribute && attribute !== 'data-testid' && (typeof id === 'string' || id instanceof RegExp))
+              return wrap(obj.locator(testIdSelector(attribute, id)));
+          }
           if (key === 'close' && beforeClose.has(proxy)) {
             return beforeClose.get(proxy)!().finally(() => Reflect.apply(value, obj, args));
           }

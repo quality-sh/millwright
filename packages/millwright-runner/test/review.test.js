@@ -37,7 +37,8 @@ function project(t, files) {
 test('concurrent test ID settings stay local to each worker across hooks and nested locators', t => {
   const p = project(t, {
     'playwright.config.ts': `export default {
-      fullyParallel:true, timeout:10000, globalSetup:'./setup.ts', use:{ testIdAttribute:'data-primary,data-alt' }
+      fullyParallel:true, timeout:10000, globalSetup:'./setup.ts',
+      use:{ testIdAttribute:'data-primary,data-alt', locale:process.env.SETUP_VALUE ? 'changed' : 'fr' }
     }`,
     'setup.ts': `import {appendFileSync} from 'node:fs';
       export default () => {
@@ -51,10 +52,12 @@ test('concurrent test ID settings stay local to each worker across hooks and nes
           testIdAttribute: async ({},use) => use('data-custom')
         });
         test.describe(name, () => {
+          const expected = name === 'one' ? ['one', 'alt'] : ['two'];
           test.beforeEach(async ({ page }) => {
             await page.setContent('<main><i data-primary="x">one</i><i data-alt="x">alt</i><i data-custom="x">two</i><i data-testid="x">wrong</i></main>');
+            expect(await page.getByTestId('x').allTextContents()).toEqual(expected);
           });
-          test('scoped', async ({page}) => {
+          test('scoped', async ({page, locale}) => {
             const channel = new BroadcastChannel('both-pages-ready');
             try {
               await new Promise(resolve => {
@@ -63,7 +66,7 @@ test('concurrent test ID settings stay local to each worker across hooks and nes
               });
             } finally { channel.close(); }
             expect(process.env.SETUP_VALUE).toBe('ready');
-            const expected = name === 'one' ? ['one', 'alt'] : ['two'];
+            expect(locale).toBe('fr');
             expect(await page.getByTestId('x').allTextContents()).toEqual(expected);
             expect(await page.locator('main').getByTestId(/^x$/).allTextContents()).toEqual(expected);
           });
@@ -75,6 +78,55 @@ test('concurrent test ID settings stay local to each worker across hooks and nes
   assert.equal(r.results.length, 2);
   assert.equal(r.peakOverlap, 2);
   assert.equal(p.read('setup-log'), 'startend');
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_artifact_scoping
+test('default test IDs override module settings and custom locators retain their original scope', t => {
+  const p = project(t, {
+    'a.spec.ts': `import {test, expect, selectors} from '@playwright/test';
+      selectors.setTestIdAttribute('data-module');
+      test('capture', async ({page}) => {
+        await page.setContent('<main data-testid="x"><i data-custom="a\\'b >> c">ok</i></main>');
+        const root = page.getByTestId('x');
+        expect(await root.count()).toBe(1);
+        selectors.setTestIdAttribute('data-custom');
+        const item = root.getByTestId("a'b >> c");
+        selectors.setTestIdAttribute('data-other');
+        expect(await item.locator('..').allTextContents()).toEqual(['ok']);
+      });`,
+  });
+  const result = p.run('--reporter=json');
+  assert.equal(result.code, 0, JSON.stringify(result.results));
+});
+
+test('imperative selectors are local across simultaneous frame, shadow and locator queries', t => {
+  const p = project(t, {
+    'a.spec.ts': `import {test, expect, selectors} from '@playwright/test';
+      for (const name of ['one','two']) {
+        test(name, async ({page, playwright}) => {
+          const html = '<i data-one="x" data-two="z">one</i><i data-two="x">two</i>';
+          await page.setContent('<main></main><iframe></iframe>');
+          await page.evaluate(html => document.querySelector('main').attachShadow({mode:'open'}).innerHTML=html, html);
+          await page.frames()[1].setContent(html);
+          (name === 'one' ? selectors : playwright.selectors).setTestIdAttribute('data-' + name);
+          const channel = new BroadcastChannel('selectors-set');
+          try {
+            await new Promise(resolve => {
+              channel.onmessage = () => { channel.postMessage('ack'); resolve(); };
+              channel.postMessage('ready');
+            });
+          } finally { channel.close(); }
+          for (const root of [page, page.mainFrame(), page.frames()[1], page.frameLocator('iframe'),
+                              ...(await page.locator('main').all())]) {
+            expect(await root.getByTestId(/^X$/i).allTextContents()).toEqual([name]);
+          }
+        });
+      }`,
+  });
+  const r = p.run('--reporter=json', '--fully-parallel', '--workers=2');
+  assert.equal(r.code, 0, JSON.stringify(r.results));
+  assert.equal(r.peakOverlap, 2);
 });
 
 // @provenance verification: examples
