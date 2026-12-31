@@ -249,6 +249,7 @@ export async function schedule(
   plan: Plan,
   run: (group: Group, slot: number, stop: () => boolean, defer: (retry: Group) => void) => Promise<number>,
   telemetry?: () => Promise<object>,
+  retrySlot?: (job: Group, workers: number) => number,
 ) {
   const queue = new Queue(plan.groups);
   await queue.register(plan.maxFailures);
@@ -266,12 +267,17 @@ export async function schedule(
   function blocked(slot: number) {
     return adaptive && gate && (slot >= gate.target || active + claiming >= gate.target);
   }
-  async function loop(slot: number) {
+  function dispatchSlot(slot: number) {
+    if (active || queue.groups.size || !queue.isolatedRetries.length) return slot;
+    return retrySlot?.(queue.isolatedRetries[0], adaptive && gate ? gate.target : plan.workers) ?? 0;
+  }
+  async function loop(index: number) {
     while (!stopping && !queue.stopped && !drained) {
-      if (blocked(slot)) {
+      if (blocked(index)) {
         await change.promise;
         continue;
       }
+      const slot = dispatchSlot(index);
       let lease;
       claiming++;
       try {

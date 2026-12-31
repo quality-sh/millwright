@@ -246,6 +246,12 @@ function groupAttempts({tests}: Group, blocked: Set<number>) {
 const projects = new Map<string, Plan['projects'][number]>();
 const outputs = new Map<string, number>();
 const indices = new Map<number, { key: string; index: number }>();
+function retrySlot(job: Group, workers: number) {
+  for (let slot = 0; slot < workers; slot++) {
+    if (indices.get(slot)?.key === job.workerKey) return slot;
+  }
+  return 0;
+}
 function workerFor(job: Group, parallelIndex: number) {
   if (parallelIndex < 0) return -1;
   const previous = indices.get(parallelIndex);
@@ -529,7 +535,7 @@ async function phases(plan: Plan, group: Parameters<typeof schedule>[1]) {
         const count = await group(job, ...args);
         if (count) failed.add(job.project);
         return count;
-      }, telemetry);
+      }, telemetry, retrySlot);
     } finally {
       await closeWorkers();
       if (!separate && !host.exited) await host.call({kind:'drain'}).catch(workerError);

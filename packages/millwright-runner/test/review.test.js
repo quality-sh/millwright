@@ -493,6 +493,32 @@ test('isolated retries run in one worker after the original parallel attempts', 
   assert.equal(new Set(r.results.slice(2).map(a=>a.workerIndex)).size,1);
 });
 
+test('isolated retries prefer a compatible worker then the first free slot', t => {
+  for (const bothFail of [false,true]) {
+    const p = project(t, {
+      'playwright.config.js': `export default {retryStrategy:'isolated',retries:1,workers:2,
+        reporter:[['./reporter.cjs'],['json']]};`,
+      'reporter.cjs': `module.exports=class {
+        onTestEnd(test){if(test.title==='a')require('node:fs').writeFileSync('done','')}
+      }`,
+      'a.spec.js': `import {test} from '@playwright/test';
+        test('a',({},info)=>{if(!info.retry)throw Error('retry')});`,
+      'b.spec.js': `import {test} from '@playwright/test';
+        import {existsSync} from 'node:fs';
+        import {setImmediate} from 'node:timers/promises';
+        test('b',async({},info)=>{
+          if(info.retry)return;
+          while(!existsSync('done'))await setImmediate();
+          if(${bothFail})throw Error('retry');
+        });`,
+    });
+    const r = p.run();
+    assert.equal(r.code,0);
+    assert.deepEqual(r.results.filter(a=>a.retry).map(a=>[a.title,a.workerIndex,a.parallelIndex]),
+      bothFail ? [['a',2,0],['b',2,0]] : [['a',1,1]]);
+  }
+});
+
 test('a fatal pool mismatch tears down worker fixtures without entering remaining suite hooks', t => {
   const p = project(t, {
     'case.spec.js': `import {test as base} from '@playwright/test';
