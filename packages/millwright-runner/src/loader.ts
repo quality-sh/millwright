@@ -332,8 +332,10 @@ function hoistImports(text: string) {
       insert = node.end;
     } else {
       const declaration = text.slice(node.start, node.end);
-      const tokens = Array.from(tokenizer(declaration, options), token =>
-        token.type.label === 'string' && 'value' in token ? JSON.stringify(token.value) : declaration.slice(token.start, token.end));
+      const tokens = Array.from(tokenizer(declaration, options), token => {
+        if (token.type.label === 'string' && 'value' in token) return JSON.stringify(token.value).replaceAll("'", "\\'");
+        return declaration.slice(token.start, token.end);
+      });
       imports.push(tokens.join(' '));
       text = text.slice(0, node.start) + ';' + declaration.slice(1).replace(/[^\r\n]/g, ' ') + text.slice(node.end);
     }

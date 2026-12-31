@@ -1504,6 +1504,19 @@ export {value} from './after';`,
   assert.equal(r.suites[0].specs[0].line,3);
 });
 
+test('moving a late static import preserves apostrophes in its path', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    "it's.json":'{}',
+    'case.spec.ts':`import {test} from '@playwright/test';
+      test('ok',()=>{});
+      import './it\\'s.json';`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.equal(r.results.length,1);
+});
+
 test('compiled CommonJS entries and static helpers resolve typed paths without loading them', t => {
   const p = project(t, {
     'package.json':'{}',
