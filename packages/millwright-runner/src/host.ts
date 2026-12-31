@@ -49,18 +49,6 @@ export type Request =
 export type Reply = { kind: 'plan'; plan: Plan } | { kind: 'result'; outcome: Outcome } | { kind: 'closed' };
 const bodies = new Set<ActiveTest>();
 let peakOverlap = 0;
-async function runWithDeadline(info: ActiveTest, work: Promise<void>) {
-  try {
-    await Promise.race([work, info.deadline.promise]);
-  } catch (error) {
-    info.record(error);
-    if (bodies.has(info) && error instanceof Deadline) {
-      void work.catch(late => {
-        if (late !== error) info.record(late);
-      });
-    }
-  }
-}
 async function bounded(info: ActiveTest, task: () => Promise<void>) {
   const timeout = Promise.withResolvers<never>();
   const timer = setTimeout(
@@ -116,8 +104,7 @@ class Slot {
   catalog = new Map<string, Spec[]>();
   modules = new CommonJS();
   scope = new Scope();
-  opened = new Map<Suite, (() => void)[]>();
-  skipped = new Set<Suite>();
+  opened = new Map<Suite, { modifiers: (() => void)[]; skipped: boolean }>();
   blocked?: number[];
   async conditions(suite: Suite, fixtures: Fixtures, inherited?: (() => void)[]) {
     for (const { predicate, apply } of suite.conditions) {
@@ -144,11 +131,12 @@ class Slot {
     for (const suite of spec.suites) {
       const inherited = this.opened.get(suite);
       if (inherited) {
-        for (const apply of inherited) apply();
-        if (this.skipped.has(suite)) throw new Skip();
+        for (const apply of inherited.modifiers) apply();
+        if (inherited.skipped) throw new Skip();
       } else {
         const modifiers: (() => void)[] = [];
-        this.opened.set(suite, modifiers);
+        const state = { modifiers, skipped: false };
+        this.opened.set(suite, state);
         try {
           await this.conditions(suite, fixtures, modifiers);
           for (const fn of suite.beforeAll) {
@@ -156,7 +144,7 @@ class Slot {
           }
         } catch (e) {
           if (e instanceof Skip) {
-            this.skipped.add(suite);
+            state.skipped = true;
           } else {
             this.blocked = this.specs.flatMap((spec, i) => (spec.suites.includes(suite) ? [i] : []));
           }
@@ -214,14 +202,22 @@ class Slot {
       bodyStart = Date.now();
       bodies.add(info);
       peakOverlap = Math.max(peakOverlap, bodies.size);
-      await spec.body(params, info);
-      await new Promise<void>((r) => setImmediate(r));
+      try {
+        await spec.body(params, info);
+        await new Promise<void>((r) => setImmediate(r));
+      } catch (error) {
+        info.record(error);
+      }
     };
     if (test.skip) {
       info.status = 'skipped';
       info.expectedStatus = 'skipped';
     } else {
-      await runWithDeadline(info, run());
+      try {
+        await Promise.race([run(), info.deadline.promise]);
+      } catch (e) {
+        info.record(e);
+      }
       bodyEnd = Date.now();
       bodies.delete(info);
       info.clearTimer();

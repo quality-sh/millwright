@@ -281,6 +281,27 @@ test('worker modifiers run once per suite with their own all-hooks-included fixt
   assert.equal(readFileSync(join(cwd, 'log'), 'utf8'), '[chromium][start][a][b][end]');
 });
 
+test('a worker skip closes the suite without skipping tests in the next worker profile', t => {
+  const { run, cwd } = project(t, `
+    import {appendFileSync} from 'node:fs';
+    const log = text => appendFileSync('log', text);
+    const test = base.extend({mode:['skip', {scope:'worker'}]});
+    const enabled = test.extend({mode:'run'});
+    test.describe('suite', () => {
+      test.skip(({mode}) => mode === 'skip');
+      test.beforeAll(() => log('['));
+      test.afterAll(() => log(']'));
+      test('first', () => log('a'));
+      enabled('second', () => log('b'));
+      enabled('third', () => log('c'));
+    });
+  `);
+  const report = run('--workers=1');
+  assert.equal(report.code, 0, JSON.stringify(report.results));
+  assert.deepEqual(report.results.map(r => r.status), ['skipped', 'passed', 'passed']);
+  assert.equal(readFileSync(join(cwd, 'log'), 'utf8'), '][bc]');
+});
+
 test('a timed out body reports a worker fixture rejection during cleanup', t => {
   const { run } = project(t, `
     const test = base.extend({
