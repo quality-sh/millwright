@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import baseline from './baseline.json' with { type: 'json' }
+import cacheBaseline from './cache-baseline.json' with { type: 'json' }
 import { existsSync, readFileSync } from 'node:fs'
 import { stripVTControlCharacters } from 'node:util'
 
@@ -75,8 +76,33 @@ function totals(rows) {
   return Object.fromEntries(Object.entries(Object.groupBy(rows, r => r.status)).map(([k, v]) => [k, v.length]))
 }
 
+function verifyCache({ rows, controls, traces }) {
+  const ids = rows.map(r => r.id).sort()
+  const digest = createHash('sha256').update(ids.join('\n')).digest('hex')
+  assert.equal(digest, cacheBaseline.inventory, 'Unexpected cache inventory')
+  assert.deepEqual(Object.keys(traces).sort(), ids)
+  assert.deepEqual(Object.keys(controls).sort(), Object.keys(cacheBaseline.controls).sort())
+  for (const [name, expected] of Object.entries(cacheBaseline.controls)) {
+    assert.deepEqual(controls[name], { expected, observed: expected }, `Cache control: ${name}`)
+  }
+  for (const { id, status, result } of rows) {
+    assert.ok(traces[id].client?.length, `Missing client evidence: ${id}`)
+    assert.equal(traces[id].origin?.[0]?.n, 1, `Missing origin evidence: ${id}`)
+    assert.ok(['pass', 'fail', 'optional_fail', 'yes', 'no', 'setup_fail', 'harness_fail'].includes(status),
+      `Invalid cache outcome: ${id} (${status})`)
+    assert.equal(result === true, status === 'pass' || status === 'yes', `Inconsistent result: ${id}`)
+    if (cacheBaseline.pass.includes(id)) assert.equal(status, 'pass', `Lost cache pass: ${id}`)
+    if (cacheBaseline.yes.includes(id)) assert.equal(status, 'yes', `Lost cache observation: ${id}`)
+    if (status === 'setup_fail' || status === 'harness_fail') {
+      assert.ok(cacheBaseline[status].includes(id), `New ${status}: ${id}`)
+    }
+  }
+}
+
 function cache(file) {
-  const { rows, controls, traces } = load(file)
+  const report = load(file)
+  verifyCache(report)
+  const { rows, controls, traces } = report
   console.log('controls', controls)
   const groups = {
     'Cache-Control': r => r.suite.startsWith('cc-'),

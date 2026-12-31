@@ -1,5 +1,13 @@
 # Engine upstream oracles
 
+## Cache regression checks
+
+The [cache baseline](cache-baseline.json) uses [run 52699991048](https://github.com/quality-sh/millwright/actions/runs/52699991048). The scorer checks the 475 case IDs, 118 passes, 38 positive behavior observations and 13 asset controls. It rejects a new setup failure, harness abort, retry or missing origin trace. The 81 existing setup failures and four harness aborts remain gaps.
+
+In [run 52968372799](https://github.com/quality-sh/millwright/actions/runs/52968372799), a setup PUT returned 502. The next request returned 409. The case already failed during setup, so the totals hid the empty origin trace. A separate HTTP/1.1 regression reproduces a 502 when a streamed PUT reuses a connection as the origin closes it. The proxy now retires idle connections after four seconds, before a five-second keep-alive expires. It does not replay the PUT. The archived trace does not establish why that connection failed.
+
+If the cache client starts no request for 150 seconds, the job fails and saves `cache-progress.json`. It lists cases without origin evidence and the last client activity recorded for each. The upstream ten-second test request deadline still applies.
+
 ## Lazy Paint
 
 Chromium schedules frames by default. The [engine comparison](page.sh) explicitly sets `MW_LAZY_PAINT=1` to exercise the experimental scheduler with CBOR. Use native scheduling for shared browsers. A dialog inside an animation callback can block manual frame requests for another page until the dialog closes.

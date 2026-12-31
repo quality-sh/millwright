@@ -3,6 +3,7 @@ import { createInterface } from 'node:readline'
 import { once } from 'node:events'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
+import { watchCache } from './cache-watch.mjs'
 
 const { CACHE, BIN, OUT } = process.env
 process.chdir(CACHE)
@@ -63,9 +64,15 @@ try {
   const origin = `http://127.0.0.1:${line.match(/:(\d+)\/$/)[1]}`
   const { reverse } = JSON.parse(await start(`${BIN}/mw-asset-proxy`, ['--asset-cache', `--sut-origin=${origin}`]))
   const base = reverse.replace(/\/$/, '')
-  const controls = await probes(base)
-  console.table(controls)
-  await runTests(suites, false, base)
+  const controls = await watchCache(async () => {
+    const controls = await probes(base)
+    console.table(controls)
+    await runTests(suites, false, base)
+    return controls
+  }, getTraces, snapshot => {
+    console.error('Cache progress', snapshot)
+    writeFileSync(`${OUT}/cache-progress.json`, JSON.stringify(snapshot))
+  })
   const results = getResults()
   const rows = suites.flatMap(s => s.tests.filter(t => !t.browser_only).map(t => {
     const verdict = determineTestResult(suites, t.id, results, false)

@@ -192,6 +192,7 @@ impl Proxy {
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            .pool_idle_timeout(Duration::from_secs(4))
             .timeout(Duration::from_secs(120))
             .build()
             .map_err(Fault::internal)?;
@@ -851,6 +852,72 @@ mod tests {
         candidate, fixture, forward, safe_response, Body, CacheMode, Digest, HashMap, HeaderMap,
         Method, Proxy, Request, Sha256, State, StatusCode,
     };
+    // @provenance verification: examples
+    // @provenance rule: rule_mw_upstream_h2
+    #[tokio::test]
+    async fn streamed_put_does_not_race_an_idle_origin_close() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::time::{advance, pause, resume, timeout, Duration};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let proxy = Proxy::start(
+            format!("http://{host}").parse().unwrap(),
+            None,
+            CacheMode::Shared,
+        )
+        .await
+        .unwrap();
+        let origin = tokio::spawn(async move {
+            let (mut idle, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            let mut len = 0;
+            while !buf[..len].ends_with(b"\r\n\r\n") {
+                let n = idle.read(&mut buf[len..]).await.unwrap();
+                assert_ne!(n, 0);
+                len += n;
+            }
+            assert!(buf.starts_with(b"GET / HTTP/1.1\r\n"));
+            idle.write_all(
+                b"HTTP/1.1 200 OK\r\nKeep-Alive: timeout=5\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            if idle.read(&mut buf).await.unwrap() != 0 {
+                return;
+            }
+            let (mut fresh, _) = listener.accept().await.unwrap();
+            let mut len = 0;
+            while !buf[..len].ends_with(b"\r\n\r\npayload") {
+                let n = fresh.read(&mut buf[len..]).await.unwrap();
+                assert_ne!(n, 0);
+                len += n;
+            }
+            assert!(buf.starts_with(b"PUT /save HTTP/1.1\r\n"));
+            fresh
+                .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let send = |request| forward(State(proxy.state.clone()), request);
+        let get = Request::get("/")
+            .header("host", &host)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(get).await.unwrap().status(), StatusCode::OK);
+        pause();
+        advance(Duration::from_secs(6)).await;
+        resume();
+        let put = Request::put("/save")
+            .header("host", &host)
+            .header("content-length", 7)
+            .body(Body::from("payload"))
+            .unwrap();
+        let result = timeout(Duration::from_secs(3), send(put)).await.unwrap();
+        assert_eq!(result.map(|r| r.status()), Ok(StatusCode::CREATED));
+        origin.await.unwrap();
+    }
     // @provenance verification: examples
     // @provenance rule: rule_mw_webdriver_cache
     #[tokio::test]

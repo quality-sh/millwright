@@ -61,6 +61,7 @@ jobs:
           persist-credentials: false
       - if: matrix.shard == 'cache'
         run: |
+          node --test conformance/engine-oracles/cache-watch.test.mjs
           npm install --prefix "$CACHE" --omit=dev --ignore-scripts --no-audit
           node conformance/engine-oracles/cache.mjs
       - if: matrix.shard != 'cache'
@@ -90,3 +91,4 @@ jobs:
           pattern: evidence-*
           path: reports
       - run: node conformance/engine-oracles/score.mjs reports
+      - run: CACHE_REPORT=reports/evidence-cache node --test conformance/engine-oracles/cache-score.test.mjs
