@@ -16,7 +16,7 @@ import {
   type Attachment,
 } from './dsl.ts';
 import { install, collect, CommonJS } from './loader.ts';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { mkdir, mkdtemp, rm, rmdir } from 'node:fs/promises';
 import { exitedWorkers, isolateEnv, loadingEnv } from './isolation.ts';
 import { pool } from './client.ts';
@@ -91,6 +91,26 @@ class Slot {
   last?: ActiveTest;
   file = '';
   previous?: Fixtures;
+  private ran = 0;
+  private recent: string[] = [];
+  private remember(info: ActiveTest, skipped: boolean, next: number) {
+    if (skipped && next >= 0 && ![...this.opened.keys()].some(s =>
+      s.afterAll.length && !this.specs[next].suites.includes(s))) return;
+    const [project, , ...titles] = info.titlePath;
+    const location = `${relative(process.cwd(),info.file)}:${info.line}:${info.column}`;
+    this.ran++;
+    this.recent.push([...(project ? [`[${project}]`] : []), location, ...titles].join(' › '));
+    if (this.recent.length > 10) this.recent.shift();
+  }
+  private teardownError(error: Error) {
+    if (!this.ran) return error;
+    const count = this.ran === 1 ? '1 test' : `${this.ran} tests`;
+    const last = this.ran > this.recent.length ? `, last ${this.recent.length} tests were` : '';
+    const detail = `\n\nFailed worker ran ${count}${last}:\n${this.recent.join('\n')}`;
+    const diagnostic = Error(error.message + detail);
+    diagnostic.stack = error.stack?.replace(error.message, () => diagnostic.message);
+    return diagnostic;
+  }
   async close() {
     const fixtures = this.previous;
     if (fixtures) {
@@ -101,7 +121,11 @@ class Slot {
         await this.scope.close(info, true);
         info.clearTimer();
         if (this.reported !== undefined) {
-          for (const unowned of info.errors.slice(this.reported)) parentPort?.postMessage({ unowned });
+          const errors = info.errors.slice(this.reported);
+          errors.forEach((error, index) => {
+            const unowned = index === errors.length - 1 ? this.teardownError(error) : error;
+            parentPort?.postMessage({ unowned });
+          });
         }
       });
       this.previous = undefined;
@@ -205,6 +229,7 @@ class Slot {
     checkPath(info.outputDir);
     info.createdOutput = !!(await mkdir(info.outputDir, { recursive: true, mode: 0o700 }));
     const fixtures = await this.fixtures(info, spec);
+    this.remember(info, test.skip, next);
     const save = test.skip ? undefined : await this.artifacts.begin(info, fixtures.options);
     info.expectedStatus = test.fail ? 'failed' : 'passed';
     info.slowed = test.slowed;

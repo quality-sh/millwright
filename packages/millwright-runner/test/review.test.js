@@ -244,6 +244,27 @@ test('invalid project fixture configuration retries the group and honors max fai
   assert.deepEqual(capped.results.map(a=>[a.title,a.status]),[['first','failed']]);
 });
 
+test('worker teardown failures include the last ten test locations without failing those tests', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {name:'web'};`,
+    'case.spec.js': `import {test as base} from '@playwright/test';
+const test=base.extend({late:[async({},use)=>{await use();await new Promise(()=>{})},{scope:'worker'}]});
+test.describe('suite',()=>{
+for(let i=0;i<12;i++) test('case'+i,({late})=>{});
+});`,
+  });
+  const r = p.run('--timeout=400','--workers=1','--reporter=json');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results.map(a=>a.status),Array(12).fill('passed'));
+  const message = [
+    'Fixture "late" timeout of 400ms exceeded during teardown.','',
+    'Failed worker ran 12 tests, last 10 tests were:',
+    ...Array.from({length:10},(_,i)=>`[web] › case.spec.js:4:23 › suite › case${i+2}`),
+  ].join('\n');
+  assert.deepEqual(r.errors.map(e=>e.message),[message]);
+  assert.ok(r.errors[0].stack.includes(message));
+});
+
 test('exhausting shared teardown time skips dependent cleanup but preserves separate budgets', t => {
   const p = project(t, {
     'case.spec.js': `import {test as base} from '@playwright/test';
