@@ -86,6 +86,40 @@ test('explicit option fixtures override nested defaults on the actual browser an
 
 // @provenance verification: examples
 // @provenance rule: rule_mw_virtual_artifact_scoping
+test('undefined worker overrides retain nested launch options on built-in and manual launches', t => {
+  const { cwd, run } = project(t, `
+    const test = base.extend({
+      channel: [async ({}, use) => use(undefined), {scope:'worker'}],
+    });
+    test('built-in', async ({browser}) => { await browser.close(); });
+    test('manual', async ({playwright}) => { await (await playwright.chromium.launch()).close(); });
+  `);
+  writeFileSync(join(cwd, 'playwright.config.cjs'), `module.exports={use:{launchOptions:{channel:'not-a-browser'}}}`);
+  const { results } = run('--workers=1');
+  assert.equal(results.length, 2);
+  for (const result of results) assert.match(result.error?.message ?? result.status, /not-a-browser/);
+});
+
+test('default browser type and lazy environment values resolve in their owning scopes', t => {
+  configuredProject(t, { defaultBrowserType: 'firefox' }, `
+    base.beforeAll(() => { process.env.PLAYWRIGHT_TEST_BASE_URL = 'https://ready.test'; });
+    base('derived', ({ browserName, baseURL }) => {
+      expect(browserName).toBe('firefox');
+      expect(baseURL).toBe('https://ready.test');
+    });
+  `);
+});
+
+test('fallback options preserve fixture identity, nullable values and nullish defaults', t => {
+  configuredProject(t, { contextOptions: { locale:null, colorScheme:null }, launchOptions: {headless:null} }, `
+    const test = base.extend({ copy: async ({viewport}, use) => use(viewport) });
+    test('defaults', ({copy, viewport, headless, locale, colorScheme}) => {
+      expect(copy).toBe(viewport);
+      expect([headless, locale, colorScheme]).toEqual([true, 'en-US', null]);
+    });
+  `);
+});
+
 test('built-in options have Playwright defaults without a launch or context bag', t => {
   configuredProject(t, {}, `
     base('defaults', ({ headless, contextOptions, locale, viewport, colorScheme, serviceWorkers, offline }) => {

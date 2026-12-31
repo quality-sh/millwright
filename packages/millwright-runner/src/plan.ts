@@ -36,7 +36,6 @@ export type Group = {
 };
 export type Plan = {
   argv: string[];
-  isolateSelectors?: boolean;
   deferred?: boolean;
   rootDir: string;
   configDir: string;
@@ -668,26 +667,6 @@ function selectJobs(jobs: Job[], initial: Map<string, Spec[]>, focused: boolean)
     })
     .flatMap((job) => create({ ...job, project: { ...job.project, dependency: false } }));
 }
-function needsSelectorIsolation(groups: Group[], initial: Map<string, Spec[]>) {
-  const attributes = new Map<number, string>();
-  for (const { phase, project, tests, file } of groups) {
-    const specs = initial.get(file)!;
-    const configured = defaults.get(project)?.testIdAttribute ?? 'data-testid';
-    for (const test of tests) {
-      const spec = specs[test.index];
-      if (spec.definitions.has('testIdAttribute')) return true;
-      const use = spec.suites.findLast(s => Object.hasOwn(s.use, 'testIdAttribute'))?.use;
-      const attribute = use?.testIdAttribute ?? configured;
-      if (typeof attribute !== 'string' || (attributes.has(phase) && attributes.get(phase) !== attribute)) return true;
-      attributes.set(phase, attribute);
-    }
-  }
-  return false;
-}
-export async function loadWorkerOptions() {
-  const { config, root } = await configure();
-  for (const project of order(config)) defaults.set(project.id, projectUse(project, root));
-}
 async function collectPlan(config: Config, root: string) {
   const initial = new Map<string, Spec[]>();
   const jobs = await jobsFor(config, root, initial);
@@ -704,9 +683,7 @@ async function collectPlan(config: Config, root: string) {
           : ''),
     );
   }
-  const plan = buildPlan(groups, root, config);
-  if (plan.workers > 1 && needsSelectorIsolation(groups, initial)) plan.isolateSelectors = true;
-  return plan;
+  return buildPlan(groups, root, config);
 }
 function projectPaths(project: Config, root: string) {
   return {

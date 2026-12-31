@@ -4,7 +4,8 @@ import { existsSync } from 'node:fs';
 import { Zip } from './zip.ts';
 import { createHash } from 'node:crypto';
 import playwright from './browser.ts';
-import type { Video } from 'playwright-core';
+import { testIdAttribute } from './test-ids.ts';
+import type { LaunchOptions, Video } from 'playwright-core';
 import { request, type Browser, type BrowserContext, type Page, type BrowserContextOptions } from 'playwright-core';
 import { parse } from 'acorn';
 import { resolve, relative } from 'node:path';
@@ -23,7 +24,7 @@ import {
   type Values,
   type Definitions,
 } from './dsl.ts';
-import { pool, firefox, webkit } from './client.ts';
+import { pool, firefox, webkit, launchDefaults } from './client.ts';
 import { contextDefaults } from './defaults.ts';
 import { packed } from './engine.ts';
 import { isSharedContext, packedContext } from './packed.ts';
@@ -40,6 +41,11 @@ const contextKeys = common.concat(
 );
 const fromLaunch = Symbol('launchOptions');
 const fromContext = Symbol('contextOptions');
+function contextDefault(name: string, value: unknown) {
+  if (name === 'viewport') return value === undefined ? { ...contextDefaults.viewport } : value;
+  if (name === 'colorScheme' && value === null) return null;
+  return Object.hasOwn(contextDefaults, name) ? value ?? Reflect.get(contextDefaults, name) : value;
+}
 function contextOptions(options: Use, api = false): BrowserContextOptions {
   const keys = api ? common : contextKeys;
   const merged = { ...options.contextOptions };
@@ -325,12 +331,11 @@ async function exposeClock(page: Page) {
   await page.addInitScript(describeClock, factor);
   await page.evaluate(describeClock, factor);
 }
-async function browserFor(options: Use) {
-  const launch = { ...options.launchOptions, headless: options.headless, channel: options.channel };
-  if (options.browserName === 'firefox' || options.browserName === 'webkit') {
-    return (options.browserName === 'firefox' ? firefox : webkit).launch(launch);
-  }
-  return pool.get(launch);
+function browserFor(name: unknown, info: ActiveTest) {
+  if (name === 'firefox') return firefox.launch();
+  if (name === 'webkit') return webkit.launch();
+  if (name === 'chromium') return pool.get(launchDefaults.get(info));
+  throw Error(`Unexpected browserName "${name}", must be one of "chromium", "firefox" or "webkit"`);
 }
 function captureShot(mode: string | undefined, failed: boolean, retry: number) {
   return mode === 'on' || (failed && (mode === 'only-on-failure' || (mode === 'on-first-failure' && !retry)));
@@ -364,12 +369,18 @@ async function requestContext(options?: Parameters<typeof request.newContext>[0]
   });
 }
 const api = browserAPI();
+async function browserName({ defaultBrowserType }: Use, use: Provide<unknown>) {
+  await use(defaultBrowserType);
+}
+async function baseURL({}, use: Provide<string | undefined>) {
+  await use(process.env.PLAYWRIGHT_TEST_BASE_URL);
+}
 function builtins(options: Use): Values {
   const workerOption = { scope: 'worker', option: true };
   const option = { option: true };
   return {
     playwright: [api, { scope: 'worker' }],
-    browserName: ['chromium', workerOption],
+    browserName: [browserName, { ...workerOption, box: true }],
     defaultBrowserType: ['chromium', workerOption],
     launchOptions: [{}, workerOption],
     connectOptions: [undefined, workerOption],
@@ -379,16 +390,14 @@ function builtins(options: Use): Values {
     trace: ['off', workerOption],
     video: ['off', workerOption],
     ...Object.fromEntries(contextKeys.map((key) => [key, [fromContext, option]])),
-    baseURL: [process.env.PLAYWRIGHT_TEST_BASE_URL, option],
+    baseURL: [baseURL, { ...option, box: true }],
     contextOptions: [{}, option],
     actionTimeout: [0, option],
     navigationTimeout: [0, option],
     testIdAttribute: ['data-testid', option],
     browser: [
-      async ({ browserName, launchOptions, headless, channel }: Use, use: Provide<Browser>) => {
-        const browser = await step('Launch browser', 'pw:api', () =>
-          browserFor({ browserName, launchOptions, headless, channel }),
-        );
+      async ({ browserName }: Use, use: Provide<Browser>, info: ActiveTest) => {
+        const browser = await step('Launch browser', 'pw:api', () => browserFor(browserName, info));
         try {
           await use(browser);
         } finally {
@@ -668,9 +677,8 @@ export class Fixtures {
   async fallback(name: string, chain: string[], launch: boolean): Promise<unknown> {
     const options = await this.resolve(launch ? 'launchOptions' : 'contextOptions', chain, launch);
     const value: unknown = options && typeof options === 'object' ? Reflect.get(options, name) : undefined;
-    if (value !== undefined) return value;
-    if (launch) return name === 'headless' ? true : undefined;
-    return name === 'viewport' ? { ...contextDefaults.viewport } : Reflect.get(contextDefaults, name);
+    if (launch) return name === 'headless' ? value ?? true : value;
+    return contextDefault(name, value);
   }
   async resolve(name: string, chain: string[], workerOnly: boolean): Promise<unknown> {
     const { key, def } = this.layer(name, chain);
@@ -683,14 +691,16 @@ export class Fixtures {
         caller,
       );
     }
-    if (value === fromContext || value === fromLaunch) {
-      return this.fallback(name, [...chain, key], value === fromLaunch);
-    }
-    if (!factory(value)) return value;
     const scope = worker ? this.worker : this.local;
     if (scope.cache.has(key)) {
       return scope.cache.get(key);
     }
+    if (value === fromContext || value === fromLaunch) {
+      const fallback = await this.fallback(name, [...chain, key], value === fromLaunch);
+      scope.cache.set(key, fallback);
+      return fallback;
+    }
+    if (!factory(value)) return value;
     const args = await this.args(value, [...chain, key], worker);
     return this.setup(scope, key, value, args, flags);
   }
@@ -724,15 +734,34 @@ export class Fixtures {
     }
     return args;
   }
+  async configureLaunch() {
+    const options = await this.resolve('launchOptions', [], true);
+    const headless = await this.resolve('headless', [], true);
+    const channel = await this.resolve('channel', [], true);
+    const launch: LaunchOptions = options && typeof options === 'object' ? { ...options } : {};
+    if (headless !== undefined) {
+      if (typeof headless !== 'boolean') throw Error('Expected headless to be a boolean');
+      launch.headless = headless;
+    }
+    if (channel !== undefined) {
+      if (typeof channel !== 'string') throw Error('Expected channel to be a string');
+      launch.channel = channel;
+    }
+    launchDefaults.set(this.info, launch);
+  }
   async configureContext() {
     const action = await this.resolve('actionTimeout', [], false);
     const navigation = await this.resolve('navigationTimeout', [], false);
     const attribute = await this.resolve('testIdAttribute', [], false);
-    if (typeof attribute === 'string' && attribute) playwright.selectors.setTestIdAttribute(attribute);
+    const previousAttribute = testIdAttribute() ?? 'data-testid';
+    if (typeof attribute === 'string') playwright.selectors.setTestIdAttribute(attribute);
     const previous = this.info.contextTimeouts;
     this.local.cleanup.push({
       name: 'context configuration',
-      dispose: async () => { this.info.contextTimeouts = previous; },
+      dispose: async () => {
+        playwright.selectors.setTestIdAttribute(previousAttribute);
+        this.info.contextTimeouts = previous;
+      },
     });
     this.info.contextTimeouts = {
       action: typeof action === 'number' ? action : 0,
@@ -746,7 +775,8 @@ export class Fixtures {
     });
   }
   async auto(scope: 'worker' | 'test') {
-    if (scope === 'test') await this.configureContext();
+    if (scope === 'worker') await this.configureLaunch();
+    else await this.configureContext();
     for (const [name, stack] of this.definitions) {
       const value = stack.at(-1);
       if (tuple(value) && value[1].auto && (value[1].scope ?? 'test') === scope) {

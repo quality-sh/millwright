@@ -20,8 +20,9 @@ import { join } from 'node:path';
 import { mkdir, mkdtemp, rm, rmdir } from 'node:fs/promises';
 import { isolateEnv, loadingEnv } from './isolation.ts';
 import { pool } from './client.ts';
+import { registerTestIds } from './test-ids.ts';
 import { Artifacts, Fixtures, Scope, fixtureScope } from './fixtures.ts';
-import { discover, initialize, finish, defaults, loadWorkerOptions, type Case, type Plan } from './plan.ts';
+import { discover, initialize, finish, defaults, type Case, type Plan } from './plan.ts';
 
 export type Attempt = { id: Identity; test: Case; next: number };
 export type Outcome = {
@@ -44,13 +45,8 @@ export type Outcome = {
 export type Request =
   | { kind: 'discover' | 'close' | 'resume' }
   | { kind: 'setup'; vars: NodeJS.ProcessEnv }
-  | { kind: 'attach'; plan: Plan }
   | { kind: 'attempt'; attempt: Attempt };
-export type Reply =
-  | { kind: 'plan'; plan: Plan }
-  | { kind: 'result'; outcome: Outcome }
-  | { kind: 'environment'; vars: NodeJS.ProcessEnv }
-  | { kind: 'closed' | 'attached' };
+export type Reply = { kind: 'plan'; plan: Plan } | { kind: 'result'; outcome: Outcome } | { kind: 'closed' };
 const bodies = new Set<ActiveTest>();
 let peakOverlap = 0;
 async function bounded(info: ActiveTest, task: () => Promise<void>) {
@@ -269,19 +265,14 @@ function outputOwner() {
 }
 async function handle(request: Request): Promise<Reply> {
   if (request.kind === 'discover' || request.kind === 'resume') {
+    await registerTestIds();
     plan = await discover();
     return { kind: 'plan', plan };
   }
   if (request.kind === 'setup') {
     Object.assign(process.env, request.vars);
     await initialize();
-    if (plan.isolateSelectors) return { kind: 'environment', vars: { ...process.env } };
     return { kind: 'closed' };
-  }
-  if (request.kind === 'attach') {
-    plan = request.plan;
-    await loadWorkerOptions();
-    return { kind: 'attached' };
   }
   if (request.kind !== 'attempt') {
     await Promise.all([...slots.values()].map((s) => s.dispose()));

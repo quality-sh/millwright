@@ -21,7 +21,7 @@ const sharedContexts = new WeakSet<BrowserContext>();
 export function isSharedContext(context: BrowserContext) {
   return sharedContexts.has(context);
 }
-type Warmup = { ready: Promise<void>; remaining: number; control: CDPSession; close: () => Promise<void> };
+type Warmup = { remaining: number; control: CDPSession; close: () => Promise<void> };
 const warmups = new WeakMap<BrowserContext, Warmup>();
 async function traceProfile(context: BrowserContext, session: CDPSession, path: string) {
   const command = await session.send('Browser.getBrowserCommandLine');
@@ -76,35 +76,26 @@ export async function navigate(
   opts?: Parameters<Page['goto']>[1],
 ) {
   if (!pool || !url.startsWith(site + '/')) return page.goto(url, opts);
-  const previous = pool.ready;
-  const gate = Promise.withResolvers<void>();
   const stage = pool.remaining;
-  if (stage) {
-    pool.remaining--;
-    pool.ready = gate.promise;
+  if (stage) pool.remaining--;
+  const trace = traces.get(pool);
+  const load = () => page.goto(url, opts);
+  const response = await (trace ? trace(site, load) : load());
+  if (stage && waitsForLoad(opts) && response?.headers()['content-type']?.match(/^text\/html(?:;|$)/i)) {
+    await page.waitForLoadState('load', { timeout: opts?.timeout });
   }
-  await previous;
-  try {
-    const trace = traces.get(pool);
-    const load = () => page.goto(url, opts);
-    const response = await (trace ? trace(site, load) : load());
-    if (stage && waitsForLoad(opts) && response?.headers()['content-type']?.match(/^text\/html(?:;|$)/i)) {
-      await page.waitForLoadState('load', { timeout: opts?.timeout });
-    }
-    return response;
-  } finally {
-    gate.resolve();
-  }
+  return response;
 }
 async function profile(browser: Browser, options: BrowserContextOptions, pin: string) {
-  const launch = pool.profiles.get(browser) ?? {};
+  const launch = pool.profiles.get(browser) ?? pool.custom.get(browser);
+  if (!launch) throw Error('Packed profiles require a known Chromium launch');
   const { context, close } = await active.exit(() => launchProfile(launch, pin, options.extraHTTPHeaders));
   try {
     const anchors = context.pages();
     await Promise.all(Array.from({ length: limit - anchors.length }, () => context.newPage()));
     const control = await context.newCDPSession(context.pages()[0]);
     const wrapped = protect(context);
-    const pool = { ready: Promise.resolve(), remaining: 3, control, close };
+    const pool = { remaining: 3, control, close };
     if (process.env.MW_V8_TRACE)
       traces.set(pool, await traceProfile(context, control, process.env.MW_V8_TRACE));
     warmups.set(wrapped, pool);
@@ -123,10 +114,10 @@ async function profile(browser: Browser, options: BrowserContextOptions, pin: st
 async function acquire(browser: Browser, options: BrowserContextOptions, pin: string) {
   const cache = shared.get(browser) ?? new Map<string, Promise<BrowserContext>>();
   shared.set(browser, cache);
-  const key = JSON.stringify(options);
   const compatible = Object.entries(options).every(([key, value]) =>
-    key === 'extraHTTPHeaders' || isDeepStrictEqual(value, Reflect.get(contextDefaults, key)),
+    key === 'extraHTTPHeaders' || (Object.hasOwn(contextDefaults, key) && isDeepStrictEqual(value, Reflect.get(contextDefaults, key))),
   );
+  const key = JSON.stringify(compatible ? ['profile', options.extraHTTPHeaders] : options);
   const existing = cache.get(key);
   if (existing) return existing;
   const opened = compatible ? profile(browser, options, pin) : active.exit(() => browser.newContext(options));
