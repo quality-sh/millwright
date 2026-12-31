@@ -75,6 +75,14 @@ function project(name: string, parent: string | undefined) {
     }
   }
 }
+function canDeclare(text: string, binding: '__dirname' | '__filename') {
+  try {
+    parse(`${text}\n;const ${binding}=0;`, { ecmaVersion: 'latest', sourceType: 'module' });
+    return true;
+  } catch {
+    return false;
+  }
+}
 function syntax(text: string) {
   try {
     const raw = Array.from(tokenizer(text, { ecmaVersion: 'latest', sourceType: 'module' }));
@@ -85,9 +93,6 @@ function syntax(text: string) {
       if (['}', ')', ']'].includes(t)) depth--;
       return depth === 0;
     });
-    const declared = (name: string) => tokens.some((t, i) => t === name &&
-      (top[i] && ['const', 'let', 'var', 'import', ','].includes(tokens[i - 1]) ||
-        tokens[i - 1] === 'as' || ['import', 'const', 'let', 'var'].includes(tokens[i - 2]) && tokens[i - 1] === '{'));
     const require =
       tokens.some((t, i) => t === 'require' && tokens[i + 1] === '(' && tokens[i - 1] !== '.') &&
       !tokens.some((t, i) => t === 'require' && ['const', 'let', 'var', 'import', 'as'].includes(tokens[i - 1]));
@@ -97,8 +102,8 @@ function syntax(text: string) {
     return {
       require,
       esm,
-      dirname: tokens.includes('__dirname') && !declared('__dirname'),
-      filename: tokens.includes('__filename') && !declared('__filename'),
+      dirname: tokens.includes('__dirname') && canDeclare(text, '__dirname'),
+      filename: tokens.includes('__filename') && canDeclare(text, '__filename'),
       assignment: index < 0 ? undefined : [raw[index].start, raw[index + 3].end],
     };
   } catch {

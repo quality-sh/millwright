@@ -522,6 +522,9 @@ function mergedUse(config: Config, project: Project): Use {
     ...Object.fromEntries(Object.entries(project.use ?? {}).filter(([, value]) => value !== undefined)),
   };
 }
+function matchesProject(name: string, pattern: string) {
+  return name === pattern || minimatch(name, pattern, { nocase: true });
+}
 function order(config: Config) {
   const projects = linkedProjects(config);
   const sorted = new Map<string, IdentifiedProject>();
@@ -548,7 +551,7 @@ function order(config: Config) {
   const missing: string[] = [];
   if (!v.project) projects.forEach(p => add(p.id));
   for (const pattern of v.project ?? []) {
-    const matched = projects.filter(({ name }) => name === pattern || minimatch(name, pattern, { nocase: true }));
+    const matched = projects.filter(({ name }) => matchesProject(name, pattern));
     if (!matched.length) {
       if (!pattern.includes('*')) missing.push(pattern);
     }
@@ -893,6 +896,8 @@ function retryStrategy(value: Config['retryStrategy']): Plan['retryStrategy'] {
   return value === 'isolated' || value === 'deferred' ? value : 'immediate';
 }
 function buildPlan(groups: Group[], root: string, config: Config): Plan {
+  const projects = identified(config).map(p => projectInfo(root, config, p));
+  const first = projects.find(p => !v.project || v.project.some(pattern => matchesProject(p.name, pattern)));
   const limits = {
     groups,
     workers: workers(v.workers ?? config.workers ?? 1),
@@ -908,11 +913,11 @@ function buildPlan(groups: Group[], root: string, config: Config): Plan {
     webServer: config.webServer,
     preserveOutput: config.preserveOutput,
     quiet: !!v.quiet,
-    projects: identified(config).map((p) => projectInfo(root, config, p)),
+    projects,
     list: !!v.list,
     reporter: reporters(root, config),
     globalTimeout: count(v['global-timeout'] ?? config.globalTimeout ?? 0),
     failOnFlakyTests: !!(v['fail-on-flaky-tests'] || config.failOnFlakyTests),
-    outputDir: outputDirectory(config, root),
+    outputDir: first?.outputDir ?? outputDirectory(config, root),
   };
 }

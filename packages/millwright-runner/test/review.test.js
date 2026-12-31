@@ -1049,6 +1049,33 @@ test('sanitized snapshot names keep separate failure evidence even after path pr
   assert.equal(p.read('test-results/case-clash/a-b-1-actual.txt'),'second');
 });
 
+test('the first filtered project owns last-run history even with a nested config', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'test-results/.last-run.json':'other suite',
+    'nested/playwright.config.ts':`export default {projects:[
+      {name:'other',outputDir:'other'},{name:'first',outputDir:'test-results'},{name:'second',outputDir:'second'}
+    ]};`,
+    'nested/case.spec.ts':`import {test} from '@playwright/test';test('pass',()=>{});`,
+  });
+  const r = p.run('--reporter=json','--config=nested/playwright.config.ts','--project=second','--project=first');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.equal(p.read('test-results/.last-run.json'),'other suite');
+  assert.equal(JSON.parse(p.read('nested/test-results/.last-run.json')).status,'passed');
+});
+
+test('named imports can bind CommonJS path names after other specifiers', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'helper.ts':`export const x=1;export {x as __dirname,x as __filename};`,
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      import {x,__dirname,__filename} from './helper';
+      test('binding',()=>expect([__dirname,__filename]).toEqual([x,x]));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify([r.errors,r.results[0]?.errors]));
+});
+
 test('default test artifacts use the nearest package root and explicit output overrides it', t => {
   const p = project(t, {
     'package.json':'{}',
