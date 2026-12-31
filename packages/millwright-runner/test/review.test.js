@@ -568,6 +568,23 @@ test('fixture option getters run in layer order once per registration in a share
   assert.match(r.stdout, /first[\s\S]*second/);
 });
 
+test('option selection reads the fixture object after registration', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base} from '@playwright/test';
+      let reads=0;
+      const fixtures={a:[0,{get option(){
+        delete fixtures.a;
+        if(++reads===2) throw Error('stale');
+        return false;
+      }}]};
+      const test=base.extend(fixtures);
+      test('valid',()=>{});`,
+  });
+  const r = spawnSync(process.execPath, [resolve('src/runner.ts'),'--list'], {cwd:p.cwd,encoding:'utf8',timeout:20000});
+  assert.equal(r.status,0,r.stderr+r.stdout);
+  assert.match(r.stdout,/valid/);
+});
+
 test('a shared factory has only one parameter diagnostic across registrations', t => {
   const p = project(t, {
     'case.spec.ts': `import {test as base} from '@playwright/test';
