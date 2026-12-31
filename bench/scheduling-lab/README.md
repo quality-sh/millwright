@@ -46,6 +46,9 @@ reproduction.
 On 400 new simulated queues the retrained rule finished 24 more suites
 than the previous joint rule. It took 6.1% longer on their common successes.
 Turning off just the rollback check improved simulated wall time by about 1%.
+On [Grafana](productive.md#live-results), retraining cut individual duration
+by 19% vs the previous joint rule but took 2.1% longer overall than AIMD.
+Every rollback was reversed at the next width change.
 
 ## Experiment 10: joint discovery of concurrency and job selection
 

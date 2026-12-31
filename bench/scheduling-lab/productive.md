@@ -89,6 +89,57 @@ Grafana is a development workload. This is a fresh measurement on a known
 application. Compare only complete successful queues at observed overlap,
 and report zero qualifying throughput unless the requested width is reached.
 
+## Live results
+
+[Verified measurements](productive/grafana.json). All 1,548 attempts passed
+on separate Grafana and runner VMs. Playwright 1.62.1, Chromium 151.0.7922.34,
+four runner CPUs, 8 GiB, no swap. All twelve ordered catalogs matched the
+previous run. Each had 129 unique terminal results and complete intervals,
+with no retries or skips. No arm reached its cap: **zero valid tests/min**
+at the requested widths. These wall times include benchmark login, launch,
+source analysis where used, test execution and teardown. They measure
+the same work at observed concurrency, not throughput at the listed caps.
+
+| Arm | Cap | Peak attempts | Peak bodies | Mean overlap | Attempt p95 ms | Wall s | CPU s | memory.peak bytes | oom_kill |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| D | 32 | 11 | 11 | 8.19 | 7263 | 82.029 | 279.60 | 4765306880 | 0 |
+| J | 32 | 16 | 16 | 11.64 | 10286 | 82.138 | 290.82 | 6819094528 | 0 |
+| F | 32 | 15 | 15 | 10.67 | 9865 | 82.243 | 280.80 | 5690138624 | 0 |
+| H | 32 | 19 | 19 | 14.14 | 12605 | 81.420 | 287.21 | 6357569536 | 0 |
+| D | 64 | 9 | 8 | 7.36 | 6543 | 81.111 | 281.56 | 4841906176 | 0 |
+| J | 64 | 23 | 22 | 15.84 | 14461 | 81.306 | 290.21 | 6843027456 | 0 |
+| F | 64 | 15 | 15 | 10.43 | 10482 | 84.429 | 287.90 | 6954606592 | 0 |
+| H | 64 | 19 | 19 | 13.91 | 14979 | 81.924 | 286.25 | 6769295360 | 0 |
+| D | 128 | 11 | 10 | 8.52 | 7074 | 80.619 | 280.02 | 5095587840 | 0 |
+| J | 128 | 19 | 18 | 11.51 | 11559 | 83.553 | 287.95 | 6873886720 | 0 |
+| F | 128 | 15 | 14 | 10.19 | 9572 | 82.199 | 284.24 | 6205255680 | 0 |
+| H | 128 | 19 | 19 | 10.39 | 10675 | 83.949 | 285.38 | 7013765120 | 0 |
+
+Summing unrounded times, D finished in 243.76 s, J in 247.00 s, F in
+248.87 s and H in 247.29 s. Mean attempt durations were 4.94, 8.07,
+6.54 and 7.96 s respectively. F reduced attempt duration by 19.0% vs J,
+but took 0.8% longer overall. Compared with D, F took 2.1% longer and
+used 1.4% more CPU. D beat F at each cap. No ranked arm reordered any
+jobs. This is one VM pair and one repeated file; small time differences
+do not establish a general ranking. Keep AIMD as the control.
+
+### What happened after rollback
+
+All F and H width decisions matched the frozen Python rule on replay.
+F backed out three, two and three increases respectively, excluding
+memory cuts. **All eight were restored at the next width change**, 3–15
+seconds later. At cap 64, F cut its target from 12 to 9 with 12 still
+active. Nine attempts then finished in three seconds and the target
+rose to 12 again. The window counts completions of work already in flight
+before the cut. Once width falls, the comparison against a lower width
+no longer applies, so growth can resume from CPU and memory headroom
+alone. Against H, enabling rollback cut mean attempt time by 17.9%
+but added 1.58 s to total suite time.
+
+The next hypothesis to test is to remember a rejected width and require
+fresh work admitted after draining before trying it again. This result
+does not show that waiting longer would improve wall time.
+
 ## Reproduce
 
 From `bench/scheduling-lab` in a scratch checkout:
