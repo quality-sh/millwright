@@ -42,9 +42,8 @@ const common =
 const contextFixtures = common.concat(
   'acceptDownloads bypassCSP colorScheme deviceScaleFactor geolocation hasTouch isMobile javaScriptEnabled locale offline permissions serviceWorkers timezoneId viewport'.split(' '),
 );
-const contextKeys = contextFixtures.concat(
-  'contrast forcedColors recordHar recordVideo reducedMotion screen strictSelectors'.split(' '),
-);
+const browserOnly = 'contrast forcedColors recordHar recordVideo reducedMotion screen strictSelectors'.split(' ');
+const contextKeys = contextFixtures.concat(browserOnly);
 const fromLaunch = Symbol('launchOptions');
 const fromContext = Symbol('contextOptions');
 function contextDefault(name: string, value: unknown) {
@@ -788,7 +787,11 @@ export class Fixtures {
     this.worker = worker;
     this.info = info;
     this.options = { ...configDefaults, ...Object.fromEntries(Object.entries(overrides).filter(([, v]) => v !== undefined)) };
-    for (const [name, value] of Object.entries(builtins(this.options))) {
+    const browserOptions = { ...this.options };
+    for (const key of browserOnly) {
+      if (definitions.has(key) || Object.hasOwn(overrides, key)) delete browserOptions[key];
+    }
+    for (const [name, value] of Object.entries(builtins(browserOptions))) {
       this.definitions.set(name, [this.configured(name, value, [], configDefaults)]);
     }
     for (const [name, values] of definitions) {

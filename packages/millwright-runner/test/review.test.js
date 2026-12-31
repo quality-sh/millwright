@@ -132,6 +132,20 @@ test('browser-only keys do not reserve fixture names or supply option flags', t 
   assert.deepEqual(r.results.map(result=>result.status),['passed']);
 });
 
+test('custom test.use fixtures do not leak into browser settings', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test,expect} from '@playwright/test';
+      test.use({reducedMotion:['reduce',{}],recordHar:async({},use)=>use('custom'),
+        contextOptions:{reducedMotion:'no-preference'}});
+      test('custom',async({page,reducedMotion,recordHar})=>{
+        expect([reducedMotion,recordHar]).toEqual(['reduce','custom']);
+        expect(await page.evaluate(()=>matchMedia('(prefers-reduced-motion: reduce)').matches)).toBe(false);
+      });`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.results[0].errors));
+});
+
 test('dependency discovery does not recheck raw array values for settings', t => {
   const p = project(t, {
     'case.spec.js': `import {test as base} from '@playwright/test';
