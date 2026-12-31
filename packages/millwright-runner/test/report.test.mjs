@@ -168,6 +168,28 @@ foo    = 2;`);
   assert.deepEqual(error.location,{file:resolve(p.cwd,'case.spec.js'),line:3,column:4});
 });
 
+test('a supplied TypeError stack is authoritative even if it resembles a native assignment', t => {
+  const p = project(t);
+  p.write('package.json','{"type":"commonjs"}');
+  p.write('case.spec.js',`const x = 1;
+const {test}=require('@playwright/test');
+test('custom',()=>{
+  const e=TypeError('boom');
+  e.stack='TypeError: boom\\n    at custom ('+__filename+':1:9)';
+  throw e;
+});
+test('nested',()=>{
+  const e=TypeError('Assignment to constant variable.');
+  e.stack=e+'\\n    at custom ('+__filename+':12:5)';
+  throw e;
+  x = 2;
+});`);
+  const run = p.run(['--workers=1','--reporter=json']);
+  assert.equal(run.status,1);
+  const errors = JSON.parse(run.stdout).suites[0].specs.map(s=>s.tests[0].results[0].error);
+  assert.deepEqual(errors.map(e=>[e.location.line,e.location.column]),[[1,9],[12,5]]);
+});
+
 test('list diagnostics map assignment operators to their original source position', t => {
   const p = project(t);
   p.write('package.json','{"type":"commonjs"}');

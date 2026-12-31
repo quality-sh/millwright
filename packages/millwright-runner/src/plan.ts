@@ -11,7 +11,7 @@ import { availableParallelism } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { minimatch } from 'minimatch';
-import type { Spec, Suite, Use, Settings } from './dsl.ts';
+import { errorOf, type Spec, type Suite, type Use, type Settings } from './dsl.ts';
 import { collect, source, configurePaths, affected, needsNativeCache } from './loader.ts';
 import { parameterErrors, workerProfiles } from './fixtures.ts';
 import { environmentSources, prerequisites, stages, workerCapacity } from './projects.ts';
@@ -778,7 +778,7 @@ function partition(groups: Group[], config: Config) {
   });
 }
 function failedPlan(error: unknown, root = process.cwd(), config: Config = {}): Plan {
-  return { ...buildPlan([], root, config), errors: [error instanceof Error ? error : Error(String(error))] };
+  return { ...buildPlan([], root, config), errors: [errorOf(error)] };
 }
 export async function discover(): Promise<Plan> {
   let loaded: Awaited<ReturnType<typeof configure>>;

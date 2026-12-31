@@ -1,8 +1,9 @@
 import { readFileSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { relative } from 'node:path';
+import { isAbsolute, relative } from 'node:path';
 import { createHash } from 'node:crypto';
 import { tokenizer, tokTypes, type Position } from 'acorn';
+import { types } from 'node:util';
 import type { Identity, Status } from './dsl.ts';
 import type { Case, Group, Plan } from './plan.ts';
 import type { Outcome } from './host.ts';
@@ -13,7 +14,8 @@ function sourceLines(file: string) {
   try {
     let lines = sources.get(file);
     if (!lines) {
-      if (statSync(file).size > 256 * 1024) {
+      const stat = statSync(file);
+      if (!stat.isFile() || stat.size > 256 * 1024) {
         return;
       }
       if (sources.size >= 8) {
@@ -63,6 +65,43 @@ function assignmentSite(location: Location, lines: string[]) {
   }
   return location;
 }
+const prepare = Error.prepareStackTrace;
+const stackGetter = Object.getOwnPropertyDescriptor(Error(), 'stack')?.get;
+function mappedStack(stack: string, frame?: NodeJS.CallSite) {
+  const name = frame?.getFileName();
+  const line = frame?.getLineNumber();
+  const column = frame?.getColumnNumber();
+  if (!name || !line || !column) return stack;
+  const file = name.startsWith('file:///') ? fileURLToPath(name) : name;
+  if (!isAbsolute(file)) return stack;
+  const source = sourceLines(file);
+  if (!source) return stack;
+  const site = { file, line, column };
+  const location = assignmentSite(site, source);
+  if (site === location) return stack;
+  const rendered = String(frame);
+  const mapped = rendered.replace(/:\d+:\d+(?=\)?$)/, `:${location.line}:${location.column}`);
+  return stack.replace(`\n    at ${rendered}`, () => `\n    at ${mapped}`);
+}
+function defaultFormatter() {
+  const descriptor = Object.getOwnPropertyDescriptor(Error, 'prepareStackTrace');
+  return descriptor?.writable && typeof prepare === 'function' && descriptor.value === prepare;
+}
+export function renderError(error: Error) {
+  if (types.isProxy(error) || !(error instanceof TypeError || error instanceof ReferenceError)) return;
+  if (!defaultFormatter() || !stackGetter || Object.getOwnPropertyDescriptor(error, 'stack')?.get !== stackGetter) return;
+  const render: typeof prepare = (owner, frames) => {
+    Error.prepareStackTrace = prepare;
+    const stack = prepare(owner, frames);
+    return owner === error && typeof stack === 'string' ? mappedStack(stack, frames[0]) : stack;
+  };
+  try {
+    Error.prepareStackTrace = render;
+    stackGetter.call(error);
+  } finally {
+    if (Object.getOwnPropertyDescriptor(Error, 'prepareStackTrace')?.value === render) Error.prepareStackTrace = prepare;
+  }
+}
 export function diagnostic(error: Diagnostic): Diagnostic {
   if (!error.stack) {
     return error;
@@ -73,20 +112,15 @@ export function diagnostic(error: Diagnostic): Diagnostic {
       !line.startsWith('    at ') ||
       (!line.includes('node:') && !line.includes('/node_modules/') && !line.includes(import.meta.dirname + '/')),
   );
-  const first = frames.findIndex((line) => line.startsWith('    at '));
-  const match = frames[first]?.match(/(file:\/\/\/.*?|\/[^()]+):(\d+):(\d+)\)?$/);
+  const match = frames.find((line) => line.startsWith('    at '))?.match(/(file:\/\/\/.*?|\/[^()]+):(\d+):(\d+)\)?$/);
+  const stack = frames.join('\n');
   if (!match) {
-    return { ...error, stack: frames.join('\n') };
+    return { ...error, stack };
   }
   const file = match[1].startsWith('file:') ? fileURLToPath(match[1]) : match[1];
-  const site = { file, line: Number(match[2]), column: Number(match[3]) };
+  const location = { file, line: Number(match[2]), column: Number(match[3]) };
   const source = sourceLines(file);
-  const runtime = /^(TypeError|ReferenceError): /.test(error.stack) &&
-    (frames[first].endsWith(')') || match[1].startsWith('file:'));
-  const location = runtime && source ? assignmentSite(site, source) : site;
-  if (site !== location)
-    frames[first] = frames[first].replace(/:\d+:\d+(?=\)?$)/, `:${location.line}:${location.column}`);
-  return { ...error, stack: frames.join('\n'), location, snippet: source && snippet(location, source) };
+  return { ...error, stack, location, snippet: source && snippet(location, source) };
 }
 export function formatted(error: Diagnostic) {
   if (!error.snippet) {
