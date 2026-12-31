@@ -381,7 +381,7 @@ async function runPlan(plan: Plan) {
     if (!job.tests.every(t => t.skip)) return runGroup(job, slot, stop, defer);
     if (halt(job, stop, plan.maxFailures, failures)) return 0;
     for (const [index, test] of job.tests.entries()) {
-      const id = identity(job, index, -1, 0);
+      const id = identity(job, index, -1, initialRetry(job));
       output.begin(id, test);
       output.end(id, { status: 'skipped', expectedStatus: 'skipped', errors: [], attachments: [], peakOverlap: 0 });
     }
@@ -405,7 +405,7 @@ async function runPlan(plan: Plan) {
     const count = Number(failed);
     if (!remaining.length) return count;
     const next = { ...job, tests: remaining, key: `${job.key}:load:${retry}`, retry: retry + 1 };
-    if (!plan.deferred) return count + await runGroup(next, slot, stop, defer);
+    if (!plan.deferred) return count + await group(next, slot, stop, defer);
     defer(next);
     return count;
   }

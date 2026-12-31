@@ -454,6 +454,10 @@ function linkedProjects(config: Config) {
   }
   return v['no-deps'] ? linked.map(p => ({ ...p, dependencies: [], teardown: undefined })) : linked;
 }
+function mergedUse(config: Config, project: Project): Use {
+  const overrides = Object.entries(project.use ?? {}).filter(([, value]) => value !== undefined);
+  return { ...config.use, ...Object.fromEntries(overrides) };
+}
 function order(config: Config) {
   const projects = linkedProjects(config);
   const sorted = new Map<string, IdentifiedProject>();
@@ -469,7 +473,7 @@ function order(config: Config) {
     for (const dep of p.dependencies ?? []) {
       add(dep);
     }
-    sorted.set(id, { ...config, ...p, workers: p.workers, use: { ...config.use, ...p.use } });
+    sorted.set(id, { ...config, ...p, workers: p.workers, use: mergedUse(config, p) });
     if (p.teardown) {
       teardown.add(p.teardown);
       add(p.teardown);
@@ -551,7 +555,7 @@ async function configure() {
     webServer: Array.isArray(config.webServer) ? null : config.webServer,
     projects: identified(config).map((p) => ({
       ...projectInfo(root, config, p),
-      use: { ...config.use, ...p.use },
+      use: mergedUse(config, p),
     })),
   };
   initialize = () => setup(full, root);
