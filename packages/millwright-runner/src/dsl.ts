@@ -259,7 +259,9 @@ export function tracking(owner = active.getStore()) { return !!(owner?.traceEven
 export const fixtureLocations = new WeakMap<object, ReturnType<typeof caller>>();
 export type FixtureFlags = { scope?: string; auto?: boolean | 'all-hooks-included'; option?: boolean; timeout?: number; title?: string; box?: boolean };
 export function tuple(value: unknown): value is [unknown, FixtureFlags] {
-  return Array.isArray(value) && value.length === 2 && value[1] !== null && typeof value[1] === 'object';
+  if (!Array.isArray(value) || value.length !== 2) return false;
+  const settings = value[1];
+  return settings !== null && typeof settings === 'object';
 }
 function registeredValue(value: unknown) {
   if (!tuple(value)) return value;

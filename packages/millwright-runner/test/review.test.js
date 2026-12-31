@@ -616,6 +616,19 @@ test('hook signatures are captured before the test signature', t => {
   assert.deepEqual(r.results.map(t=>t.status),['passed']);
 });
 
+test('fixture tuple detection reads the settings slot once per pass', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base,expect} from '@playwright/test';
+      let reads=0;
+      const a=[0,{}];
+      Object.defineProperty(a,1,{get(){++reads;return {}}});
+      const test=base.extend({a});
+      test('count',({a})=>expect([a,reads]).toEqual([0,9]));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.deepEqual(r.results.map(t=>t.status),['passed']);
+});
+
 test('a shared factory has only one parameter diagnostic across registrations', t => {
   const p = project(t, {
     'case.spec.ts': `import {test as base} from '@playwright/test';
