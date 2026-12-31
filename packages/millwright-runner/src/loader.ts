@@ -362,21 +362,23 @@ function hoistImports(text: string) {
     }
   }
   if (imports.length) text = text.slice(0, insert) + ';' + imports.join(';') + ';' + text.slice(insert);
-  if (!body.some(node => node.type === 'ExportAllDeclaration' && !node.exported)) return text;
+  if (!body.some(node => node.type === 'ExportAllDeclaration' && !node.exported)) return { text, prelude: '' };
   const reserved = body.flatMap(explicitExports).map(name => {
     const value = name === 'hasOwnProperty' ? 'Object.prototype.hasOwnProperty' : 'void 0';
     return `Object.defineProperty(exports,${JSON.stringify(name)},{value:${value},writable:true,enumerable:true,configurable:true});`;
   });
-  return prepend(text, reserved.join(''));
+  return { text, prelude: reserved.join('') };
 }
 function compileBindings(file: string, { text, parsed }: ReturnType<typeof parseSource>) {
-  text = hoistImports(text);
+  const hoisted = hoistImports(text);
+  let prelude = hoisted.prelude;
   if (parsed?.resolves) {
     const loader = JSON.stringify(fileURLToPath(import.meta.url));
     const url = JSON.stringify(pathToFileURL(file).href);
-    text = prepend(text, `require.resolve=require(${loader}).projectRequire(${url}).resolve;`);
+    prelude += `require.resolve=require(${loader}).projectRequire(${url}).resolve;`;
   }
-  return compileSource(file, text, ['imports']);
+  const compiled = compileSource(file, hoisted.text, ['imports']);
+  return prelude ? prepend(compiled, `"use strict";${prelude}`) : compiled;
 }
 function scriptSource(file: string, { text, parsed, decorated }: ReturnType<typeof parseSource>) {
   if (!parsed?.esm && !/\.(?:[jt]sx|mts)$/.test(file)) {

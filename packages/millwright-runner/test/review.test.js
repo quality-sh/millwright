@@ -1592,6 +1592,22 @@ test('named re-exports do not assign through inherited read-only properties', t 
   assert.equal(r.results.length,1);
 });
 
+test('an imported Object does not replace the intrinsic used to define exports', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'data.json':'{"value":42}',
+    'empty.json':'{}',
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      import {value as Object} from './data.json';
+      export const answer=Object;
+      export * from './empty.json';
+      test('ok',()=>expect(answer).toBe(42));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify([r.errors,r.results]));
+  assert.equal(r.results.length,1);
+});
+
 test('compiled CommonJS entries and static helpers resolve typed paths without loading them', t => {
   const p = project(t, {
     'package.json':'{}',
