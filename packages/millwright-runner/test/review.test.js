@@ -1234,6 +1234,50 @@ test('a selected parent output directory cannot erase an unselected child', t =>
   assert.equal(p.read('out/second/data.txt'),'other');
 });
 
+test('collection locates a JavaScript parse failure without rewriting user syntax errors', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'error.spec.js':`\nconst x = {\n        foo: 'bar';\n};`,
+    'throw.spec.js':`throw new SyntaxError('user exception');`,
+  });
+  const parse=p.run('--reporter=json','error.spec.js');
+  assert.equal(parse.code,1);
+  assert.match(parse.errors[0].message,/error\.spec\.js:.*\(3:18\)/);
+  assert.deepEqual(parse.errors[0].location,{file:resolve(p.cwd,'error.spec.js'),line:3,column:18});
+  const thrown=p.run('--reporter=json','throw.spec.js');
+  assert.equal(thrown.errors[0].message,'user exception');
+});
+
+test('a failed TypeScript transform retains the actual static import sites in order', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'case.spec.ts':`\n  import {go} from './helper';go()`,
+    'helper.ts':`import type {Other} from './broken';\n    import {x} from './broken';\nexport function go(){return x}`,
+    'broken.ts':`\nconst x = {\n        foo: 'bar';\n};`,
+  });
+  const r=p.run('--reporter=json');
+  assert.equal(r.code,1);
+  assert.match(r.errors[0].stack,/broken\.ts:.*\(3:18\)[\s\S]*helper\.ts:2:5[\s\S]*case\.spec\.ts:2:3/);
+  assert.doesNotMatch(r.errors[0].stack,/helper\.ts:1:/);
+});
+
+test('missing static CommonJS specifiers retain spelling while dynamic and ESM failures use resolved paths', t => {
+  const p=project(t,{
+    'package.json':'{}',
+    'absent.ts':'export const x=1;',
+    'case.spec.ts':`import {x} from './absent.mjs';console.log(x);`,
+    'module.spec.mts':`import {x} from './absent.mjs';console.log(x);`,
+    'dynamic.spec.ts':`import {test} from '@playwright/test';test('d',async()=>{await import('./absent.mjs')});`,
+  });
+  const run=file=>p.run('--reporter=json',file);
+  const missing=run('case.spec.ts');
+  assert.equal(missing.code,1);
+  assert.match(missing.errors[0].message,/Cannot find module '\.\/absent\.mjs'/);
+  const absolute=`Cannot find module '${resolve(p.cwd,'absent.mjs')}'`;
+  assert.ok(run('module.spec.mts').errors[0].message.includes(absolute));
+  assert.ok(run('dynamic.spec.ts').results[0].errors[0].message.includes(absolute));
+});
+
 test('collection rejects imports between selected test files, including through helpers', t => {
   const p = project(t, {
     'playwright.config.ts':`export default {testDir:'specs'};`,

@@ -1,4 +1,4 @@
-import { Module, registerHooks, createRequire, findPackageJSON } from 'node:module';
+import { Module, registerHooks, createRequire, findPackageJSON, type ResolveHookSync } from 'node:module';
 import { compileFunction, constants } from 'node:vm';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { dirname, resolve, isAbsolute, extname, relative } from 'node:path';
@@ -18,20 +18,23 @@ export function configurePaths(path?: string) {
   tsconfig = path ? resolve(path) : undefined;
   matchers.clear();
 }
-const imports = new Map<string, Set<string>>();
+const imports = new Map<string, Map<string, string>>();
 const files = new Map<string, boolean>();
-function track(from: string, path: string) {
-  const deps = imports.get(from) ?? new Set<string>();
-  deps.add(path);
+function track(from: string, path: string, name: string) {
+  const deps = imports.get(from) ?? new Map<string, string>();
+  deps.set(path, name);
   imports.set(from, deps);
+}
+function dependenciesOf(file: string) {
+  return imports.get(file)?.keys() ?? [];
 }
 export function entryImportErrors(root: string, entries: ReadonlyMap<string, Spec[]>) {
   const errors: Error[] = [];
   for (const file of entries.keys()) {
-    const dependencies = new Set(imports.get(file));
+    const dependencies = new Set(dependenciesOf(file));
     for (const dependency of dependencies) {
       if (dependency === file) continue;
-      for (const child of imports.get(dependency) ?? []) dependencies.add(child);
+      for (const child of dependenciesOf(dependency)) dependencies.add(child);
       if (!entries.has(dependency)) continue;
       const from = relative(root, file), to = relative(root, dependency);
       const error = Error(`Error: test file "${from}" should not import test file "${to}"`);
@@ -49,7 +52,7 @@ export function affected(file: string, changed: Set<string>, seen = new Set<stri
     return false;
   }
   seen.add(file);
-  return [...(imports.get(file) ?? [])].some((item) => affected(item, changed, seen));
+  return [...dependenciesOf(file)].some((item) => affected(item, changed, seen));
 }
 function candidates(name: string, dir: string) {
   if (name.startsWith('.') || isAbsolute(name)) {
@@ -81,7 +84,7 @@ function project(name: string, parent: string | undefined) {
   for (const base of candidates(name, dirname(fileURLToPath(parent)))) {
     const path = source(base);
     if (path) {
-      track(fileURLToPath(parent), path);
+      track(fileURLToPath(parent), path, name);
       return path;
     }
   }
@@ -141,18 +144,60 @@ function modulePackage(file: string) {
 }
 const compiled = new Map<string, ReturnType<typeof transform>>();
 const loadedSources = new Set<string>();
+function importLocation(file: string, name: string) {
+  const ts: typeof import('typescript') = createRequire(import.meta.url)('typescript');
+  const source = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest);
+  for (const node of source.statements) {
+    if (!ts.isImportDeclaration(node) && !ts.isExportDeclaration(node)) continue;
+    if (ts.isImportDeclaration(node) ? node.importClause?.isTypeOnly : node.isTypeOnly) continue;
+    if (!node.moduleSpecifier || !ts.isStringLiteral(node.moduleSpecifier) || node.moduleSpecifier.text !== name) continue;
+    const { line, character } = source.getLineAndCharacterOfPosition(node.getStart(source));
+    return `${pathToFileURL(file).href}:${line + 1}:${character + 1}`;
+  }
+}
+function importFrames(file: string) {
+  const entry = collection.getStore()?.file;
+  if (!entry || entry === file) return [];
+  const parents = new Map<string, string>();
+  const pending = new Set([entry]);
+  for (const parent of pending) {
+    if (parent === file) break;
+    for (const child of dependenciesOf(parent)) {
+      if (pending.has(child)) continue;
+      pending.add(child);
+      parents.set(child, parent);
+    }
+  }
+  const frames: string[] = [];
+  for (let parent = parents.get(file); parent; parent = parents.get(file)) {
+    const location = importLocation(parent, imports.get(parent)!.get(file)!);
+    if (!location) break;
+    frames.push(location);
+    file = parent;
+  }
+  return frames;
+}
+function parseFailure(error: SyntaxError, file: string, line: number, column: number) {
+  const message = error.message.replace(/^Error transforming .*?: /, '').replace(/ \(\d+:\d+\)$/, '');
+  error.message = `${file}: ${message} (${line}:${column})`;
+  const frames = [`${pathToFileURL(file).href}:${line}:${column}`, ...importFrames(file)];
+  error.stack = [String(error), ...frames].join('\n    at ');
+  return error;
+}
+function syntaxLocation(error: unknown) {
+  if (!(error instanceof SyntaxError) || !('loc' in error)) return;
+  const loc = error.loc;
+  if (loc && typeof loc === 'object' && 'line' in loc && 'column' in loc &&
+      typeof loc.line === 'number' && typeof loc.column === 'number')
+    return { line: loc.line, column: loc.column };
+}
 // @provenance rule: rule_mw_error_locations
 function compileSource(file: string, text: string, transforms: ('typescript' | 'jsx')[]) {
   try {
     return transpile(text, { transforms, disableESTransforms: true, filePath: file }).code;
   } catch (error) {
-    if (error instanceof SyntaxError && 'loc' in error) {
-      const loc = error.loc;
-      if (loc && typeof loc === 'object' && 'line' in loc && 'column' in loc &&
-          typeof loc.line === 'number' && typeof loc.column === 'number') {
-        error.stack = `${error}\n    at ${pathToFileURL(file).href}:${loc.line}:${loc.column}`;
-      }
-    }
+    const loc = syntaxLocation(error);
+    if (loc && error instanceof SyntaxError) throw parseFailure(error, file, loc.line, Math.max(0, loc.column - 1));
     throw error;
   }
 }
@@ -218,6 +263,22 @@ function catalogSource(file: string) {
     return { format: 'commonjs', source: readFileSync(file, 'utf8'), shortCircuit: true };
   return local;
 }
+function missingModule(error: unknown) {
+  return error instanceof Error && 'code' in error && error.code === 'ERR_MODULE_NOT_FOUND';
+}
+const resolveProject: ResolveHookSync = (name, context, next) => {
+  const parent = context.parentURL;
+  const path = project(name, parent);
+  try {
+    return next(path ?? name, context);
+  } catch (error) {
+    if (path || !name.startsWith('.') || !parent?.startsWith('file:') || !missingModule(error)) throw error;
+    const file = fileURLToPath(parent);
+    if (compiled.has(file) && commonPathBindings(file) && importLocation(file, name))
+      createRequire(file).resolve(name);
+    throw error;
+  }
+};
 export function install() {
   installSourceLocations(loadedSources);
   return registerHooks({
@@ -241,8 +302,7 @@ export function install() {
       if (name === 'playwright' || name === 'playwright-core') {
         return { url: core, shortCircuit: true };
       }
-      const path = project(name, context.parentURL);
-      const resolved = next(path ?? name, context);
+      const resolved = resolveProject(name, context, next);
       const result = { ...resolved, ...attributes(resolved.url, context.importAttributes) };
       const slot = context.parentURL?.startsWith('file:')
         ? new URL(context.parentURL).searchParams.get('mw_slot')
@@ -277,6 +337,25 @@ function commonJS(file: string) {
   }
   return !modulePackage(file);
 }
+function compileCommonJS(file: string) {
+  const text = readFileSync(file, 'utf8');
+  try {
+    return compileFunction(text, ['exports', 'require', 'module', '__filename', '__dirname'], {
+      filename: file,
+      importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
+    });
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      try {
+        parse(text, { ecmaVersion: 'latest', allowReturnOutsideFunction: true });
+      } catch (cause) {
+        const loc = syntaxLocation(cause);
+        if (loc) throw parseFailure(error, file, loc.line, loc.column);
+      }
+    }
+    throw error;
+  }
+}
 export class CommonJS {
   modules = new Map<string, Module>();
   load(file: string, parent?: Module): unknown {
@@ -293,7 +372,7 @@ export class CommonJS {
           return local(name);
         }
         const path = source(resolve(dirname(file), name)) ?? local.resolve(name);
-        track(file, path);
+        track(file, path, name);
         if (path.includes('/node_modules/') || !commonJS(path)) {
           return local(path);
         }
@@ -303,14 +382,7 @@ export class CommonJS {
     this.modules.set(file, mod);
     try {
       loadedSources.add(file);
-      const body = compileFunction(
-        readFileSync(file, 'utf8'),
-        ['exports', 'require', 'module', '__filename', '__dirname'],
-        {
-          filename: file,
-          importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
-        },
-      );
+      const body = compileCommonJS(file);
       body.call(mod.exports, mod.exports, require, mod, file, dirname(file));
       mod.loaded = true;
       return mod.exports;
