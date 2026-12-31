@@ -303,17 +303,51 @@ function needsRequire(file: string, name: string, seen: Set<string>) {
   }
   return !!linkedSubpath(file, name);
 }
+function staticSource(node: import('acorn').Statement | import('acorn').ModuleDeclaration) {
+  if (node.type === 'ImportDeclaration' || node.type === 'ExportNamedDeclaration' || node.type === 'ExportAllDeclaration')
+    return node.source;
+}
 function requiresBindings(file: string, text: string, seen = new Set([file])) {
   try {
     const tree = parse(text, { ecmaVersion: 'latest', sourceType: 'module' });
     for (const node of tree.body) {
-      if (node.type !== 'ImportDeclaration' && node.type !== 'ExportNamedDeclaration' && node.type !== 'ExportAllDeclaration') continue;
-      if (node.source && needsRequire(file, String(node.source.value), seen)) return true;
+      const source = staticSource(node);
+      if (source && needsRequire(file, String(source.value), seen)) return true;
     }
   } catch {
     return false;
   }
   return false;
+}
+function hoistImports(text: string) {
+  const options = { ecmaVersion: 'latest', sourceType: 'module' } as const;
+  const { body } = parse(text, options);
+  let insert = body[0]?.start ?? 0;
+  let executable = false;
+  const imports: string[] = [];
+  for (const node of body) {
+    if (!staticSource(node)) {
+      executable = true;
+    } else if (!executable) {
+      insert = node.end;
+    } else {
+      const declaration = text.slice(node.start, node.end);
+      const tokens = Array.from(tokenizer(declaration, options), token =>
+        token.type.label === 'string' && 'value' in token ? JSON.stringify(token.value) : declaration.slice(token.start, token.end));
+      imports.push(tokens.join(' '));
+      text = text.slice(0, node.start) + ';' + declaration.slice(1).replace(/[^\r\n]/g, ' ') + text.slice(node.end);
+    }
+  }
+  return imports.length ? text.slice(0, insert) + ';' + imports.join(';') + ';' + text.slice(insert) : text;
+}
+function compileBindings(file: string, { text, parsed }: ReturnType<typeof parseSource>) {
+  text = hoistImports(text);
+  if (parsed?.resolves) {
+    const loader = JSON.stringify(fileURLToPath(import.meta.url));
+    const url = JSON.stringify(pathToFileURL(file).href);
+    text = prepend(text, `require.resolve=require(${loader}).projectRequire(${url}).resolve;`);
+  }
+  return compileSource(file, text, ['imports']);
 }
 function scriptSource(file: string, { text, parsed, decorated }: ReturnType<typeof parseSource>) {
   if (!parsed?.esm && !/\.(?:[jt]sx|mts)$/.test(file)) {
@@ -329,7 +363,7 @@ function transform(file: string) {
   const source = parseSource(file);
   if (source.common || (source.parsed?.esm && commonPathBindings(file) && requiresBindings(file, source.text))) {
     nativeSources.add(file);
-    const text = source.common ? source.text : compileSource(file, source.text, ['imports']);
+    const text = source.common ? source.text : compileBindings(file, source);
     return { format: 'commonjs', source: text, shortCircuit: true };
   }
   return scriptSource(file, source);
@@ -339,8 +373,11 @@ function render(file: string, text: string, parsed: ReturnType<typeof syntax>) {
     const [from, to] = parsed.assignment;
     text = text.slice(0, from) + 'export default ' + text.slice(to);
   }
+  return prepend(text, preamble(file, parsed));
+}
+function prepend(text: string, prelude: string) {
   const start = text.startsWith('#!') ? text.indexOf('\n') + 1 : 0;
-  return text.slice(0, start) + preamble(file, parsed) + text.slice(start);
+  return text.slice(0, start) + prelude + text.slice(start);
 }
 const legacy = Number(process.versions.node.split('.')[0]) < 24;
 function localSource(file: string) {
@@ -352,10 +389,14 @@ function localSource(file: string) {
 function attributes(url: string, input?: Record<string, string | undefined>) {
   return url.endsWith('.json') && !input?.type ? { importAttributes: { ...input, type: 'json' } } : {};
 }
-function catalogSource(file: string) {
+function catalogSource(file: string, required: boolean) {
   const local = localSource(file);
   if (!local && file.endsWith('.js') && collection.getStore()?.file === file && modulePackage(file) && commonJS(file))
     return { format: 'commonjs', source: readFileSync(file, 'utf8'), shortCircuit: true };
+  if (required && local?.format === 'module' && requiredSource(file, local.source)) {
+    nativeSources.add(file);
+    return { ...local, format: 'commonjs', source: compileBindings(file, parseSource(file)) };
+  }
   return local;
 }
 function linkedPackage(file: string, pkg: string) {
@@ -463,13 +504,9 @@ export function install() {
   installSourceLocations(loadedSources);
   return registerHooks({
     load(url, context, next) {
+      if (url === import.meta.url) return next(url, context);
       if (url.startsWith('file:') && !url.includes('/node_modules/')) {
-        const file = fileURLToPath(url);
-        const local = catalogSource(file);
-        if (local?.format === 'module' && !new Set(context.conditions).has('import') && requiredSource(file, local.source)) {
-          nativeSources.add(file);
-          return { ...local, format: 'commonjs', source: compileSource(file, parseSource(file).text, ['imports']) };
-        }
+        const local = catalogSource(fileURLToPath(url), !new Set(context.conditions).has('import'));
         if (local) return local;
       }
       const loaded = next(url, context);

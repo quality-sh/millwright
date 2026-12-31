@@ -1482,6 +1482,44 @@ test('a CommonJS entry supplies require to static typed helpers but not native d
   assert.equal(r.results[0].title,'case');
 });
 
+test('static CommonJS imports initialize before use in source order', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'before.ts':`globalThis.events=['before'];`,
+    'helper.mts':`globalThis.events.push('helper');
+      export const label=()=>require('node:path').basename('/case');`,
+    'after.ts':`globalThis.events.push('after');export const value=1;`,
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+import './before';
+test(label(),()=>expect(globalThis.events).toEqual(['before','helper','after','body']));
+import {
+  label
+} from './helper.mts'
+globalThis.events.push('body');
+export {value} from './after';`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify([r.errors,r.results]));
+  assert.equal(r.results[0].title,'case');
+  assert.equal(r.suites[0].specs[0].line,3);
+});
+
+test('compiled CommonJS entries and static helpers resolve typed paths without loading them', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'auth.ts':`throw Error('resolve executed the module');`,
+    'static.mts':`export const label=()=>require('node:path').basename('/case');
+      export const auth=()=>require.resolve('./auth');`,
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      import {label,auth} from './static.mts';
+      test(label(),()=>expect(require.resolve('./auth')).toMatch(/auth\\.ts$/));
+      test('helper',()=>expect(auth()).toMatch(/auth\\.ts$/));`,
+  });
+  const r = p.run('--reporter=json','--workers=1');
+  assert.equal(r.code,0,JSON.stringify([r.errors,r.results]));
+  assert.equal(r.results.length,2);
+});
+
 test('CommonJS configuration does not inject require into an ESM spec', t => {
   const p = project(t, {
     'playwright.config.cjs':`module.exports={};`,
