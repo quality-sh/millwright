@@ -611,13 +611,22 @@ function fixtureCycles(pool: Map<string, Registration>, report: (message: string
   for (const node of roots) if (!node.boxed) visit(node, false);
   if (!failed) for (const node of roots) if (node.boxed) visit(node, true);
 }
-export function prepareFixtures(spec: Spec) {
-  overridesFor(spec, registrations => {
-    for (const {value} of registrations) {
-      const fn = fixtureValue(value);
-      if (factory(fn)) dependencies(fn, false);
-    }
-  }, fn => dependencies(fn, false));
+function prepareLayer(registrations: FixtureList) {
+  for (const {value} of registrations) {
+    const fn = fixtureValue(value);
+    if (factory(fn)) dependencies(fn, false);
+  }
+}
+export function prepareFixtures(spec: Spec, configured: string[]) {
+  spec.register(prepareLayer);
+  for (const name of configured) {
+    const builtin = builtinPool.get(name);
+    const layers = spec.definitions.get(name);
+    if (!builtin && !layers) continue;
+    if (builtin?.option || layers?.some(layer => tuple(layer) && layer[1].option)) continue;
+    return `Fixture "${name}" cannot be overridden in the configuration "use" section. Only fixtures registered with { option: true } can be set in the config.`;
+  }
+  overridesFor(spec, prepareLayer, fn => dependencies(fn, false));
   dependencies(spec.body, false);
 }
 export function parameterErrors(files: Map<string, Spec[]>) {
@@ -787,7 +796,7 @@ export class Fixtures {
     this.worker = worker;
     this.info = info;
     this.options = { ...configDefaults, ...Object.fromEntries(Object.entries(overrides).filter(([, v]) => v !== undefined)) };
-    const browserOptions = { ...this.options };
+    const browserOptions: Use = { ...this.options, configDir: info.config.configDir };
     for (const key of browserOnly) {
       if (definitions.has(key) || overrides[key] !== undefined) delete browserOptions[key];
     }

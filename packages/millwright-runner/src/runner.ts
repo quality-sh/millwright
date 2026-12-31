@@ -174,19 +174,28 @@ function start(resume = false) {
   });
   return ready;
 }
-async function execute(attempt: Attempt): Promise<Outcome> {
+async function execute(attempt: Attempt, begin: () => void): Promise<Outcome | { invalid: string }> {
+  let started = false;
   try {
     if (host.exited && !stopping) {
       start(true);
     }
     await ready;
     const target = await executionHost(attempt.id);
+    if (attempt.selected) {
+      const load = await target.call({ kind: 'load', id: attempt.id, selected: attempt.selected });
+      if (load.kind === 'invalid') return { invalid: load.message };
+      if (load.kind !== 'loaded') throw Error('Expected loaded worker group');
+    }
+    started = true;
+    begin();
     const reply = await target.call({ kind: 'attempt', attempt });
     if (reply.kind !== 'result') {
       throw Error('Expected outcome');
     }
     return reply.outcome;
   } catch (e) {
+    if (!started) begin();
     return {
       status: 'failed',
       expectedStatus: 'passed',
@@ -198,11 +207,12 @@ async function execute(attempt: Attempt): Promise<Outcome> {
 }
 let worker = 0,
   attemptId = 0;
-async function attemptResult(blocked: boolean, attempt: Attempt): Promise<Outcome> {
+async function attemptResult(blocked: boolean, attempt: Attempt, begin: () => void): Promise<Outcome | { invalid: string }> {
   if (blocked) {
+    begin();
     return { status: 'skipped', expectedStatus: 'passed', errors: [], attachments: [], peakOverlap: 0 };
   }
-  return execute(attempt);
+  return execute(attempt, begin);
 }
 function retries(test: Group['tests'][number], result: Outcome) {
   if (!test.rules) return test.retries;
@@ -212,6 +222,9 @@ function retries(test: Group['tests'][number], result: Outcome) {
 }
 function unexpected(result: Outcome) {
   return result.status !== 'skipped' && result.status !== result.expectedStatus;
+}
+function failedAttempt(test: Group['tests'][number], result: Outcome) {
+  return { limit: retries(test, result), affected: result.blocked ?? [] };
 }
 function initialRetry(job: Group) {
   return job.retry ?? 0;
@@ -374,6 +387,28 @@ async function runPlan(plan: Plan) {
     }
     return 0;
   };
+  async function failedLoad(job: Group, message: string, retry: number, slot: number,
+    stop: () => boolean, defer: (retry: Group) => void): Promise<number> {
+    indices.delete(slot);
+    const outcome: Outcome = {
+      status: 'failed', expectedStatus: 'passed', errors: [{ message, stack: message }], attachments: [], peakOverlap: 0,
+    };
+    const remaining = job.tests.filter(test => retry < retries(test, outcome));
+    const failed = !remaining.includes(job.tests[0]);
+    if (failed) failures++;
+    for (const [index, test] of job.tests.entries()) {
+      if (index && !job.cleanup && plan.maxFailures && failures >= plan.maxFailures) break;
+      const id = identity(job, index, -1, retry);
+      output.begin(id, test);
+      output.end(id, index ? { ...outcome, status: 'skipped', errors: [] } : outcome);
+    }
+    const count = Number(failed);
+    if (!remaining.length) return count;
+    const next = { ...job, tests: remaining, key: `${job.key}:load:${retry}`, retry: retry + 1 };
+    if (!plan.deferred) return count + await runGroup(next, slot, stop, defer);
+    defer(next);
+    return count;
+  }
   async function runGroup(job: Group, slot: number, stop: () => boolean, defer: (retry: Group) => void) {
     let count = 0;
     const blocked = new Set<number>();
@@ -393,12 +428,15 @@ async function runPlan(plan: Plan) {
           }
           const test = job.tests[i];
           const id = identity(job, i, slot, retry);
-          output.begin(id, test);
-          const outcome = await attemptResult(limit !== undefined, attempt(id, i));
+          const task = attempt(id, i);
+          const outcome = await attemptResult(limit !== undefined, task, () => output.begin(id, test));
+          if ('invalid' in outcome) {
+            const tests = job.tests.slice(i).filter(t => !blocked.has(t.index));
+            return count + await failedLoad({ ...job, tests }, outcome.invalid, retry, slot, stop, defer);
+          }
           output.end(id, outcome);
           if (unexpected(outcome)) {
-            limit = retries(test, outcome);
-            affected = outcome.blocked ?? [];
+            ({ limit, affected } = failedAttempt(test, outcome));
           }
         }
         if (limit === undefined) {

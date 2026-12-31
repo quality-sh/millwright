@@ -162,6 +162,53 @@ test('dependency discovery does not recheck raw array values for settings', t =>
   assert.equal(r.code,0,JSON.stringify(r.errors));
 });
 
+test('a configured non-option fails the selected worker group before hooks or bodies', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {projects:[
+      {name:'bad',use:{unknown:true,headless:true,item:2}},{name:'ok'}
+    ]};`,
+    'case.spec.ts': `import {test as base} from '@playwright/test';
+      import {appendFileSync} from 'node:fs';
+      const test=base.extend({item:async({},use)=>use(1)});
+      base.beforeAll(({},info)=>appendFileSync('seen',info.project.name+' hook;'));
+      base('first',({},info)=>appendFileSync('seen',info.project.name+' first;'));
+      test('second',({},info)=>appendFileSync('seen',info.project.name+' second;'));`,
+  });
+  const list = spawnSync(process.execPath,[resolve('src/runner.ts'),'--list'],{cwd:p.cwd,encoding:'utf8'});
+  assert.equal(list.status,0,list.stderr);
+  const r = p.run('--workers=1','--reporter=json');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.errors,[]);
+  assert.deepEqual(r.results.map(a=>[a.project.name,a.title,a.status,a.workerIndex,a.parallelIndex]),[
+    ['bad','first','failed',-1,-1],['bad','second','skipped',-1,-1],
+    ['ok','first','passed',1,0],['ok','second','passed',1,0],
+  ]);
+  assert.deepEqual(r.results.slice(0,2).map(a=>a.duration),[0,0]);
+  assert.deepEqual(r.results.flatMap(a=>a.errors.map(e=>e.message)),[
+    'project#bad:1:1: Fixture "item" cannot be overridden in the configuration "use" section. Only fixtures registered with { option: true } can be set in the config.',
+  ]);
+  assert.equal(p.read('seen'),'ok hook;ok first;ok second;');
+  const filtered = p.run('--project=bad','--grep=first','--reporter=json');
+  assert.equal(filtered.code,0);
+  assert.deepEqual(filtered.results.map(a=>a.status),['passed']);
+});
+
+test('invalid project fixture configuration retries the group and honors max failures', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {use:{foo:2}};`,
+    'case.spec.ts': `import {test as base} from '@playwright/test';
+      const test=base.extend({foo:1});
+      test('first',()=>{});test('second',()=>{});`,
+  });
+  const r = p.run('--retries=1','--reporter=json');
+  assert.deepEqual(r.results.map(a=>[a.title,a.status,a.retry,a.workerIndex]),[
+    ['first','failed',0,-1],['second','skipped',0,-1],
+    ['first','failed',1,-1],['second','skipped',1,-1],
+  ]);
+  const capped = p.run('--max-failures=1','--reporter=json');
+  assert.deepEqual(capped.results.map(a=>[a.title,a.status]),[['first','failed']]);
+});
+
 test('explicit option conflicts fail collection at the overriding declaration', t => {
   for (const [base, override, previous] of [
     ['[1,{option:true}]','[2,{option:false}]',true],

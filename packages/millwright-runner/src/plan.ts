@@ -529,7 +529,7 @@ async function setup(config: object & Pick<Config, 'globalSetup' | 'globalTeardo
 export let initialize: () => Promise<void>;
 export async function workerPlan() {
   const { root, config } = await configure();
-  for (const project of order(config)) defaults.set(project.id, projectUse(project, root));
+  for (const project of order(config)) defaults.set(project.id, projectUse(project));
   return buildPlan([], root, config);
 }
 async function configure() {
@@ -606,8 +606,8 @@ function reporters(root: string, config: Config): Plan['reporter'] {
     return [source(resolve(root, n)) ?? require.resolve(n), o];
   });
 }
-function projectUse(project: Project, root: string) {
-  const use: Use = { ...project.use, configDir: root };
+function projectUse(project: Project) {
+  const use: Use = { ...project.use };
   if (v.browser && v.browser !== 'all') {
     use.browserName = v.browser;
   }
@@ -631,7 +631,7 @@ async function jobsFor(config: Config, root: string, initial: Map<string, Spec[]
   for (const [phase, project] of projects.entries()) {
     project.rootDir = projectPaths(config, root).testDir;
     const cwd = resolve(root, project.testDir ?? '.');
-    defaults.set(project.id, projectUse(project, root));
+    defaults.set(project.id, projectUse(project));
     for (const file of await filesFor(project, cwd)) {
       if (!initial.has(file)) {
         initial.set(file, await collect(file, -1));

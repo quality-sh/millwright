@@ -47,8 +47,10 @@ export type Request =
   | { kind: 'discover' | 'close' | 'resume' | 'drain' }
   | { kind: 'prepare'; actualWorkers: number }
   | { kind: 'setup'; vars: NodeJS.ProcessEnv }
+  | { kind: 'load'; id: Identity; selected: number[] }
   | { kind: 'attempt'; attempt: Attempt };
 export type Reply = { kind: 'plan'; plan: Plan } | { kind: 'result'; outcome: Outcome } | { kind: 'closed' }
+  | { kind: 'loaded' } | { kind: 'invalid'; message: string }
   | { kind: 'environment'; vars: NodeJS.ProcessEnv };
 const bodies = new Set<ActiveTest>();
 let peakOverlap = 0;
@@ -75,7 +77,7 @@ class Slot {
   artifacts = new Artifacts();
   env = { ...process.env };
   project: string;
-  constructor({ id }: Attempt) {
+  constructor(id: Identity) {
     this.project = id.project.id;
   }
   scratch?: string;
@@ -316,6 +318,7 @@ async function handle(request: Request): Promise<Reply> {
     plan.metadata.actualWorkers = request.actualWorkers;
     return { kind: 'closed' };
   }
+  if (request.kind === 'load') return loadGroup(request.id, request.selected);
   if (request.kind !== 'attempt') {
     await Promise.all([...slots.values()].map((s) => s.dispose()));
     slots.clear();
@@ -326,12 +329,11 @@ async function handle(request: Request): Promise<Reply> {
   }
   return attempt(request.attempt);
 }
-async function attempt(task: Attempt): Promise<Reply> {
-  const { id } = task;
+async function loadGroup(id: Identity, selected: number[]): Promise<Reply> {
   let slot = slots.get(id.parallelIndex);
   if (slot?.last?.workerIndex !== id.workerIndex) {
     await slot?.dispose();
-    slot = new Slot(task);
+    slot = new Slot(id);
     slots.set(id.parallelIndex, slot);
   }
   if (slot.file !== id.file) {
@@ -339,12 +341,16 @@ async function attempt(task: Attempt): Promise<Reply> {
     slot.catalog.set(id.file, slot.specs);
     slot.file = id.file;
   }
-  prepareGroup(slot, task.selected);
+  const message = prepareGroup(slot, selected);
+  return message ? { kind: 'invalid', message: `Error: project#${slot.project}:1:1: ${message}` } : { kind: 'loaded' };
+}
+async function attempt(task: Attempt): Promise<Reply> {
+  const { id } = task;
+  const slot = slots.get(id.parallelIndex)!;
   id.project = slot.config.projects.find(p => p.id === id.project.id)!;
   const info = new ActiveTest(id, slot.config, slot.env, await slot.workspace(id));
-  const current = slot;
-  const outcome = await active.run(info, () => current.execute(info, task));
-  current.reported = info.errors.length;
+  const outcome = await active.run(info, () => slot.execute(info, task));
+  slot.reported = info.errors.length;
   if (
     info.createdOutput &&
     (plan.preserveOutput === 'never' ||
@@ -358,10 +364,13 @@ async function attempt(task: Attempt): Promise<Reply> {
   }
   return { kind: 'result', outcome };
 }
-function prepareGroup(slot: Slot, selected?: number[]) {
-  if (!selected) return;
-  loadingEnv.run(slot.env, () => {
-    for (const index of selected) prepareFixtures(slot.specs[index]);
+function prepareGroup(slot: Slot, selected: number[]) {
+  const configured = Object.keys(defaults.get(slot.project) ?? {});
+  return loadingEnv.run(slot.env, () => {
+    for (const index of selected) {
+      const message = prepareFixtures(slot.specs[index], configured);
+      if (message) return message;
+    }
   });
 }
 function catalog(id: Identity, slot: Slot) {
