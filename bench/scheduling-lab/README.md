@@ -5,7 +5,9 @@ See [the protocol](protocol.md) for the prediction targets and exclusions.
 The lab uses archived traces, simulators and isolated browser probes.
 
 The [two-VM Grafana trial](grafana-joint.md) loaded the frozen Rust rule
-only for an opt-in benchmark. All nine queues failed qualification.
+only for an opt-in benchmark. On the working packed V8 runner, both policies
+passed 387/387 attempts. Joint scheduling increased overlap and took 3.7%
+longer overall. Neither policy reached the requested concurrency.
 Start with the [joint controller](joint/controller.rs) and [paired results](joint.md).
 The Rust module has no external dependencies or Cargo workspace changes.
 The lab's historical loopback and low-width probes are mechanism checks,

@@ -1,5 +1,12 @@
 # Experiment 11: matched two-VM Grafana trial
 
+**Result:** In the [paired packed V8 control](#paired-packed-v8-control),
+both policies passed all attempts. AIMD took less total wall time, CPU and
+peak memory. The earlier failures below were specific to the other runner
+configuration in this comparison.
+
+## Initial trial
+
 [Run 52861141334](https://github.com/quality-sh/millwright/actions/runs/52861141334)
 at [95eb382](https://github.com/quality-sh/millwright/commit/95eb382f75a8badfa953c322527d37027202e299).
 All nine queues had failures. **Zero valid tests/min for every row.**
@@ -116,3 +123,39 @@ failures are consistent with loss of a shared browser connection. No
 process-exit evidence established the initiating event. The two stacks
 also differ in warmup, storage isolation, admission and resource sensing.
 This comparison cannot attribute those failures to a particular PR.
+
+## Paired packed V8 control
+
+[Run 52875258163](https://github.com/quality-sh/millwright/actions/runs/52875258163)
+used [c45e5aa](https://github.com/quality-sh/millwright/commit/c45e5aae059d6fe8d7a1834b64bed6a04e28d711)
+on `exp/joint-packed-control`, based on `064a217`. Both policies ran
+on the same packed V8 implementation with `shadow=true`, fresh cgroups and
+the same 129 IDs per queue as the expanded trial. Same Grafana image,
+Playwright 1.62.1, Chromium 151.0.7922.34, four CPUs, 8 GiB, no swap,
+separate application and browser VMs. Order: D/J, J/D, D/J.
+
+All 774 attempts passed. No retries, skips, missing intervals or OOM kills.
+No arm reached its requested overlap, so **zero valid tests/min at the
+specified widths**. The times describe complete suites at observed overlap;
+they are not evidence of scaling to 32, 64 or 128 concurrent tests.
+
+| Arm | Cap | Peak attempts | Peak bodies | Mean overlap | Attempt p95 ms | Wall s | CPU s | memory.peak bytes | oom_kill |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| AIMD | 32 | 11 | 10 | 7.60 | 9594 | 116.837 | 396.47 | 5091954688 | 0 |
+| AIMD | 64 | 10 | 9 | 7.20 | 8493 | 109.494 | 377.62 | 4990861312 | 0 |
+| AIMD | 128 | 9 | 9 | 7.31 | 8280 | 102.630 | 349.36 | 4669218816 | 0 |
+| Joint | 32 | 23 | 20 | 14.43 | 19236 | 115.776 | 406.42 | 6927740928 | 0 |
+| Joint | 64 | 24 | 24 | 16.77 | 23656 | 117.640 | 414.30 | 6732943360 | 0 |
+| Joint | 128 | 21 | 20 | 14.93 | 18344 | 107.733 | 392.18 | 6433304576 | 0 |
+
+Summing unrounded measurements, J took 341.149 s vs 328.960 s (+3.7%)
+and used 1,212.90 vs 1,123.45 CPU seconds (+8.0%). Mean attempt time
+was 13.25 vs 6.13 s; mean body time was 10.64 vs 4.39 s. J moved no
+jobs: every job was browser-heavy. Source scans took 178–179 ms each.
+The oldest reservation never reached the 35% age cut. At cap 32 the
+78% memory guard cut J's target from 23 to 11, then 5 and 2 as work
+drained. More overlap did not offset the slower individual attempts.
+
+Keep AIMD as the control. These are three paired queues from one VM pair
+and one repeated file; they neither establish a general speed difference
+nor test the benefit of ranking complementary jobs.
