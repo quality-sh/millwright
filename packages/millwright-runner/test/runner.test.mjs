@@ -92,6 +92,8 @@ test('CJS config discovers TypeScript specs importing dashboard JSON without att
   write('dashboard.json', '{"title":"Dashboard links"}');
   write('dashboards-suite/links.spec.ts', `import {test, Page, Locator} from '@playwright/test';
     import dashboard from '../dashboard.json';
+    import {createRequire} from 'node:module';
+    const require = createRequire(import.meta.url);
     const cells: (Page | Locator)[] = require('../cells.json');
     test(dashboard.title, () => test.expect(cells).toHaveLength(0));`);
   write('cells.json', '[]');
@@ -107,6 +109,8 @@ for (const [name, files, body] of [
   ['typed modules and shebang', {
     'page.mts': `#!/usr/bin/env node
 import {Page} from '@playwright/test';
+import {createRequire} from 'node:module';
+const require = createRequire(import.meta.url);
 export const label = (p?: Page) => require('node:path').basename('/case');`,
     'title.cts': `import {Page} from '@playwright/test'; export const title = (p?: Page) => 'title';`,
   }, `import {label} from './page.mts'; import {title} from './title.cts'; test(label()+title(), () => {});`],

@@ -143,17 +143,15 @@ export function projectRequire(url: string) {
   return require;
 }
 function preamble(file: string, parsed: ReturnType<typeof syntax>) {
-  if (!parsed) return '';
+  if (!parsed || (!parsed.assignment && !commonPathBindings(file))) return '';
   let prelude = '';
-  if (parsed.resolves && commonPathBindings(file)) {
+  if (parsed.resolves) {
     prelude = `import {projectRequire as mwCreateRequire} from ${JSON.stringify(import.meta.url)};const require=mwCreateRequire(import.meta.url);`;
   } else if (parsed.require) {
     prelude = `import {createRequire as mwCreateRequire} from 'node:module';const require=mwCreateRequire(import.meta.url);`;
   }
-  if ((parsed.dirname || parsed.filename) && (parsed.assignment || commonPathBindings(file))) {
-    if (parsed.dirname) prelude += 'const __dirname=import.meta.dirname;';
-    if (parsed.filename) prelude += 'const __filename=import.meta.filename;';
-  }
+  if (parsed.dirname) prelude += 'const __dirname=import.meta.dirname;';
+  if (parsed.filename) prelude += 'const __filename=import.meta.filename;';
   return prelude;
 }
 function commonPathBindings(file: string) {
@@ -281,11 +279,15 @@ function parseSource(file: string) {
   const parsed = syntax(text);
   return { text: parsed?.esm ? stripStylesheets(file, text) : text, parsed, decorated, common: transforms.includes('imports') };
 }
+function needsCommonJS(file: string, parsed: ReturnType<typeof syntax>) {
+  return !!(parsed?.require || parsed?.resolves) && !commonPathBindings(file);
+}
 function bindingSource(path: string, seen: Set<string>) {
   if (path.endsWith('.json')) return true;
-  if (seen.has(path) || path.split(sep).includes('node_modules') || !/\.[cm]?[jt]sx?$/.test(path) || !commonPathBindings(path)) return false;
+  if (seen.has(path) || path.split(sep).includes('node_modules') || !/\.[cm]?[jt]sx?$/.test(path)) return false;
   seen.add(path);
   const child = parseSource(path);
+  if (needsCommonJS(path, child.parsed)) return true;
   return child.common || !!child.parsed?.assignment || (!!child.parsed?.esm && requiresBindings(path, child.text, seen));
 }
 function needsRequire(file: string, name: string, seen: Set<string>) {
@@ -454,6 +456,9 @@ function scopedURL(url: string, parent?: string) {
   scoped.searchParams.set('mw_slot', slot);
   return scoped.href;
 }
+function requiredSource(file: string, text: string) {
+  return needsCommonJS(file, syntax(text)) || requiresBindings(file, text);
+}
 export function install() {
   installSourceLocations(loadedSources);
   return registerHooks({
@@ -461,7 +466,7 @@ export function install() {
       if (url.startsWith('file:') && !url.includes('/node_modules/')) {
         const file = fileURLToPath(url);
         const local = catalogSource(file);
-        if (local?.format === 'module' && !new Set(context.conditions).has('import') && requiresBindings(file, local.source)) {
+        if (local?.format === 'module' && !new Set(context.conditions).has('import') && requiredSource(file, local.source)) {
           nativeSources.add(file);
           return { ...local, format: 'commonjs', source: compileSource(file, parseSource(file).text, ['imports']) };
         }

@@ -1433,6 +1433,68 @@ test('body',()=>{
   assert.doesNotMatch(r.stdout,/at case\.spec\.ts:/);
 });
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_error_locations
+test('native ESM reports an unbound require in the original nested source', t => {
+  const p = project(t, {
+    'case.spec.ts':`import {test} from '@playwright/test';
+      import {value} from './entry';test('nested',()=>value);`,
+    'entry.ts':`export {value} from './nested';`,
+    'nested.ts':`\n      type Value = string;
+      const fs = require('fs');
+      export const value: Value = typeof fs;`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results,[]);
+  assert.match(r.errors[0].message,/require is not defined in ES module scope/);
+  assert.deepEqual(r.errors[0].location,{file:resolve(p.cwd,'nested.ts'),line:3,column:18});
+});
+
+test('a shebang in a native mts helper does not introduce a CommonJS require', t => {
+  const p = project(t, {
+    'page.mts':`#!/usr/bin/env node
+import {Page} from '@playwright/test';
+export const label = (p?: Page) => require('node:path').basename('/case');`,
+    'case.spec.ts':`import {test} from '@playwright/test';import {label} from './page.mts';
+      test(label(),()=>{});`,
+  });
+  const r = p.run('--reporter=json','--list');
+  assert.equal(r.code,1);
+  assert.match(r.errors[0].message,/require is not defined in ES module scope/);
+  assert.equal(r.errors[0].location.line,3);
+});
+
+test('a CommonJS entry supplies require to static typed helpers but not native dynamic imports', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'static.mts':`export const label=()=>require('node:path').basename('/case');`,
+    'dynamic.mts':`export const label=()=>require('node:path').basename('/other');`,
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      import {label} from './static.mts';
+      test(label(),async()=>{
+        const other=await import('./dynamic.mts');
+        expect(()=>other.label()).toThrow(/require is not defined/);
+      });`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify([r.errors,r.results]));
+  assert.equal(r.results[0].title,'case');
+});
+
+test('CommonJS configuration does not inject require into an ESM spec', t => {
+  const p = project(t, {
+    'playwright.config.cjs':`module.exports={};`,
+    'cells.json':'[]',
+    'case.spec.ts':`import {test,Page,Locator} from '@playwright/test';
+      const cells: (Page | Locator)[] = require('./cells.json');
+      test('cells',()=>test.expect(cells).toHaveLength(0));`,
+  });
+  const r = p.run('--reporter=json','--list');
+  assert.equal(r.code,1);
+  assert.match(r.errors[0].message,/require is not defined in ES module scope/);
+});
+
 test('a destructured require binding owns resolve calls', t => {
   const p = project(t, {
     'package.json':'{}',
