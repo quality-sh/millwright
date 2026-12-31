@@ -51,6 +51,35 @@ test('shard weights are captured after config and before test file evaluation', 
   assert.deepEqual(read(run.stdout).results.map(a=>a.title),['a']);
 });
 
+test('malformed weights fail before reporters can override the exit status', t => {
+  const p = project(t);
+  p.write('playwright.config.ts', `export default {reporter:'./reporter.cjs'};`);
+  p.write('reporter.cjs', `module.exports=class {
+    onEnd(){console.log('reporter ran');return {status:'passed'}}
+  }`);
+  p.write('a.spec.ts', `import {test} from '@playwright/test';test('a',()=>{});`);
+  const invalid = p.run(['--shard=1/2'],{PWTEST_SHARD_WEIGHTS:'1:-1'});
+  assert.equal(invalid.status,1);
+  assert.match(invalid.stderr,/weights must be non-negative numbers/);
+  assert.doesNotMatch(invalid.stdout,/reporter ran/);
+  const mismatch = p.run(['--shard=1/2'],{PWTEST_SHARD_WEIGHTS:'1:2:3'});
+  assert.equal(mismatch.status,0,mismatch.stderr);
+  assert.match(mismatch.stdout,/reporter ran/);
+});
+
+test('terminal listing reports unowned errors during collection', t => {
+  const p = project(t);
+  p.write('package.json', '{"type":"module"}');
+  p.write('case.spec.ts', `import {test} from '@playwright/test';
+Promise.reject(Error('collection rejection'));
+await new Promise(r=>setImmediate(r));
+test('a',()=>{});`);
+  const run = p.run(['--list']);
+  assert.equal(run.status,1);
+  assert.match(run.stderr,/Error: collection rejection/);
+  assert.match(run.stderr,/case\.spec\.ts:2:16/);
+});
+
 test('invalid shard weights cannot start a test', t => {
   const p = project(t);
   p.write('a.spec.ts',`import {test} from '@playwright/test';test('body',()=>console.log('ran body'));`);

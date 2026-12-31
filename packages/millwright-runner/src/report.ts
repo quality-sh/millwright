@@ -135,7 +135,12 @@ function terminal(name: string, run: Run): Reporter {
     }
   };
   if (run.plan.list && !run.plan.errors)
-    return { onStdOut: write('stdout'), onStdErr: write('stderr'), onEnd: () => list(run.tests) };
+    return {
+      onStdOut: write('stdout'),
+      onStdErr: write('stderr'),
+      onError: e => console.error(formatted(e)),
+      onEnd: () => list(run.tests),
+    };
   let total = run.tests.length;
   const workers = run.plan.metadata.actualWorkers;
   let index = 0;

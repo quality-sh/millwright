@@ -8,7 +8,7 @@ import { Worker } from 'node:worker_threads';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { report } from './report.ts';
-import { testId, type Event, type Test } from './results.ts';
+import { diagnostic, formatted, testId, type Event, type Test } from './results.ts';
 import { packed, Supervisor, type Launch } from './engine.ts';
 import { proxyTelemetry, schedule, stopScheduler, type Enqueue } from './scheduler.ts';
 import { projectPhases, workerEnvironment } from './projects.ts';
@@ -23,10 +23,11 @@ const pendingEvents: (Event | Error)[] = [];
 function deliver(event: Event | Error) {
   try {
     if (event instanceof Error) {
+      const error = { message: event.message, stack: event.stack };
       if (reporter) {
-        reporter.error({ message: event.message, stack: event.stack });
+        reporter.error(error);
       } else {
-        console.error(event);
+        console.error(formatted(diagnostic(error)));
       }
     } else if (reporter) {
       reporter.event(event);
@@ -329,6 +330,10 @@ function redispatch(job: Group, dispatch: Case[], key: string): Group {
 }
 async function run() {
   const plan = await start();
+  if (plan.list && hostErrors) {
+    flush();
+    return 1;
+  }
   if (plan.list && !plan.errors) {
     reporter = await report(plan);
     flush();

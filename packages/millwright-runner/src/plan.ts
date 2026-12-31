@@ -776,18 +776,25 @@ function partition(groups: Group[], config: Config) {
     return start >= from && start < to;
   });
 }
+function failedPlan(error: unknown, root = process.cwd(), config: Config = {}): Plan {
+  return { ...buildPlan([], root, config), errors: [error instanceof Error ? error : Error(String(error))] };
+}
 export async function discover(): Promise<Plan> {
-  let config: Config = {},
-    root = process.cwd();
+  let loaded: Awaited<ReturnType<typeof configure>>;
   try {
-    ({ config, root } = await configure());
-    shardWeights = parseWeights(process.env.PWTEST_SHARD_WEIGHTS);
+    loaded = await configure();
+  } catch (error) {
+    return failedPlan(error);
+  }
+  const { config, root } = loaded;
+  shardWeights = parseWeights(process.env.PWTEST_SHARD_WEIGHTS);
+  try {
     if (v['repeat-each'] !== undefined) count(v['repeat-each']);
     include = readList(v['test-list']);
     exclude = readList(v['test-list-invert']);
     return await collectPlan(config, root);
   } catch (error) {
-    return { ...buildPlan([], root, config), errors: [error instanceof Error ? error : Error(String(error))] };
+    return failedPlan(error, root, config);
   }
 }
 function selectJobs({ jobs, projects }: Awaited<ReturnType<typeof jobsFor>>, initial: Map<string, Spec[]>, forbidOnly: boolean) {
