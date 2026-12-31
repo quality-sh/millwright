@@ -27,7 +27,7 @@ async function traceProfile(context: BrowserContext, session: CDPSession, path: 
   const command = await session.send('Browser.getBrowserCommandLine');
   const args = command.arguments;
   const events: object[] = [];
-  let host = '';
+  const hosts = new Set<string>();
   session.on('Tracing.dataCollected', ({ value }) => {
     for (const event of value) {
       const name = Reflect.get(event, 'name');
@@ -35,32 +35,47 @@ async function traceProfile(context: BrowserContext, session: CDPSession, path: 
       if (name !== 'v8.compile' || !args || typeof args !== 'object') continue;
       const data: unknown = Reflect.get(args, 'data');
       if (data && typeof data === 'object' && String(Reflect.get(data, 'url')).includes('assets.localhost'))
-        events.push({ name, host, ...data });
+        events.push({ ...data, name, host: hosts.size === 1 ? [...hosts][0] : null });
     }
   });
   const anchors = context.pages().length;
   const version = context.browser()?.version();
-  return async (site: string, navigate: () => ReturnType<Page['goto']>) => {
-    host = new URL(site).host;
+  let pending = Promise.resolve();
+  let users = 0;
+  async function start() {
     await session.send('Tracing.start', {
       categories: 'v8,disabled-by-default-v8.compile,devtools.timeline',
     });
+  }
+  async function stop() {
+    const done = new Promise<void>((resolve) => session.once('Tracing.tracingComplete', () => resolve()));
+    await session.send('Tracing.end');
+    await done;
+    hosts.clear();
+    await writeFile(
+      path,
+      JSON.stringify({
+        version,
+        anchors,
+        events,
+        cbor: args.includes('--remote-debugging-pipe=cbor'),
+        lazyPaint: args.includes('--enable-begin-frame-control'),
+      }),
+    );
+  }
+  return async (site: string, navigate: () => ReturnType<Page['goto']>) => {
+    if (users === 0) pending = pending.then(start);
+    users++;
     try {
+      await pending;
+      hosts.add(new URL(site).host);
       return await navigate();
     } finally {
-      const done = new Promise<void>((resolve) => session.once('Tracing.tracingComplete', () => resolve()));
-      await session.send('Tracing.end');
-      await done;
-      await writeFile(
-        path,
-        JSON.stringify({
-          version,
-          anchors,
-          events,
-          cbor: args.includes('--remote-debugging-pipe=cbor'),
-          lazyPaint: args.includes('--enable-begin-frame-control'),
-        }),
-      );
+      users--;
+      if (!users && hosts.size) {
+        pending = stop();
+        await pending;
+      }
     }
   };
 }

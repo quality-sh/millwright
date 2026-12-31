@@ -13,6 +13,7 @@ import { chromium } from 'playwright-core';
 import { launchProfile, Supervisor } from '../src/engine.ts';
 import { browserLifetime } from '../src/browser-events.ts';
 import { active } from '../src/dsl.ts';
+import { pool } from '../src/client.ts';
 import { packedContext, navigate } from '../src/packed.ts';
 import { beforeClose, protect } from '../src/isolation.ts';
 import { read } from './read.mjs';
@@ -426,6 +427,7 @@ test('profile requires the headless CBOR shim', async (t) => {
 
 test('a closed persistent profile is replaced on the same browser', native, async (t) => {
   const browser = Object.assign(new EventEmitter(), { isConnected: () => true });
+  pool.profiles.set(browser, {});
   t.after(() => beforeClose.get(browser)?.());
   const first = await packedContext(browser, options, origin);
   const page = await first.newPage();
@@ -517,7 +519,13 @@ test('unknown frames fail closed during popup setup and recover after guard fail
 });
 
 const bundle = `document.body.textContent = 'loaded';`;
-async function run(t, source, workers = 1, flags = [], { isolated = false, expected = workers, unexpected = 0, debugAPI = false } = {}) {
+function diagnostics(cwd, { debugAPI, traceV8 }) {
+  return {
+    ...(debugAPI && { DEBUG: 'pw:api' }),
+    ...(traceV8 && { MW_V8_TRACE: cwd + '/v8-trace' }),
+  };
+}
+async function run(t, source, workers = 1, flags = [], { isolated = false, expected = workers, unexpected = 0, ...debug } = {}) {
   const blocked = [];
   const barrier = [];
   const server = createServer((req, res) => {
@@ -574,7 +582,7 @@ async function run(t, source, workers = 1, flags = [], { isolated = false, expec
       timeout: 35000,
       env: {
         ...process.env,
-        ...(debugAPI && { DEBUG: 'pw:api' }),
+        ...diagnostics(cwd, debug),
         ...(isolated && { MW_ASSET_MANIFEST: manifest, MW_ASSET_PROXY: process.env.MW_PACKED_PROXY }),
         MW_SUT_ORIGIN: baseURL,
         TMPDIR: cwd,
@@ -699,6 +707,15 @@ test('equivalent explicit defaults reuse the packed profile regardless of key or
         });
       });
     }`, 2);
+});
+
+test('overlapping packed navigations can share an active browser trace', native, async t => {
+  const report = await run(t, `
+    for (const name of ['a', 'b']) test(name, async ({page}) => {
+      await page.goto('/barrier');
+    });`, 2, [], {traceV8:true});
+  assert.equal(report.peakOverlap, 2);
+  assert.ok(JSON.parse(await readFile(report.cwd + '/v8-trace', 'utf8')).cbor);
 });
 
 test('custom packed launches retain the caller’s browser options', native, async t => {

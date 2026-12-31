@@ -331,10 +331,16 @@ async function exposeClock(page: Page) {
   await page.addInitScript(describeClock, factor);
   await page.evaluate(describeClock, factor);
 }
-function browserFor(name: unknown, info: ActiveTest) {
-  if (name === 'firefox') return firefox.launch();
-  if (name === 'webkit') return webkit.launch();
-  if (name === 'chromium') return pool.get(launchDefaults.get(info));
+function launchSettings({ launchOptions, headless, channel }: Use): LaunchOptions {
+  const launch = { ...launchOptions };
+  if (headless !== undefined) launch.headless = headless;
+  if (channel !== undefined) launch.channel = channel;
+  return launch;
+}
+function browserFor(name: unknown, options: LaunchOptions) {
+  if (name === 'firefox') return firefox.launch(options);
+  if (name === 'webkit') return webkit.launch(options);
+  if (name === 'chromium') return pool.get(options);
   throw Error(`Unexpected browserName "${name}", must be one of "chromium", "firefox" or "webkit"`);
 }
 function captureShot(mode: string | undefined, failed: boolean, retry: number) {
@@ -396,8 +402,9 @@ function builtins(options: Use): Values {
     navigationTimeout: [0, option],
     testIdAttribute: ['data-testid', option],
     browser: [
-      async ({ browserName }: Use, use: Provide<Browser>, info: ActiveTest) => {
-        const browser = await step('Launch browser', 'pw:api', () => browserFor(browserName, info));
+      async ({ browserName, launchOptions, headless, channel }: Use, use: Provide<Browser>) => {
+        const settings = launchSettings({ launchOptions, headless, channel });
+        const browser = await step('Launch browser', 'pw:api', () => browserFor(browserName, settings));
         try {
           await use(browser);
         } finally {
@@ -735,31 +742,21 @@ export class Fixtures {
     return args;
   }
   async configureLaunch() {
-    const options = await this.resolve('launchOptions', [], true);
-    const headless = await this.resolve('headless', [], true);
-    const channel = await this.resolve('channel', [], true);
-    const launch: LaunchOptions = options && typeof options === 'object' ? { ...options } : {};
-    if (headless !== undefined) {
-      if (typeof headless !== 'boolean') throw Error('Expected headless to be a boolean');
-      launch.headless = headless;
-    }
-    if (channel !== undefined) {
-      if (typeof channel !== 'string') throw Error('Expected channel to be a string');
-      launch.channel = channel;
-    }
-    launchDefaults.set(this.info, launch);
+    if (launchDefaults.has(this.info)) return;
+    const options = await this.args(launchSettings, [], true);
+    launchDefaults.set(this.info, launchSettings(options));
   }
   async configureContext() {
     const action = await this.resolve('actionTimeout', [], false);
     const navigation = await this.resolve('navigationTimeout', [], false);
     const attribute = await this.resolve('testIdAttribute', [], false);
-    const previousAttribute = testIdAttribute() ?? 'data-testid';
+    const previousAttribute = testIdAttribute();
     if (typeof attribute === 'string') playwright.selectors.setTestIdAttribute(attribute);
     const previous = this.info.contextTimeouts;
     this.local.cleanup.push({
       name: 'context configuration',
       dispose: async () => {
-        playwright.selectors.setTestIdAttribute(previousAttribute);
+        if (previousAttribute !== undefined) playwright.selectors.setTestIdAttribute(previousAttribute);
         this.info.contextTimeouts = previous;
       },
     });
@@ -801,6 +798,7 @@ export class Fixtures {
     hooks.definitions = this.definitions;
     hooks.sites = this.sites;
     try {
+      await hooks.configureLaunch();
       await hooks.configureContext();
       return await body(await hooks.args(body, [], false), this.info);
     } finally {

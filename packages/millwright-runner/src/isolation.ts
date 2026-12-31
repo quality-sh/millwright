@@ -80,14 +80,14 @@ function eventArgs(method: string, event: unknown, args: unknown[]) {
     const source = args[0];
     if (source && typeof source === 'object') {
       args[0] = Object.fromEntries(
-        Object.entries(source).map(([k, v]) => [k, k === 'page' || k === 'context' ? wrap(v) : v]),
+        Object.entries(source).map(([k, v]) => [k, wrap(v)]),
       );
     }
   } else if (pageEvent(event) && !method.startsWith('expose') && args[0] instanceof Object) {
     const page = args[0], current = active.getStore();
     args[0] = wrap(page);
     if (current && pageObject(page)) void observe.get(current)?.(wrap(page.context()), wrap(page), false).catch(e => current.record(e));
-  }
+  } else if (method !== 'exposeFunction') return args.map(objectResult);
   return args;
 }
 const owners = new WeakMap<object, number>();
@@ -120,6 +120,9 @@ async function created(method: string, value: unknown, owned: boolean) {
   }
   return result;
 }
+const collections = new Set([
+  'frames', 'childFrames', 'all', 'requests', 'consoleMessages', 'elementHandles', '$$', 'getProperties',
+]);
 function output(method: string, event: unknown, result: unknown, target: object): unknown {
   if ((method === 'browser' || method === 'context') && result instanceof Object) {
     return wrap(result);
@@ -131,16 +134,19 @@ function output(method: string, event: unknown, result: unknown, target: object)
     const owner = active.getStore()?.workerIndex;
     return result.filter((v) => method === 'pages' || owners.get(v) === owner).map(wrap);
   }
-  if (['frames', 'childFrames', 'all'].includes(method)) return collectionResult(result);
-  return objectResult(result);
+  const convert = collections.has(method) ? collectionResult : objectResult;
+  return result instanceof Promise ? result.then(convert) : convert(result);
 }
-function collectionResult(result: unknown): unknown {
-  if (result instanceof Promise) return result.then(collectionResult);
-  return Array.isArray(result) ? result.map(objectResult) : result;
+function collectionResult(result: unknown) {
+  if (result instanceof Map) return new Map([...result].map(([key, value]) => [key, objectResult(value)]));
+  return Array.isArray(result) ? result.map(objectResult) : objectResult(result);
 }
+const handleMethods = ['getByTestId', 'frame', 'request', 'asElement', 'element', 'page'];
 function objectResult(result: unknown) {
-  if (result instanceof Object && 'getByTestId' in result && 'locator' in result) return wrap(result);
-  return result instanceof Object ? (facades.get(result) ?? result) : result;
+  if (!result || typeof result !== 'object') return result;
+  const existing = facades.get(result);
+  if (existing) return existing;
+  return handleMethods.some(key => typeof Reflect.get(result, key) === 'function') ? wrap(result) : result;
 }
 export const beforeClose = new WeakMap<object, () => Promise<void>>();
 export const tracingOwners = new WeakSet<object>();

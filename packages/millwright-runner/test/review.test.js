@@ -100,6 +100,59 @@ test('default test IDs override module settings and custom locators retain their
   assert.equal(result.code, 0, JSON.stringify(result.results));
 });
 
+test('events, navigation, bindings and element handles preserve frame identity and selectors', t => {
+  const p = project(t, {
+    'a.spec.ts': `import {test, expect} from '@playwright/test';
+      test.use({testIdAttribute:'data-custom'});
+      test('frames', async ({page}) => {
+        const seen = new Set();
+        page.on('framenavigated', frame => seen.add(frame));
+        await page.exposeBinding('identify', source => { seen.add(source.frame); });
+        await page.route('**/start', (route, request) => {
+          seen.add(request.frame());
+          seen.add(route.request().frame());
+          return route.fulfill({contentType:'text/html', body:'<main><i data-custom="x">ok</i></main><iframe></iframe>'});
+        });
+        const [event, response] = await Promise.all([
+          page.waitForEvent('framenavigated'), page.goto('https://frames.test/start')
+        ]);
+        await page.evaluate(() => window.identify());
+        const iframe = await page.locator('iframe').elementHandle();
+        const main = page.mainFrame();
+        const child = page.frames()[1];
+        expect(await iframe.contentFrame() === child).toBe(true);
+        for (const frame of [event, response.frame(), response.request().frame(), await iframe.ownerFrame(), ...seen]) {
+          expect(frame === main || frame === child).toBe(true);
+          if (frame === main) expect(await frame.getByTestId('x').count()).toBe(1);
+        }
+        const normalized = await page.locator('main').normalize();
+        expect(await normalized.getByTestId('x').count()).toBe(1);
+      });`,
+  });
+  const result = p.run('--reporter=json');
+  assert.equal(result.code, 0, JSON.stringify(result.results));
+});
+
+test('worker cleanup retains the configured test ID after local fixture disposal', t => {
+  const p = project(t, {
+    'a.spec.ts': `import {test as base, expect} from '@playwright/test';
+      const test = base.extend({
+        tab:[async ({browser},use) => {
+          const tab = await browser.newPage();
+          await tab.setContent('<i data-custom="x"></i>');
+          try {
+            await use(tab);
+            expect(await tab.getByTestId('x').count()).toBe(1);
+          } finally { await tab.close(); }
+        }, {scope:'worker'}]
+      });
+      test.use({testIdAttribute:'data-custom'});
+      test('owns', async ({tab}) => expect(await tab.getByTestId('x').count()).toBe(1));`,
+  });
+  const result = p.run('--reporter=json');
+  assert.equal(result.code, 0, JSON.stringify(result.errors));
+});
+
 test('imperative selectors are local across simultaneous frame, shadow and locator queries', t => {
   const p = project(t, {
     'a.spec.ts': `import {test, expect, selectors} from '@playwright/test';
