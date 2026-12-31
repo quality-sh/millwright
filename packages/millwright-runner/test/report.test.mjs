@@ -483,6 +483,21 @@ test('stackless exceptions retain their names and colon-prefixed messages in JUn
   }));
 });
 
+test('reporters preserve message lines that resemble stack frames', t => {
+  const p = project(t);
+  p.write('a.spec.ts', `import {test} from '@playwright/test';
+    test('matcher',()=>{
+      const error=Error('Mismatch\\n    at expect(x).toBe(y)');
+      delete error.stack;
+      throw error;
+    });`);
+  const r = p.run(['--reporter=junit,json'], { PLAYWRIGHT_JSON_OUTPUT_NAME: 'run.json' });
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /<failure message="Mismatch" type="expect.toBe">/);
+  const message = 'Error: Mismatch\n    at expect(x).toBe(y)';
+  assert.deepEqual(read(p.read('run.json')).results[0].error, { message, stack: message });
+});
+
 test('JUnit classifies a retry by the first reported error even if it ends in an unexpected pass', t => {
   const p = project(t);
   p.write('a.spec.ts', `import {test} from '@playwright/test';

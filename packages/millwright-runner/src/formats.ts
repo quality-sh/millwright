@@ -40,9 +40,7 @@ function steps(items: Step[]): object[] {
 }
 function result(r: Result) {
   const nested = steps(r.steps);
-  const error = r.error
-    ? { ...r.error, message: r.error.stack?.split('\n    at ')[0] ?? r.error.message }
-    : undefined;
+  const { error } = r;
   const errors = r.errors.map((e) => ({ message: formatted(e), location: e.location }));
   return {
     attemptId: r.attemptId,

@@ -280,7 +280,10 @@ export async function report(plan: Plan) {
       return;
     }
     const { test, result, steps } = current;
-    const errors = outcome.errors.map(e => diagnostic({ ...e, message: e.stack?.split(/\r?\n\s+at\s+/, 1)[0] || e.message }));
+    const errors = outcome.errors.map(({ name, ...error }) => {
+      const message = name ? `${name}: ${error.message}` : error.message;
+      return diagnostic({ ...error, message, stack: error.stack || message });
+    });
     for (const step of [...steps.values()].reverse()) {
       if (outcome.status === 'timedOut') step.error = errors[0];
       step.duration = Date.now() - step.startTime.getTime();

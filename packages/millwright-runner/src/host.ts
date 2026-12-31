@@ -29,6 +29,7 @@ export type Outcome = {
   status: Status;
   expectedStatus: Status;
   errors: {
+    name?: string;
     message: string;
     stack?: string;
     location?: { file: string; line: number; column: number };
@@ -307,10 +308,7 @@ class Slot {
       bodyEnd,
       interval,
       expectedStatus: info.expectedStatus,
-      errors: info.errors.map(({ name, message, stack }) => ({
-        message,
-        stack: stack || (name ? `${name}: ${message}` : message),
-      })),
+      errors: info.errors.map(({ name, message, stack }) => ({ name, message, stack })),
       annotations: info.annotations,
       attachments: info.attachments,
       peakOverlap,
