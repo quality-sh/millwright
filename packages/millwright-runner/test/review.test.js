@@ -1204,6 +1204,25 @@ test('filtering projects preserves artifact ownership independently of last-run 
   }
 });
 
+test('a custom history file in the dependency output remains owned when selected directly', t => {
+  const p = project(t, {
+    'work/package.json':'{}',
+    'work/playwright.config.cjs':`module.exports={projects:[
+      {name:'setup',outputDir:'../out'}, {name:'main',dependencies:['setup']}
+    ]};`,
+    'work/case.spec.ts':`import {test} from '@playwright/test';test('case',()=>{});`,
+  });
+  const run = (...args)=>spawnSync(process.execPath,[resolve('src/runner.ts'),'--reporter=json','--workers=1',...args],{
+    cwd:resolve(p.cwd,'work'),encoding:'utf8',timeout:20000,
+  });
+  const first = run('--project=main','--last-failed-file=../out/history.json');
+  assert.equal(first.status,0,first.stdout+first.stderr);
+  assert.deepEqual(JSON.parse(p.read('out/history.json')),{status:'passed',failedTests:[]});
+  const second = run('--project=setup');
+  assert.equal(second.status,0,second.stdout+second.stderr);
+  assert.equal(read(second.stdout).results.length,1);
+});
+
 test('history from a setup timeout remains owned in an external output directory', t => {
   const p = project(t, {
     'work/package.json':'{}',

@@ -359,7 +359,7 @@ async function run() {
   const started = performance.now();
   const checked = await preflight(config.plan);
   const artifacts = checked.errors || checked.list ? undefined : {
-    historyFile: history.file, attempts: ownedOutputs, outputs: config.outputs,
+    historyFile: history.file, attempts: ownedOutputs, outputs: new Set(checked.projects.map(p => p.outputDir)),
   };
   const createReport = (plan: Plan) => report(plan, loaded, started, artifacts);
   const plan = await discover(checked, createReport);
