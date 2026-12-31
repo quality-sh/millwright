@@ -497,18 +497,24 @@ const builtinNames = new Set(Object.keys(builtins({})));
 export function parameterErrors(files: Map<string, Spec[]>) {
   const errors: Error[] = [];
   const checked = new Set<Definitions>();
+  const signatures = new Map<Function, string[]>();
   function report(message: string, { file, line, column }: ReturnType<typeof caller>) {
     const error = Error(message);
     error.stack = `${error}\n    at ${file}:${line}:${column}`;
     errors.push(error);
   }
-  function parameters(fn: Function, site: ReturnType<typeof caller>) {
+  function parseParameters(fn: Function, site: ReturnType<typeof caller>) {
     try {
       return dependencies(fn, false);
     } catch (error) {
       report(errorOf(error).message, site);
       return [];
     }
+  }
+  function parameters(fn: Function, site: ReturnType<typeof caller>) {
+    const names = signatures.get(fn) ?? parseParameters(fn, site);
+    signatures.set(fn, names);
+    return names;
   }
   function checkFactory(def: unknown, site: ReturnType<typeof caller>) {
     if (tuple(def)) {
@@ -520,6 +526,7 @@ export function parameterErrors(files: Map<string, Spec[]>) {
   function checkLayers(layers: Spec['layers'], fallback: ReturnType<typeof caller>) {
     for (const layer of layers) {
       for (const [, def] of layer.entries) checkFactory(def, layer.site ?? fallback);
+      for (const [, def] of layer.entries) if (tuple(def)) Reflect.get(def[1], 'option');
     }
   }
   for (const [file, specs] of files) {
