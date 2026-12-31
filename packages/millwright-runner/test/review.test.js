@@ -535,6 +535,29 @@ test('worker fixture pools register options before the first test can mutate lat
   assert.deepEqual(r.results.map(t=>t.status),['passed','passed']);
 });
 
+test('filtered tests do not register overrides in the worker', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test,expect} from '@playwright/test';
+      let n=0;
+      test.use({get x(){return ++n}});
+      test('excluded',()=>{});
+      test('selected',({x})=>expect(x).toBe(1));`,
+  });
+  const r = p.run('--grep','selected','--reporter=json');
+  assert.deepEqual(r.results.map(t=>t.status),['passed']);
+});
+
+test('factory signatures are captured before reading later registration settings', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base,expect} from '@playwright/test';
+      const a=async({},use)=>use(1);
+      const test=base.extend({a,b:[0,{get box(){a.toString=()=>'async(args,use)=>{}';return false}}]});
+      test('ok',({a})=>expect(a).toBe(1));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.deepEqual(r.results.map(t=>t.status),['passed'],JSON.stringify(r.errors));
+});
+
 test('a shared factory has only one parameter diagnostic across registrations', t => {
   const p = project(t, {
     'case.spec.ts': `import {test as base} from '@playwright/test';
