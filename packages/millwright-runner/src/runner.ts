@@ -129,9 +129,19 @@ class Host {
     if (this.exited) {
       return;
     }
-    const watchdog = expired ? setTimeout(() => this.fail(Error('Host did not respond to shutdown')), 100) : undefined;
+    let watchdog: NodeJS.Timeout | undefined;
     try {
-      await this.call({ kind: 'close', expired });
+      if (!expired) {
+        await this.call({ kind: 'close' });
+        return;
+      }
+      const cutoff = Promise.withResolvers<void>();
+      watchdog = setTimeout(cutoff.resolve, 100);
+      const closed = this.call({ kind: 'close', expired }, () => {
+        clearTimeout(watchdog);
+        watchdog = setTimeout(cutoff.resolve, expired);
+      });
+      await Promise.race([closed, cutoff.promise]);
     } finally {
       clearTimeout(watchdog);
       this.exited = true;

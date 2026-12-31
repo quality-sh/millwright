@@ -942,6 +942,36 @@ test('a stalled teardown after setup timeout does not report a worker crash', t 
   assert.match(errors[1],/Timed out waiting 0\.5s for the teardown for global teardown to run/);
 });
 
+test('expired setup still lets synchronous teardown finish its work', t => {
+  const p = project(t);
+  p.write('playwright.config.cjs', `module.exports={globalSetup:'./setup.cjs',globalTeardown:'./end.cjs'}`);
+  p.write('setup.cjs', `module.exports=()=>new Promise(()=>{})`);
+  p.write('end.cjs', `module.exports=()=>{
+    const end=performance.now()+200;
+    while(performance.now()<end){}
+    require('node:fs').writeFileSync('cleaned','done');
+  }`);
+  p.write('case.spec.ts', `throw Error('collected after timeout')`);
+  const r = p.run(['--global-timeout=500','--reporter=json']);
+  assert.equal(r.status,1);
+  assert.equal(p.read('cleaned'),'done');
+  assert.ok(JSON.parse(r.stdout).errors.every(e=>e.message.includes('Timed out waiting')));
+});
+
+test('a suspended teardown import after timeout does not invent a host error', t => {
+  const p = project(t);
+  p.write('playwright.config.cjs', `module.exports={globalSetup:'./setup.cjs',globalTeardown:'./end.mjs'}`);
+  p.write('setup.cjs', `module.exports=()=>new Promise(()=>{})`);
+  p.write('end.mjs', `await new Promise(()=>{});export default ()=>{};`);
+  p.write('case.spec.ts', `throw Error('collected after timeout')`);
+  const r = p.run(['--global-timeout=500','--reporter=json']);
+  assert.equal(r.status,1);
+  assert.deepEqual(JSON.parse(r.stdout).errors.map(e=>e.message),[
+    'Timed out waiting 0.5s for the global setup to run',
+    'Timed out waiting 0.5s for the teardown for global teardown to run',
+  ]);
+});
+
 test('global timeout cancels retries and finishes reporters exactly once', (t) => {
   const p = project(t);
   p.write(
