@@ -47,7 +47,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22.22.0
+          node-version: ${{ matrix.shard == 'cache' && '26.15.1' || '22.22.0' }}
       - uses: actions/download-artifact@v4
         with:
           name: binaries
@@ -61,9 +61,11 @@ jobs:
           persist-credentials: false
       - if: matrix.shard == 'cache'
         run: |
-          node --test conformance/engine-oracles/cache-watch.test.mjs
+          node --test conformance/engine-oracles/cache-*.test.mjs
           npm install --prefix "$CACHE" --omit=dev --ignore-scripts --no-audit
+          git -C "$CACHE" diff --exit-code HEAD
           node conformance/engine-oracles/cache.mjs
+          git -C "$CACHE" diff --exit-code HEAD
       - if: matrix.shard != 'cache'
         run: |
           mkdir stock
@@ -91,4 +93,3 @@ jobs:
           pattern: evidence-*
           path: reports
       - run: node conformance/engine-oracles/score.mjs reports
-      - run: CACHE_REPORT=reports/evidence-cache node --test conformance/engine-oracles/cache-score.test.mjs

@@ -32,3 +32,17 @@ test('a healthy oracle stops the deadline after the last case', async t => {
   await healthy
   t.mock.timers.tick(150000)
 })
+
+test('recurring stalled requests cannot consume the job deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const snapshots = []
+  const done = Promise.withResolvers()
+  const stalled = watchCache(() => done.promise, () => ({}), s => snapshots.push(s))
+  for (let i = 0; i < 5; i++) {
+    t.mock.timers.tick(120000)
+    channel('undici:request:create').publish({})
+  }
+  done.resolve()
+  await assert.rejects(stalled, /Cache oracle exceeded/)
+  assert.equal(snapshots.length, 1)
+})

@@ -258,11 +258,5 @@
     "y2038-preserve-round-year",
     "y2038-preserve-uint32-max",
     "y2038-preserve-uint32-max-plus-1"
-  ],
-  "harness_fail": [
-    "interim-102",
-    "interim-103",
-    "interim-no-header-reuse",
-    "interim-not-cached"
   ]
 }

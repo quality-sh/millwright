@@ -2,11 +2,13 @@
 
 ## Cache regression checks
 
-The [cache baseline](cache-baseline.json) uses [run 52699991048](https://github.com/quality-sh/millwright/actions/runs/52699991048). The scorer checks the 475 case IDs, 118 passes, 38 positive behavior observations and 13 asset controls. It rejects a new setup failure, harness abort, retry or missing origin trace. The 81 existing setup failures and four harness aborts remain gaps.
+The [cache baseline](cache-baseline.json) uses [run 52699991048](https://github.com/quality-sh/millwright/actions/runs/52699991048). The scorer checks the 475 case IDs, 118 passes, 38 positive behavior observations and 13 asset controls. It checks each response against the origin trace, including cache hits and deliberate disconnects. It rejects new setup failures, all harness aborts, transport errors and repeated origin requests. The 81 existing setup failures remain gaps.
 
-In [run 52968372799](https://github.com/quality-sh/millwright/actions/runs/52968372799), a setup PUT returned 502. The next request returned 409. The case already failed during setup, so the totals hid the empty origin trace. A separate HTTP/1.1 regression reproduces a 502 when a streamed PUT reuses a connection as the origin closes it. The proxy now retires idle connections after four seconds, before a five-second keep-alive expires. It does not replay the PUT. The archived trace does not establish why that connection failed.
+In [run 52968372799](https://github.com/quality-sh/millwright/actions/runs/52968372799), a setup PUT returned 502. The next request returned 409. The case already failed during setup, so the totals hid the empty origin trace. A separate HTTP/1.1 regression reproduces a 502 when a streamed PUT reuses a connection as the origin closes it. For plain HTTP the proxy retires idle connections after four seconds, before the test server's five-second keep-alive expires. This can require a fresh connection after an idle period. It cannot prevent an earlier disconnect. If the origin closes after reading the PUT, the proxy returns 502 without replay. The archived trace does not establish why that connection failed.
 
-If the cache client starts no request for 150 seconds, the job fails and saves `cache-progress.json`. It lists cases without origin evidence and the last client activity recorded for each. The upstream ten-second test request deadline still applies.
+[Run 52970609452](https://github.com/quality-sh/millwright/actions/runs/52970609452) stalled on the four interim-response cases. They use the pinned Undici 8.12.3 dispatcher. In a direct 102 then 200 probe, Node 22.22.0 (Undici 6.23.0) recorded 102 but never delivered the final response before the deadline. Node 26.15.1 (Undici 8.14.1) delivered both. The cache shard uses Node 26.15.1. With that runtime the four prior aborts became assertion failures: the proxy did not forward the interim responses. One is required and three are optional.
+
+If the cache client starts no request for 150 seconds or the suite takes ten minutes, the job fails and saves `cache-progress.json`. It lists cases without origin evidence and the last client activity recorded for each. The upstream ten-second test request deadline still applies.
 
 ## Lazy Paint
 

@@ -13,6 +13,7 @@ function snapshot(traces) {
 export async function watchCache(run, getTraces, report) {
   const requests = channel('undici:request:create')
   const stalled = Promise.withResolvers()
+  const limit = setTimeout(() => stalled.reject(Error('Cache oracle exceeded 10 minutes')), 600000)
   let timer
   const progress = () => {
     clearTimeout(timer)
@@ -27,6 +28,7 @@ export async function watchCache(run, getTraces, report) {
     throw error
   } finally {
     clearTimeout(timer)
+    clearTimeout(limit)
     requests.unsubscribe(progress)
   }
 }
