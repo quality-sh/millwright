@@ -71,6 +71,12 @@ jobs:
       - run: packages/millwright-runner/node_modules/.bin/eslint packages/millwright{,-runner,-effect} --max-warnings=0
       - run: python3 scripts/check-zero-patch.py
       - run: python3 -B -m unittest discover -s bench/fullstack
+      - name: Verify Selenium collection and session evidence
+        if: matrix.node-version == '22'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/mw-pytest"
+          "$RUNNER_TEMP/mw-pytest/bin/pip" install pytest==8.3.5
+          "$RUNNER_TEMP/mw-pytest/bin/python" -B bench/fullstack/selenium_test.py
       - name: Verify relay transport with nginx
         if: matrix.node-version == '22'
         run: |

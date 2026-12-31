@@ -24,6 +24,8 @@ module.exports = class extends Reporter {
     super.onError(diagnostic(error));
   }
   onTestEnd(test, result) {
+    const after = result.steps?.find(step => step.category === 'hook' && step.title === 'After Hooks');
+    const end = after && +after.startTime + after.duration;
     const details = result.status === 'passed' || result.status === 'skipped' ? undefined : {
       error: summary(result.error ?? result.errors?.[0]),
       secondary: result.errors?.slice(1, 4).map(summary),
@@ -31,6 +33,6 @@ module.exports = class extends Reporter {
     };
     super.onTestEnd({ id: test.id, outputDir: test.outputDir, repeatEachIndex: test.repeatEachIndex,
                       title: identity(test) }, { ...result, errors: result.errors?.map(diagnostic) },
-                    { ...details, end: Date.now() });
+                    { ...details, end });
   }
 };

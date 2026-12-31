@@ -17,9 +17,13 @@ def report(arm, width):
         if web:
             events.append(dict(attemptKey=str(i), begin=start, retry=0, slot=i % width))
         else:
-            events.append(dict(browser='151.0.7922.34', slot=str(i), fatal=False))
-        events.append(dict(attemptKey=str(i), title=title, start=start, end=start+50, duration=50,
-                           bodyStart=start+1, bodyEnd=start+49, retry=0, status='passed'))
+            driver = '151.0.7922.34' if arm == 'chromedriver' else 'millwright-webdriver'
+            events.append(dict(browser='151.0.7922.34', driver=driver, slot=str(i), fatal=False))
+        row = dict(attemptKey=str(i), title=title, start=start, end=start+50, duration=50,
+                   bodyStart=start+1, bodyEnd=start+49, retry=0, status='passed')
+        if web:
+            row['slot'] = i % width
+        events.append(row)
     return events + [dict(verdict='passed')]
 
 
@@ -37,6 +41,93 @@ def write_cell(root, arm, width):
 
 
 class Strict(unittest.TestCase):
+    def test_real_playwright_reports_worker_hook_times(self):
+        from score import events
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / 'hooks.spec.cjs').write_text('''
+                const { test, expect } = require('@playwright/test');
+                test.beforeAll(() => {});
+                for (const n of [1, 2]) test(`check ${n}`, () => expect(n).toBeGreaterThan(0));
+            ''')
+            subprocess.run(['node', root / 'node_modules/@playwright/test/cli.js', 'test', '--workers=1',
+                            '--reporter', root / 'bench/fullstack/reporter.cjs'], cwd=path, check=True,
+                           env=dict(os.environ, GITHUB_WORKSPACE=str(root), MW_RESULT=str(path/'report'),
+                                    NODE_PATH=str(root/'node_modules')))
+            rows = [r for r in events(path / 'report.events') if 'status' in r]
+            self.assertEqual(len(rows), 2)
+            self.assertLessEqual(rows[0]['end'], rows[1]['start'])
+            for row in rows:
+                self.assertGreaterEqual(row['end'], row['start'])
+
+    def test_worker_end_is_independent_of_delayed_reporter_delivery(self):
+        from score import events
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as tmp:
+            result = Path(tmp) / 'report'
+            subprocess.run(['node', '-e', '''
+                const Reporter = require('./bench/fullstack/reporter.cjs');
+                const reporter = new Reporter();
+                const cases = require('./bench/fullstack/grafana-catalog.json').map((name, id) => ({
+                    id, location: {file: name.slice(0, name.indexOf(':'))}, title: name.slice(name.indexOf(':')+1)
+                }));
+                reporter.onBegin({workers:16}, {allTests:()=>cases});
+                for (const test of cases) {
+                    const t = Math.floor(test.id / 16) * 50;
+                    const before = {title:'Before Hooks',category:'hook',startTime:new Date(t),duration:1};
+                    const after = {title:'After Hooks',category:'hook',startTime:new Date(t+49),duration:1};
+                    const result = {startTime:new Date(t),duration:40,retry:0,parallelIndex:test.id%16,
+                                    steps:[before,after],status:'passed'};
+                    reporter.onTestBegin(test,result);
+                    reporter.onStepEnd(test,result,before);
+                    reporter.onStepBegin(test,result,after);
+                    reporter.onStepEnd(test,result,after);
+                    reporter.onTestEnd(test,result);
+                }
+                reporter.onEnd({status:'passed'});
+            '''], cwd=root, check=True, env=dict(os.environ, GITHUB_WORKSPACE=str(root), MW_RESULT=str(result)))
+            rows = events(result.with_suffix('.events'))
+            self.assertTrue(score_events(rows, 'stock', 16, 1, 0, 0)['valid'])
+            self.assertEqual([e['end'] for e in rows if 'status' in e][:17], [50]*16 + [100])
+
+    def test_reject_invalid_evidence_without_losing_the_cell(self):
+        records = report('stock', 16)
+        for index, change in [(0, {'catalog': None}), (2, {'attemptKey': []}), (2, {'end': None}),
+                              (2, {'duration': None}), (2, {'duration': float('inf')}),
+                              (2, {'retry': False}), (2, {'bodyStart': True}), (2, {'slot': False}),
+                              (2, {'end': 51}), (2, {'start': float('nan')})]:
+            with self.subTest(change=change):
+                changed = records.copy()
+                changed[index] = records[index] | change
+                self.assertEqual(score_events(changed, 'stock', 16, 1, 0, 0)['tests_min'], 0)
+        for elapsed in (.2, True, float('inf')):
+            self.assertFalse(score_events(records, 'stock', 16, elapsed, 0, 0)['valid'])
+        records = report('rust', 16)
+        del records[2]['end']
+        self.assertFalse(score_events(records, 'rust', 16, 1, 0, 0)['valid'])
+
+    def test_report_reader_rejects_non_json_numbers(self):
+        from score import events
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'events'
+            for token in ('NaN', 'Infinity', '-Infinity'):
+                path.write_text('{"duration":' + token + '}\n')
+                self.assertEqual(events(path), [dict(corrupt=True)])
+
+    def test_post_end_mutation_and_missing_begin_are_invalid(self):
+        records = report('stock', 16)
+        for update in (dict(title=records[2]['title']), dict(end=50), dict(bodyStart=1)):
+            changed = [*records[:-1], dict(attemptKey='0', slot=0, **update), records[-1]]
+            self.assertFalse(score_events(changed, 'stock', 16, 1, 0, 0)['valid'])
+        records[1]['begin'] = None
+        self.assertFalse(score_events(records, 'stock', 16, 1, 0, 0)['valid'])
+
+    def test_same_slot_attempt_overlap_below_global_peak(self):
+        records = report('stock', 16)
+        records[2 + 2*64]['end'] = 251
+        self.assertFalse(score_events(records, 'stock', 16, 1, 0, 0)['valid'])
+
     def test_stock_duration_can_exclude_time_inside_the_observed_attempt(self):
         records = report('stock', 16)
         for event in records:
@@ -62,7 +153,7 @@ class Strict(unittest.TestCase):
     def test_each_driver_slot_requires_a_matching_browser_and_case(self):
         events = report('rust', 32)
         self.assertTrue(score_events(events, 'rust', 32, 1, 0, 0)['valid'])
-        for change in ({'slot': '1'}, {'browser': '151.0.7922.35'}):
+        for change in ({'slot': '1'}, {'browser': '151.0.7922.35'}, {'driver': '151.0.7922.34'}):
             changed = [events[0], events[1] | change, *events[2:]]
             self.assertFalse(score_events(changed, 'rust', 32, 1, 0, 0)['valid'])
         events[2]['title'], events[4]['title'] = events[4]['title'], events[2]['title']
@@ -99,10 +190,12 @@ class Strict(unittest.TestCase):
             raw.write_text(original.replace('"passed"', '"failed"', 1))
             self.assertNotEqual(run().returncode, 0)
             raw.write_text(original)
-            for change in ({'limits': {}}, {'exit': 1}, {'tests_min': 999}, {'retries': 1}, {'oom': 2}):
+            for change in ({'limits': {}}, {'exit': 1}, {'tests_min': 999}, {'retries': 1}, {'oom': 2},
+                           {'cpu_s': float('inf')}, {'memory_peak': True}, {'oom_kill': False}):
                 path.write_text(json.dumps(row | change))
                 self.assertNotEqual(run().returncode, 0)
             for relay in (None, {}, row['relay'] | {'requests': 0}, row['relay'] | {'requests': True},
+                          row['relay'] | {'http_5xx': False},
                           row['relay'] | {'missing_headers': 1}, row['relay'] | {'http_5xx': 1},
                           row['relay'] | {'errors': {'connect_timeout': 1}}):
                 path.write_text(json.dumps(row | dict(relay=relay)))
@@ -185,7 +278,7 @@ class Strict(unittest.TestCase):
                                               'errors': {'connect_timeout': 1}})
 
     def setUp(self):
-        self.rows = [dict(attemptKey=str(i), title=str(i), start=i, duration=20,
+        self.rows = [dict(attemptKey=str(i), title=str(i), start=i, end=i+20, duration=20,
                           bodyStart=i+1, bodyEnd=i+19, status='passed', retry=0)
                      for i in range(3)]
 
@@ -195,7 +288,7 @@ class Strict(unittest.TestCase):
         return score(**(inputs | changes))['tests_min']
 
     def test_multiple_waves(self):
-        self.rows[-1].update(start=20, bodyStart=21, bodyEnd=39)
+        self.rows[-1].update(start=20, bodyStart=21, bodyEnd=39, end=40)
         self.assertEqual(self.rate(), 30)
         self.assertEqual(self.rate(oom=1), 0)
         self.assertEqual(self.rate(exit_code=1), 0)

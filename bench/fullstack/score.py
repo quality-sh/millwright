@@ -20,14 +20,22 @@ def expected_catalog(arm, width):
     return cases if arm in WEB else cases * (width // count)
 
 
+def invalid_number(value):
+    raise ValueError(value)
+
+
+def number(value):
+    return type(value) in (int, float) and 0 <= value <= 2**53 - 1 and isfinite(value)
+
+
 def events(path):
     records = []
     try:
         with path.open() as stream:
             for line in stream:
-                event = json.loads(line)
+                event = json.loads(line, parse_constant=invalid_number)
                 records.append(event if isinstance(event, dict) else {'corrupt': True})
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         records.append({'corrupt': True})
     return records
 
@@ -41,27 +49,24 @@ def peak(intervals):
     return maximum
 
 
-def finish(row):
-    return row['end'] if 'end' in row else row['start'] + row['duration']
-
-
 def score(rows, expected, width, seconds, exit_code, oom, verdict):
-    durations = sorted(r['duration'] for r in rows if r.get('duration') is not None)
-    attempts = peak((r['start'], finish(r)) for r in rows
-                    if r.get('start') is not None and r.get('duration') is not None)
+    durations = sorted(r['duration'] for r in rows if number(r.get('duration')))
+    attempts = peak((r.get('start'), r.get('end')) for r in rows)
     bodies = peak((r.get('bodyStart'), r.get('bodyEnd')) for r in rows)
-    complete = all(r.get('bodyStart') is not None and r.get('bodyEnd') is not None
-                   and r.get('start') is not None and r.get('duration', 0) > 0
-                   and r['start'] <= r['bodyStart'] < r['bodyEnd'] <= finish(r) for r in rows)
+    complete = all(all(number(r.get(k)) for k in ('start', 'bodyStart', 'bodyEnd', 'end', 'duration'))
+                   and r['duration'] > 0 and r['start'] <= r['bodyStart'] < r['bodyEnd'] <= r['end']
+                   and type(r.get('retry')) is int for r in rows)
     passed = sum(r.get('status') == 'passed' for r in rows)
     skipped = sum(r.get('status') == 'skipped' for r in rows)
     retries = sum(r.get('retry', 0) != 0 for r in rows)
-    valid = (complete and isfinite(seconds) and seconds > 0 and exit_code == oom == 0
+    valid = (complete and number(seconds) and seconds > 0
+             and type(exit_code) is type(oom) is int and exit_code == oom == 0
              and verdict == 'passed' and not retries
              and passed == len(rows) == len(expected) == len(durations) >= width
              and len({r['attemptKey'] for r in rows}) == passed
              and Counter(expected) == Counter(r.get('title') for r in rows)
-             and attempts == bodies == width)
+             and attempts == bodies == width
+             and max(r['end'] for r in rows) - min(r['start'] for r in rows) <= seconds * 1000)
     return dict(passed=passed, total=len(expected), peakOverlap=attempts, body_peak=bodies,
                 elapsed_s=seconds, exit=exit_code, retries=retries, skipped=skipped,
                 p50_ms=durations[ceil(.5 * len(durations))-1] if durations else None,
@@ -71,19 +76,46 @@ def score(rows, expected, width, seconds, exit_code, oom, verdict):
 
 def matches_inventory(records, arm, width, expected, rows):
     catalogs = [e for e in records if 'catalog' in e]
-    if len(catalogs) != 1 or sorted(catalogs[0]['catalog']) != sorted(expected):
+    if len(catalogs) != 1 or records[0] is not catalogs[0] or sorted(catalogs[0]['catalog']) != sorted(expected):
         return False
     if arm in WEB:
         slots = {i: [] for i in range(width)}
         for row in rows.values():
-            if row.get('slot') not in slots or 'begin' not in row or 'end' not in row:
+            if row.get('slot') not in slots or not number(row.get('begin')):
                 return False
-            slots[row['slot']].append((row.get('bodyStart'), row.get('bodyEnd')))
-        return catalogs[0].get('workers') == width and all(peak(bodies) == 1 for bodies in slots.values())
-    browsers = Counter((e.get('slot'), e['browser']) for e in records if 'browser' in e)
+            slots[row['slot']].append((row.get('start'), row.get('end')))
+        return catalogs[0].get('workers') == width and all(peak(times) == 1 for times in slots.values())
+    driver = CHROME if arm == 'chromedriver' else 'millwright-webdriver'
+    browsers = Counter((e['slot'], e['browser'], e['driver']) for e in records if 'browser' in e)
     return (catalogs[0]['catalog'] == expected
-            and browsers == Counter((str(i), CHROME) for i in range(width))
+            and browsers == Counter((str(i), CHROME, driver) for i in range(width))
             and all(rows.get(str(i), {}).get('title') == title for i, title in enumerate(expected)))
+
+
+def event_shape(event, web):
+    if not isinstance(event, dict) or event.get('fatal', False) is not False or 'corrupt' in event:
+        return False
+    if 'catalog' in event:
+        return (set(event) == ({'catalog', 'workers'} if web else {'catalog'})
+                and isinstance(event['catalog'], list) and all(isinstance(t, str) for t in event['catalog'])
+                and (not web or type(event['workers']) is int))
+    if 'verdict' in event:
+        return set(event) == {'verdict'} and isinstance(event['verdict'], str)
+    if 'browser' in event:
+        return (not web and set(event) == {'browser', 'driver', 'slot', 'fatal'}
+                and all(isinstance(event[k], str) for k in ('browser', 'driver', 'slot')))
+    if not isinstance(event.get('attemptKey'), str) or not event['attemptKey']:
+        return False
+    if web and type(event.get('slot')) is not int:
+        return False
+    if 'status' in event:
+        return (isinstance(event.get('title'), str) and type(event.get('retry')) is int
+                and 'begin' not in event and all(number(event[k]) for k in
+                ('start', 'end', 'bodyStart', 'bodyEnd', 'duration') if k in event))
+    fields = set(event) - {'attemptKey', 'slot'}
+    return web and ((fields == {'begin', 'retry'} and number(event['begin']) and type(event['retry']) is int)
+                    or (fields == {'bodyStart'} and number(event['bodyStart']))
+                    or (fields == {'bodyEnd'} and number(event['bodyEnd'])))
 
 
 def score_events(records, arm, width, elapsed, code, oom):
@@ -91,15 +123,21 @@ def score_events(records, arm, width, elapsed, code, oom):
     rows = {}
     invalid = False
     for event in records:
-        if event.get('fatal') or event.get('corrupt') or event.get('retry', 0) != 0:
+        if not event_shape(event, arm in WEB):
+            invalid = True
+            continue
+        if event.get('retry', 0) != 0:
             invalid = True
         if 'attemptKey' in event:
             row = rows.setdefault(event['attemptKey'], {})
-            if (any(k in event and k in row for k in ('status', 'begin'))
+            if ('status' in row or ('begin' in event and row)
+                    or (arm in WEB and not row and 'begin' not in event)
+                    or ('status' not in event and any(k in event and k in row for k in ('bodyStart', 'bodyEnd')))
                     or ('slot' in event and event['slot'] != row.get('slot', event['slot']))):
                 invalid = True
+                continue
             row.update(event)
-    verdicts = [r['verdict'] for r in records if 'verdict' in r]
+    verdicts = [r['verdict'] for r in records if isinstance(r, dict) and 'verdict' in r]
     if invalid or len(verdicts) != 1 or 'verdict' not in records[-1] or not matches_inventory(
             records, arm, width, expected, rows):
         verdict = 'invalid'
@@ -109,14 +147,19 @@ def score_events(records, arm, width, elapsed, code, oom):
 
 
 def verified(path, result, arm, width):
+    rss = result['rss_peak_bytes']
+    counts = [result['memory_peak'], rss['chromium']]
+    if arm in WEB:
+        counts.append(rss['node'])
     if not (result['valid'] is True and healthy(result.get('relay')) and result['arm'] == arm
-            and result['W'] == width and result['limits'] == LIMITS and result['memory_peak'] > 0
-            and result['cpu_s'] > 0 and result['rss_peak_bytes']['chromium'] > 0
-            and (arm not in WEB or result['rss_peak_bytes']['node'] > 0)):
+            and type(result['W']) is int and result['W'] == width and result['limits'] == LIMITS
+            and all(type(n) is int and n > 0 for n in counts)
+            and all(type(result[k]) is int and result[k] == 0 for k in ('oom', 'oom_kill', 'exit'))
+            and number(result['cpu_s']) and result['cpu_s'] > 0):
         return False
     replay = score_events(events(path.with_suffix('.json.events')), arm, width,
                           result['elapsed_s'], result['exit'], result['oom_kill'] or result['oom'])
-    return replay['valid'] and all(result[k] == v for k, v in replay.items())
+    return replay['valid'] and all(type(result[k]) is type(v) and result[k] == v for k, v in replay.items())
 
 
 def schedule():
@@ -135,12 +178,12 @@ def matrix(root):
         for arm in arms:
             path = root / f'{width}-{arm}.json'
             try:
-                r = json.loads(path.read_text())
+                r = json.loads(path.read_text(), parse_constant=invalid_number)
                 passed = verified(path, r, arm, width)
                 row = (f"| {width} | {arm} | {r['passed']}/{r['total']} | {r['peakOverlap']}/{r['body_peak']} "
                        f"| {r['memory_peak']} | {r['oom_kill']} |")
                 results.append((row, r['tests_min'] if passed else 0))
-            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
                 reason = 'Invalid' if path.exists() else 'Missing'
                 results.append((f'| {width} | {arm} | {reason} | — | — | — |', 0))
                 valid = False

@@ -40,7 +40,8 @@ def evidence(root):
 
 def healthy(report):
     return (isinstance(report, dict) and type(report.get('requests')) is int and report['requests'] > 0
-            and report.get('http_5xx') == report.get('missing_headers') == 0 and report.get('errors') == {})
+            and all(type(report.get(k)) is int and report[k] == 0 for k in ('http_5xx', 'missing_headers'))
+            and report.get('errors') == {})
 
 
 def nginx_token(secret):
