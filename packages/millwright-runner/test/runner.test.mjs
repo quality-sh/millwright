@@ -21,6 +21,51 @@ function run(t, source, args = [], env = {}, extension = 'ts') {
   assert.ok(result.stdout, result.stderr || String(result.error));
   return { ...read(result.stdout), code: result.status };
 }
+test('manual browser contexts inherit only the current slot baseURL', (t) => {
+  const { code, results, peakOverlap } = run(t, `
+    import {test} from '@playwright/test';
+    import assert from 'node:assert/strict';
+    for (const baseURL of ['http://one.invalid', 'http://two.invalid']) test.describe(baseURL, () => {
+      test.use({baseURL, contextOptions:{baseURL:'http://fallback.invalid'}});
+      test('context defaults', async ({browser}) => {
+        for (const options of [undefined, {storageState:undefined}, {baseURL:'http://other.invalid'}, {baseURL:undefined}]) {
+          const context = await browser.newContext(options);
+          try {
+            const page = await context.newPage();
+            await page.route('**/*', route => route.fulfill({body:'ok'}));
+            if (options && 'baseURL' in options && options.baseURL === undefined) {
+              await assert.rejects(page.goto('/path'), /invalid URL/i);
+            } else {
+              await page.goto('/path');
+              assert.equal(page.url(), (options?.baseURL ?? baseURL) + '/path');
+            }
+          } finally {
+            await context.close();
+          }
+        }
+        assert.throws(() => browser.newContext({ignoreHTTPSErrors:true}), /Strict isolation/);
+      });
+    });
+  `, ['--workers=2', '--roots=1', '--fully-parallel', '--strict-isolation']);
+  assert.equal(code, 0, JSON.stringify(results));
+  assert.equal(peakOverlap, 2);
+});
+
+test('a baseURL fixture factory is never passed to browser.newContext', (t) => {
+  const { code, results } = run(t, `
+    import {test} from '@playwright/test';
+    test.use({baseURL:'http://example.invalid'});
+    test.describe('factory', () => {
+      test.use({baseURL:async ({baseURL},use)=>use(baseURL+'/api')});
+      test('manual',async ({browser}) => {
+        const context = await browser.newContext();
+        await context.close();
+      });
+    });
+  `);
+  assert.equal(code, 0, JSON.stringify(results));
+});
+
 test('TS modules have independent slot state and step info survives await', (t) => {
   const { results, code, peakOverlap } = run(
     t,

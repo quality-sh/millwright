@@ -18,12 +18,23 @@ fi
 cd "$RUNNER_TEMP/web"
 export NODE_PATH="$PWD/node_modules" MW_SUT_ORIGIN="$RELAY" MW_ROOTS=1 MW_RENDERER_LIMIT=8 MW_REQUIRE_CBOR=1
 export MW_ASSET_MANIFEST=/tmp/tunnel-handoff/build.sha256
-trap 'rm -f auth.json' EXIT
-openssl pkeyutl -decrypt -inkey "$RUNNER_TEMP/bench.key" -pkeyopt rsa_padding_mode:oaep \
-  -in /tmp/tunnel-handoff/session.enc | node "$here/login.cjs"
+trap 'rm -f auth.json playwright/.auth/grafanaAPICredentials.json' EXIT
+GRAFANA_ADMIN_PASSWORD=$(openssl pkeyutl -decrypt -inkey "$RUNNER_TEMP/bench.key" -pkeyopt rsa_padding_mode:oaep \
+  -in /tmp/tunnel-handoff/session.enc)
+echo "::add-mask::$GRAFANA_ADMIN_PASSWORD"
+printf %s "$GRAFANA_ADMIN_PASSWORD" | node "$here/login.cjs"
+export GRAFANA_ADMIN_PASSWORD
 args=(node_modules/@playwright/test/cli.js test)
 if [[ "$ARM" != stock ]]; then
   args=("$GITHUB_WORKSPACE/packages/millwright/bin/millwright.mjs" test)
   if [[ "$ARM" == packed ]]; then args+=(--pack-renderers); fi
 fi
-node "${args[@]}" --workers="$W" --retries=0 --reporter="$here/reporter.cjs" 2> >(tee "$MW_RESULT.stderr" >&2)
+redact() {
+  python3 -u -c '
+import os, sys
+secret = os.environb.get(b"GRAFANA_ADMIN_PASSWORD")
+for line in sys.stdin.buffer:
+    sys.stdout.buffer.write(line.replace(secret, b"***") if secret else line)
+'
+}
+node "${args[@]}" --workers="$W" --retries=0 --reporter="$here/reporter.cjs" 2> >(redact | tee "$MW_RESULT.stderr" >&2)

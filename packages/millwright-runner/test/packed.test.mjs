@@ -2,19 +2,109 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { EventEmitter, once } from 'node:events';
 import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { MessageChannel, Worker } from 'node:worker_threads';
 import { chromium } from 'playwright-core';
-import { launchProfile } from '../src/engine.ts';
+import { launchProfile, Supervisor } from '../src/engine.ts';
+import { active } from '../src/dsl.ts';
 import { packedContext, navigate } from '../src/packed.ts';
-import { beforeClose } from '../src/isolation.ts';
+import { beforeClose, protect } from '../src/isolation.ts';
 import { read } from './read.mjs';
 
 const native = { skip: !process.env.MW_CDP_SHIM && !process.env.MW_PACKED_PROXY, timeout: 45000 };
 const options = { baseURL: 'http://127.0.0.1' };
 const origin = 'https://abcd.localhost';
+
+test('internal packed contexts do not inherit the first slot baseURL', async () => {
+  const configs = [];
+  const browser = protect({
+    contexts: () => [],
+    async newContext(config) {
+      configs.push(config);
+      return Object.assign(new EventEmitter(), { async addCookies() {}, async close() {} });
+    },
+  });
+  await active.run({ project: { use: options } }, async () => {
+    for (const trace of [false, true]) await packedContext(browser, { ...options, locale: 'en' }, origin, trace);
+  });
+  assert.deepEqual(configs.map(config => config.baseURL), [undefined, undefined]);
+});
+
+// @provenance verifies: rule_mw_pool_crash_respawn
+test('the supervisor evicts a retiring root before waiting for Chromium', async (t) => {
+  const supervisor = new Supervisor();
+  t.after(() => supervisor.close());
+  const { port1, port2 } = new MessageChannel();
+  const ready = once(port1, 'message');
+  await supervisor.serve({ key: 'shared', port: port2, options: {} });
+  assert.ok((await ready)[0].endpoint);
+  assert.equal(supervisor.roots.size, 1);
+  const observed = new Promise(resolve => port2.once('message', () => resolve(supervisor.roots.size)));
+  const done = once(port1, 'message');
+  port1.postMessage('close');
+  await done;
+  port1.close();
+  assert.equal(await observed, 0);
+});
+
+// @provenance verifies: rule_mw_pool_crash_respawn
+test('a stale pooled gateway is retired before the next context starts', { timeout: 15000 }, async (t) => {
+  const stale = createServer().listen(0, '127.0.0.1');
+  stale.on('upgrade', (_, socket) => socket.destroy());
+  await once(stale, 'listening');
+  t.after(() => stale.close());
+  const supervisor = new Supervisor();
+  t.after(() => supervisor.close());
+  const client = new URL('../src/client.ts', import.meta.url);
+  const worker = new Worker(`
+    const assert = require('node:assert/strict');
+    Promise.all([import('${client}'), import('${new URL('../src/dsl.ts', import.meta.url)}')])
+      .then(([{pool}, {active}]) => active.run({parallelIndex:0, project:{}}, async () => {
+        await assert.rejects(pool.get(), /invalid launch configuration/);
+        assert.equal(pool.pending.size, 0);
+        for (let i = 0; i < 2; i++) {
+          const [browser, other] = await Promise.all([pool.get(), pool.get()]);
+          assert.equal(browser, other);
+          const context = await browser.newContext();
+          await context.close();
+          await browser.close();
+        }
+        await pool.close();
+        assert.equal(pool.retiring.size, 0);
+        require('node:worker_threads').parentPort.postMessage('complete');
+      }));`, { eval: true });
+  t.after(() => worker.terminate());
+  let launches = 0;
+  let retired = 0;
+  let complete = false;
+  worker.on('message', message => {
+    if (message === 'complete') {
+      complete = true;
+      return;
+    }
+    const { port } = message.launch;
+    launches++;
+    if (launches === 1) {
+      port.postMessage({ error: Error('invalid launch configuration') });
+      return;
+    }
+    port.once('message', () => retired++);
+    if (launches === 3) {
+      port.once('message', () => port.close());
+      port.postMessage({ endpoint: 'ws://127.0.0.1:' + stale.address().port });
+      return;
+    }
+    void supervisor.serve(message.launch);
+  });
+  assert.deepEqual(await once(worker, 'exit'), [0]);
+  assert.ok(complete);
+  assert.equal(launches, 4);
+  assert.equal(retired, 3);
+});
 
 test('profile requires the headless CBOR shim', async (t) => {
   const { MW_CDP_SHIM, MW_PIPE_FORMAT } = process.env;
@@ -127,10 +217,15 @@ test('unknown frames fail closed during popup setup and recover after guard fail
   await context.close();
 });
 
-async function run(t, source, workers = 1, flags = []) {
+const bundle = `document.body.textContent = 'loaded';`;
+async function run(t, source, workers = 1, flags = [], { isolated = false, expected = workers } = {}) {
   const blocked = [];
   const barrier = [];
   const server = createServer((req, res) => {
+    if (req.url === '/bundle.js')
+      return res.writeHead(200, { 'content-type': 'application/javascript', 'cache-control': 'public,max-age=600,immutable' }).end(bundle);
+    if (req.url === '/app')
+      return res.writeHead(200, { 'content-type': 'text/html' }).end('<body><script src="/bundle.js"></script>');
     if (req.url === '/blocked') blocked.push(req.url);
     if (req.url === '/hang') return;
     if (req.url === '/busy') return res.writeHead(429).end();
@@ -155,6 +250,8 @@ async function run(t, source, workers = 1, flags = []) {
   const baseURL = `http://127.0.0.1:${server.address().port}`;
   const cwd = await mkdtemp(resolve('mw-packed-'));
   t.after(() => rm(cwd, { recursive: true, force: true }));
+  const manifest = cwd + '/manifest';
+  if (isolated) await writeFile(manifest, `${createHash('sha256').update(bundle).digest('hex')}  bundle.js\n`);
   await writeFile(
     cwd + '/case.spec.ts',
     `import {test} from '@playwright/test';import assert from 'node:assert/strict';const baseURL='${baseURL}';test.use({baseURL});${source}`,
@@ -163,7 +260,7 @@ async function run(t, source, workers = 1, flags = []) {
     process.execPath,
     [
       resolve('src/runner.ts'),
-      '--pack-renderers',
+      ...(isolated ? [] : ['--pack-renderers']),
       ...flags,
       '--renderer-limit=2',
       '--roots=1',
@@ -178,6 +275,7 @@ async function run(t, source, workers = 1, flags = []) {
       timeout: 35000,
       env: {
         ...process.env,
+        ...(isolated && { MW_ASSET_MANIFEST: manifest, MW_ASSET_PROXY: process.env.MW_PACKED_PROXY }),
         MW_SUT_ORIGIN: baseURL,
         TMPDIR: cwd,
         MILLWRIGHT_SCHED_TRACE: cwd + '/commands',
@@ -189,9 +287,37 @@ async function run(t, source, workers = 1, flags = []) {
   });
   assert.deepEqual(blocked, []);
   const report = read(stdout);
-  assert.equal(report.stats.expected, workers);
+  assert.equal(report.stats.expected, expected);
   return { ...report, cwd };
 }
+
+for (const isolated of [true, false]) {
+  test(`plugin context inherits baseURL for ${isolated ? 'isolated' : 'packed'} API requests`, native, async (t) => {
+    await run(t, `test('login', async ({browser}) => {
+    const context = await browser.newContext({storageState: undefined});
+    try {
+      const response = await context.request.post('/login');
+      assert.equal(response.url(), baseURL + '/login');
+      assert.equal(response.status(), 200);
+    } finally {
+      await context.close();
+    }
+  });`, 1, [], { isolated });
+  });
+}
+
+// @provenance verifies: rule_mw_webdriver_cache
+test('isolated manifest scripts execute on the real origin after cache warmup', native, async (t) => {
+  const { cwd } = await run(t, `
+    for (const name of ['cold', 'warm']) test(name, async ({page}) => {
+      const responses = [];
+      page.on('response', r => responses.push(r.status()));
+      await page.goto('/app');
+      assert.deepEqual(responses, [200, 200]);
+      assert.equal(await page.textContent('body'), 'loaded');
+    });`, 1, [], { isolated: true, expected: 2 });
+  assert.ok(JSON.parse(await readFile(cwd + '/result.stats', 'utf8')).bytes_saved > 0);
+});
 
 // @provenance verifies: rule_mw_packed_facade
 test('shared handles and event sources never return the underlying context', native, async (t) => {

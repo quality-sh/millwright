@@ -1,5 +1,7 @@
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
@@ -7,6 +9,29 @@ from score import score
 
 
 class Strict(unittest.TestCase):
+    def test_reporter_redacts_failures_before_truncation(self):
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as tmp:
+            result = Path(tmp) / 'report'
+            secret = 'private-password'
+            run = subprocess.run(['node', '-e', '''
+                const Reporter = require('./bench/fullstack/reporter.cjs');
+                const reporter = new Reporter();
+                const error = {message: 'x'.repeat(230) + process.env.GRAFANA_ADMIN_PASSWORD + ' more\\ndetails'};
+                reporter.onTestEnd({title:'case', location:{file:'case.ts'}}, {status:'failed', error, errors:[]});
+                reporter.onError(error);
+                reporter.onError(undefined);
+            '''], cwd=root, capture_output=True, text=True, check=True,
+                env=dict(os.environ, GITHUB_WORKSPACE=str(root), MW_RESULT=str(result),
+                         GRAFANA_ADMIN_PASSWORD=secret))
+            rows = result.with_suffix('.events').read_text().splitlines()
+            attempt = json.loads(rows[0])
+            self.assertEqual(attempt['errors'], 1)
+            self.assertNotIn(secret, run.stderr + ''.join(rows))
+            self.assertNotIn('private', attempt['error'])
+            self.assertLessEqual(len(attempt['error']), 240)
+            self.assertNotIn('\n', attempt['error'])
+
     def test_crashed_stock_cannot_replace_reference(self):
         from score import expected_catalog
         with tempfile.TemporaryDirectory() as tmp:

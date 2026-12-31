@@ -40,6 +40,7 @@ const contextKeys = common.concat(
 );
 function contextOptions(options: Use, api = false): BrowserContextOptions {
   const merged = { ...options, ...options.contextOptions };
+  if (typeof options.baseURL === 'string') merged.baseURL = options.baseURL;
   validate(merged);
   if (typeof merged.storageState === 'string') {
     merged.storageState = resolve(options.configDir ?? '.', merged.storageState);

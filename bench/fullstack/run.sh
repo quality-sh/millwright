@@ -46,6 +46,6 @@ for W in 16 32 64; do
     CF_BENCH_AUTH="$CF_BENCH_AUTH" python3 -B bench/fullstack/measure_matrix.py
     integrity after
     sudo rmdir "$BENCH_CGROUP"
-    rm -f "$RUNNER_TEMP/web/auth.json"
+    rm -rf "$RUNNER_TEMP/web/auth.json" "$RUNNER_TEMP/web/playwright/.auth"
   done
 done

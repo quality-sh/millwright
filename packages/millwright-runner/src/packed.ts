@@ -120,7 +120,7 @@ async function acquire(browser: Browser, options: BrowserContextOptions, pin: st
   const compatible = Object.keys(options).every((k) => k === 'extraHTTPHeaders');
   const existing = cache.get(key);
   if (existing) return existing;
-  const pending = compatible ? profile(browser, options, pin) : browser.newContext(options);
+  const pending = compatible ? profile(browser, options, pin) : active.exit(() => browser.newContext(options));
   cache.set(key, pending);
   const forget = () => {
     if (cache.get(key) === pending) cache.delete(key);
@@ -485,7 +485,7 @@ async function open(
   const registered = new URL(origin);
   const state = await stateFor(storageState, sut, registered.origin);
   if (trace || state.origins.length) {
-    const context = await browser.newContext({ ...rest, storageState: state });
+    const context = await browser.newContext({ ...rest, storageState: state, baseURL: undefined });
     return { context, site: registered.origin, sut, dedicated: true, baseURL };
   }
   const site = fresh(origin);

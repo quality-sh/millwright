@@ -634,7 +634,7 @@ async fn forward(
     } else {
         None
     };
-    let rewrite_html = method == Method::GET && !h.contains_key("authorization");
+    let rewrite_html = local != real && method == Method::GET && !h.contains_key("authorization");
     let mut builder = s.client.request(method.clone(), &url).headers(h);
     if !matches!(method, Method::GET | Method::HEAD) {
         builder = builder.body(reqwest::Body::wrap_stream(body.into_data_stream()));
@@ -851,6 +851,53 @@ mod tests {
         candidate, fixture, forward, safe_response, Body, CacheMode, Digest, HashMap, HeaderMap,
         Method, Proxy, Request, Sha256, State, StatusCode,
     };
+    // @provenance verification: examples
+    // @provenance rule: rule_mw_webdriver_cache
+    #[tokio::test]
+    async fn forward_manifest_preserves_real_origin_html() {
+        let digest = format!("{:x}", Sha256::digest("window.loaded=true;".repeat(2048)));
+        let proxy = Proxy::with_manifest(
+            "http://fixture.invalid/".parse().unwrap(),
+            None,
+            CacheMode::Shared,
+            HashMap::from([("/app.js".into(), digest)]),
+            Box::new(fixture::Fixture),
+        )
+        .await
+        .unwrap();
+        let address = proxy.listen().await.unwrap();
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::http(format!("http://{address}")).unwrap())
+            .build()
+            .unwrap();
+        for _ in 0..2 {
+            let html = client
+                .get("http://fixture.invalid/app")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(html.status(), StatusCode::OK);
+            assert_eq!(html.headers().get("etag").unwrap(), "\"app\"");
+            assert_eq!(
+                html.text().await.unwrap(),
+                r#"<script src="/app.js"></script>"#
+            );
+            let script = client
+                .get("http://fixture.invalid/app.js")
+                .header("cookie", "session=one")
+                .header("sec-fetch-dest", "script")
+                .header("sec-fetch-mode", "no-cors")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(script.status(), StatusCode::OK);
+            assert_eq!(
+                script.text().await.unwrap(),
+                "window.loaded=true;".repeat(2048)
+            );
+        }
+        assert_eq!(proxy.state.stats.snapshot()["hit"], 1);
+    }
     #[tokio::test]
     async fn manifest_probe_is_anonymous_and_digest_bound() {
         let url = "http://fixture.invalid/".parse().unwrap();
@@ -1076,10 +1123,12 @@ async fn chunked_script_and_html_share_normalized_key() {
         forward(State(p.state.clone()), req).await.unwrap();
     }
     assert_eq!(p.state.stats.snapshot()["hit"], 1);
+    let site = p.site();
+    let host = site.local_origin().strip_prefix("https://").unwrap();
     let markup = forward(
         State(p.state.clone()),
         Request::get("/root-base")
-            .header("host", "fixture.invalid")
+            .header("host", host)
             .body(Body::empty())
             .unwrap(),
     )
@@ -1094,7 +1143,7 @@ async fn chunked_script_and_html_share_normalized_key() {
     let html = forward(
         State(p.state.clone()),
         Request::get("/")
-            .header("host", "fixture.invalid")
+            .header("host", host)
             .body(Body::empty())
             .unwrap(),
     )

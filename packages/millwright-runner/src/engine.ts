@@ -27,7 +27,7 @@ export const limit = numeric('--renderer-limit', 8);
 type Options = LaunchOptions & { wsPath?: string; port?: number };
 export type Launch = { options: Options; key?: string; port: MessagePort };
 // @provenance rule: rule_mw_runner_public
-async function gateway(options: Options) {
+async function gateway(options: Options, forget: () => void) {
   const server = await chromium.launchServer({
     ...options,
     host: '127.0.0.1',
@@ -74,10 +74,15 @@ async function gateway(options: Options) {
     backend.write(head);
     socket.pipe(backend).pipe(socket);
   });
-  server.once('close', () => front.close());
   try {
     front.listen(options.port ?? 0, '127.0.0.1');
     await once(front, 'listening');
+    server.once('close', () => {
+      forget();
+      front.close();
+    });
+    const child = server.process();
+    if (child.exitCode !== null || child.signalCode !== null) throw Error('Browser exited during startup');
     const addr = front.address();
     if (!addr || typeof addr === 'string') {
       throw Error('Missing gateway');
@@ -85,7 +90,8 @@ async function gateway(options: Options) {
     endpoint = `ws://127.0.0.1:${addr.port}${path}`;
     return { server, endpoint };
   } catch (e) {
-    await server.kill();
+    front.close();
+    await server.kill().catch(() => {});
     throw e;
   }
 }
@@ -243,20 +249,19 @@ export class Supervisor {
       }
       const id = key ?? crypto.randomUUID();
       let root = this.roots.get(id);
+      const forget = () => {
+        if (this.roots.get(id) === root) this.roots.delete(id);
+      };
       if (!root) {
-        root = gateway(prepare(options, proxy));
+        root = gateway(prepare(options, proxy), forget);
         this.roots.set(id, root);
-        const forget = () => {
-          if (this.roots.get(id) === root) {
-            this.roots.delete(id);
-          }
-        };
-        root.then((r) => r.server.once('close', forget), forget);
+        root.catch(forget);
       }
       const { endpoint, server } = await root;
       const origins = packed ? proxy?.origins?.map((origin) => `${origin}#${proxy.pin ?? ''}`) : undefined;
       port.postMessage({ endpoint, origins });
       port.once('message', async () => {
+        forget();
         await server.kill().catch(() => {});
         port.postMessage('closed');
         port.close();

@@ -62,6 +62,15 @@ const register = new Set([
 const remove = new Set(['off', 'removeListener', 'unroute']);
 const waits = new Set(['waitForEvent', 'waitForRequest', 'waitForResponse']);
 const facades = new WeakMap<object, object>();
+function contextDefaults(target: object, args: unknown[]) {
+  checkOptions(args[0]);
+  if (!('contexts' in target)) return;
+  const use = active.getStore()?.project.use;
+  const baseURL = use?.baseURL ?? use?.contextOptions?.baseURL;
+  if (typeof baseURL !== 'string' || !baseURL) return;
+  const options = args[0] ?? {};
+  if (typeof options === 'object' && !('baseURL' in options)) args[0] = { ...options, baseURL };
+}
 function pageEvent(event: unknown) {
   return event === 'page' || event === 'popup';
 }
@@ -199,7 +208,7 @@ function wrap(target: object): object {
       }
       return (...args: unknown[]) => {
         if (key === 'newContext' || key === 'newPage') {
-          checkOptions(args[0]);
+          contextDefaults(obj, args);
         }
         const invoke = () => {
           if (key === 'close' && beforeClose.has(proxy)) {
