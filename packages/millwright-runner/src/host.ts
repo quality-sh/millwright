@@ -206,6 +206,7 @@ class Slot {
         await spec.body(params, info);
         await new Promise<void>((r) => setImmediate(r));
       } catch (error) {
+        if (!info.errors.some(e => e instanceof Deadline)) throw error;
         info.record(error);
       }
     };
