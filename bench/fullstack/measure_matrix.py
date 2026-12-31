@@ -6,7 +6,7 @@ import sys
 import tempfile
 import time
 
-from score import expected_catalog, score
+from score import LIMITS, WEB, events, score_events
 from diagnostic import measure_stock
 from relay import evidence, healthy
 
@@ -15,22 +15,10 @@ sys.path.insert(0, str(here.parents[1] / 'packages/millwright-runner/bench'))
 from measure import cg, w, arm, file, read, counter, memory, drain
 
 
-def events():
-    records = []
-    path = Path(str(file) + '.events')
-    if path.exists():
-        for line in path.read_text().splitlines():
-            try:
-                records.append(json.loads(line))
-            except json.JSONDecodeError:
-                records.append({'corrupt': True})
-    return records
-
-
 def run(relay_dir):
     diagnostic = os.environ.get('MW_STOCK_DIAGNOSTIC') == '1'
     limits = {name: read(name) for name in ('memory.max', 'memory.swap.max', 'cpu.max')}
-    if list(limits.values()) != ['8589934592', '0', '400000 100000'] or read('cgroup.procs'):
+    if limits != LIMITS or read('cgroup.procs'):
         raise RuntimeError(limits)
     peaks = {'node': 0, 'chromium': 0}
     start = time.monotonic()
@@ -45,7 +33,7 @@ def run(relay_dir):
         elapsed = time.monotonic() - start
         sp.run(['sudo', 'tee', cg / 'cgroup.kill'], input=b'1\n', check=True)
         drain()
-    records = events()
+    records = events(Path(str(file) + '.events'))
     kills = counter('memory.events', 'oom_kill')
     oom = counter('memory.events', 'oom')
     relay = evidence(Path(relay_dir))
@@ -56,23 +44,9 @@ def run(relay_dir):
             result['complete'] = False
         file.write_text(json.dumps(result))
         return
-    rows = {}
-    for event in records:
-        if 'attemptKey' in event:
-            row = rows.setdefault(event['attemptKey'], {})
-            if 'status' in row and 'status' in event:
-                row['duplicate'] = True
-            row.update(event)
-    catalog = next((e['catalog'] for e in records if 'catalog' in e), [])
-    web = arm in ('stock', 'isolated', 'packed')
-    expected = expected_catalog(file.parent, arm, catalog)
-    verdict = records[-1].get('verdict') if records else None
-    if (not healthy(relay) or sorted(expected) != sorted(catalog)
-            or any(e.get('corrupt') or e.get('fatal') for e in records)
-            or any(r.get('duplicate') for r in rows.values()) or not peaks['chromium']
-            or (web and (len(expected) != 87 or not peaks['node']))):
-        verdict = 'invalid'
-    result = score(list(rows.values()), expected, w, elapsed, proc.returncode, kills or oom, verdict)
+    result = score_events(records, arm, w, elapsed, proc.returncode, kills or oom)
+    if not healthy(relay) or not peaks['chromium'] or (arm in WEB and not peaks['node']):
+        result.update(verdict='invalid', valid=False, tests_min=0)
     stats = Path(str(file) + '.stats')
     try:
         proxy = json.loads(stats.read_text()) if stats.exists() else None
@@ -80,7 +54,7 @@ def run(relay_dir):
         proxy = None
     result.update(arm=arm, W=w, limits=limits, memory_peak=int(read('memory.peak')),
                   oom_kill=kills, oom=oom, cpu_s=counter('cpu.stat', 'usage_usec') / 1e6,
-                  rss_peak_bytes=peaks, proxy=proxy, relay=relay, verdict=verdict)
+                  rss_peak_bytes=peaks, proxy=proxy, relay=relay)
     print(json.dumps(result), flush=True)
     file.write_text(json.dumps(result))
 

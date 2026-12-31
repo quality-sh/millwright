@@ -1,0 +1,10 @@
+[
+  "tests/test_login.py::TestLogin::test_success_login",
+  "tests/test_login.py::TestLogin::test_login_wrong_password",
+  "tests/test_register.py::TestRegister::test_success_register",
+  "tests/test_register.py::TestRegister::test_register_duplicate_email",
+  "tests/test_search.py::TestSearch::test_search_returns_results[iPhone]",
+  "tests/test_search.py::TestSearch::test_search_returns_results[Mac]",
+  "tests/test_search.py::TestSearch::test_search_returns_results[Samsung]",
+  "tests/test_search.py::TestSearch::test_search_no_results"
+]

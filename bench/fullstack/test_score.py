@@ -5,10 +5,69 @@ import subprocess
 import tempfile
 import unittest
 
-from score import score
+from score import expected_catalog, score, score_events
+
+
+def report(arm, width):
+    web = arm in ('stock', 'packed', 'isolated')
+    catalog = expected_catalog(arm, width)
+    events = [dict(catalog=catalog, workers=width) if web else dict(catalog=catalog)]
+    for i, title in enumerate(catalog):
+        start = i // width * 50
+        if web:
+            events.append(dict(attemptKey=str(i), begin=start, retry=0, slot=i % width))
+        else:
+            events.append(dict(browser='151.0.7922.34', slot=str(i), fatal=False))
+        events.append(dict(attemptKey=str(i), title=title, start=start, end=start+50, duration=50,
+                           bodyStart=start+1, bodyEnd=start+49, retry=0, status='passed'))
+    return events + [dict(verdict='passed')]
+
+
+def write_cell(root, arm, width):
+    events = report(arm, width)
+    path = root / f'{width}-{arm}.json'
+    path.with_suffix('.json.events').write_text(''.join(json.dumps(e) + '\n' for e in events))
+    row = score_events(events, arm, width, 60, 0, 0)
+    row.update(arm=arm, W=width, memory_peak=123456, oom_kill=0, oom=0, cpu_s=12,
+               limits={'memory.max': '8589934592', 'memory.swap.max': '0', 'cpu.max': '400000 100000'},
+               rss_peak_bytes={'node': 100, 'chromium': 200},
+               relay=dict(requests=50, http_5xx=0, missing_headers=0, errors={}))
+    path.write_text(json.dumps(row))
+    return path, row
 
 
 class Strict(unittest.TestCase):
+    def test_stock_duration_can_exclude_time_inside_the_observed_attempt(self):
+        records = report('stock', 16)
+        for event in records:
+            if 'duration' in event:
+                event['duration'] = 40
+                event['bodyEnd'] = event['start'] + 45
+        self.assertTrue(score_events(records, 'stock', 16, 1, 0, 0)['valid'])
+        records[2]['end'] = records[2]['bodyEnd'] - 1
+        self.assertFalse(score_events(records, 'stock', 16, 1, 0, 0)['valid'])
+
+    def test_same_worker_cannot_count_as_two_overlapping_bodies(self):
+        records = report('packed', 16)
+        records[3]['slot'] = 0
+        self.assertFalse(score_events(records, 'packed', 16, 1, 0, 0)['valid'])
+
+    def test_substituting_a_case_in_both_discovery_and_results_is_not_a_pass(self):
+        for arm in ('stock', 'isolated', 'packed', 'chromedriver', 'rust'):
+            events = report(arm, 16)
+            events[0]['catalog'][0] = events[2]['title'] = 'replacement'
+            with self.subTest(arm=arm):
+                self.assertEqual(score_events(events, arm, 16, 1, 0, 0)['tests_min'], 0)
+
+    def test_each_driver_slot_requires_a_matching_browser_and_case(self):
+        events = report('rust', 32)
+        self.assertTrue(score_events(events, 'rust', 32, 1, 0, 0)['valid'])
+        for change in ({'slot': '1'}, {'browser': '151.0.7922.35'}):
+            changed = [events[0], events[1] | change, *events[2:]]
+            self.assertFalse(score_events(changed, 'rust', 32, 1, 0, 0)['valid'])
+        events[2]['title'], events[4]['title'] = events[4]['title'], events[2]['title']
+        self.assertFalse(score_events(events, 'rust', 32, 1, 0, 0)['valid'])
+
     def test_browser_debug_stderr_cannot_leak_into_the_report(self):
         arm = Path(__file__).with_name('arm.sh').read_text()
         script = arm[arm.index('redact()'):arm.index('node "${args[@]}"')]
@@ -26,19 +85,23 @@ class Strict(unittest.TestCase):
 
             for width in (16, 32, 64):
                 for arm in ('stock', 'isolated', 'packed', 'chromedriver', 'rust'):
-                    path = Path(tmp) / f'{width}-{arm}.json'
-                    row = dict(arm=arm, W=width, valid=True, tests_min=5, passed=width, total=width,
-                               relay=dict(requests=50, http_5xx=0, missing_headers=0, errors={}),
-                               peakOverlap=width, body_peak=width, memory_peak=123456, oom_kill=0)
-                    path.write_text(json.dumps(row))
+                    write_cell(Path(tmp), arm, width)
             missing = run()
             self.assertNotEqual(missing.returncode, 0)
             for arm in ('chromedriver', 'rust'):
                 self.assertIn(f'| 128 | {arm} | Missing', missing.stdout)
-                path = Path(tmp) / f'128-{arm}.json'
-                row = row | dict(arm=arm, W=128, passed=128, total=128, peakOverlap=128, body_peak=128)
-                path.write_text(json.dumps(row))
+                path, row = write_cell(Path(tmp), arm, 128)
             self.assertEqual(run().returncode, 0)
+            raw = path.with_suffix('.json.events')
+            original = raw.read_text()
+            raw.unlink()
+            self.assertNotEqual(run().returncode, 0, 'Missing per-attempt reports must invalidate summary-only passes')
+            raw.write_text(original.replace('"passed"', '"failed"', 1))
+            self.assertNotEqual(run().returncode, 0)
+            raw.write_text(original)
+            for change in ({'limits': {}}, {'exit': 1}, {'tests_min': 999}, {'retries': 1}, {'oom': 2}):
+                path.write_text(json.dumps(row | change))
+                self.assertNotEqual(run().returncode, 0)
             for relay in (None, {}, row['relay'] | {'requests': 0}, row['relay'] | {'requests': True},
                           row['relay'] | {'missing_headers': 1}, row['relay'] | {'http_5xx': 1},
                           row['relay'] | {'errors': {'connect_timeout': 1}}):
@@ -51,6 +114,7 @@ class Strict(unittest.TestCase):
             self.assertNotEqual(failed.returncode, 0)
             self.assertIn('123456', failed.stdout)
             self.assertIn('0 valid tests/min', failed.stdout)
+            self.assertNotIn('| 87.00 |', failed.stdout)
             path.unlink()
             self.assertNotEqual(run().returncode, 0)
 
@@ -95,19 +159,10 @@ class Strict(unittest.TestCase):
             self.assertNotIn('\n', attempt['error'])
 
     def test_crashed_stock_cannot_replace_reference(self):
-        from score import expected_catalog
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            catalog = [str(i) for i in range(87)]
-            (root / 'catalog.json').write_text(json.dumps(catalog))
-            expected = expected_catalog(root, 'stock', [])
-            self.assertEqual(score([], expected, 1, 1, 137, 1, None)['tests_min'], 0)
-            rows = [dict(attemptKey=name, title=name, start=i, duration=1,
-                         bodyStart=i, bodyEnd=i+1, status='passed') for i, name in enumerate(catalog)]
-            for arm in ('isolated', 'packed'):
-                expected = expected_catalog(root, arm, catalog)
-                self.assertEqual(score(rows, expected, 1, 60, 0, 0, 'passed')['tests_min'], 87)
-            self.assertEqual(json.loads((root / 'catalog.json').read_text()), catalog)
+        crash = score_events([], 'stock', 16, 1, 137, 1)
+        self.assertEqual((crash['tests_min'], crash['total']), (0, 87))
+        for arm in ('isolated', 'packed'):
+            self.assertEqual(score_events(report(arm, 16), arm, 16, 60, 0, 0)['tests_min'], 87)
 
     def test_literal_nginx_token(self):
         from relay import nginx_token

@@ -30,6 +30,7 @@ module.exports = class extends Reporter {
       errors: result.errors?.length || Number(!!result.error),
     };
     super.onTestEnd({ id: test.id, outputDir: test.outputDir, repeatEachIndex: test.repeatEachIndex,
-                      title: identity(test) }, { ...result, errors: result.errors?.map(diagnostic) }, details);
+                      title: identity(test) }, { ...result, errors: result.errors?.map(diagnostic) },
+                    { ...details, end: Date.now() });
   }
 };
