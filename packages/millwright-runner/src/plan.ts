@@ -423,26 +423,28 @@ function order(config: Config) {
   const projects = linkedProjects(config);
   const sorted = new Map<string, IdentifiedProject>();
   const teardown = new Set<string>();
-  function add(id: string, stack: string[]) {
-    if (stack.includes(id)) {
-      throw Error(`Circular dependency detected between projects: ${[...stack, id].join(' -> ')}`);
-    }
+  const visiting = new Set<string>();
+  function add(id: string) {
+    if (visiting.has(id)) throw Error('Circular dependency detected between projects.');
     if (sorted.has(id)) {
       return;
     }
+    visiting.add(id);
     const p = projects.find(p => p.id === id)!;
     for (const dep of p.dependencies ?? []) {
-      add(dep, [...stack, id]);
+      add(dep);
     }
     sorted.set(id, { ...config, ...p, workers: p.workers, use: { ...config.use, ...p.use } });
     if (p.teardown) {
       teardown.add(p.teardown);
+      add(p.teardown);
     }
+    visiting.delete(id);
   }
   const names = projects.map(p => p.name);
   const direct = new Set<string>();
   const missing: string[] = [];
-  if (!v.project) projects.forEach(p => add(p.id, []));
+  if (!v.project) projects.forEach(p => add(p.id));
   for (const pattern of v.project ?? []) {
     const matched = projects.filter(({ name }) => name === pattern || minimatch(name, pattern, { nocase: true }));
     if (!matched.length) {
@@ -450,7 +452,7 @@ function order(config: Config) {
     }
     for (const p of matched) {
       direct.add(p.id);
-      add(p.id, []);
+      add(p.id);
     }
   }
   const quote = (items: string[]) => items.map((name) => JSON.stringify(name)).join(', ');
@@ -459,8 +461,9 @@ function order(config: Config) {
     throw Error(`${message}. Available projects: ${quote(names)}`);
   }
   for (const name of teardown) {
+    const project = sorted.get(name)!;
     sorted.delete(name);
-    add(name, []);
+    sorted.set(name, project);
   }
   const deps = new Set([...sorted.values()].flatMap((p) => p.dependencies ?? []));
   return [...sorted.values()].map((p) => ({

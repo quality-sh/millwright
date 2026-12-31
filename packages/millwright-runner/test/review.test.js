@@ -63,6 +63,43 @@ test('duplicate project labels preserve options, test IDs and filtered report id
   assert.deepEqual(seen.slice(5), seen.slice(0, 3));
 });
 
+test('CommonJS declaration locations distinguish imported calls, methods and shadowed locals', t => {
+  const spec = `import {test as base} from '@playwright/test';
+  base('plain',()=>{});
+  const local=base.extend({});
+  function nested(base) {base('shadow',()=>{})}
+  nested(local);
+  base  ('outer',()=>{});
+  base.describe('suite',()=>{base('inner',()=>{})});
+  base.skip('method',()=>{});`;
+  for (const type of ['commonjs','module']) {
+    const p = project(t, {'package.json':JSON.stringify({type}),'case.spec.ts':spec});
+    const r = p.run('--reporter=json');
+    assert.equal(r.code, 0);
+    const imported = type === 'commonjs' ? 4 : 0;
+    const [file] = r.suites;
+    assert.deepEqual([...file.specs,...file.suites[0].specs].map(s => [s.title,s.line,s.column]), [
+      ['plain',2,3+imported],['shadow',4,26],['outer',6,3+imported],['method',8,8],['inner',7,30+imported],
+    ]);
+  }
+});
+
+test('project dependency cycles produce the stock diagnostic before discovery', t => {
+  for (const field of ['dependencies','teardown']) {
+    const edge = name => field === 'dependencies' ? [name] : name;
+    const p = project(t, {
+      'playwright.config.ts': 'export default '+JSON.stringify({projects:[
+        {name:'A',[field]:edge('B')}, {name:'B',[field]:edge('A')},
+      ]}),
+      'case.spec.ts': `throw Error('collected')`,
+    });
+    const r = p.run('--reporter=json');
+    assert.equal(r.code, 1);
+    assert.equal(r.errors[0].message, 'Circular dependency detected between projects.');
+    assert.deepEqual(r.results, []);
+  }
+});
+
 test('project filters and dependencies inherit the top-level project name', t => {
   for (const projects of ['', "projects:[{}, {name:'app', dependencies:['desktop']}]"]) {
     const p = project(t, {

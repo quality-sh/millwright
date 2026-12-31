@@ -282,6 +282,34 @@ export function needsNativeCache(file: string) {
   return /\.[c]?ts$/.test(file) && localSource(file)?.format === 'commonjs';
 }
 const discoveryModules = new CommonJS();
+function importedCalls(file: string, text: string) {
+  const ts: typeof import('typescript') = createRequire(import.meta.url)('typescript');
+  const options = { allowJs: true, noResolve: true, noLib: true, types: [] };
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+  const host = ts.createCompilerHost(options);
+  host.getSourceFile = name => name === file ? source : undefined;
+  const checker = ts.createProgram([file], options, host).getTypeChecker();
+  const ends = new Map<string, number>();
+  function visit(node: import('typescript').Node) {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+      const symbol = checker.getSymbolAtLocation(node.expression);
+      if (symbol?.declarations?.some(d => ts.isImportSpecifier(d) || ts.isImportClause(d))) {
+        const { line, character } = source.getLineAndCharacterOfPosition(node.expression.getStart(source));
+        ends.set(`${line + 1}:${character + 1}`, node.expression.getWidth(source));
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(source);
+  return ends;
+}
+function declarationColumns(file: string, specs: Spec[]) {
+  if (!specs.length || /\.m[jt]s$/.test(file) || modulePackage(file)) return;
+  const local = localSource(file);
+  if (local?.format !== 'module') return;
+  const calls = importedCalls(file, local.source);
+  for (const spec of specs) spec.column += calls.get(`${spec.line}:${spec.column}`) ?? 0;
+}
 export async function collect(file: string, worker: number, modules: CommonJS | null = discoveryModules) {
   const specs: Spec[] = [];
   const url = pathToFileURL(file);
@@ -295,5 +323,6 @@ export async function collect(file: string, worker: number, modules: CommonJS | 
       await import(url.href);
     }
   });
+  if (worker === -1) declarationColumns(file, specs);
   return specs;
 }
