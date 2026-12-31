@@ -1,4 +1,5 @@
 use super::codec::transcode;
+use super::events::{Events, ExitCause};
 use super::{decode, encode, BrowserBeginFrameScheduler};
 use crate::process;
 use anyhow::{bail, ensure, Result};
@@ -220,8 +221,8 @@ pub async fn run() -> Result<()> {
             "cannot enable nonblocking I/O"
         );
     }
-    let input = pipe::Receiver::from_owned_fd_unchecked(unsafe { OwnedFd::from_raw_fd(3) })?;
-    let out = pipe::Sender::from_owned_fd_unchecked(unsafe { OwnedFd::from_raw_fd(4) })?;
+    let mut input = pipe::Receiver::from_owned_fd_unchecked(unsafe { OwnedFd::from_raw_fd(3) })?;
+    let mut out = pipe::Sender::from_owned_fd_unchecked(unsafe { OwnedFd::from_raw_fd(4) })?;
     let controlled = env::var_os("MW_NO_LAZY_PAINT").is_none()
         && frame_control(&env::args().skip(1).collect::<Vec<_>>());
     let (mut child, io) = match connect(format, controlled).await {
@@ -242,21 +243,28 @@ pub async fn run() -> Result<()> {
         child.id().unwrap()
     );
     let pid = child.id().unwrap();
-    let events = super::events::Events::start(pid);
-    let (result, status, relay_first) = tokio::select! {
-        status = child.wait() => {
-            process::kill_group(pid);
-            (Ok(()), status, false)
-        },
-        result = relay_streams(io, input, out, format, factor, controlled, HIGH_WATER) =>
-            (result, stop(&mut child).await, true),
+    let events = Events::start(pid);
+    let (result, status, cause) = tokio::select! {
+        status = child.wait() => (Ok(()), status, ExitCause::ChildExit),
+        result = relay_streams(io, &mut input, &mut out, format, factor, controlled, HIGH_WATER) =>
+            match result {
+                Ok(Closed::Chrome) => match time::timeout(Duration::from_secs(2), child.wait()).await {
+                    Ok(status) => (Ok(()), status, ExitCause::ChromeEof),
+                    Err(_) => (Ok(()), stop(&mut child).await, ExitCause::ChromeExitTimeout),
+                },
+                Ok(Closed::Playwright) => (Ok(()), stop(&mut child).await, ExitCause::PlaywrightEof),
+                Err(error) => (Err(error), stop(&mut child).await, ExitCause::RelayError),
+            },
     };
+    if matches!(cause, ExitCause::ChildExit | ExitCause::ChromeEof) {
+        process::kill_group(pid);
+    }
     if let Err(e) = &result {
         eprintln!("mw-cdp-shim: relay exited: {e:#}");
     }
     let status = status?;
     if let Some(events) = events {
-        events.exit(status, relay_first);
+        events.exit(status, cause);
     }
     result
 }
@@ -290,6 +298,12 @@ impl Outbox {
         Ok(())
     }
 }
+#[derive(Debug, Clone, Copy)]
+enum Closed {
+    Chrome,
+    Playwright,
+}
+
 async fn relay_streams(
     io: UnixStream,
     input: impl AsyncRead + Unpin,
@@ -298,7 +312,7 @@ async fn relay_streams(
     factor: Option<f64>,
     controlled: bool,
     high_water: usize,
-) -> Result<()> {
+) -> Result<Closed> {
     let (r, mut w) = io.into_split();
     let mut to_chrome = Outbox::default();
     let mut to_pw = Outbox::default();
@@ -308,11 +322,14 @@ async fn relay_streams(
     let mut scheduler = BrowserBeginFrameScheduler::default();
     let mut clock = time::interval(Duration::from_millis(16));
     clock.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-    let mut closing = false;
+    let mut closing = None;
     let mut chrome_write_closed = false;
-    while !closing || to_pw.bytes != 0 {
+    loop {
+        if let Some(side) = closing.filter(|_| to_pw.bytes == 0) {
+            return Ok(side);
+        }
         let both_saturated = to_chrome.bytes >= high_water && to_pw.bytes >= high_water;
-        let can_send = !closing && !chrome_write_closed;
+        let can_send = closing.is_none() && !chrome_write_closed;
         tokio::select! {
             result = to_chrome.write_some(&mut w), if can_send && to_chrome.bytes != 0 => {
                 match result {
@@ -327,7 +344,7 @@ async fn relay_streams(
             result = to_pw.write_some(&mut out), if to_pw.bytes != 0 => { result?; continue; }
             _ = clock.tick(), if can_send && controlled && scheduler.active() => scheduler.tick(),
             cmd = from_pw.next(), if can_send && (to_chrome.bytes < high_water || both_saturated) => {
-                let Some(mut bytes) = cmd.transpose()? else { closing = true; continue };
+                let Some(mut bytes) = cmd.transpose()? else { closing = Some(Closed::Playwright); continue };
                 if format == Format::Json && (!controlled || memchr::memmem::find(&bytes,b"sessionId").is_none()) {
                     bytes.push(0);
                     to_chrome.push(bytes);
@@ -343,9 +360,9 @@ async fn relay_streams(
                     }
                 }
             }
-            msg = from_chrome.next(), if !closing && (to_pw.bytes < high_water || both_saturated) => {
+            msg = from_chrome.next(), if closing.is_none() && (to_pw.bytes < high_water || both_saturated) => {
                 let Some(mut bytes) = msg.transpose()? else {
-                    closing = true;
+                    closing = Some(Closed::Chrome);
                     continue;
                 };
                 if format == Format::Cbor {
@@ -367,7 +384,6 @@ async fn relay_streams(
             }
         }
     }
-    Ok(())
 }
 fn forward_reply(
     scheduler: &mut BrowserBeginFrameScheduler,
@@ -487,7 +503,11 @@ mod relay_tests {
     fn pair(
         format: Format,
         high_water: usize,
-    ) -> (UnixStream, UnixStream, tokio::task::JoinHandle<Result<()>>) {
+    ) -> (
+        UnixStream,
+        UnixStream,
+        tokio::task::JoinHandle<Result<Closed>>,
+    ) {
         let (pw, shim) = UnixStream::pair().unwrap();
         let (chrome, io) = UnixStream::pair().unwrap();
         let (input, out) = shim.into_split();
@@ -546,7 +566,8 @@ mod relay_tests {
             } => { result?; }
         }
         pw.shutdown().await?;
-        task.await?
+        assert!(matches!(task.await??, Closed::Playwright));
+        Ok(())
     }
 
     #[tokio::test]
@@ -575,7 +596,8 @@ mod relay_tests {
             })?;
             verify(&mut pw, Format::Json, true, 200).await?;
             chrome.shutdown().await?;
-            task.await?
+            assert!(matches!(task.await??, Closed::Chrome));
+            Ok(())
         })
         .await?
     }

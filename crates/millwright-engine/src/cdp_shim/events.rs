@@ -8,6 +8,16 @@ use std::{
     time::SystemTime,
 };
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum ExitCause {
+    ChildExit,
+    ChromeEof,
+    ChromeExitTimeout,
+    PlaywrightEof,
+    RelayError,
+}
+
 pub(super) struct Events {
     file: File,
     pid: u32,
@@ -31,20 +41,20 @@ impl Events {
             return None;
         }
         let mut events = Self { file, pid };
-        events.emit("chrome-start", None, false);
+        events.emit("chrome-start", None, None);
         Some(events)
     }
 
-    pub fn exit(mut self, status: ExitStatus, relay_first: bool) {
-        self.emit("chrome-exit", Some(status), relay_first);
+    pub fn exit(mut self, status: ExitStatus, cause: ExitCause) {
+        self.emit("chrome-exit", Some(status), Some(cause));
     }
 
-    fn emit(&mut self, event: &str, status: Option<ExitStatus>, relay_first: bool) {
+    fn emit(&mut self, event: &str, status: Option<ExitStatus>, cause: Option<ExitCause>) {
         let record = serde_json::json!({
             "event": event, "pid": self.pid, "shim": std::process::id(),
             "at": SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis(),
             "code": status.and_then(|s| s.code()), "signal": status.and_then(|s| s.signal()),
-            "relayFirst": relay_first
+            "cause": cause
         });
         let _ = self.file.write_all(format!("{record}\n").as_bytes());
     }
