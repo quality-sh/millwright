@@ -477,6 +477,73 @@ test('an explicit skip on retry reports a flaky test and keeps its annotation', 
   assert.equal(r.stats.unexpected,0);
 });
 
+test('fail-on-flaky-tests fails the final run without consuming max failures', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+      test('a',({},info)=>{if(!info.retry)throw Error('flaky')});
+      test('b',()=>{});`,
+  });
+  const r = p.run('--reporter=json','--retries=1','--fail-on-flaky-tests','--max-failures=1');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results.map(a=>[a.title,a.status]),[['a','failed'],['a','passed'],['b','passed']]);
+  assert.equal(r.stats.flaky,1);
+  assert.equal(r.stats.unexpected,0);
+});
+
+test('beforeAll failures skip siblings without a worker and retry only eligible tests together', t => {
+  for (const retryStrategy of ['isolated','immediate']) {
+    const p = project(t, {
+      'playwright.config.js': `export default {retryStrategy:'${retryStrategy}',retries:1,workers:1};`,
+      'case.spec.ts': `import {test} from '@playwright/test';
+        test.beforeAll(({},info)=>{if(!info.retry)throw Error('setup')});
+        test('a',()=>{});
+        test.describe('inner',()=>{
+          test.describe.configure({retries:0});
+          test('b',()=>{throw Error('must not run')});
+        });
+        test('c',()=>{});`,
+    });
+    const r = p.run('--reporter=json');
+    assert.deepEqual(r.results.map(a=>[a.title,a.status,a.retry,a.workerIndex]),[
+      ['a','failed',0,0],['b','skipped',0,-1],['c','skipped',0,-1],
+      ['a','passed',1,1],['c','passed',1,1],
+    ]);
+    assert.equal(r.code,0);
+    assert.equal(r.stats.flaky,1);
+    assert.equal(r.stats.expected,1);
+  }
+});
+
+test('every failed beforeAll attempt includes the skipped sibling in the dot report', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+      test.beforeAll(()=>{throw Error('setup')});
+      test('a',()=>{});
+      test('b',()=>{});`,
+  });
+  const r = spawnSync(process.execPath,[resolve('src/runner.ts'),'--reporter=dot','--retries=2'],{
+    cwd:p.cwd, encoding:'utf8', timeout:20000,
+  });
+  assert.equal(r.status,1);
+  assert.match(r.stdout,/×°×°F°/);
+  assert.match(r.stdout,/1 failed/);
+  assert.match(r.stdout,/1 did not run/);
+});
+
+test('deferred retries keep every failure in a file when the remaining group shrinks', t => {
+  const p = project(t, {
+    'playwright.config.js': `export default {retryStrategy:'deferred',retries:1,workers:1};`,
+    'case.spec.ts': `import {test} from '@playwright/test';
+      for(const name of ['a','b','c'])test(name,({},info)=>{if(!info.retry)throw Error(name)});`,
+  });
+  const r = p.run('--reporter=json');
+  assert.deepEqual(r.results.map(a=>[a.title,a.status,a.retry]),[
+    ['a','failed',0],['b','failed',0],['c','failed',0],
+    ['a','passed',1],['b','passed',1],['c','passed',1],
+  ]);
+  assert.equal(r.code,0);
+});
+
 test('isolated retries keep later tests separate from a fatal serial pool mismatch', t => {
   const p = project(t, {
     'playwright.config.ts': `export default {retryStrategy:'isolated',retries:1};`,

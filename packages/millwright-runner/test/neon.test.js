@@ -532,11 +532,12 @@ test('nonparallel file keeps nested serial segments in order and retries the fai
       ['first', 'failed'],
       ['last', 'skipped'],
       ['first', 'passed'],
-      ['last', 'passed'],
       ['suffix', 'passed'],
     ],
   );
-  assert.equal(new Set(results.map((r) => r.parallelIndex)).size, 1);
+  assert.deepEqual(results.map(r => r.parallelIndex), [0,0,-1,0,0]);
+  assert.equal(results[2].workerIndex, -1);
+  assert.equal(results[2].duration, 0);
 });
 test('afterAll failure discards the unhealthy slot and late setup unwinds', (t) => {
   const { run } = project(

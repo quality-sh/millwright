@@ -209,13 +209,6 @@ async function execute(attempt: Attempt, begin: () => void): Promise<Outcome | {
 }
 let worker = 0,
   attemptId = 0;
-async function attemptResult(blocked: boolean, attempt: Attempt, begin: () => void): Promise<Outcome | { invalid: string }> {
-  if (blocked) {
-    begin();
-    return { status: 'skipped', expectedStatus: 'passed', errors: [], attachments: [], peakOverlap: 0 };
-  }
-  return execute(attempt, begin);
-}
 function retries(test: Group['tests'][number], result: Outcome) {
   if (!test.rules) return test.retries;
   const matches = (re?: RegExp) =>
@@ -225,23 +218,8 @@ function retries(test: Group['tests'][number], result: Outcome) {
 function unexpected(result: Outcome) {
   return result.status !== 'skipped' && result.status !== result.expectedStatus;
 }
-function failedAttempt(test: Group['tests'][number], result: Outcome) {
-  return { limit: retries(test, result), affected: result.blocked ?? [] };
-}
-function flaky(retry: number, plan: Plan) {
-  return retry && plan.failOnFlakyTests;
-}
 function halt(job: Group, stop: () => boolean, limit: number, count: number) {
   return stopping || stop() || (!job.cleanup && limit > 0 && count >= limit);
-}
-function groupAttempts({tests}: Group, blocked: Set<number>) {
-  let preparedWorker: number | undefined;
-  return (id: Identity, i: number): Attempt => {
-    const selected = preparedWorker === id.workerIndex ? undefined :
-      tests.slice(i).map(t => t.index).filter(index => !blocked.has(index));
-    preparedWorker = id.workerIndex;
-    return { id, test: tests[i], next: tests[i + 1]?.index ?? -1, selected };
-  };
 }
 const projects = new Map<string, Plan['projects'][number]>();
 const outputs = new Map<string, number>();
@@ -327,26 +305,24 @@ function identity(job: Group, i: number, parallelIndex: number, retry: number): 
     outputDir,
   };
 }
-function segment(job: Group, i: number) {
-  const serial = job.tests[i].serial;
-  let end = i;
-  if (serial >= 0) {
-    while (job.tests[end + 1]?.serial === serial) {
-      end++;
-    }
-  }
-  return end;
-}
-function loadFailureOrder(job: Group, first: number) {
+function pendingTests(job: Group, first: number) {
   const pending = new Set(job.tests.slice(first));
-  const unreported = (job.dispatch ?? job.tests).filter(test => pending.has(test));
-  return { unreported, candidates: unreported.concat(job.tests.slice(0, first)) };
+  return (job.dispatch ?? job.tests).filter(test => pending.has(test));
 }
-function retryOrder(job: Group, start: number, end: number, failed: Case) {
-  const tail = new Set(job.tests.slice(end + 1));
-  const remaining = (job.dispatch ?? job.tests).filter(test => tail.has(test));
-  const serial = job.tests.slice(start, end + 1).filter(test => test !== failed);
-  return remaining.concat(failed, serial);
+function retryOrder(job: Group, index: number, outcome: Outcome) {
+  const test = job.tests[index];
+  const pending = pendingTests(job, index + 1);
+  const blocked = new Set(outcome.blocked);
+  const setup = pending.filter(t => blocked.has(t.index));
+  const candidates = new Set([test, ...setup]);
+  const serial = new Set([...candidates].map(t => t.serial).filter(id => id >= 0));
+  const tail = pending.filter(t => !blocked.has(t.index) && serial.has(t.serial));
+  for (const t of job.tests) if (serial.has(t.serial)) candidates.add(t);
+  const remaining = pending.filter(t => !candidates.has(t));
+  return { skipped: setup.concat(tail), remaining, candidates: [...candidates] };
+}
+function redispatch(job: Group, dispatch: Case[], key: string): Group {
+  return { ...job, tests: dispatch.toSorted((a,b) => a.index - b.index), dispatch, key };
 }
 async function run() {
   const plan = await start();
@@ -435,7 +411,10 @@ async function runPlan(plan: Plan) {
     const outcome: Outcome = {
       status: 'failed', expectedStatus: 'passed', errors: [{ message, stack: message }], attachments: [], peakOverlap: 0,
     };
-    const { unreported, candidates } = loadFailureOrder(job, first);
+    const unreported = pendingTests(job, first);
+    const serial = job.tests[first].serial;
+    const prefix = job.tests.slice(0,first).filter(t => serial >= 0 && t.serial === serial);
+    const candidates = unreported.concat(prefix);
     const failed = retryOf(unreported[0]) >= retries(unreported[0], outcome);
     if (failed) failures++;
     const reporting = { ...job, tests: unreported };
@@ -449,77 +428,58 @@ async function runPlan(plan: Plan) {
     const count = Number(failed);
     const dispatch = candidates.filter(test => retryOf(test) <= retries(test, outcome));
     if (!dispatch.length) return count;
-    const tests = dispatch.toSorted((a,b) => a.index - b.index);
-    const next = { ...job, tests, dispatch, key: `${job.key}:load:${retry}` };
+    const next = redispatch(job, dispatch, `${job.key}:load:${retry}`);
     if (plan.retryStrategy === 'immediate') return count + await group(next, slot, stop, defer);
     defer(next);
     return count;
   }
-  async function runGroup(job: Group, slot: number, stop: () => boolean, defer: (retry: Group) => void) {
-    let count = 0;
-    const blocked = new Set<number>();
-    const attempt = groupAttempts(job, blocked);
-    for (let start = 0; start < job.tests.length;) {
-      if (blocked.has(job.tests[start].index)) {
-        start++;
-        continue;
-      }
-      const end = segment(job, start);
-      for (let retry = retryOf(job.tests[start]); ; retry++) {
-        let limit: number | undefined;
-        let affected: number[] = [];
-        for (let i = start; i <= end; i++) {
-          if (halt(job, stop, plan.maxFailures, failures)) {
-            return count;
-          }
-          const test = job.tests[i];
-          const id = identity(job, i, slot, retryOf(test));
-          const task = attempt(id, i);
-          const outcome = await attemptResult(limit !== undefined, task, () => output.begin(id, test));
-          if ('invalid' in outcome) {
-            const tests = job.tests.slice(start).filter(t => !blocked.has(t.index));
-            return count + await failedLoad({ ...job, tests }, tests.indexOf(test), outcome.invalid, retry, slot, stop, defer);
-          }
-          attempts.set(test, id.retry + 1);
-          output.end(id, outcome);
-          if (unexpected(outcome)) {
-            job = { ...job, dispatch: retryOrder(job, start, end, test) };
-            ({ limit, affected } = failedAttempt(test, outcome));
-          }
-        }
-        if (limit === undefined) {
-          if (flaky(retry, plan)) {
-            failures++;
-            count++;
-          }
-          break;
-        }
-        indices.delete(slot);
-        if (retry >= limit) {
-          affected.forEach((i) => blocked.add(i));
-          failures++;
-          count++;
-          break;
-        }
-        if (plan.retryStrategy !== 'immediate') {
-          defer({
-            ...job,
-            key: `${job.key}:retry:${start}:${retry}`,
-            tests: job.tests.slice(start, end + 1),
-          });
-          break;
-        }
-      }
-      start = end + 1;
+  function skipSiblings(job: Group, tests: Case[]) {
+    const reporting = { ...job, tests };
+    for (const [index, test] of tests.entries()) {
+      const id = identity(reporting, index, -1, retryOf(test));
+      attempts.set(test, id.retry + 1);
+      output.begin(id, test);
+      output.end(id, { status: 'skipped', expectedStatus: 'passed', errors: [], attachments: [], peakOverlap: 0 });
     }
-    return count;
+  }
+  async function runGroup(job: Group, slot: number, stop: () => boolean, defer: (retry: Group) => void): Promise<number> {
+    for (const [i, test] of job.tests.entries()) {
+      if (halt(job, stop, plan.maxFailures, failures)) return 0;
+      const id = identity(job, i, slot, retryOf(test));
+      const selected = i ? undefined : job.tests.map(t => t.index);
+      const task = { id, test, next: job.tests[i + 1]?.index ?? -1, selected };
+      const outcome = await execute(task, () => output.begin(id, test));
+      if ('invalid' in outcome)
+        return failedLoad(job, i, outcome.invalid, id.retry, slot, stop, defer);
+      attempts.set(test, id.retry + 1);
+      output.end(id, outcome);
+      if (unexpected(outcome)) return failedAttempt(job, i, outcome, slot, stop, defer);
+    }
+    return 0;
+  }
+  async function failedAttempt(job: Group, index: number, outcome: Outcome, slot: number,
+    stop: () => boolean, defer: (retry: Group) => void): Promise<number> {
+    indices.delete(slot);
+    const test = job.tests[index];
+    const count = Number(retryOf(test) > retries(test, outcome));
+    failures += count;
+    if (halt(job, stop, plan.maxFailures, failures)) return count;
+    const { skipped, remaining, candidates } = retryOrder(job, index, outcome);
+    skipSiblings(job, skipped);
+    const retry = candidates.filter(t => retryOf(t) <= retries(t, outcome));
+    if (plan.retryStrategy === 'immediate') remaining.push(...retry);
+    else if (retry.length) defer(redispatch(job, retry, `${job.key}:retry:${test.index}:${retryOf(test)}`));
+    if (!remaining.length) return count;
+    return count + await group(redispatch(job, remaining, job.key), slot, stop, defer);
   }
   await phases(plan, group);
   if (stopping) {
     return 1;
   }
   await host.close();
-  await saveLast(plan, output.suite.allTests(), failures + hostErrors);
+  const tests = output.suite.allTests();
+  if (plan.failOnFlakyTests && tests.some(test => test.outcome() === 'flaky')) failures++;
+  await saveLast(plan, tests, failures + hostErrors);
   return output.finish(failures + hostErrors);
 }
 async function saveLast(plan: Plan, tests: Test[], failures: number) {

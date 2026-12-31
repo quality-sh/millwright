@@ -300,7 +300,7 @@ test('global timeout cancels retries and finishes reporters exactly once', (t) =
   assert.equal(p.read('log'), 'begin;end;exit;');
 });
 
-test('beforeAll failure blocks only its suite and unrun tests are not ok', (t) => {
+test('beforeAll failure reports a workerless skip only inside its suite', (t) => {
   const p = project(t);
   p.write(
     'a.spec.ts',
@@ -309,8 +309,11 @@ test('beforeAll failure blocks only its suite and unrun tests are not ok', (t) =
   const r = p.run(['--reporter=json']);
   const file = JSON.parse(r.stdout).suites[0];
   const blocked = file.suites[0].specs[1];
-  assert.equal(blocked.ok, false);
-  assert.equal(blocked.tests[0].results.length, 0);
+  assert.equal(r.status, 1);
+  assert.equal(file.suites[0].specs[0].ok, false);
+  assert.equal(blocked.ok, true);
+  assert.deepEqual(blocked.tests[0].results.map(a=>[a.status,a.workerIndex,a.parallelIndex,a.duration]),
+    [['skipped',-1,-1,0]]);
   assert.equal(file.specs[0].ok, true);
 });
 
