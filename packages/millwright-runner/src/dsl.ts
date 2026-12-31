@@ -257,8 +257,7 @@ type Frame = { id: number; titles: string[]; parent?: Frame; error?: unknown; at
 export const stepContext = new AsyncLocalStorage<Frame>();
 export function tracking(owner = active.getStore()) { return !!(owner?.traceEvents || owner?.reportSteps); }
 export const fixtureLocations = new WeakMap<object, ReturnType<typeof caller>>();
-function locatedFixtures(extra: Values) {
-  const site = collection.getStore() && caller();
+function locatedFixtures(extra: Values, site = collection.getStore() && caller()) {
   const entries = Object.entries(extra);
   for (const [, value] of entries) {
     if (site && value instanceof Object) fixtureLocations.set(value, site);
@@ -364,8 +363,7 @@ export class Suite {
   tags: string[] = [];
   annotations: Values[] = [];
   settings: Partial<Settings> = {};
-  use: Use = {};
-  useLayers: FixtureLayer[] = [];
+  useLayers: Pick<FixtureLayer, 'source' | 'site'>[] = [];
   only = false;
   skip = false;
   fail = false;
@@ -384,7 +382,26 @@ export type Spec = {
   suites: Suite[];
   definitions: Definitions;
   layers: FixtureLayer[];
+  overrides?: Use;
 };
+export type FixtureList = Iterable<FixtureLayer>;
+export function overridesFor(spec: Spec, validate?: (layers: FixtureList) => void) {
+  if (spec.overrides) return spec.overrides;
+  const entries: [string, unknown][] = [];
+  function* registrations(suite: Suite) {
+    for (const {source,site} of suite.useLayers) {
+      const layer = locatedFixtures(source, site);
+      entries.push(...layer.entries);
+      yield layer;
+    }
+  }
+  for (const suite of spec.suites) {
+    if (!suite.useLayers.length) continue;
+    if (validate) validate(registrations(suite));
+    else for (const layer of registrations(suite)) Object.values(layer.source);
+  }
+  return spec.overrides = Object.fromEntries(entries);
+}
 function metadata(details: unknown) {
   if (!details || typeof details !== 'object') {
     return { tags: [], annotations: [] };
@@ -556,8 +573,7 @@ function define(layers: FixtureLayer[]) {
       }
     },
     use(options: Use) {
-      suite().useLayers.push(locatedFixtures(options));
-      Object.assign(suite().use, options);
+      suite().useLayers.push({source:options,site:caller()});
     },
     beforeEach: hook('beforeEach'),
     afterEach: hook('afterEach'),
