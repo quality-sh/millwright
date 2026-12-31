@@ -610,7 +610,7 @@ export function prepareFixtures(spec: Spec) {
       const fn = fixtureValue(value);
       if (factory(fn)) dependencies(fn, false);
     }
-  });
+  }, fn => dependencies(fn, false));
   dependencies(spec.body, false);
 }
 export function parameterErrors(files: Map<string, Spec[]>) {
@@ -649,7 +649,8 @@ export function parameterErrors(files: Map<string, Spec[]>) {
   function poolFor(spec: Spec, site: FixtureSite) {
     spec.register(layers => pools.set(spec.definitions, extendPool(builtinPool, layers, site)));
     let pool = pools.get(spec.definitions)!;
-    overridesFor(spec, layers => { pool = extendPool(pool, layers, site); });
+    overridesFor(spec, layers => { pool = extendPool(pool, layers, site); },
+      fn => parameters(fn, hookInfo.get(fn)?.location ?? site));
     return pool;
   }
   for (const [file, specs] of files) {

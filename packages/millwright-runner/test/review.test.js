@@ -685,6 +685,42 @@ test('factory signatures are captured before reading later registration settings
   assert.deepEqual(r.results.map(t=>t.status),['passed'],JSON.stringify(r.errors));
 });
 
+test('parallel tests sharing suite hooks snapshot their fixtures before beforeAll', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test,expect} from '@playwright/test';
+      test.describe.configure({mode:'parallel'});
+      const settings={x:1};
+      test.use(settings);
+      test.beforeAll(()=>{settings.x=2});
+      for(const name of ['first','second'])test(name,({x})=>expect(x).toBe(1));`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.deepEqual(r.results.map(t=>t.status),['passed','passed']);
+});
+
+test('parallel hook groups divide by shard count before worker count', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test} from '@playwright/test';
+      test.describe.configure({mode:'parallel'});
+      test.beforeAll(()=>{});
+      for(let i=0;i<4;i++)test('case'+i,()=>{});`,
+  });
+  const r = p.run('--workers=1','--shard=2/2','--reporter=json');
+  assert.deepEqual(r.results.map(t=>t.title),['case2','case3']);
+});
+
+test('hook signatures are captured before the test signature', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test} from '@playwright/test';
+      const hook=()=>{}, body=()=>{};
+      test.beforeEach(hook);
+      body.toString=()=>{hook.toString=()=>'(args)=>{}';return '()=>{}'};
+      test('valid',body);`,
+  });
+  const r = p.run('--reporter=json');
+  assert.deepEqual(r.results.map(t=>t.status),['passed']);
+});
+
 test('a shared factory has only one parameter diagnostic across registrations', t => {
   const p = project(t, {
     'case.spec.ts': `import {test as base} from '@playwright/test';
