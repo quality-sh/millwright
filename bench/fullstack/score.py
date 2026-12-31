@@ -42,12 +42,19 @@ def score(rows, expected, width, seconds, exit_code, oom, verdict):
                 valid=valid, tests_min=60 * passed / seconds if valid else 0)
 
 
+def schedule():
+    drivers = ('chromedriver', 'rust')
+    for width in (16, 32, 64):
+        yield width, ('stock', 'isolated', 'packed', *drivers)
+    yield 128, drivers
+
+
 def matrix(root):
     valid = True
     print('| W | Arm | Passed | Peak / body | Memory peak (bytes) | OOM kills | Valid tests/min |')
     print('|---:|---|---:|---:|---:|---:|---:|')
-    for width in (16, 32, 64):
-        for arm in ('stock', 'isolated', 'packed', 'chromedriver', 'rust'):
+    for width, arms in schedule():
+        for arm in arms:
             path = root / f'{width}-{arm}.json'
             if not path.exists():
                 print(f'| {width} | {arm} | Missing | — | — | — | 0 |')
@@ -66,4 +73,8 @@ def matrix(root):
 
 
 if __name__ == '__main__':
+    if sys.argv[1:] == ['--schedule']:
+        for width, arms in schedule():
+            print(width, *arms)
+        sys.exit(0)
     sys.exit(not matrix(Path(sys.argv[1])))

@@ -35,8 +35,10 @@ integrity() {
   test -z "$changes"
   echo "$W $ARM $1 $sha clean" >> "$out/integrity"
 }
-for W in 16 32 64; do
-  for ARM in stock isolated packed chromedriver rust; do
+schedule=$(python3 -B bench/fullstack/score.py --schedule)
+while read -r -u 9 -a row; do
+  W=${row[0]}
+  for ARM in "${row[@]:1}"; do
     export W ARM BENCH_CGROUP="/sys/fs/cgroup/mw-$GITHUB_RUN_ID-$W-$ARM" MW_RESULT="$out/$W-$ARM.json"
     integrity before
     sudo mkdir "$BENCH_CGROUP"
@@ -48,4 +50,4 @@ for W in 16 32 64; do
     sudo rmdir "$BENCH_CGROUP"
     rm -rf "$RUNNER_TEMP/web/auth.json" "$RUNNER_TEMP/web/playwright/.auth"
   done
-done
+done 9<<<"$schedule"

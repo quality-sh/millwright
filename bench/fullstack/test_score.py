@@ -30,7 +30,16 @@ class Strict(unittest.TestCase):
                     row = dict(arm=arm, W=width, valid=True, tests_min=5, passed=width, total=width,
                                peakOverlap=width, body_peak=width, memory_peak=123456, oom_kill=0)
                     path.write_text(json.dumps(row))
+            missing = run()
+            self.assertNotEqual(missing.returncode, 0)
+            for arm in ('chromedriver', 'rust'):
+                self.assertIn(f'| 128 | {arm} | Missing', missing.stdout)
+                path = Path(tmp) / f'128-{arm}.json'
+                row = row | dict(arm=arm, W=128, passed=128, total=128, peakOverlap=128, body_peak=128)
+                path.write_text(json.dumps(row))
             self.assertEqual(run().returncode, 0)
+            path.write_text(json.dumps(row | dict(body_peak=127)))
+            self.assertNotEqual(run().returncode, 0)
             path.write_text(json.dumps(row | dict(valid=False, tests_min=0, oom_kill=1)))
             failed = run()
             self.assertNotEqual(failed.returncode, 0)
