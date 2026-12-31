@@ -2,9 +2,13 @@
 
 ## Lazy Paint
 
-The shim sends one frame request at a time across all pages in a browser. It waits for the reply or session detach. A long animation callback can delay another page's frame. In Chromium 151.0.7922.34, sending a second frame after 500 ms while the first was still running caused `Got overlapping IssueExternalBeginFrame` and GPU process exit 133. The [two-page regression](../../packages/millwright-runner/test/packed.test.js) checks that both callbacks finish and that the GPU process keeps its PID.
+Chromium schedules frames by default. The [engine comparison](page.sh) explicitly sets `MW_LAZY_PAINT=1` to exercise the experimental scheduler with CBOR. Use native scheduling for shared browsers. A dialog inside an animation callback can block manual frame requests for another page until the dialog closes.
+
+In Chromium 151.0.7922.34, issuing another frame after 500 ms while the first was still running caused `Got overlapping IssueExternalBeginFrame` and GPU process exit 133. The [two-page regressions](../../packages/millwright-runner/test/packed.test.js) check two different cases. With lazy paint, a slow callback finishes without a GPU restart. With native scheduling, a sibling click completes before a dialog closes.
 
 ### Historical measurements
+
+[Run 52965738186](https://github.com/quality-sh/millwright/actions/runs/52965738186) tested `8d8667b` after removal of the 500 ms watchdog, before the change to native scheduling by default. Of 2,716 cases, both arms passed the same 2,687, skipped 22 and failed seven. This run did not exercise the cross-page dialog regression.
 
 [Run 52699991048](https://github.com/quality-sh/millwright/actions/runs/52699991048) tested `69144dca5389e7d1cd992e6fd6edac9b5a3b41d9`: **2,687/2,687 stock passes matched (100.00%)**. The downloaded artifacts contain exactly the same passing IDs for stock, the shim and the prior stock baseline (run 52692501323). Both arms skipped 22 and failed seven of 2,716 paired cases, including the shared OOPIF reconnect failure. All 13 cache controls matched; the 18 required cache misses remain.
 

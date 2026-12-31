@@ -21,12 +21,12 @@ See [the package manifest](packages/millwright/package.json) for the Playwright 
 | Component | Function |
 |---|---|
 | `millwright` | Runs virtual Playwright workers in one Node.js process. Reuses Chromium processes and gives each test a fresh browser context. |
-| `millwright-engine` | `mw-cdp-shim` uses CBOR and lazy paint. `mw-asset-proxy` caches assets under RFC 9111. `millwright-sched` controls local work and runs the `coord` service. |
+| `millwright-engine` | `mw-cdp-shim` uses CBOR and lets Chromium schedule frames by default. `mw-asset-proxy` caches assets. `millwright-sched` controls local work and runs the `coord` service. |
 | `millwright-webdriver` | Provides a drop-in Rust replacement for ChromeDriver for Selenium tests. |
 
 ## Compatibility and performance
 
-The [Playwright runner comparison](conformance/playwright-upstream/README.md) checks the test CLI, fixtures, hooks and reports. Compatibility is partial. The [engine comparison](conformance/engine-oracles/BASELINE.md) checks Chromium page behavior and HTTP caching separately. The [WebDriver comparison](conformance/webdriver-wpt/RUST_BASELINE.md) covers Classic commands.
+The [Playwright runner results](conformance/playwright-upstream/BASELINE.md) cover the test CLI, fixtures, hooks and reports. Compatibility is partial. The [engine comparison](conformance/engine-oracles/BASELINE.md) checks Chromium page behavior with experimental lazy paint and measures HTTP caching separately. The [WebDriver comparison](conformance/webdriver-wpt/RUST_BASELINE.md) covers Classic commands.
 
 The [full-stack runs](https://github.com/quality-sh/millwright/actions/workflows/oss-fullstack-bench.yml) use Grafana and OpenCart on a separate VM. The runner, drivers and browsers share 8 GiB of memory with no swap. Check the measured overlap against the requested worker count. A test failure, an out-of-memory kill or insufficient overlap gives zero valid tests per minute.
 
@@ -39,7 +39,7 @@ The [full-stack runs](https://github.com/quality-sh/millwright/actions/workflows
 | `--worker-isolation=process` | Runs tests in separate worker processes with the installed Playwright CLI. |
 | `--adaptive` | Lets the Rust scheduler adjust the number of active workers. |
 | `--coordinator <url>` | Gets work from a shared coordinator. Start the service with `npx millwright coord --bind=127.0.0.1:8080`. |
-| `--no-lazy-paint` | Disables frame control in the CDP shim. |
+| `--no-lazy-paint` | Keeps Chromium's frame scheduling even if the environment requests experimental lazy paint. |
 | `--no-asset-cache` | Disables the asset cache. |
 | `--fast-headless` | Disables image decoding in headless Chromium. |
 
