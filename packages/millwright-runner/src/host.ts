@@ -308,7 +308,11 @@ class Slot {
       bodyEnd,
       interval,
       expectedStatus: info.expectedStatus,
-      errors: info.errors.map(({ name, message, stack }) => ({ name, message, stack })),
+      errors: info.errors.map(({ name, message, stack }) => ({
+        name: name ? String(name) : undefined,
+        message: String(message),
+        stack,
+      })),
       annotations: info.annotations,
       attachments: info.attachments,
       peakOverlap,
