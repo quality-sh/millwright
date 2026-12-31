@@ -16,6 +16,7 @@ import {
   hookInfo,
   stepContext,
   fixtureLocations,
+  overridesFor,
   Deadline,
   errorOf,
   type ActiveTest,
@@ -536,9 +537,9 @@ export function parameterErrors(files: Map<string, Spec[]>) {
         checked.add(spec.definitions);
         checkLayers(spec.layers, site);
       }
-      for (const suite of spec.suites) checkLayers(suite.useLayers, site);
+      const overrides = overridesFor(spec, layers => checkLayers(layers, site));
       for (const name of parameters(spec.body, site)) {
-        if (builtinNames.has(name) || spec.definitions.has(name) || spec.suites.some(s => Object.hasOwn(s.use, name))) continue;
+        if (builtinNames.has(name) || spec.definitions.has(name) || Object.hasOwn(overrides, name)) continue;
         report(`Test has unknown parameter "${name}".`, site);
       }
     }

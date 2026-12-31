@@ -9,7 +9,7 @@ import {
   errorOf,
   Skip,
   type Suite,
-  type Use,
+  overridesFor,
   type Spec,
   type Identity,
   type Status,
@@ -163,7 +163,7 @@ class Slot {
     }
   }
   async fixtures(info: ActiveTest, spec: Spec) {
-    const overrides = spec.suites.reduce<Use>((use, s) => ({ ...use, ...s.use }), {});
+    const overrides = overridesFor(spec);
     const configDefaults = defaults.get(info.project.id) ?? {};
     const fixtures = new Fixtures(this.scope, info, spec.definitions, configDefaults, overrides);
     info.project = { ...info.project, use: fixtures.options };
