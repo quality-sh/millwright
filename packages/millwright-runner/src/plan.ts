@@ -6,7 +6,7 @@ import { existsSync, statSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { glob } from 'node:fs/promises';
-import { dirname, resolve, relative, basename } from 'node:path';
+import { dirname, resolve, relative, basename, sep } from 'node:path';
 import { availableParallelism } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -184,10 +184,11 @@ function matches(file: string, patterns?: Pattern | Pattern[]) {
     return p && minimatch(file, p, { matchBase: true });
   });
 }
-const positions = positionals.map((p) => {
+function position(p: string) {
   const [, file, line, column] = p.match(/^(.*?):(\d+)(?::(\d*))?$/) ?? ['', p];
   return { file, line: line ? Number(line) : null, column: column ? Number(column) : null };
-});
+}
+const positions = positionals.map(position);
 function paths(cwd: string) {
   return positions.map(({ file, line, column }) => ({
     pattern: file,
@@ -224,6 +225,14 @@ function ignored(cwd: string, project: Project) {
     return skip;
   };
 }
+function directoryOrder(left: string, right: string) {
+  const a = left.split(sep), b = right.split(sep);
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    const order = a[i].localeCompare(b[i]);
+    if (order) return order;
+  }
+  return a.length - b.length;
+}
 async function filesFor(project: Project, cwd: string) {
   const files = new Set<string>();
   const inputs = prerequisite(project) ? [] : paths(cwd);
@@ -233,7 +242,7 @@ async function filesFor(project: Project, cwd: string) {
     !matches(file, project.testIgnore) && matches(file, project.testMatch ?? defaultMatch) && !skip(file);
   const direct = inputs.filter((p) => statSync(p.file, { throwIfNoEntry: false })?.isFile());
   if (inputs.length && direct.length === inputs.length) {
-    return [...new Set(direct.map(p => p.file))].sort()
+    return [...new Set(direct.map(p => p.file))].sort(directoryOrder)
       .filter((f) => {
         const path = relative(cwd, f);
         return path.startsWith('../') ? !project.testDir && accepted(basename(f)) : accepted(path);
@@ -245,7 +254,7 @@ async function filesFor(project: Project, cwd: string) {
       files.add(file);
     }
   }
-  return [...files].sort();
+  return [...files].sort(directoryOrder);
 }
 function metadata(spec: Spec, file: string, project: Project) {
   const tags = [
@@ -270,47 +279,51 @@ function metadata(spec: Spec, file: string, project: Project) {
     expectTimeout: project.expect?.timeout ?? 5000,
   };
 }
-function readList(file?: string) {
-  if (!file) {
-    return;
+function listEntry(line: string) {
+  const parts = line.split(line.includes('›') ? '›' : '>').map(part => part.trim());
+  let project: string | undefined;
+  if (parts[0].startsWith('[')) {
+    if (!parts[0].endsWith(']') || parts.length === 1) throw Error(`Malformed test description: ${line}`);
+    project = parts.shift()!.slice(1, -1);
   }
-  return readFileSync(file, 'utf8')
-    .split(/\r?\n/)
-    .map((s) => s.trim())
-    .filter((s) => s && !s.startsWith('#'))
-    .map((line) => {
-      const parts = line.split(/\s+[›>]\s+/);
-      const project = parts[0].startsWith('[') ? parts.shift()?.slice(1, -1) : undefined;
-      const path = parts.shift()?.replace(/:\d+(?::\d+)?$/, '');
-      return { project, path, parts };
-    });
+  const path = position(parts.shift()!).file;
+  return { project, path, parts };
+}
+function readList(file?: string) {
+  if (!file) return;
+  try {
+    const entries = readFileSync(file, 'utf8').split(/\r?\n/)
+      .map(s => s.trim()).filter(s => s && !s.startsWith('#')).map(listEntry);
+    return Map.groupBy(entries, entry => entry.path);
+  } catch (e) {
+    throw Error(`${file}: Cannot read test list file: ${e instanceof Error ? e.message : String(e)}`);
+  }
 }
 let include: ReturnType<typeof readList>, exclude: ReturnType<typeof readList>;
-function listed(list: ReturnType<typeof readList>, [name, file, ...titles]: string[]) {
-  return list?.some(
-    ({ project, path, parts }) =>
-      (project === undefined || project === name) &&
-      (file === path || file.endsWith('/' + path)) &&
-      parts.every((part, i) => part === titles[i]),
-  );
+function listed(list: NonNullable<ReturnType<typeof readList>>, [name, file, ...titles]: string[]) {
+  return list.get(file)?.some(({ project, parts }) =>
+    (project === undefined || project === name) && parts.every((part, i) => part === titles[i]));
 }
 function grep(pattern: string, title: string) {
   const literal = pattern.match(/^\/(.*)\/([gi]*)$/);
   const expression = literal ? new RegExp(literal[1], literal[2]) : new RegExp(pattern, 'i');
   return expression.test(title);
 }
-function selected(spec: Spec, data: ReturnType<typeof metadata>, project: Project) {
-  const path = data.titlePath.slice(0, 2);
+function grepTitle(spec: Spec, titlePath: string[]) {
+  const path = titlePath.slice(0, 2);
   for (const suite of spec.suites.slice(0, -1)) {
     if (suite.title) path.push(suite.title);
     path.push(...suite.tags);
   }
-  const full = [...path, spec.title, ...spec.suites.at(-1)!.tags].join(' ');
+  return [...path, spec.title, ...spec.suites.at(-1)!.tags].join(' ');
+}
+function selected(spec: Spec, data: ReturnType<typeof metadata>, project: Project) {
+  const full = grepTitle(spec, data.titlePath);
   return (
     (!project.grep || matches(full, project.grep)) &&
     !matches(full, project.grepInvert) &&
-    listed(include, data.titlePath) !== false &&
-    !listed(exclude, data.titlePath) &&
+    (!include || listed(include, data.titlePath)) &&
+    (!exclude || !listed(exclude, data.titlePath)) &&
     (!v.grep || grep(v.grep, full)) &&
     (!v['grep-invert'] || !grep(v['grep-invert'], full))
   );
@@ -680,6 +693,7 @@ async function jobsFor(config: Config, root: string, initial: Map<string, Spec[]
     const cwd = resolve(root, project.testDir ?? '.');
     defaults.set(project.id, projectUse(project));
     for (const file of await filesFor(project, cwd)) {
+      if (include && !prerequisite(project) && !include.has(relative(project.rootDir, file))) continue;
       if (!initial.has(file)) {
         initial.set(file, await collect(file, -1));
       }
@@ -780,7 +794,7 @@ async function collectPlan(config: Config, root: string) {
   if (errors.length) return { ...buildPlan([], root, config), errors };
   const byWorker = Map.groupBy(selectJobs(jobs, initial, !!(config.forbidOnly || v['forbid-only'])), group => group.workerKey);
   const groups = groupedSelection([...byWorker.values()].flat(), jobs.projects, config);
-  if (!groups.length && !v['pass-with-no-tests'] && !v['only-changed'] && !v.shard && !config.shard) {
+  if (!groups.length && !include && !exclude && !v['pass-with-no-tests'] && !v['only-changed'] && !v.shard && !config.shard) {
     throw Error(
       'No tests found' +
         (positionals.length

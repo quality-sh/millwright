@@ -1001,6 +1001,54 @@ if (Error.stackTraceLimit!==0) throw Error('stack limit changed');`,
   assert.deepEqual(r.suites[0].specs.map(s=>[s.line,s.tests[0].annotations[0].location.line]),[[3,3],[5,5]]);
 });
 
+test('shards follow directory traversal for discovered and explicitly selected files', t => {
+  const p = project(t, {
+    'a/z.spec.ts': `import {test} from '@playwright/test';test('nested',()=>{});`,
+    'a.spec.ts': `import {test} from '@playwright/test';test('sibling',()=>{});`,
+  });
+  for (const paths of [['a/z.spec.ts','a.spec.ts'],['a.spec.ts','a/z.spec.ts'],[]]) {
+    const r = p.run('--workers=1','--shard=1/2','--reporter=json',...paths);
+    assert.equal(r.code,0,JSON.stringify(r.errors));
+    assert.deepEqual(r.results.map(a=>a.title),['nested']);
+  }
+});
+
+test('test list filters exact root-relative files before evaluating their declarations', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {testDir:'tests'}`,
+    'tests/a.spec.ts': `import {test} from '@playwright/test';test('picked',()=>{});`,
+    'tests/sub/a.spec.ts': `throw Error('unexpected import');`,
+    'items': 'a.spec.ts',
+    'compact': 'a.spec.ts>picked',
+    'empty': '# no selected files',
+  });
+  for (const name of ['items','compact','empty']) {
+    const r = p.run('--reporter=json','--test-list='+name);
+    assert.equal(r.code,0,JSON.stringify(r.errors));
+    assert.deepEqual(r.results.map(a=>a.title),name==='empty' ? [] : ['picked']);
+  }
+  const inverted = p.run('--reporter=json','--test-list-invert=items');
+  assert.equal(inverted.code,1);
+  assert.match(inverted.errors[0].message,/unexpected import/);
+});
+
+test('a valid test list can select no tests, but malformed project names are errors', t => {
+  const p = project(t, {
+    'a.spec.ts': `import {test} from '@playwright/test';test('picked',()=>{});`,
+    'items': 'a.spec.ts',
+    'empty': '# no matches',
+    'bad': '[bad > a.spec.ts',
+  });
+  for (const flag of ['--test-list=empty','--test-list-invert=items']) {
+    const r = p.run('--reporter=json',flag);
+    assert.equal(r.code,0,JSON.stringify(r.errors));
+    assert.deepEqual(r.results,[]);
+  }
+  const invalid = p.run('--reporter=json','--test-list=bad');
+  assert.equal(invalid.code,1);
+  assert.match(invalid.errors[0].message,/bad: Cannot read test list file: Malformed test description: \[bad > a.spec.ts/);
+});
+
 test('grep matches the complete title and respects explicit regular expression flags', t => {
   const p = project(t, {
     'playwright.config.ts': `export default {projects:[
