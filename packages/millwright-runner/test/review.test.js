@@ -1559,6 +1559,23 @@ test('star exports keep working when a local binding has a prototype name', t =>
   assert.equal(r.results.length,1);
 });
 
+test('explicit namespace re-exports take precedence over star exports', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'base.json':'{"ns":0}',
+    'other.json':'{"value":42}',
+    'helper.ts':`export const marker=1;
+      export * from './base.json';
+      export * as ns from './other.json';`,
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      import {ns} from './helper';
+      test('namespace',()=>expect(ns.value).toBe(42));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify([r.errors,r.results]));
+  assert.equal(r.results.length,1);
+});
+
 test('compiled CommonJS entries and static helpers resolve typed paths without loading them', t => {
   const p = project(t, {
     'package.json':'{}',

@@ -329,11 +329,14 @@ function bindingNames(pattern: import('acorn').Pattern): string[] {
     case 'MemberExpression': return [];
   }
 }
-function localExports(node: import('acorn').Statement | import('acorn').ModuleDeclaration) {
-  if (node.type !== 'ExportNamedDeclaration' || node.source) return [];
+function exportName(exported: import('acorn').Identifier | import('acorn').Literal) {
+  return exported.type === 'Identifier' ? exported.name : String(exported.value);
+}
+function explicitExports(node: import('acorn').Statement | import('acorn').ModuleDeclaration) {
+  if (node.type === 'ExportAllDeclaration' && node.exported) return [exportName(node.exported)];
+  if (node.type !== 'ExportNamedDeclaration') return [];
   const declaration = node.declaration;
-  if (!declaration) return node.specifiers.map(({ exported }) =>
-    exported.type === 'Identifier' ? exported.name : String(exported.value));
+  if (!declaration) return node.specifiers.map(({ exported }) => exportName(exported));
   if (declaration.type === 'VariableDeclaration') return declaration.declarations.flatMap(item => bindingNames(item.id));
   return [declaration.id.name];
 }
@@ -360,7 +363,7 @@ function hoistImports(text: string) {
   }
   if (imports.length) text = text.slice(0, insert) + ';' + imports.join(';') + ';' + text.slice(insert);
   if (!body.some(node => node.type === 'ExportAllDeclaration' && !node.exported)) return text;
-  const reserved = body.flatMap(localExports).map(name => {
+  const reserved = body.flatMap(explicitExports).map(name => {
     const key = JSON.stringify(name);
     return `exports[${key}]=exports[${key}];`;
   });
