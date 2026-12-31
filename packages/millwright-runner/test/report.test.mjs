@@ -443,6 +443,20 @@ test('output retention is bounded without losing the next test and line retries 
   assert.deepEqual(report.suites[0].specs[1].tests[0].results[0].stdout, [{ text: 'next\n' }]);
 });
 
+test('the terminal summary accounts for fatal cleanup errors outside passing tests', t => {
+  const p = project(t);
+  p.write('a.spec.ts', `import {test as base} from '@playwright/test';
+    const test=base.extend({worker:[async({},use)=>{
+      await use(1);
+      throw Error('worker release');
+    },{scope:'worker'}]});
+    test('pass',({worker})=>{});`);
+  const r = p.run(['--reporter=list']);
+  assert.equal(r.status,1);
+  assert.match(r.stdout + r.stderr,/Error: worker release/);
+  assert.match(r.stdout,/1 passed.*\n  1 error was not a part of any test, see above for details/);
+});
+
 test('worker teardown output is visible without attaching it to the final test', (t) => {
   const p = project(t);
   p.write(

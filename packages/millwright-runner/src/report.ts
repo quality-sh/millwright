@@ -97,6 +97,11 @@ function summary(run: Run) {
       }
     }
   }
+  const count = run.errors.length;
+  if (count && ['passed', 'failed', 'interrupted', 'flaky'].some(kind => groups.has(kind))) {
+    const subject = count === 1 ? '1 error was' : `${count} errors were`;
+    console.log(`  ${subject} not a part of any test, see above for details`);
+  }
 }
 function mark(r: Result) {
   if (r.status === 'skipped') {
