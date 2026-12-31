@@ -46,7 +46,9 @@ module.exports = class {
   }
   onTestEnd(test, result) {
     const { duration, retry, status } = result;
-    emit({ title: identity(test), start: +result.startTime, duration, retry, status,
+    const after = result.steps?.find(step => step.category === 'hook' && step.title === 'After Hooks');
+    const end = after && +after.startTime + after.duration;
+    emit({ title: identity(test), start: +result.startTime, end, duration, retry, status,
       failure: status === 'failed' || status === 'timedOut' ? failure(test, result) : undefined });
   }
   onEnd({ status }) {

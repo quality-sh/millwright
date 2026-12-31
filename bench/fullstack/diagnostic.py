@@ -6,40 +6,78 @@ import re
 import sys
 
 from relay import healthy
-from score import peak
+from score import LIMITS, events, invalid_number, number, peak
 
 
 CATALOG = json.loads(Path(__file__).with_name('grafana-catalog.json').read_text())
+BUCKET = r'(api|static|other|rotation|to_login|to_rotation)'
 
 
 def correlate(rows, lines):
     starts = [row['start'] for row in rows]
+    outside = Counter()
     for row in rows:
         row['http'] = Counter()
     for line in lines:
-        match = re.fullmatch(r'(\d+\.\d{3}) (\d+\.\d{3}) (\d{3}) (api|static|other)', line.strip())
+        match = re.fullmatch(r'(\d+\.\d{3}) (\d+\.\d{3}) ([1-5]\d\d) ' + BUCKET, line.strip())
         if not match:
             raise ValueError('Invalid HTTP diagnostic record')
         end, duration, status, group = match.groups()
         start = int(end.replace('.', '')) - int(duration.replace('.', ''))
         index = bisect_right(starts, start) - 1
-        if index >= 0 and start < starts[index] + rows[index]['duration']:
-            rows[index]['http'][f'{group}:{status}'] += 1
+        counts = outside
+        if index >= 0 and number(rows[index].get('end')) and start < rows[index]['end']:
+            counts = rows[index]['http']
+        counts[f'{group}:{status}'] += 1
+    return outside
 
 
-def summarize(events, lines, exit_code, oom):
-    rows = sorted((e for e in events if 'status' in e), key=lambda e: e['start'])
-    correlate(rows, lines)
+def attempts(records):
+    return sorted((dict(e) for e in records if 'status' in e), key=lambda e: e['start'])
+
+
+def clean(records, rows):
+    return (len(set(CATALOG)) == len(CATALOG) == len(rows) == 87 and len(records) == len(rows) + 2
+            and type(records[0].get('workers')) is int and records[0]['workers'] == 1
+            and sorted(records[0].get('catalog', [])) == CATALOG and sorted(r['title'] for r in rows) == CATALOG
+            and records[-1] == {'verdict': 'passed'} and not any(e.get('fatal') for e in records)
+            and all(r['status'] == 'passed' and type(r['retry']) is int and r['retry'] == 0
+                    and number(r['duration']) and r['duration'] > 0
+                    and number(r['start']) and number(r.get('end')) and r['start'] < r['end'] for r in rows))
+
+
+def summarize(records, lines, exit_code, oom):
+    rows = attempts(records)
+    outside = correlate(rows, lines)
     passed = sum(row['status'] == 'passed' for row in rows)
-    overlap = peak((r['start'], r['start'] + r['duration']) for r in rows)
-    complete = (not exit_code and not oom and len(set(CATALOG)) == len(CATALOG) == 87
-                and overlap == 1 and len(events) == len(CATALOG) + 2
-                and events[0].get('workers') == 1 and sorted(events[0].get('catalog', [])) == CATALOG
-                and events[-1] == {'verdict': 'passed'} and not any(e.get('fatal') for e in events)
-                and passed == len(rows) == 87 and sorted(r['title'] for r in rows) == CATALOG
-                and all(r['retry'] == 0 and r['duration'] > 0 for r in rows)
-                and any(r['http'] for r in rows))
-    return dict(complete=complete, passed=passed, total=len(CATALOG), peakOverlap=overlap, cases=rows)
+    overlap = peak((r['start'], r.get('end')) for r in rows)
+    complete = (not exit_code and not oom and overlap == 1 and clean(records, rows)
+                and all(r['http'] for r in rows))
+    return dict(complete=complete, passed=passed, total=len(CATALOG), peakOverlap=overlap,
+                cases=rows, outside=outside)
+
+
+def accounted(data):
+    counts = [row['http'] for row in data['cases']]
+    if not all(counts):
+        return False
+    counts.append(data['outside'])
+    if not all(isinstance(c, dict) and all(re.fullmatch(BUCKET + r':[1-4]\d\d', key)
+               and type(n) is int and n > 0 for key, n in c.items()) for c in counts):
+        return False
+    return sum(sum(c.values()) for c in counts) == data['relay']['requests']
+
+
+def verified(data, records):
+    rows = attempts(records)
+    counters = ('passed', 'total', 'peakOverlap', 'memory_peak', 'oom_kill', 'oom', 'exit')
+    return (data['complete'] is True and healthy(data.get('relay')) and data['limits'] == LIMITS
+            and all(type(data[k]) is int for k in counters)
+            and data['passed'] == data['total'] == len(CATALOG) and data['memory_peak'] > 0
+            and data['oom_kill'] == data['oom'] == data['exit'] == 0 and clean(records, rows)
+            and data['peakOverlap'] == peak((r['start'], r['end']) for r in rows) == 1
+            and [{k: v for k, v in r.items() if k != 'http'} for r in data['cases']] == rows
+            and accounted(data))
 
 
 def measure_stock(events, relay_dir, exit_code, memory_peak, kills, oom):
@@ -55,13 +93,10 @@ if __name__ == '__main__':
     root = Path(sys.argv[1])
     print('Stock Grafana correctness diagnostic only (one worker)')
     try:
-        data = json.loads((root / '1-stock.json').read_text())
+        data = json.loads((root / '1-stock.json').read_text(), parse_constant=invalid_number)
         print(f"Passed: {data['passed']}/{data['total']}; memory.peak: {data['memory_peak']} bytes; "
               f"oom_kill: {data['oom_kill']}; exit: {data['exit']}")
-        ok = (data['complete'] is True and healthy(data.get('relay'))
-              and data['passed'] == data['total'] == len(CATALOG)
-              and data['peakOverlap'] == 1 and data['memory_peak'] > 0
-              and data['oom_kill'] == data['oom'] == data['exit'] == 0)
-    except (OSError, ValueError, KeyError, TypeError):
+        ok = verified(data, events(root / '1-stock.json.events'))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         sys.exit('Missing or invalid stock diagnostic measurements')
     sys.exit(not ok)

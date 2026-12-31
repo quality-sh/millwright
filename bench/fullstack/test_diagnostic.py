@@ -18,6 +18,16 @@ class StockDiagnostic(unittest.TestCase):
                 self.assertEqual((data['memory_peak'], data['oom_kill'], data['oom']), (8589934592, 2, 3))
                 self.assertEqual(data['total'], 87)
 
+    def test_uncorrelated_errors_do_not_disappear_on_abort(self):
+        from diagnostic import measure_stock
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'status.log').write_text('1.300 0.100 500 other\n1.510 0.020 302 to_login\n')
+            result = measure_stock([{'title': 'case', 'status': 'failed', 'start': 1000, 'end': 1400}],
+                                   tmp, 1, 123456, 0, 0)
+            self.assertFalse(result['complete'])
+            self.assertEqual(result['outside'], {'to_login:302': 1})
+            self.assertEqual(result['cases'][0]['http'], {'other:500': 1})
+
     def test_failure_evidence_contains_counts_and_location_without_error_text(self):
         root = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory() as tmp:
@@ -31,9 +41,10 @@ class StockDiagnostic(unittest.TestCase):
                     stack: 'password private', location: {file, line: 40, column: 35}};
                 const step = {category: 'expect', title: 'expect.toHaveCount private', error,
                               location: error.location, steps: []};
+                const after = {category:'hook', title:'After Hooks', startTime:new Date(190), duration:4};
                 reporter.onTestEnd({title:'case', location:{file}}, {
                     startTime:new Date(123), duration:50, status:'failed', retry:0,
-                    steps:[step], error, errors:[error]});
+                    steps:[step, after], error, errors:[error]});
                 const caught = {...step, location:{file, line:3}, error:{message:'toBeHidden'}};
                 const nested = {...step, location:{file:'/tmp/helper.ts', line:2}, parent:step};
                 const cleanup = {...caught, category:'hook', title:'After Hooks'};
@@ -47,12 +58,15 @@ class StockDiagnostic(unittest.TestCase):
             text = result.with_suffix('.events').read_text()
             self.assertNotIn('private', text + run.stderr + run.stdout)
             first, timed_out, last = map(json.loads, text.splitlines())
+            self.assertEqual((first['duration'], first['end']), (50, 194))
             self.assertEqual(first['failure'], dict(category='expect', line=40, matcher='toHaveCount',
                                                     expected=33, received=0))
             self.assertEqual(timed_out['failure'], first['failure'])
             self.assertEqual(last, {'fatal': True})
 
     def test_cli_rejects_contradictory_success_and_missing_measurements(self):
+        from diagnostic import CATALOG
+        from score import LIMITS
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / '1-stock.json'
             def run():
@@ -62,41 +76,54 @@ class StockDiagnostic(unittest.TestCase):
             self.assertNotEqual(missing.returncode, 0)
             self.assertNotIn('Traceback', missing.stderr)
             report = dict(complete=True, passed=87, total=87, peakOverlap=1, oom_kill=0, oom=0,
-                          exit=0, memory_peak=50000, relay=dict(requests=500, http_5xx=0, missing_headers=0, errors={}))
+                          exit=0, memory_peak=50000, limits=LIMITS,
+                          relay=dict(requests=87, http_5xx=0, missing_headers=0, errors={}))
+            path.write_text(json.dumps(report))
+            self.assertNotEqual(run().returncode, 0)
+            rows = [dict(start=i * 2000, end=i * 2000 + 1500, duration=1000, title=t, status='passed', retry=0)
+                    for i, t in enumerate(CATALOG)]
+            raw = [{'catalog': CATALOG, 'workers': 1}, *rows, {'verdict': 'passed'}]
+            path.with_suffix('.json.events').write_text(''.join(json.dumps(e)+'\n' for e in raw))
+            report.update(cases=[r | dict(http={'api:200': 1}) for r in rows], outside={})
             path.write_text(json.dumps(report))
             self.assertEqual(run().returncode, 0)
             for change in ({'passed': 86}, {'oom_kill': 1}, {'oom': 1}, {'peakOverlap': 2}, {'exit': 137},
+                           {'cases': report['cases'][:-1]}, {'outside': {'other:502': 1}}, {'limits': {}},
+                           {'memory_peak': True}, {'oom_kill': False}, {'outside': {'api:200': 1}},
                            {'relay': None}, {'relay': report['relay'] | {'errors': {'closed': 1}}}):
                 path.write_text(json.dumps(report | change))
                 self.assertNotEqual(run().returncode, 0)
 
     def test_http_counts_use_request_start_not_the_next_test(self):
         from diagnostic import correlate
-        rows = [dict(start=1000, duration=2000), dict(start=4000, duration=500)]
-        correlate(rows, ['4.100 2.000 503 api', '4.100 0.050 403 other', '3.600 0.050 200 static'])
-        self.assertEqual(rows[0]['http'], {'api:503': 1})
+        rows = [dict(start=1000, end=3500, duration=2000), dict(start=4000, end=4500, duration=500)]
+        outside = correlate(rows, ['4.100 2.000 503 api', '4.100 0.050 403 other', '3.600 0.050 200 static',
+                                   '3.300 0.100 302 to_rotation', '3.600 0.100 502 other'])
+        self.assertEqual(rows[0]['http'], {'api:503': 1, 'to_rotation:302': 1})
         self.assertEqual(rows[1]['http'], {'other:403': 1})
+        self.assertEqual(outside, {'static:200': 1, 'other:502': 1})
         with self.assertRaises(ValueError):
             correlate(rows, ['4.100 0.050 403 /private'])
 
     def test_correctness_requires_the_whole_clean_catalog_and_never_earns_throughput(self):
         from diagnostic import summarize
         catalog = json.loads(Path(__file__).with_name('grafana-catalog.json').read_text())
-        rows = [dict(start=i * 2000, duration=1000, title=t, status='passed', retry=0)
+        rows = [dict(start=i * 2000, end=i * 2000 + 1500, duration=1000, title=t, status='passed', retry=0)
                 for i, t in enumerate(catalog)]
         events = [{'catalog': catalog, 'workers': 1}, *rows, {'verdict': 'passed'}]
         def check(items, oom=0):
-            return summarize(items, ['0.500 0.100 200 api'], 0, oom)
+            return summarize(items, [f'{2*i}.500 0.100 200 api' for i in range(87)], 0, oom)
         good = check(events)
         self.assertTrue(good['complete'])
         self.assertNotIn('tests_min', good)
+        self.assertFalse(summarize(events, ['0.500 0.100 200 api'], 0, 0)['complete'])
         for items in (events[:-1], events[:1] + events[2:], events[:1] + [rows[0]] + events[1:],
                       events[:-1] + [{'fatal': True}, events[-1]],
                       [events[0] | {'workers': 2}, *events[1:]]):
             self.assertFalse(check(items)['complete'])
         self.assertFalse(check(events, 1)['complete'])
         for field in ({'retry': 1}, {'status': 'skipped'}, {'status': 'failed'}, {'title': 'other'},
-                      {'duration': 3000}):
+                      {'duration': 0}, {'end': 3000}, {'end': None}):
             self.assertFalse(check([events[0], rows[0] | field, *events[2:]])['complete'])
         catalog[0] = rows[0]['title'] = 'replacement'
         self.assertFalse(check(events)['complete'])

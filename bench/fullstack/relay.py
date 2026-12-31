@@ -55,7 +55,18 @@ def configuration(peers, secret, diagnostic):
     access = ''
     if diagnostic:
         access = '''
-    map $uri $bucket { ~^/api/ api; ~^/public/ static; default other; }
+    map $uri $route {
+        /api/user/auth-tokens/rotate rotation;
+        /user/auth-tokens/rotate rotation;
+        ~^/api/ api;
+        ~^/public/ static;
+        default other;
+    }
+    map "$status:$upstream_http_location" $bucket {
+        ~^3[0-9][0-9]:(http://127[.]0[.]0[.]1:8765)?/login([?]|$) to_login;
+        ~^3[0-9][0-9]:(http://127[.]0[.]0[.]1:8765)?/user/auth-tokens/rotate([?]|$) to_rotation;
+        default $route;
+    }
     log_format diagnostic '$msec $request_time $status $bucket';
     access_log status.log diagnostic;
 '''
