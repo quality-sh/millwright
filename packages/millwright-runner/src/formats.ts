@@ -1,6 +1,6 @@
 import { stripVTControlCharacters } from 'node:util';
-import { mkdir, writeFile } from 'node:fs/promises';
-import { resolve, dirname, basename, relative } from 'node:path';
+import { writeReport } from './output.ts';
+import { resolve, basename, relative } from 'node:path';
 import { createRequire } from 'node:module';
 import type { Plan } from './plan.ts';
 import {
@@ -213,6 +213,5 @@ export async function publish(run: Run, name: string, file?: string) {
     console.log(text);
     return;
   }
-  await mkdir(dirname(file), { recursive: true });
-  await writeFile(file, text);
+  await writeReport(file, text);
 }

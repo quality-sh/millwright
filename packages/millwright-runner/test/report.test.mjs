@@ -93,6 +93,33 @@ test('rerun ownership survives a change in the worker temporary directory', t =>
   }
 });
 
+test('changing the child HOME does not hide generated scripts from the next run', t => {
+  const p=project(t);
+  p.write('a.spec.ts',`import {test} from '@playwright/test';
+    import {writeFileSync} from 'node:fs';
+    test('x',({},info)=>writeFileSync(info.outputPath('bundle.js'),'export default 42'));`);
+  for(let i=0;i<2;i++){
+    const r=p.run(['--reporter=list'],{HOME:mkdtempSync(resolve(p.cwd,'home-'))});
+    assert.equal(r.status,0,r.stderr+r.stdout);
+  }
+});
+
+test('unrelated files added alongside external output during a run are not runner artifacts', t => {
+  const p=project(t);
+  const dir=mkdtempSync(resolve('external-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const file=resolve(dir,'important.ts');
+  p.write('a.spec.ts',`import {test} from '@playwright/test';
+    import {writeFileSync} from 'node:fs';
+    test('x',()=>writeFileSync(${JSON.stringify(file)},'keep',{flag:'wx'}));`);
+  const first=p.run(['--output='+dir]);
+  assert.equal(first.status,0,first.stderr+first.stdout);
+  const second=p.run(['--output='+dir]);
+  assert.equal(second.status,1);
+  assert.match(second.stderr,/unrecognized files/);
+  assert.equal(p.read(file),'keep');
+});
+
 test('report files in a cleared external output root are recognized on rerun', t => {
   const p=project(t);
   const dir=mkdtempSync(resolve('external-'));

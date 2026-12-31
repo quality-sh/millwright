@@ -17,6 +17,7 @@ import {
   type Attachment,
 } from './dsl.ts';
 import { install, collect, CommonJS } from './loader.ts';
+import { ownedAttempt } from './output.ts';
 import { join, relative } from 'node:path';
 import { mkdir, mkdtemp, rm, rmdir } from 'node:fs/promises';
 import { exitedWorkers, isolateEnv, loadingEnv } from './isolation.ts';
@@ -240,7 +241,8 @@ class Slot {
   private async createOutput(info: ActiveTest) {
     checkPath(info.outputDir);
     info.createdOutput = !!(await mkdir(info.outputDir, { recursive: true, mode: 0o700 }));
-    if (info.createdOutput) parentPort?.postMessage({ createdOutput: info.outputDir });
+    if (info.createdOutput || await ownedAttempt(plan.configDir, info.outputDir))
+      parentPort?.postMessage({ ownedOutput: info.outputDir });
   }
   async execute(info: ActiveTest, { test, next }: Attempt) {
     this.last = info;

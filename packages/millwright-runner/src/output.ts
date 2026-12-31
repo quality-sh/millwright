@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, readFileSync } from 'node:fs';
 import { mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { tmpdir, userInfo } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { checkPath } from './dsl.ts';
 
@@ -29,7 +29,26 @@ function local(folders: string[], dir: string) {
   return folders.some(folder => dir.startsWith(folder + sep));
 }
 
-const cache = join(homedir(), '.cache', 'millwright', 'outputs');
+function cacheDirectory() {
+  try {
+    const home = userInfo().homedir;
+    const parent = join(home, '.cache');
+    accessSync(existsSync(parent) ? parent : home, constants.W_OK | constants.X_OK);
+    return join(parent, 'millwright', 'outputs');
+  } catch {
+    return join(tmpdir(), `millwright-output-${process.getuid?.() ?? 'user'}`);
+  }
+}
+
+const cache = cacheDirectory();
+const reports = new Map<string, string>();
+
+export async function writeReport(file: string, text: string) {
+  checkPath(file);
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, text);
+  reports.set(file, stamp(file));
+}
 
 function manifest(dir: string) {
   return join(cache, createHash('sha256').update(dir).digest('hex'));
@@ -55,36 +74,50 @@ async function remember(dir: string, stamps: string[]) {
   await rename(stage, manifest(dir));
 }
 
+function reportStamps(output: string, external: boolean) {
+  const stamps: string[] = [];
+  for (const [file, value] of reports) {
+    if (!file.startsWith(output + sep) || (!external && !sourceEntry(file))) continue;
+    stamps.push(value);
+    for (let dir = dirname(file); dir !== output; dir = dirname(dir)) stamps.push(stamp(dir));
+  }
+  return stamps;
+}
+
 export async function recordArtifacts(root: string, attempts: Set<string>, selected: Set<string>) {
   const folders = workspace(root);
   const groups = Map.groupBy(attempts, dir => dirname(dir));
-  for (const output of selected) {
-    if (!local(folders, output)) groups.set(output, [output]);
-  }
+  for (const output of selected) if (!groups.has(output)) groups.set(output, []);
   for (const [output, dirs] of groups) {
     const external = !local(folders, output);
-    const stamps: string[] = [];
+    const stamps = reportStamps(output, external);
     for (const dir of dirs) {
       if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue;
       checkPath(dir);
-      if (external && dir !== output) stamps.push(stamp(dir));
+      const before = stamps.length;
       for (const entry of await readdir(dir, { recursive: true, withFileTypes: true })) {
         if (external || sourceEntry(entry.name)) stamps.push(stamp(join(entry.parentPath, entry.name)));
       }
+      if (external || stamps.length !== before) stamps.push(stamp(dir));
     }
     await remember(output, stamps);
   }
 }
 
-async function validateDirectory(dir: string, generated: Set<string>, external: boolean) {
+async function recognized(dir: string, generated: Set<string>, external: boolean) {
   for (const entry of await readdir(dir, { recursive: true, withFileTypes: true })) {
     const { name, parentPath } = entry;
-    if (name === '.git' || name === 'node_modules')
-      throw Error(`The output directory contains project sources: ${dir}`);
+    if (name === '.git' || name === 'node_modules') return false;
     if (!external && !sourceEntry(name)) continue;
-    if (!generated.has(stamp(join(parentPath, name))))
-      throw Error(`The output directory contains ${external ? 'unrecognized files' : 'project sources'}: ${dir}`);
+    if (!generated.has(stamp(join(parentPath, name)))) return false;
   }
+  return true;
+}
+
+export async function ownedAttempt(root: string, dir: string) {
+  const output = dirname(dir);
+  const generated = history(output);
+  return generated.has(stamp(dir)) && recognized(dir, generated, !local(workspace(root), output));
 }
 
 export async function clearDirectories(root: string, selected: Set<string>, protectedPaths: string[]) {
@@ -101,7 +134,11 @@ export async function clearDirectories(root: string, selected: Set<string>, prot
     for (const stamp of history(dir)) generated.add(stamp);
     ready.push(dir);
   }
-  for (const dir of ready) await validateDirectory(dir, generated, !local(folders, dir));
+  for (const dir of ready) {
+    const external = !local(folders, dir);
+    if (!await recognized(dir, generated, external))
+      throw Error(`The output directory contains ${external ? 'unrecognized files' : 'project sources'}: ${dir}`);
+  }
   for (const dir of ready) {
     checkPath(dir);
     await rm(dir, { recursive: true, force: true });

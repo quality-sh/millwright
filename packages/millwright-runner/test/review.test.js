@@ -1136,6 +1136,20 @@ test('sibling and secondary project output roots start clean on a subsequent run
   }
 });
 
+test('a filtered dependency can refresh an artifact it generated on the prior run', t => {
+  const p = project(t, {
+    'playwright.config.ts':`export default {projects:[
+      {name:'main',dependencies:['setup'],outputDir:'main-out'}, {name:'setup',outputDir:'setup-out'}
+    ]};`,
+    'case.spec.ts':`import {test} from '@playwright/test';import {writeFileSync} from 'node:fs';
+      test('x',({},info)=>{if(info.project.name==='setup')writeFileSync(info.outputPath('bundle.js'),'42')});`,
+  });
+  for(const name of ['main','main','setup']) {
+    const r = p.run('--reporter=json','--project='+name);
+    assert.equal(r.code,0,JSON.stringify(r.errors));
+  }
+});
+
 test('a dependency cannot claim ownership of a preexisting attempt directory', t => {
   const p = project(t, {
     'playwright.config.ts':`export default {projects:[

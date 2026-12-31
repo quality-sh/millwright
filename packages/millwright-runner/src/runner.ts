@@ -2,12 +2,11 @@
 import { flags } from './flags.ts';
 import { service, stopServices } from './server.ts';
 import { spawnSync } from 'node:child_process';
-import { writeFile, mkdir } from 'node:fs/promises';
-import { checkPath, workerExit } from './dsl.ts';
+import { workerExit } from './dsl.ts';
 import { Worker } from 'node:worker_threads';
 import { join, relative, sep } from 'node:path';
 import { safeName, shortTitle } from './artifact-names.ts';
-import { recordArtifacts } from './output.ts';
+import { recordArtifacts, writeReport } from './output.ts';
 import { stripVTControlCharacters } from 'node:util';
 import { loadReporters, report } from './report.ts';
 import { diagnostic, formatted, testId, type Event, type Test } from './results.ts';
@@ -54,7 +53,7 @@ const inherited = new Map<string, NodeJS.ProcessEnv>();
 const produced = new Map<string, NodeJS.ProcessEnv>();
 type HostMessage =
   | { started: number }
-  | { createdOutput: string }
+  | { ownedOutput: string }
   | { project: string; produced: NodeJS.ProcessEnv }
   | { seq: number; result: Reply; error?: Error } | { launch: Launch } | { unowned: Error } | { event: Event };
 class Host {
@@ -67,8 +66,8 @@ class Host {
       argv: process.argv.slice(2), env,
     });
     this.thread.on('message', (message: HostMessage) => {
-      if ('createdOutput' in message) {
-        createdOutputs.add(message.createdOutput);
+      if ('ownedOutput' in message) {
+        ownedOutputs.add(message.ownedOutput);
         return;
       }
       if ('started' in message) {
@@ -234,7 +233,7 @@ function halt(job: Group, stop: () => boolean, limit: number, count: number) {
 }
 const projects = new Map<string, Plan['projects'][number]>();
 const outputs = new Map<string, number>();
-const createdOutputs = new Set<string>();
+const ownedOutputs = new Set<string>();
 const indices = new Map<number, { key: string; index: number }>();
 function retrySlot(job: Group, workers: number) {
   for (let slot = 0; slot < workers; slot++) {
@@ -360,7 +359,7 @@ async function run() {
   flush();
   if (plan.list && !plan.errors) return output.finish(hostErrors ? 1 : 0);
   const status = await runPlan(plan, output);
-  if (!plan.errors && !stopping) await recordArtifacts(plan.configDir, createdOutputs, config.outputs);
+  if (!plan.errors && !stopping) await recordArtifacts(plan.configDir, ownedOutputs, config.outputs);
   return status;
 }
 function configureProxy(plan: Plan) {
@@ -527,10 +526,8 @@ function runFailed(plan: Plan, tests: Test[], failures: number) {
 }
 async function saveLast(plan: Plan, tests: Test[], failed: boolean) {
   const last = join(plan.outputDir, '.last-run.json');
-  checkPath(last);
-  await mkdir(plan.outputDir, { recursive: true });
   const failedTests = tests.filter((t) => t.outcome() === 'unexpected').map((t) => t.id);
-  await writeFile(last, JSON.stringify({ status: failed ? 'failed' : 'passed', failedTests }));
+  await writeReport(last, JSON.stringify({ status: failed ? 'failed' : 'passed', failedTests }));
 }
 function unresolved(test: Test) {
   return test.results.length > 0 && !test.ok();
