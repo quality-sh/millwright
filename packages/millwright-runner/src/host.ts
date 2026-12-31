@@ -9,7 +9,6 @@ import {
   errorOf,
   Skip,
   type Suite,
-  type Use,
   type Spec,
   type Identity,
   type Status,
@@ -21,8 +20,8 @@ import { mkdir, mkdtemp, rm, rmdir } from 'node:fs/promises';
 import { isolateEnv, loadingEnv } from './isolation.ts';
 import { pool } from './client.ts';
 import { registerTestIds } from './test-ids.ts';
-import { Artifacts, Fixtures, Scope, fixtureScope } from './fixtures.ts';
-import { discover, initialize, finish, defaults, type Case, type Plan } from './plan.ts';
+import { Artifacts, Fixtures, Scope, fixtureScope, overridesFor } from './fixtures.ts';
+import { discover, initialize, finish, defaults, workerPlan, type Case, type Plan } from './plan.ts';
 
 export type Attempt = { id: Identity; test: Case; next: number };
 export type Outcome = {
@@ -41,14 +40,17 @@ export type Outcome = {
   duration?: number;
   bodyStart?: number;
   bodyEnd?: number;
+  interval?: [number, number];
 };
 export type Request =
-  | { kind: 'discover' | 'close' | 'resume' }
+  | { kind: 'discover' | 'close' | 'resume' | 'prepare' }
   | { kind: 'setup'; vars: NodeJS.ProcessEnv }
   | { kind: 'attempt'; attempt: Attempt };
-export type Reply = { kind: 'plan'; plan: Plan } | { kind: 'result'; outcome: Outcome } | { kind: 'closed' };
+export type Reply = { kind: 'plan'; plan: Plan } | { kind: 'result'; outcome: Outcome } | { kind: 'closed' }
+  | { kind: 'environment'; vars: NodeJS.ProcessEnv };
 const bodies = new Set<ActiveTest>();
 let peakOverlap = 0;
+let native = false;
 async function bounded(info: ActiveTest, task: () => Promise<void>) {
   const timeout = Promise.withResolvers<never>();
   const timer = setTimeout(
@@ -163,7 +165,7 @@ class Slot {
     }
   }
   async fixtures(info: ActiveTest, spec: Spec) {
-    const overrides = spec.suites.reduce<Use>((use, s) => ({ ...use, ...s.use }), {});
+    const overrides = overridesFor(spec);
     const configDefaults = defaults.get(info.project.id) ?? {};
     const fixtures = new Fixtures(this.scope, info, spec.definitions, configDefaults, overrides);
     info.project = { ...info.project, use: fixtures.options };
@@ -188,6 +190,7 @@ class Slot {
     info.setTimeout(test.timeout);
     let bodyStart: number | undefined;
     let bodyEnd: number | undefined;
+    let interval: [number, number] | undefined;
     const run = async () => {
       if (typeof fixtures.options.trace === 'function') throw Error('"trace" option cannot be a function');
       const { params } = await step('Before Hooks', 'hook', async () => {
@@ -202,6 +205,7 @@ class Slot {
       bodyStart = Date.now();
       bodies.add(info);
       peakOverlap = Math.max(peakOverlap, bodies.size);
+      if (native) interval = [performance.now(), 0];
       try {
         await spec.body(params, info);
         await new Promise<void>((r) => setImmediate(r));
@@ -213,6 +217,8 @@ class Slot {
     if (test.skip) {
       info.status = 'skipped';
       info.expectedStatus = 'skipped';
+      info.clearTimer();
+      await this.finishSuites(info, fixtures, next);
     } else {
       try {
         await Promise.race([run(), info.deadline.promise]);
@@ -221,6 +227,7 @@ class Slot {
       }
       bodyEnd = Date.now();
       bodies.delete(info);
+      if (interval) interval[1] = performance.now();
       info.clearTimer();
       info.teardownEnd = Date.now() + (info.timeout || 30000);
       await step('After Hooks', 'hook', async () => {
@@ -230,7 +237,6 @@ class Slot {
       });
     }
     info.clearTimer();
-    if (test.skip) await this.finishSuites(info, fixtures, next);
     if (info.status === 'passed' && info.expectedStatus === 'failed') {
       info.errors.push(Error('Expected to fail, but passed.'));
     }
@@ -246,6 +252,7 @@ class Slot {
       duration: info.duration,
       bodyStart,
       bodyEnd,
+      interval,
       expectedStatus: info.expectedStatus,
       errors: info.errors.map((e) => ({ message: e.message, stack: e.stack })),
       annotations: info.annotations,
@@ -280,6 +287,12 @@ async function handle(request: Request): Promise<Reply> {
   if (request.kind === 'setup') {
     Object.assign(process.env, request.vars);
     await initialize();
+    return { kind: 'environment', vars: { ...process.env } };
+  }
+  if (request.kind === 'prepare') {
+    native = true;
+    await registerTestIds();
+    plan = await workerPlan();
     return { kind: 'closed' };
   }
   if (request.kind !== 'attempt') {
@@ -325,7 +338,7 @@ function catalog(id: Identity, slot: Slot) {
     TEST_WORKER_INDEX: String(id.workerIndex),
     TEST_PARALLEL_INDEX: String(id.parallelIndex),
   });
-  return loadingEnv.run(slot.env, () => collect(id.file, id.workerIndex, slot.modules));
+  return loadingEnv.run(slot.env, () => collect(id.file, id.workerIndex, native ? null : slot.modules));
 }
 isolateEnv();
 for (const stream of ['stdout', 'stderr'] as const) {

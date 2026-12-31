@@ -49,13 +49,14 @@ function flush() {
 type HostMessage =
   { seq: number; result: Reply; error?: Error } | { launch: Launch } | { unowned: Error } | { event: Event };
 class Host {
-  thread = new Worker(new URL('./host.' + import.meta.url.split('.').at(-1), import.meta.url), {
-    argv: process.argv.slice(2),
-  });
+  thread: Worker;
   seq = 0;
   pending = new Map<number, PromiseWithResolvers<Reply>>();
   exited = false;
-  constructor() {
+  constructor(env?: NodeJS.ProcessEnv) {
+    this.thread = new Worker(new URL('./host.' + import.meta.url.split('.').at(-1), import.meta.url), {
+      argv: process.argv.slice(2), env,
+    });
     this.thread.on('message', (message: HostMessage) => {
       if ('event' in message) {
         receive(message.event);
@@ -112,6 +113,26 @@ class Host {
   }
 }
 let host: Host;
+let environment: NodeJS.ProcessEnv;
+const isolated = new Map<number, { index: number; host: Host }>();
+let separate = false;
+async function executionHost({ parallelIndex, workerIndex }: Identity) {
+  if (!separate) return host;
+  const previous = isolated.get(parallelIndex);
+  if (previous?.index === workerIndex) return previous.host;
+  await previous?.host.close();
+  const next = new Host({
+    ...environment, TEST_WORKER_INDEX: String(workerIndex), TEST_PARALLEL_INDEX: String(parallelIndex),
+  });
+  isolated.set(parallelIndex, { index: workerIndex, host: next });
+  await next.call({ kind: 'prepare' });
+  return next;
+}
+async function closeWorkers() {
+  const workers = [...isolated.values()];
+  await Promise.all(workers.map(w => w.host.close()));
+  isolated.clear();
+}
 let ready: Promise<Plan>;
 let stopping = false;
 function start(resume = false) {
@@ -130,7 +151,8 @@ async function execute(attempt: Attempt): Promise<Outcome> {
       start(true);
     }
     await ready;
-    const reply = await host.call({ kind: 'attempt', attempt });
+    const target = await executionHost(attempt.id);
+    const reply = await target.call({ kind: 'attempt', attempt });
     if (reply.kind !== 'result') {
       throw Error('Expected outcome');
     }
@@ -268,6 +290,13 @@ function configureProxy(plan: Plan) {
     env.MW_ASSET_PROXY = env.MW_PROXY_BINARY;
   }
 }
+async function setup(plan: Plan) {
+  const vars = {};
+  for (const server of [plan.webServer ?? []].flat()) await service(server, plan, vars);
+  const setup = await host.call({ kind: 'setup', vars });
+  if (setup.kind !== 'environment') throw Error('Expected worker environment');
+  environment = setup.vars;
+}
 async function runPlan(plan: Plan) {
   configureProxy(plan);
   for (const project of plan.projects) {
@@ -286,9 +315,7 @@ async function runPlan(plan: Plan) {
     setTimeout(() => terminate(1), plan.globalTimeout).unref();
   }
   try {
-    const vars = {};
-    for (const server of [plan.webServer ?? []].flat()) await service(server, plan, vars);
-    await host.call({ kind: 'setup', vars });
+    await setup(plan);
   } catch (e) {
     output.error({
       message: e instanceof Error ? e.message : String(e),
@@ -379,8 +406,11 @@ async function phases(plan: Plan, group: Parameters<typeof schedule>[1]) {
       failed.add(job.project);
       continue;
     }
-    if (await schedule({ ...plan, groups }, group, telemetry)) {
-      failed.add(job.project);
+    separate = groups.some(g => g.isolated);
+    try {
+      if (await schedule({ ...plan, groups }, group, telemetry)) failed.add(job.project);
+    } finally {
+      await closeWorkers();
     }
   }
 }
@@ -407,6 +437,7 @@ function terminate(code: number) {
   void Promise.allSettled([
     stopServices(),
     host?.thread.terminate(),
+    ...[...isolated.values()].map(w => w.host.thread.terminate()),
     supervisor.close(),
     reporter?.finish(1, true),
   ]).then(() => process.exit(code));

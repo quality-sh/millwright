@@ -278,13 +278,18 @@ export class CommonJS {
     }
   }
 }
-export const discoveryModules = new CommonJS();
-export async function collect(file: string, worker: number, modules = discoveryModules) {
+export function needsNativeCache(file: string) {
+  return /\.[c]?ts$/.test(file) && localSource(file)?.format === 'commonjs';
+}
+const discoveryModules = new CommonJS();
+export async function collect(file: string, worker: number, modules: CommonJS | null = discoveryModules) {
   const specs: Spec[] = [];
   const url = pathToFileURL(file);
-  url.searchParams.set('mw_slot', String(worker));
+  if (modules) url.searchParams.set('mw_slot', String(worker));
   await collection.run({ file, suites: [new Suite()], specs }, async () => {
-    if (commonJS(file)) {
+    if (needsNativeCache(file)) {
+      createRequire(file)(file);
+    } else if (modules && commonJS(file)) {
       modules.load(file);
     } else {
       await import(url.href);

@@ -12,7 +12,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { minimatch } from 'minimatch';
 import type { Spec, Use, Settings } from './dsl.ts';
-import { collect, source, configurePaths, affected } from './loader.ts';
+import { collect, source, configurePaths, affected, needsNativeCache } from './loader.ts';
 import { parameterErrors, workerProfiles } from './fixtures.ts';
 export type Case = ReturnType<typeof metadata> & {
   index: number;
@@ -26,6 +26,7 @@ export type Case = ReturnType<typeof metadata> & {
 };
 export type Group = {
   workerKey: string;
+  isolated: boolean;
   retry?: number;
   file: string;
   key: string;
@@ -340,6 +341,7 @@ function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], 
   function group(index: number, workerKey: string) {
     const g: Group = {
       workerKey,
+      isolated: false,
       file,
       key: `${id}:${relative(project.rootDir ?? process.cwd(), file)}#${repeat}:${index}`,
       tests: [],
@@ -369,6 +371,12 @@ function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], 
     const target = shared.get(key) ?? group(index, workerKey);
     if (!parallel || suite) shared.set(key, target);
     target.tests.push(testCase(index, spec, data, config, serial));
+  }
+  return isolateGroups(file, groups);
+}
+function isolateGroups(file: string, groups: Group[]) {
+  if (needsNativeCache(file) || groups.some(g => g.workerKey !== groups[0].workerKey)) {
+    for (const group of groups) group.isolated = true;
   }
   return groups;
 }
@@ -474,6 +482,11 @@ async function setup(config: object & Pick<Config, 'globalSetup' | 'globalTeardo
   }
 }
 export let initialize: () => Promise<void>;
+export async function workerPlan() {
+  const { root, config } = await configure();
+  for (const project of order(config)) defaults.set(project.id, projectUse(project, root));
+  return buildPlan([], root, config);
+}
 async function configure() {
   if (v.tsconfig && !existsSync(v.tsconfig)) throw Error(`--tsconfig "${v.tsconfig}" does not exist`);
   configurePaths(v.tsconfig);

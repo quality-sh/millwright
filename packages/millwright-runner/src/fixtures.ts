@@ -494,6 +494,12 @@ function tuple(value: unknown): value is [unknown, Flags] {
   return Array.isArray(value) && value.length === 2 && value[1] !== null && typeof value[1] === 'object';
 }
 const builtinDefinitions = new Map(Object.entries(builtins({})));
+export function overridesFor(spec: Spec) {
+  return spec.suites.reduce<Use>((use, s) => ({ ...use, ...s.use }), {});
+}
+function fixtureValue(definition: unknown) {
+  return tuple(definition) ? definition[0] : definition;
+}
 function workerFixture(name: string, first: unknown) {
   const definition = builtinDefinitions.has(name) ? builtinDefinitions.get(name) : first;
   return tuple(definition) && definition[1].scope === 'worker';
@@ -501,16 +507,14 @@ function workerFixture(name: string, first: unknown) {
 export function workerProfiles() {
   const identities = new Map<unknown, number>();
   function identity(definition: unknown) {
-    const value = tuple(definition) ? definition[0] : definition;
+    const value = fixtureValue(definition);
     if (!identities.has(value)) identities.set(value, identities.size);
     return identities.get(value)!;
   }
   return (spec: Spec) => {
     const layers = new Map(spec.definitions);
-    for (const suite of spec.suites) {
-      for (const [name, value] of Object.entries(suite.use)) {
-        layers.set(name, [...(layers.get(name) ?? []), value]);
-      }
+    for (const [name, value] of Object.entries(overridesFor(spec))) {
+      layers.set(name, [...(layers.get(name) ?? []), value]);
     }
     const profile = [];
     for (const name of [...layers.keys()].sort()) {
@@ -707,7 +711,7 @@ export class Fixtures {
     for (const [name, stack] of this.definitions) {
       const last = stack.at(-1);
       if (tuple(last) && last[1].scope === 'worker') {
-        profile.set(name, name === 'browser' ? stack.slice(1) : stack);
+        profile.set(name, (name === 'browser' ? stack.slice(1) : stack).map(fixtureValue));
       }
     }
     return { project: this.info.project.id, options: profile };

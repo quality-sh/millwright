@@ -741,6 +741,117 @@ test('worker fixture groups reuse compatible files and restart incompatible work
   ]);
 });
 
+test('concurrent worker profiles have independent globals, including during teardown', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {globalSetup:'./setup'}`,
+    'setup.ts': `import {appendFileSync} from 'node:fs';
+      export default () => {
+        appendFileSync('log','[');
+        process.env.SEED = 'ready';
+        return () => appendFileSync('log',']');
+      };`,
+    'a.test.ts': `import {test, expect} from '@playwright/test';
+      global.log = [];
+      for (const name of ['a','b']) {
+        const child = test.extend({owner:[async ({}, use) => {
+          global.log.push(name);
+          await use(name);
+          expect(global.log).toEqual([name,name]);
+        },{scope:'worker'}]});
+        child(name, async ({owner}) => {
+          expect(process.env.SEED).toBe('ready');
+          const channel = new BroadcastChannel('profiles');
+          try {
+            await new Promise(resolve => {
+              channel.onmessage = () => {channel.postMessage('ack'); resolve()};
+              channel.postMessage('ready');
+            });
+          } finally { channel.close(); }
+          globalThis.log.push(owner);
+          expect(global.log).toEqual([owner,owner]);
+        });
+      }`,
+  });
+  const r = p.run('--workers=2', '--reporter=json', '--timeout=4000');
+  assert.equal(r.code, 0, JSON.stringify([r.errors, r.results]));
+  assert.equal(r.peakOverlap, 2);
+  assert.equal(p.read('log'), '[]');
+});
+
+test('typed CommonJS and ESM share one native graph per worker, including aliases and packages', t => {
+  const spec = `const { test, expect, state } = require('./helper');
+    const title: string = 'owner';
+    test(title, async ({owner}, info) => {
+      expect(owner).toBe(info.workerIndex);
+      expect(state).toBe(require('alias').state);
+      expect(state).toBe(require(require.resolve('./helper.ts')).state);
+      expect(state).toBe((await import('./esm.mjs')).state);
+      expect(state).toBe((await import('./helper.ts')).default.state);
+      expect(state.starts).toBe(1);
+      expect(globalThis.owner).toBe(owner);
+      expect(require('plugin').owner()).toBe(owner);
+      expect(require('plugin').state).toBe(state);
+    });`;
+  const p = project(t, {
+    'package.json':'{}',
+    'tsconfig.json':`{"compilerOptions":{"paths":{"alias":["./helper.ts"]}}}`,
+    'node_modules/plugin/index.js':`module.exports={assign:value=>{owner=value},owner:()=>global.owner,state:global.state};`,
+    'helper.ts': `const { test: base, expect } = require('@playwright/test');
+      const state = global.state = {starts:0};
+      const test = base.extend({
+        owner: [async ({},use,info) => {
+          state.starts++;
+          require('plugin').assign(info.workerIndex);
+          const port = new BroadcastChannel('typed-commonjs');
+          try {
+            await new Promise(resolve => {
+              port.onmessage = () => {port.postMessage('ack');resolve()};
+              port.postMessage('ready');
+            });
+          } finally {port.close()}
+          await use(info.workerIndex);
+        },{scope:'worker'}]
+      });
+      module.exports = {test, expect, state};`,
+    'esm.mjs': `import helper from './helper.ts';export const state = helper.state;`,
+    'a.test.ts': spec,
+    'b.test.ts': spec,
+    'c.test.ts': spec,
+  });
+  const r = p.run('--workers=2', '--reporter=json', '--timeout=4000');
+  assert.equal(r.code, 0, JSON.stringify([r.errors,r.results]));
+  assert.deepEqual(r.results.map(t => t.status), ['passed','passed','passed']);
+  assert.equal(new Set(r.results.map(t => t.workerIndex)).size, 2);
+});
+
+test('matching nested use settings keep one effective worker profile', t => {
+  const p = project(t, {
+    'a.test.ts': `import {test} from '@playwright/test';
+      test.use({trace:'off'});
+      test('a', () => {});
+      test.describe('nested', () => {
+        test.use({trace:'off'});
+        test('b', () => {});
+      });`,
+  });
+  const r = p.run('--workers=2', '--reporter=json');
+  assert.deepEqual(r.results.map(t => t.workerIndex), [0,0]);
+});
+
+test('worker fixture identity follows the factory even when separate extensions have different flags', t => {
+  const p = project(t, {
+    'a.test.ts': `import {test, expect} from '@playwright/test';
+      let count = 0;
+      const shared = async ({},use) => use(++count);
+      for (const auto of [false,true]) {
+        const child = test.extend({value:[shared,{scope:'worker',auto}]});
+        child(String(auto), ({value}) => expect(value).toBe(1));
+      }`,
+  });
+  const r = p.run('--workers=1', '--reporter=json');
+  assert.deepEqual(r.results.map(t => [t.workerIndex,t.status]), [[0,'passed'],[0,'passed']]);
+});
+
 test('parallel siblings do not join an earlier default group with the same fixtures', t => {
   const p = project(t, {
     'a.test.ts': `import {test} from '@playwright/test';
@@ -843,6 +954,7 @@ test('host restart resumes without running global setup again', (t) => {
     ['failed', 'passed'],
   );
   assert.equal(p.read('log'), 'setup');
+  assert.equal(r.peakOverlap, 1);
 });
 test('early abort closes still-open suites', (t) => {
   const p = project(t, {
