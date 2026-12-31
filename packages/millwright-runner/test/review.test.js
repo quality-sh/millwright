@@ -485,6 +485,22 @@ test('unrelated', ({missing})=>{});`,
   }
 });
 
+test('fixture option getters run in layer order once per registration in a shared pool', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base} from '@playwright/test';
+      let calls=0;
+      const shared=[0,{get box(){++calls;return false}}];
+      const test=base.extend({a:0,b:shared,c:shared}).extend({
+        a:[0,{get box(){if(calls!==2) throw Error('count '+calls);return false}}],
+      });
+      test('first',()=>{});
+      test('second',()=>{});`,
+  });
+  const r = spawnSync(process.execPath, [resolve('src/runner.ts'),'--list'], {cwd:p.cwd,encoding:'utf8',timeout:20000});
+  assert.equal(r.status, 0, r.stderr+r.stdout);
+  assert.match(r.stdout, /first[\s\S]*second/);
+});
+
 // @provenance verification: examples
 // @provenance rule: rule_mw_error_locations
 test('fixture parameter errors stop discovery before any test and report each declaration', t => {
