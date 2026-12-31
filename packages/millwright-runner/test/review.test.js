@@ -283,6 +283,21 @@ test('repeated test.use registrations distinguish worker pools even after an opt
   assert.deepEqual(r.results.map(a=>[a.title,a.status,a.workerIndex]),[['a','passed',0],['b','passed',1]]);
 });
 
+test('test.use in beforeAll reports the invalid call at the hook source', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+test.beforeAll(()=>{
+  test.use({});
+});
+test('a',()=>{});`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.equal(r.code,1);
+  const {error} = r.results[0];
+  assert.match(error.message,/Playwright Test did not expect test\.use\(\) to be called here\./);
+  assert.deepEqual(error.location,{file:resolve(p.cwd,'case.spec.ts'),line:3,column:8});
+});
+
 test('a test.use factory can wrap the preceding test.use registration', t => {
   const p = project(t, {
     'case.spec.js': `import {test as base,expect} from '@playwright/test';

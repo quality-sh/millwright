@@ -651,6 +651,15 @@ function define(layers: FixtureLayer[]) {
       }
     },
     use(options: Use) {
+      if (!collection.getStore()) throw Error([
+        'Playwright Test did not expect test.use() to be called here.',
+        'Most common reasons include:',
+        '- You are calling test.use() in a configuration file.',
+        '- You are calling test.use() in a file that is imported by the configuration file.',
+        '- You have two different versions of @playwright/test. This usually happens',
+        '  when one of the dependencies in your package.json depends on @playwright/test.',
+        '- You are calling test.use() from an async test.describe() block. Only sync ones are supported.',
+      ].join('\n'));
       suite().useLayers.push({source:options,site:caller()});
     },
     beforeEach: hook('beforeEach'),
