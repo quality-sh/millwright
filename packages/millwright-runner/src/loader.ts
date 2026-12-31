@@ -315,8 +315,11 @@ function linkedSubpath(file: string, name: string) {
   if (parts.length <= depth || /[:#?\\]/.test(name) || parts.some(part => !part || part === '.' || part === '..')) return;
   const root = linkedPackage(file, parts.slice(0, depth).join('/'));
   if (!root) return;
-  const path = resolve(root, ...parts.slice(depth)) + '.ts';
-  if (statSync(path, { throwIfNoEntry: false })?.isFile()) return realpathSync(path);
+  const base = resolve(root, ...parts.slice(depth));
+  for (const ext of ['.js', '.json', '.node', '.ts']) {
+    const path = base + ext;
+    if (statSync(path, { throwIfNoEntry: false })?.isFile()) return realpathSync(path);
+  }
 }
 function missingImport(file: string, name: string, require: boolean) {
   if (!require) {
@@ -327,7 +330,12 @@ function missingImport(file: string, name: string, require: boolean) {
     if (!require) createRequire(file).resolve(name);
     return;
   }
-  const linked = linkedSubpath(file, name);
+  let linked;
+  try {
+    linked = linkedSubpath(file, name);
+  } catch {
+    return;
+  }
   if (linked) {
     linkedModules.add(linked);
     track(file, linked, name);

@@ -1351,6 +1351,39 @@ test('CommonJS entry imports are checked after file selection and before grep', 
   assert.equal(r.errors[0].message,'Error: test file "a.spec.cjs" should not import test file "b.spec.cjs"');
 });
 
+test('a dangling workspace link preserves the native missing module error', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'node_modules/.keep':'',
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      test('missing',()=>{
+        expect(()=>require('broken/sub')).toThrow(/Cannot find module 'broken\\/sub'/);
+      });`,
+  });
+  symlinkSync(resolve(p.cwd,'gone'),resolve(p.cwd,'node_modules/broken'),'dir');
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify([r.errors,r.results]));
+  assert.equal(r.results.length,1);
+});
+
+test('workspace imports prefer a JavaScript file over a same-name TypeScript file', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'node_modules/.keep':'',
+    'library/package.json':'{"name":"library"}',
+    'library/value.js':'exports.answer=0;',
+    'library/value.ts':'export const answer=42;',
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      import {answer} from 'library/value';
+      test('not the TS implementation',()=>expect(answer).toBe(42));`,
+  });
+  symlinkSync(resolve(p.cwd,'library'),resolve(p.cwd,'node_modules/library'),'dir');
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,1);
+  assert.equal(r.results[0].status,'failed');
+  assert.match(r.results[0].errors[0].message,/Received:.*0/);
+});
+
 test('CommonJS loads chained workspace TypeScript subpaths through real package links', t => {
   const p = project(t, {
     'package.json':'{}',
