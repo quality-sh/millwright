@@ -384,15 +384,21 @@ export type Spec = {
   layers: FixtureLayer[];
   overrides?: Use;
 };
-export function overridesFor(spec: Spec, validate?: (layers: FixtureLayer[]) => void) {
+export type FixtureList = Iterable<FixtureLayer>;
+export function overridesFor(spec: Spec, validate?: (layers: FixtureList) => void) {
   if (spec.overrides) return spec.overrides;
   const entries: [string, unknown][] = [];
+  function* registrations(suite: Suite) {
+    for (const {source,site} of suite.useLayers) {
+      const layer = locatedFixtures(source, site);
+      entries.push(...layer.entries);
+      yield layer;
+    }
+  }
   for (const suite of spec.suites) {
     if (!suite.useLayers.length) continue;
-    const layers = suite.useLayers.map(({source,site}) => locatedFixtures(source, site));
-    if (validate) validate(layers);
-    else for (const layer of layers) Object.values(layer.source);
-    for (const layer of layers) entries.push(...layer.entries);
+    if (validate) validate(registrations(suite));
+    else for (const layer of registrations(suite)) Object.values(layer.source);
   }
   return spec.overrides = Object.fromEntries(entries);
 }

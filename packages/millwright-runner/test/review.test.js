@@ -493,6 +493,18 @@ test('test.use reads each getter for registration and option selection per test'
   assert.deepEqual(r.results.map(t=>t.status),['passed','passed']);
 });
 
+test('each test.use layer completes option selection before the next getter', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+      let n=0;
+      test.use({get a(){return ++n}});
+      test.use({get b(){if(n!==2)throw Error('order');return 0}});
+      test('valid',()=>{});`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+});
+
 test('a shared factory has only one parameter diagnostic across registrations', t => {
   const p = project(t, {
     'case.spec.ts': `import {test as base} from '@playwright/test';
