@@ -165,7 +165,7 @@ class Slot {
   }
   async fixtures(info: ActiveTest, spec: Spec) {
     const overrides = spec.suites.reduce<Use>((use, s) => ({ ...use, ...s.use }), {});
-    const configDefaults = defaults.get(info.project.name) ?? {};
+    const configDefaults = defaults.get(info.project.id) ?? {};
     const fixtures = new Fixtures(this.scope, info, spec.definitions, configDefaults, overrides);
     info.project = { ...info.project, use: fixtures.options };
     if (this.scope.disconnected() || !isDeepStrictEqual(this.previous?.workerProfile(), fixtures.workerProfile())) {

@@ -34,6 +34,73 @@ function project(t, files) {
 }
 // @provenance verification: examples
 // @provenance rule: rule_mw_virtual_artifact_scoping
+test('duplicate project labels preserve options, test IDs and filtered report identities', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default { projects: [
+      {name:'web', use:{locale:'fr'}}, {name:'web', use:{locale:'de'}},
+      {name:'web1', use:{locale:'it'}}, {use:{locale:'es'}}, {use:{locale:'pt'}}
+    ] }`,
+    'a.spec.ts': `import {test} from '@playwright/test';
+      import {appendFileSync} from 'node:fs';
+      test('same title', ({locale}, info) => {
+        appendFileSync('seen', JSON.stringify([info.project.name, locale, info.testId])+'\\n');
+      });`,
+  });
+  const run = (...args) => {
+    const r = p.run('--reporter=json', '--workers=1', ...args);
+    assert.equal(r.code, 0, JSON.stringify(r.errors));
+    return r.suites[0].specs[0].tests.map(item => [item.projectName, item.projectId]);
+  };
+  const projects = [['web', 'web'], ['web', 'web1'], ['web1', 'web11'], ['', ''], ['', '1']];
+  assert.deepEqual(run(), projects);
+  assert.deepEqual(run('--project=WEB'), projects.slice(0, 2));
+  assert.deepEqual(run('--project=web1'), projects.slice(2, 3));
+  const seen = p.read('seen').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(seen.map(row => row.slice(0, 2)), [
+    ['web','fr'], ['web','de'], ['web1','it'], ['','es'], ['','pt'], ['web','fr'], ['web','de'], ['web1','it'],
+  ]);
+  assert.equal(new Set(seen.map(row => row[2])).size, 5);
+  assert.deepEqual(seen.slice(5), seen.slice(0, 3));
+});
+
+test('dependency and teardown references require a unique project name', t => {
+  for (const reference of ["dependencies:['shared']", "teardown:'shared'"]) {
+    const p = project(t, {
+      'playwright.config.ts': `export default {projects:[
+        {name:'shared'}, {name:'shared'}, {name:'other', ${reference}}
+      ]}`,
+      'a.spec.ts': `import {test} from '@playwright/test'; test('never', () => {});`,
+    });
+    for (const args of [[], ['--no-deps']]) {
+      const report = p.run('--reporter=json', ...args);
+      assert.equal(report.code, 1);
+      assert.equal(report.results.length, 0);
+      assert.match(report.errors[0].message, /should have unique names, reading shared/);
+    }
+  }
+});
+
+test('teardown projects cannot be dependency sources or targets', t => {
+  for (const [name, message] of [
+    ['B', 'Teardown project B must not have dependencies'],
+    ['C', 'Project C must not depend on a teardown project B'],
+  ]) {
+    const p = project(t, {
+      'playwright.config.ts': `export default {projects:[
+        {name:'A', teardown:'B'}, {name:'B', dependencies:${name === 'B' ? "['C']" : '[]'}},
+        {name:'C', dependencies:${name === 'C' ? "['B']" : '[]'}}
+      ]}`,
+      'a.spec.ts': `import {test} from '@playwright/test'; test('never', () => {});`,
+    });
+    const report = p.run('--reporter=json', '--project=A');
+    assert.equal(report.code, 1);
+    assert.equal(report.results.length, 0);
+    assert.ok(report.errors[0].message.includes(message));
+  }
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_artifact_scoping
 test('concurrent test ID settings stay local to each worker across hooks and nested locators', t => {
   const p = project(t, {
     'playwright.config.ts': `export default {

@@ -72,7 +72,7 @@ function testRow(t: Test) {
     timeout: t.timeout,
     annotations: t.annotations,
     expectedStatus: t.expectedStatus,
-    projectId: t.projectName,
+    projectId: t.projectId,
     projectName: t.projectName,
     results: t.results.map(result),
     status: t.outcome(),

@@ -324,7 +324,8 @@ function testCase(index: number, spec: Spec, data: ReturnType<typeof metadata>, 
     fail: spec.suites.some((s) => s.fail),
   };
 }
-type Job = { file: string; project: Project; phase: number; repeat: number; lines: number[] };
+type IdentifiedProject = Project & { name: string; id: string };
+type Job = { file: string; project: IdentifiedProject; phase: number; repeat: number; lines: number[] };
 function parallelized(project: Project, spec: Spec) {
   return project.fullyParallel || v['fully-parallel'] || spec.suites.some((s) => s.settings.mode === 'parallel');
 }
@@ -333,15 +334,15 @@ function prerequisite(project: Project) {
 }
 function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], focused: boolean) {
   const groups: Group[] = [];
-  const name = project.name ?? '';
+  const { id } = project;
   const serials = new Map<object, Group>();
   let normal: Group | undefined;
   function group(index: number) {
     const g: Group = {
       file,
-      key: `${name}:${relative(project.rootDir ?? process.cwd(), file)}#${repeat}:${index}`,
+      key: `${id}:${relative(project.rootDir ?? process.cwd(), file)}#${repeat}:${index}`,
       tests: [],
-      project: name,
+      project: id,
       phase,
       cleanup: !!project.cleanup,
       repeat,
@@ -375,39 +376,66 @@ function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], 
   }
   return groups;
 }
+function identified(config: Config): IdentifiedProject[] {
+  const used = new Set<string>();
+  return (config.projects ?? [{}]).map(p => {
+    const name = p.name ?? '';
+    let id = name;
+    for (let n = 1; used.has(id); n++) id = name + n;
+    used.add(id);
+    return { ...p, name, id };
+  });
+}
+function linkedProjects(config: Config) {
+  const projects = identified(config);
+  const named = Map.groupBy(projects, p => p.name);
+  function reference(owner: string, name: string, kind: 'dependencies' | 'teardowns') {
+    const matches = named.get(name);
+    const relation = kind === 'dependencies' ? 'depends on unknown project' : 'has unknown teardown project';
+    if (!matches) throw Error(`Project '${owner}' ${relation} '${name}'`);
+    if (matches.length !== 1) throw Error(`Project ${kind} should have unique names, reading ${name}`);
+    return matches[0].id;
+  }
+  const teardownNames = new Set(projects.flatMap(p => p.teardown ? [p.teardown] : []));
+  return projects.map(p => {
+    const dependencies = p.dependencies?.map(name => reference(p.name, name, 'dependencies')) ?? [];
+    const teardown = p.teardown ? reference(p.name, p.teardown, 'teardowns') : undefined;
+    if (teardownNames.has(p.name) && dependencies.length)
+      throw Error(`Teardown project ${p.name} must not have dependencies`);
+    const invalid = p.dependencies?.find(name => teardownNames.has(name));
+    if (invalid) throw Error(`Project ${p.name} must not depend on a teardown project ${invalid}`);
+    return v['no-deps'] ? { ...p, dependencies: [], teardown: undefined } : { ...p, dependencies, teardown };
+  });
+}
 function order(config: Config) {
-  const projects = (config.projects ?? [{}]).map((p) =>
-    v['no-deps'] ? { ...p, dependencies: [], teardown: undefined } : p,
-  );
-  const sorted = new Map<string, Project>();
+  const projects = linkedProjects(config);
+  const sorted = new Map<string, IdentifiedProject>();
   const teardown = new Set<string>();
-  function add(name: string, stack: string[]) {
-    if (stack.includes(name)) {
-      throw Error(`Circular dependency detected between projects: ${[...stack, name].join(' -> ')}`);
+  function add(id: string, stack: string[]) {
+    if (stack.includes(id)) {
+      throw Error(`Circular dependency detected between projects: ${[...stack, id].join(' -> ')}`);
     }
-    if (sorted.has(name)) {
+    if (sorted.has(id)) {
       return;
     }
-    const p = projects.find((p) => (p.name ?? '') === name);
-    if (!p) {
-      throw Error('Unknown project ' + name);
-    }
+    const p = projects.find(p => p.id === id)!;
     for (const dep of p.dependencies ?? []) {
-      add(dep, [...stack, name]);
+      add(dep, [...stack, id]);
     }
-    sorted.set(name, { ...config, ...p, use: { ...config.use, ...p.use } });
+    sorted.set(id, { ...config, ...p, use: { ...config.use, ...p.use } });
     if (p.teardown) {
       teardown.add(p.teardown);
     }
   }
-  const names = projects.map((p) => p.name ?? '');
+  const names = projects.map(p => p.name);
   const missing: string[] = [];
-  for (const pattern of v.project ?? names) {
-    const matched = names.filter((name) => name === pattern || minimatch(name, pattern, { nocase: true }));
+  if (!v.project) projects.forEach(p => add(p.id, []));
+  for (const pattern of v.project ?? []) {
+    const matched = projects.filter(({ name }) => name === pattern || minimatch(name, pattern, { nocase: true }));
     if (!matched.length) {
       if (!pattern.includes('*')) missing.push(pattern);
     }
-    matched.forEach((name) => add(name, []));
+    matched.forEach(p => add(p.id, []));
   }
   const quote = (items: string[]) => items.map((name) => JSON.stringify(name)).join(', ');
   if (missing.length || (!sorted.size && v.project)) {
@@ -421,8 +449,8 @@ function order(config: Config) {
   const deps = new Set([...sorted.values()].flatMap((p) => p.dependencies ?? []));
   return [...sorted.values()].map((p) => ({
     ...p,
-    dependency: deps.has(p.name ?? ''),
-    cleanup: teardown.has(p.name ?? ''),
+    dependency: deps.has(p.id),
+    cleanup: teardown.has(p.id),
   }));
 }
 async function hook(root: string, path: string) {
@@ -461,7 +489,7 @@ async function configure() {
     ...config,
     argv: process.argv,
     webServer: Array.isArray(config.webServer) ? null : config.webServer,
-    projects: (config.projects ?? [{}]).map((p) => ({
+    projects: identified(config).map((p) => ({
       ...projectInfo(root, config, p),
       use: { ...config.use, ...p.use },
     })),
@@ -542,7 +570,7 @@ async function jobsFor(config: Config, root: string, initial: Map<string, Spec[]
   for (const [phase, project] of order(config).entries()) {
     project.rootDir = projectPaths(config, root).testDir;
     const cwd = resolve(root, project.testDir ?? '.');
-    defaults.set(project.name ?? '', projectUse(project, root));
+    defaults.set(project.id, projectUse(project, root));
     for (const file of await filesFor(project, cwd)) {
       if (!initial.has(file)) {
         initial.set(file, await collect(file, -1));
@@ -562,14 +590,14 @@ function changedJobs(jobs: Job[], changed: Set<string>) {
   const dependencies = new Set(selected.flatMap((job) => job.project.dependencies ?? []));
   const active = new Set(selected);
   for (const job of jobs.toReversed()) {
-    if (active.has(job) || dependencies.has(job.project.name ?? '')) {
+    if (active.has(job) || dependencies.has(job.project.id)) {
       if (job.project.teardown) {
         dependencies.add(job.project.teardown);
       }
       job.project.dependencies?.forEach((name) => dependencies.add(name));
     }
   }
-  return jobs.filter((job) => active.has(job) || dependencies.has(job.project.name ?? ''));
+  return jobs.filter((job) => active.has(job) || dependencies.has(job.project.id));
 }
 function changes(cwd: string, ref: string) {
   const git = (...args: string[]) =>
@@ -658,7 +686,7 @@ function needsSelectorIsolation(groups: Group[], initial: Map<string, Spec[]>) {
 }
 export async function loadWorkerOptions() {
   const { config, root } = await configure();
-  for (const project of order(config)) defaults.set(project.name ?? '', projectUse(project, root));
+  for (const project of order(config)) defaults.set(project.id, projectUse(project, root));
 }
 async function collectPlan(config: Config, root: string) {
   const initial = new Map<string, Spec[]>();
@@ -697,12 +725,11 @@ function snapshotSettings(project: Project, root: string) {
 function projectURL(p: Project, config: Config) {
   return p.use?.baseURL ?? config.use?.baseURL;
 }
-function projectInfo(root: string, config: Config, p: Project) {
+function projectInfo(root: string, config: Config, p: IdentifiedProject) {
   const project = { ...config, ...p };
-  const name = project.name ?? '';
   return {
-    name,
-    id: name,
+    name: p.name,
+    id: p.id,
     baseURL: projectURL(p, config),
     ...snapshotSettings(project, root),
     metadata: project.metadata ?? {},
@@ -724,7 +751,7 @@ function buildPlan(groups: Group[], root: string, config: Config): Plan {
     webServer: config.webServer,
     preserveOutput: config.preserveOutput,
     quiet: !!v.quiet,
-    projects: (config.projects ?? [{}]).map((p) => projectInfo(root, config, p)),
+    projects: identified(config).map((p) => projectInfo(root, config, p)),
     groups,
     list: !!v.list,
     workers: workers(v.workers ?? config.workers ?? 1),

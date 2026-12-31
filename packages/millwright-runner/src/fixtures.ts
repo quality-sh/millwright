@@ -627,7 +627,7 @@ export class Fixtures {
         profile.set(name, name === 'browser' ? stack.slice(1) : stack);
       }
     }
-    return { project: this.info.project.name, options: profile };
+    return { project: this.info.project.id, options: profile };
   }
   registration(name: string, value: unknown, previous: unknown, defined: boolean) {
     const scope = tuple(previous) ? (previous[1].scope ?? 'test') : 'test';

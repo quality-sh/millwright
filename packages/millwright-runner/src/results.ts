@@ -116,8 +116,8 @@ export class Suite {
   allTests(): Test[] {
     return this.entries.flatMap((e) => (e instanceof Suite ? e.allTests() : [e]));
   }
-  child(title: string, type: string, location?: Location) {
-    const key = JSON.stringify([title, location?.line, location?.column]);
+  child(title: string, type: string, location?: Location, identity = title) {
+    const key = JSON.stringify([identity, location?.line, location?.column]);
     let child = this.#children.get(key);
     if (!child) {
       child = new Suite(title, type, this, location);
@@ -131,7 +131,7 @@ export class Suite {
 export interface Test extends Pick<Case, 'title' | 'retries' | 'timeout' | 'tags' | 'annotations'> {}
 export function testId(g: Group, t: Case) {
   return createHash('sha1')
-    .update(JSON.stringify([t.titlePath, g.repeat, t.index]))
+    .update(JSON.stringify([[g.project, ...t.titlePath.slice(1)], g.repeat, t.index]))
     .digest('hex');
 }
 export class Test {
@@ -142,11 +142,13 @@ export class Test {
   expectedStatus: Status = 'passed';
   repeatEachIndex: number;
   projectName: string;
+  projectId: string;
   constructor(parent: Suite, g: Group, t: Case) {
     this.parent = parent;
     this.location = { file: g.file, line: t.line, column: t.column };
     this.id = testId(g, t);
-    this.projectName = g.project;
+    this.projectId = g.project;
+    this.projectName = t.titlePath[0];
     this.repeatEachIndex = g.repeat;
     const { title, retries, timeout, tags, annotations } = t;
     Object.assign(this, { title, retries, timeout, tags, annotations });
@@ -183,7 +185,7 @@ export function catalog(plan: Plan) {
   const suite = new Suite();
   const tests = new Map<Case, Test>();
   for (const g of plan.groups) {
-    const project = suite.child(g.project, 'project');
+    const project = suite.child(g.tests[0].titlePath[0], 'project', undefined, g.project);
     const file = project.child(g.tests[0].titlePath[1], 'file', { file: g.file, line: 0, column: 0 });
     for (const t of g.tests) {
       const parent = t.parents.reduce(

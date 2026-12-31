@@ -296,7 +296,7 @@ function configureProxy(plan: Plan) {
 async function runPlan(plan: Plan) {
   configureProxy(plan);
   for (const project of plan.projects) {
-    projects.set(project.name, project);
+    projects.set(project.id, project);
   }
   const output = (reporter = await report(plan));
   flush();
