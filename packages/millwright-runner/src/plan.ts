@@ -780,8 +780,8 @@ export async function discover(): Promise<Plan> {
   let config: Config = {},
     root = process.cwd();
   try {
-    shardWeights = parseWeights(process.env.PWTEST_SHARD_WEIGHTS);
     ({ config, root } = await configure());
+    shardWeights = parseWeights(process.env.PWTEST_SHARD_WEIGHTS);
     if (v['repeat-each'] !== undefined) count(v['repeat-each']);
     include = readList(v['test-list']);
     exclude = readList(v['test-list-invert']);

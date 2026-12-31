@@ -40,6 +40,17 @@ test('weighted shards allocate remainder to early shards and keep sequential gro
   assert.deepEqual(selected('1/2','0:1'),[]);
 });
 
+test('shard weights are captured after config and before test file evaluation', t => {
+  const p = project(t);
+  p.write('playwright.config.ts', `process.env.PWTEST_SHARD_WEIGHTS='1:1';export default {};`);
+  for (const name of ['a','b']) p.write(name+'.spec.ts', `import {test} from '@playwright/test';
+    process.env.PWTEST_SHARD_WEIGHTS='0:1';
+    test('${name}',()=>{});`);
+  const run = p.run(['--workers=1','--reporter=json','--shard=1/2'],{PWTEST_SHARD_WEIGHTS:'0:1'});
+  assert.equal(run.status,0,run.stderr);
+  assert.deepEqual(read(run.stdout).results.map(a=>a.title),['a']);
+});
+
 test('invalid shard weights cannot start a test', t => {
   const p = project(t);
   p.write('a.spec.ts',`import {test} from '@playwright/test';test('body',()=>console.log('ran body'));`);
