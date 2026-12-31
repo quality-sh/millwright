@@ -63,6 +63,9 @@ export class TeardownBudget {
   get exhausted() {
     return this.limit > 0 && this.elapsed >= this.limit;
   }
+  slow() {
+    this.setTimeout(this.limit * 3);
+  }
   setTimeout(ms: number) {
     this.limit = ms;
     this.rearm?.();
@@ -178,7 +181,8 @@ export class ActiveTest {
   slow(condition = true) {
     if (condition && !this.slowed) {
       this.slowed = true;
-      this.setTimeout(this.timeout * 3);
+      if (this.teardown && !this.separate) this.teardown.slow();
+      else this.setTimeout(this.timeout * 3);
     }
   }
   fail(condition = true) {

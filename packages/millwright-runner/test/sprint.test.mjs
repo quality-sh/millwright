@@ -256,6 +256,14 @@ test('beforeAll slow survives nested fixture budgets', (t) => {
   const p = project(t, `test.beforeAll(()=>test.slow());test('slow',({},i)=>expect(i.timeout).toBe(3000))`);
   assert.equal(p.run('--timeout=1000').code, 0);
 });
+test('slow in afterEach triples the active teardown timeout', t => {
+  const p = project(t, `test.afterEach(()=>{test.slow();return new Promise(()=>{})});
+    test('case',()=>test.setTimeout(50));`);
+  const r = p.run('--timeout=300');
+  assert.equal(r.results[0].status,'timedOut');
+  assert.deepEqual(r.results[0].errors,[{message:'Test timeout of 900ms exceeded while running "afterEach" hook.'}]);
+});
+
 test('zero test timeout leaves teardown unlimited', async (t) => {
   const { info } = project(t);
   const scope = new Scope();
