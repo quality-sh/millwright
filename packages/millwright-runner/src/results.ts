@@ -184,10 +184,13 @@ export class Test {
 export function catalog(plan: Plan) {
   const suite = new Suite();
   const tests = new Map<Case, Test>();
-  for (const g of plan.groups) {
-    const project = suite.child(g.tests[0].titlePath[0], 'project', undefined, g.project);
-    const file = project.child(g.tests[0].titlePath[1], 'file', { file: g.file, line: 0, column: 0 });
-    for (const t of g.tests) {
+  const files = Map.groupBy(plan.groups, g => JSON.stringify([g.project, g.file, g.repeat]));
+  for (const groups of files.values()) {
+    const first = groups[0];
+    const project = suite.child(first.tests[0].titlePath[0], 'project', undefined, first.project);
+    const file = project.child(first.tests[0].titlePath[1], 'file', { file: first.file, line: 0, column: 0 });
+    const cases = groups.flatMap(g => g.tests.map(t => ({g, t})));
+    for (const {g, t} of cases.sort((a,b) => a.t.index - b.t.index)) {
       const parent = t.parents.reduce(
         (s, p) => s.child(p.title, 'describe', { file: g.file, line: p.line, column: p.column }),
         file,

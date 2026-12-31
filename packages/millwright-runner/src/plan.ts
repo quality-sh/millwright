@@ -349,7 +349,7 @@ function batchHooks(groups: Group[], parallelism: number) {
   });
 }
 function groupedSelection(groups: Group[], config: Config) {
-  const total = v.shard ? Number(v.shard.split('/')[1]) : config.shard?.total;
+  const total = count(v.shard?.split('/')[1] ?? config.shard?.total ?? 0);
   const selected = shard(total && total > 0 ? batchHooks(groups, total) : groups, config);
   return batchHooks(selected, workers(v.workers ?? config.workers ?? 1));
 }
