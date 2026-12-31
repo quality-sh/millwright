@@ -357,13 +357,11 @@ function groupedSelection(groups: Group[], projects: IdentifiedProject[], config
   return batchHooks(selected, workers(v.workers ?? config.workers ?? 1));
 }
 function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], focused: boolean, profile: (spec: Spec) => string) {
-  const groups: Group[] = [];
-  const hooked: Group[] = [];
+  const profiles = new Map<string, { groups: Group[]; hooked: Group[]; hookBatch: object }>();
   const { id } = project;
   const isolated = needsNativeCache(file);
   const shared = new Map<string, Group>();
-  const batches = new Map<string, object>();
-  function group(index: number, workerKey: string, bucket = groups) {
+  function group(index: number, workerKey: string, bucket: Group[]) {
     const g: Group = {
       workerKey,
       workerLimit: project.workers === undefined ? undefined : workers(project.workers),
@@ -383,18 +381,20 @@ function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], 
   }
   function targetFor(spec: Spec, index: number) {
     const workerKey = `${phase}:${repeat}:${profile(spec)}`;
+    const buckets = profiles.get(workerKey) ?? { groups: [], hooked: [], hookBatch: {} };
+    profiles.set(workerKey, buckets);
+    const parallel = parallelized(project, spec);
     const sequential = spec.suites.find(s => s.settings.mode === 'serial' || s.settings.mode === 'default');
-    if (parallelized(project, spec) && !sequential) {
+    if (parallel && !sequential) {
       const hooks = spec.suites.some(s => s.beforeAll.length || s.afterAll.length);
-      if (!hooks) return group(index, workerKey);
-      const target = group(index, workerKey, hooked);
-      target.hookBatch = batches.get(workerKey) ?? {};
-      batches.set(workerKey, target.hookBatch);
+      if (!hooks) return group(index, workerKey, buckets.groups);
+      const target = group(index, workerKey, buckets.hooked);
+      target.hookBatch = buckets.hookBatch;
       return target;
     }
-    const suite = sequential && parallelized(project, spec) ? specs.findIndex(s => s.suites.includes(sequential)) : -1;
+    const suite = sequential && parallel ? specs.findIndex(s => s.suites.includes(sequential)) : -1;
     const key = `${workerKey}:${suite}`;
-    const target = shared.get(key) ?? group(index, workerKey);
+    const target = shared.get(key) ?? group(index, workerKey, buckets.groups);
     shared.set(key, target);
     return target;
   }
@@ -412,7 +412,7 @@ function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], 
     const target = targetFor(spec, index);
     target.tests.push(testCase(index, spec, data, config, serial));
   }
-  return groups.concat(hooked);
+  return [...profiles.values()].flatMap(({groups, hooked}) => groups.concat(hooked));
 }
 function identified(config: Config): IdentifiedProject[] {
   const used = new Set<string>();
