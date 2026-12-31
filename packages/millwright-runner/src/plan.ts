@@ -337,11 +337,12 @@ function prerequisite(project: Project) {
 function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], focused: boolean, profile: (spec: Spec) => string) {
   const groups: Group[] = [];
   const { id } = project;
+  const isolated = needsNativeCache(file);
   const shared = new Map<string, Group>();
   function group(index: number, workerKey: string) {
     const g: Group = {
       workerKey,
-      isolated: false,
+      isolated,
       file,
       key: `${id}:${relative(project.rootDir ?? process.cwd(), file)}#${repeat}:${index}`,
       tests: [],
@@ -371,12 +372,6 @@ function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], 
     const target = shared.get(key) ?? group(index, workerKey);
     if (!parallel || suite) shared.set(key, target);
     target.tests.push(testCase(index, spec, data, config, serial));
-  }
-  return isolateGroups(file, groups);
-}
-function isolateGroups(file: string, groups: Group[]) {
-  if (needsNativeCache(file) || groups.some(g => g.workerKey !== groups[0].workerKey)) {
-    for (const group of groups) group.isolated = true;
   }
   return groups;
 }

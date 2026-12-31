@@ -84,7 +84,12 @@ class Host {
     this.thread.on('exit', (code) => this.fail(Error(`Worker exited unexpectedly (${code})`)));
   }
   fail(e: Error) {
+    if (this.exited) return;
     this.exited = true;
+    if (!this.pending.size && !stopping) {
+      hostErrors++;
+      receive(e);
+    }
     for (const p of this.pending.values()) {
       p.reject(e);
     }
@@ -119,19 +124,31 @@ let separate = false;
 async function executionHost({ parallelIndex, workerIndex }: Identity) {
   if (!separate) return host;
   const previous = isolated.get(parallelIndex);
-  if (previous?.index === workerIndex) return previous.host;
+  if (previous?.index === workerIndex && !previous.host.exited) return previous.host;
   await previous?.host.close();
   const next = new Host({
     ...environment, TEST_WORKER_INDEX: String(workerIndex), TEST_PARALLEL_INDEX: String(parallelIndex),
   });
   isolated.set(parallelIndex, { index: workerIndex, host: next });
-  await next.call({ kind: 'prepare' });
+  try {
+    await next.call({ kind: 'prepare' });
+  } catch (error) {
+    isolated.delete(parallelIndex);
+    await next.close();
+    throw error;
+  }
   return next;
 }
 async function closeWorkers() {
   const workers = [...isolated.values()];
-  await Promise.all(workers.map(w => w.host.close()));
+  const results = await Promise.allSettled(workers.map(w => w.host.close()));
   isolated.clear();
+  for (const result of results) {
+    if (result.status === 'rejected') {
+      hostErrors++;
+      receive(result.reason);
+    }
+  }
 }
 let ready: Promise<Plan>;
 let stopping = false;
@@ -406,7 +423,7 @@ async function phases(plan: Plan, group: Parameters<typeof schedule>[1]) {
       failed.add(job.project);
       continue;
     }
-    separate = groups.some(g => g.isolated);
+    separate = groups.some(g => g.isolated || g.workerKey !== job.workerKey);
     try {
       if (await schedule({ ...plan, groups }, group, telemetry)) failed.add(job.project);
     } finally {
@@ -420,6 +437,7 @@ async function shutdown() {
     return;
   }
   try {
+    await closeWorkers();
     await host?.close();
   } finally {
     flush();

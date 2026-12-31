@@ -778,6 +778,54 @@ test('concurrent worker profiles have independent globals, including during tear
   assert.equal(p.read('log'), '[]');
 });
 
+test('concurrent repeats and different profiles across files isolate their worker globals', t => {
+  const spec = name => `import {test as base,expect} from '@playwright/test';
+    const test = base.extend({profile:['${name}', {scope:'worker'}]});
+    test('owns', async ({profile},info) => {
+      global.owner = info.workerIndex;
+      const port = new BroadcastChannel('cross-file');
+      try {
+        await new Promise(resolve => {
+          port.onmessage = () => {port.postMessage('ack');resolve()};
+          port.postMessage('ready');
+        });
+      } finally {port.close()}
+      expect(global.owner).toBe(info.workerIndex);
+    });`;
+  const p = project(t, {'a.test.ts':spec('a'),'b.test.ts':spec('b')});
+  for (const args of [[], ['a.test.ts', '--repeat-each=2']]) {
+    const r = p.run(...args, '--workers=2', '--reporter=json', '--timeout=4000');
+    assert.deepEqual(r.results.map(t => t.status), ['passed','passed']);
+    assert.equal(r.peakOverlap, 2);
+  }
+});
+
+test('a native worker crash during disposal fails the run but preserves sibling and project cleanup', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'playwright.config.ts':`export default {projects:[
+      {name:'run',testMatch:/a.test.ts$/,teardown:'clean'},
+      {name:'clean',testMatch:/clean.test.ts$/}
+    ]}`,
+    'a.test.ts':`const {test:base}=require('@playwright/test');
+      const external=new (require('node:async_hooks').AsyncResource)('external');
+      const test=base.extend({worker:[async ({},use,info)=>{
+        await use(1);
+        if (!info.workerIndex) external.runInAsyncScope(()=>process.exit(17));
+        else require('node:fs').appendFileSync('log','sibling;');
+      },{scope:'worker'}]});
+      test.describe.configure({mode:'parallel'});
+      test('a',({worker})=>{});
+      test('b',({worker})=>{});`,
+    'clean.test.ts': `import {test} from '@playwright/test';import {appendFileSync} from 'node:fs';
+      test('cleanup',()=>appendFileSync('log','clean;'));`,
+  });
+  const r = p.run('--workers=2','--reporter=json');
+  assert.equal(r.code, 1);
+  assert.match(r.errors[0].message, /Worker exited unexpectedly \(17\)/);
+  assert.equal(p.read('log'), 'sibling;clean;');
+});
+
 test('typed CommonJS and ESM share one native graph per worker, including aliases and packages', t => {
   const spec = `const { test, expect, state } = require('./helper');
     const title: string = 'owner';
