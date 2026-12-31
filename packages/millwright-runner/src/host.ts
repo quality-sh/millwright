@@ -46,13 +46,17 @@ export type Outcome = {
 };
 export type Request =
   | { kind: 'discover' | 'close' | 'resume' | 'drain' }
+  | { kind: 'interrupt'; through: number }
   | { kind: 'prepare'; actualWorkers: number }
   | { kind: 'setup'; vars: NodeJS.ProcessEnv }
   | { kind: 'attempt'; attempt: Attempt };
 export type Reply = { kind: 'plan'; plan: Plan } | { kind: 'result'; outcome: Outcome } | { kind: 'closed' }
+  | { kind: 'cancelled' }
   | { kind: 'invalid'; message: string }
   | { kind: 'environment'; vars: NodeJS.ProcessEnv };
 const bodies = new Set<ActiveTest>();
+const running = new Set<ActiveTest>();
+let cancelledThrough = 0;
 let peakOverlap = 0;
 let native = false;
 const nativeEnv = process.env;
@@ -176,7 +180,7 @@ class Slot {
         await fixtures.invoke(fn, kind);
       } catch (error) {
         if (error instanceof Skip || exitedWorkers.has(fixtures.info.env)) throw failure ?? error;
-        if (fixtures.info.bodyExpired) throw error;
+        if (fixtures.info.bodyExpired || fixtures.info.status === 'interrupted') throw error;
         fixtures.info.record(error);
         failure ??= new HookFailure(errorOf(error).message);
       }
@@ -255,7 +259,7 @@ class Slot {
           info.deadline.promise,
         ]);
       });
-      if (!args || info.status === 'timedOut') {
+      if (!args || info.status === 'timedOut' || info.status === 'interrupted') {
         return;
       }
       bodyStart = Date.now();
@@ -270,12 +274,13 @@ class Slot {
         info.record(error);
       }
     };
-    if (test.skip) {
-      info.status = 'skipped';
-      info.expectedStatus = 'skipped';
+    if (test.skip || info.attemptId <= cancelledThrough) {
+      info.status = test.skip ? 'skipped' : 'interrupted';
+      if (test.skip) info.expectedStatus = 'skipped';
       info.clearTimer();
       await this.finishSuites(info, fixtures, next);
     } else {
+      running.add(info);
       try {
         await Promise.race([run(), info.deadline.promise]);
       } catch (e) {
@@ -337,6 +342,11 @@ function outputOwner() {
   return owner?.attemptId;
 }
 async function handle(request: Request, seq: number): Promise<Reply> {
+  if (request.kind === 'interrupt') {
+    cancelledThrough = request.through;
+    for (const info of running) if (info.attemptId <= cancelledThrough) info.stop();
+    return { kind: 'closed' };
+  }
   if (request.kind === 'discover' || request.kind === 'resume') {
     await registerTestIds();
     plan = await discover();
@@ -383,6 +393,7 @@ async function loadGroup(id: Identity) {
 async function attempt(task: Attempt, seq: number): Promise<Reply> {
   const { id } = task;
   const slot = await loadGroup(id);
+  if (id.attemptId <= cancelledThrough) return { kind: 'cancelled' };
   if (task.selected) {
     const message = prepareGroup(slot, task.selected);
     if (message) return { kind: 'invalid', message: `Error: ${message}` };
@@ -399,7 +410,7 @@ async function attempt(task: Attempt, seq: number): Promise<Reply> {
   parentPort?.postMessage({started:seq});
   id.project = slot.config.projects.find(p => p.id === id.project.id)!;
   const info = new ActiveTest(id, slot.config, slot.env, await slot.workspace(id));
-  const outcome = await active.run(info, () => slot.execute(info, task));
+  const outcome = await active.run(info, () => slot.execute(info, task)).finally(() => running.delete(info));
   slot.reported = info.errors.length;
   if (
     info.createdOutput &&

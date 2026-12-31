@@ -3072,6 +3072,41 @@ test('host restart resumes without running global setup again', (t) => {
   assert.equal(p.read('log'), 'setup');
   assert.equal(r.peakOverlap, 1);
 });
+test('max failures interrupts active siblings, unwinds their fixtures and leaves queued work unstarted', t => {
+  for (const native of [false, true]) {
+    const p = project(t, {
+      'package.json': JSON.stringify({type:native ? 'commonjs' : 'module'}),
+      'a.spec.ts': `${native
+        ? "const {test:base}=require('@playwright/test');const fs=require('node:fs');"
+        : "import {test as base} from '@playwright/test';import fs from 'node:fs';"}
+        const log=value=>fs.appendFileSync('events',value+';');
+        const test=base.extend({item:async({},use)=>{await use(1);log('dispose')}});
+        test.afterEach(({},info)=>{log(info.status);throw Error('secondary')});
+        test.afterAll(()=>log('clean'));
+        test('active',async({item})=>{fs.writeFileSync('ready','started');await new Promise(()=>{})});
+        test('tail',()=>log('tail'));`,
+      'b.spec.ts': `import {test} from '@playwright/test';import fs from 'node:fs';
+        test('failure',async()=>{
+          await new Promise(resolve=>{
+            function started(){if(fs.existsSync('ready')){fs.unwatchFile('ready');resolve()}}
+            fs.watchFile('ready',{interval:10},started);
+            started();
+          });
+          throw Error('original');
+        });`,
+    });
+    const r = p.run('--workers=2',native ? '-x' : '--max-failures=1','--timeout=3000','--reporter=json');
+    assert.equal(r.code,1);
+    assert.equal(p.read('events'),'interrupted;dispose;clean;');
+    assert.deepEqual(r.results.map(a=>[a.title,a.status,a.errors]).sort(),[
+      ['active','interrupted',[]], ['failure','failed',[{message:'original'}]],
+    ]);
+    assert.equal(r.stats.unexpected,1);
+    assert.equal(r.stats.skipped,2);
+    assert.deepEqual(r.errors.map(e=>e.message),['Testing stopped early after 1 maximum allowed failures.']);
+  }
+});
+
 test('early abort closes still-open suites', (t) => {
   const p = project(t, {
     'case.spec.ts': `import {test} from '@playwright/test';import fs from 'node:fs';

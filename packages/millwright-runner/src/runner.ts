@@ -179,7 +179,7 @@ function start(resume = false) {
   });
   return ready;
 }
-async function execute(attempt: Attempt, begin: () => void): Promise<Outcome | { invalid: string }> {
+async function execute(attempt: Attempt, begin: () => void, stopped: () => boolean): Promise<Outcome | { invalid: string } | undefined> {
   let started = false;
   try {
     if (host.exited && !stopping) {
@@ -187,16 +187,19 @@ async function execute(attempt: Attempt, begin: () => void): Promise<Outcome | {
     }
     await ready;
     const target = await executionHost(attempt.id);
+    if (stopped()) return;
     const reply = await target.call({ kind: 'attempt', attempt }, () => {
       started = true;
       begin();
     });
+    if (reply.kind === 'cancelled') return;
     if (reply.kind === 'invalid') return { invalid: reply.message };
     if (reply.kind !== 'result') {
       throw Error('Expected outcome');
     }
     return reply.outcome;
   } catch (e) {
+    if (!started && stopped()) return;
     if (!started) begin();
     return {
       status: 'failed',
@@ -393,6 +396,15 @@ async function runPlan(plan: Plan) {
     return output.finish(1);
   }
   let failures = 0;
+  function countFailure(job: Group) {
+    failures++;
+    if (job.cleanup || failures !== plan.maxFailures) return;
+    const targets = separate ? [...isolated.values()].map(worker => worker.host) : [host];
+    for (const target of targets) {
+      if (!target.exited) void target.call({ kind: 'interrupt', through: attemptId }).catch(workerError);
+    }
+    output.error({ message: `Testing stopped early after ${failures} maximum allowed failures.` });
+  }
   const attempts = new WeakMap<Case, number>();
   const retryOf = (test: Case) => attempts.get(test) ?? 0;
   const group: RunGroup = async (job, slot, stop, defer) => {
@@ -421,7 +433,7 @@ async function runPlan(plan: Plan) {
     output.begin(id, test);
     output.end(id, outcome);
     const failed = id.retry >= retries(test, outcome) && unresolved(output.tests.get(test)!);
-    if (failed) failures++;
+    if (failed) countFailure(job);
     const count = Number(failed) + skipSiblings(job, unreported.slice(1), stop);
     if (halt(job, stop, plan.maxFailures, failures)) return count;
     const dispatch = candidates.filter(test => retryOf(test) <= retries(test, outcome));
@@ -441,19 +453,25 @@ async function runPlan(plan: Plan) {
       output.begin(id, test);
       output.end(id, { status: 'skipped', expectedStatus: 'passed', errors: [], attachments: [], peakOverlap: 0 });
       if (id.retry >= test.retries && unresolved(output.tests.get(test)!)) {
-        failures++;
+        countFailure(job);
         count++;
       }
     }
     return count;
   }
   async function runGroup(job: Group, slot: number, stop: () => boolean, defer: Enqueue): Promise<number> {
+    const capped = () => !job.cleanup && plan.maxFailures > 0 && failures >= plan.maxFailures;
     for (const [i, test] of job.tests.entries()) {
       if (halt(job, stop, plan.maxFailures, failures)) return 0;
       const id = identity(job, i, slot, retryOf(test));
       const selected = i ? undefined : job.tests.map(t => t.index);
       const task = { id, test, next: job.tests[i + 1]?.index ?? -1, selected };
-      const outcome = await execute(task, () => output.begin(id, test));
+      const outcome = await execute(task, () => output.begin(id, test), capped);
+      if (!outcome) return 0;
+      if (capped()) {
+        if (!('invalid' in outcome)) output.end(id, { ...outcome, status: 'interrupted', errors: [] });
+        return 0;
+      }
       if ('invalid' in outcome)
         return failedLoad(job, i, outcome.invalid, id.retry, slot, stop, defer);
       attempts.set(test, id.retry + 1);
@@ -467,7 +485,7 @@ async function runPlan(plan: Plan) {
     indices.delete(slot);
     const test = job.tests[index];
     let count = Number(retryOf(test) > retries(test, outcome) && unresolved(output.tests.get(test)!));
-    failures += count;
+    if (count) countFailure(job);
     if (halt(job, stop, plan.maxFailures, failures)) return count;
     const { skipped, remaining, candidates } = retryOrder(job, index, outcome);
     count += skipSiblings(job, skipped, stop);

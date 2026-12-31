@@ -53,6 +53,7 @@ export type Identity = {
 class StepSkip extends Error {}
 export class Skip extends Error {}
 export class HookFailure extends Error {}
+class Interrupted extends Error {}
 export class Deadline extends Error {
   readonly limit: number;
   constructor(message: string, limit: number) {
@@ -271,6 +272,10 @@ export class ActiveTest {
   interrupt(error: unknown) {
     if (!(this.separate ?? this.teardown)?.interrupt(error)) (this.beforeInterrupt ?? this.deadline).reject(error);
   }
+  stop() {
+    if (this.status === 'passed') this.status = 'interrupted';
+    this.interrupt(new Interrupted('Test was interrupted.'));
+  }
   get remaining() {
     const budget = this.separate ?? this.teardown;
     if (budget) return budget.remaining;
@@ -336,7 +341,7 @@ export class ActiveTest {
     }
   }
   record(e: unknown) {
-    if (e instanceof HookFailure) return;
+    if (e instanceof HookFailure || e instanceof Interrupted) return;
     if (e instanceof Skip) {
       if (this.status === 'passed') this.status = 'skipped';
       this.expectedStatus = 'skipped';

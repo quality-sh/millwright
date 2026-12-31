@@ -67,6 +67,7 @@ export function failureDetails(test: Test, result: Result) {
   const messages = result.errors.map(formatted);
   if (result.status === 'passed' && test.expectedStatus === 'failed')
     messages.unshift('Expected to fail, but passed.');
+  if (result.status === 'interrupted') messages.unshift('Test was interrupted.');
   return messages;
 }
 export type Chunk = string | Buffer;
@@ -174,7 +175,7 @@ export class Test {
   }
   outcome() {
     if (this.#blocked && !this.results.length) return 'skipped';
-    if (!this.results.length || this.results.at(-1)?.status === 'interrupted') {
+    if (!this.results.length) {
       return 'unexpected';
     }
     const attempts = this.results.filter((r) => r.status !== 'skipped' && r.status !== 'interrupted');
