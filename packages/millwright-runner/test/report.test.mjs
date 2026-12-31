@@ -156,6 +156,20 @@ test('explicit',()=>{
   assert.match(error.stack,/case\.spec\.js:1:9$/);
 });
 
+test('reading a native assignment stack before rethrow keeps its mapped position', t => {
+  const p = project(t);
+  p.write('package.json','{"type":"commonjs"}');
+  p.write('case.spec.js',`const foo=1;
+try {
+foo    = 2;
+} catch(e) { require('fs').writeFileSync('seen',e.stack);throw e; }`);
+  const run = p.run(['--list','--reporter=json']);
+  assert.equal(run.status,1);
+  const [error] = JSON.parse(run.stdout).errors;
+  assert.deepEqual(error.location,{file:resolve(p.cwd,'case.spec.js'),line:3,column:4});
+  assert.match(p.read('seen'),/case\.spec\.js:3:4\)/);
+});
+
 test('assignment locations survive a single CommonJS stack frame', t => {
   const p = project(t);
   p.write('package.json','{"type":"commonjs"}');

@@ -1,9 +1,8 @@
 import { readFileSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { isAbsolute, relative } from 'node:path';
+import { relative } from 'node:path';
 import { createHash } from 'node:crypto';
 import { tokenizer, tokTypes, type Position } from 'acorn';
-import { types } from 'node:util';
 import type { Identity, Status } from './dsl.ts';
 import type { Case, Group, Plan } from './plan.ts';
 import type { Outcome } from './host.ts';
@@ -65,15 +64,13 @@ function assignmentSite(location: Location, lines: string[]) {
   }
   return location;
 }
-const prepare = Error.prepareStackTrace;
-const stackGetter = Object.getOwnPropertyDescriptor(Error(), 'stack')?.get;
-function mappedStack(stack: string, frame?: NodeJS.CallSite) {
+function mappedStack(stack: string, files: ReadonlySet<string>, frame?: NodeJS.CallSite) {
   const name = frame?.getFileName();
   const line = frame?.getLineNumber();
   const column = frame?.getColumnNumber();
   if (!name || !line || !column) return stack;
   const file = name.startsWith('file:///') ? fileURLToPath(name) : name;
-  if (!isAbsolute(file)) return stack;
+  if (!files.has(file)) return stack;
   const source = sourceLines(file);
   if (!source) return stack;
   const site = { file, line, column };
@@ -83,24 +80,20 @@ function mappedStack(stack: string, frame?: NodeJS.CallSite) {
   const mapped = rendered.replace(/:\d+:\d+(?=\)?$)/, `:${location.line}:${location.column}`);
   return stack.replace(`\n    at ${rendered}`, () => `\n    at ${mapped}`);
 }
-function defaultFormatter() {
+export function installSourceLocations(files: ReadonlySet<string>) {
   const descriptor = Object.getOwnPropertyDescriptor(Error, 'prepareStackTrace');
-  return descriptor?.writable && typeof prepare === 'function' && descriptor.value === prepare;
-}
-export function renderError(error: Error) {
-  if (types.isProxy(error) || !(error instanceof TypeError || error instanceof ReferenceError)) return;
-  if (!defaultFormatter() || !stackGetter || Object.getOwnPropertyDescriptor(error, 'stack')?.get !== stackGetter) return;
-  const render: typeof prepare = (owner, frames) => {
-    Error.prepareStackTrace = prepare;
-    const stack = prepare(owner, frames);
-    return owner === error && typeof stack === 'string' ? mappedStack(stack, frames[0]) : stack;
+  if (!descriptor?.writable || typeof descriptor.value !== 'function') return;
+  const prepare = Error.prepareStackTrace;
+  Error.prepareStackTrace = (error, frames) => {
+    const stack = prepare(error, frames);
+    try {
+      if (typeof stack === 'string' && (error instanceof TypeError || error instanceof ReferenceError))
+        return mappedStack(stack, files, frames[0]);
+    } catch {
+      return stack;
+    }
+    return stack;
   };
-  try {
-    Error.prepareStackTrace = render;
-    stackGetter.call(error);
-  } finally {
-    if (Object.getOwnPropertyDescriptor(Error, 'prepareStackTrace')?.value === render) Error.prepareStackTrace = prepare;
-  }
 }
 export function diagnostic(error: Diagnostic): Diagnostic {
   if (!error.stack) {

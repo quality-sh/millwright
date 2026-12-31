@@ -6,7 +6,6 @@ import { parentPort } from 'node:worker_threads';
 import { mkdirSync, lstatSync } from 'node:fs';
 import { copyFile } from 'node:fs/promises';
 import { expect } from './expect.ts';
-import { renderError } from './results.ts';
 import { dirname, resolve, sep, parse, relative, join, isAbsolute } from 'node:path';
 import type { BrowserContextOptions, LaunchOptions } from 'playwright-core';
 
@@ -133,9 +132,7 @@ export class TimeBudget {
   }
 }
 export function errorOf(e: unknown) {
-  const error = e instanceof Error ? e : new Error(String(e));
-  renderError(error);
-  return error;
+  return e instanceof Error ? e : new Error(String(e));
 }
 export function workerExit(code: number | string) {
   const error = Error(`worker process exited unexpectedly (code=${code}, signal=null)`);

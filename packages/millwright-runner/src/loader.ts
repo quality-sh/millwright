@@ -8,6 +8,7 @@ import { getTsconfig, createPathsMatcher, parseTsconfig } from 'get-tsconfig';
 import { parse, tokenizer } from 'acorn';
 import { transform as transpile } from 'sucrase';
 import { collection, Suite, type Spec } from './dsl.ts';
+import { installSourceLocations } from './results.ts';
 import './entry.ts';
 const entry = new URL('./entry.' + import.meta.url.split('.').at(-1), import.meta.url).href;
 const core = new URL('./browser.' + import.meta.url.split('.').at(-1), import.meta.url).href;
@@ -119,6 +120,7 @@ function modulePackage(file: string) {
   return !!pkg && JSON.parse(readFileSync(pkg, 'utf8')).type === 'module';
 }
 const compiled = new Map<string, ReturnType<typeof transform>>();
+const loadedSources = new Set<string>();
 // @provenance rule: rule_mw_error_locations
 function compileSource(file: string, text: string, transforms: ('typescript' | 'jsx')[]) {
   try {
@@ -136,6 +138,7 @@ function compileSource(file: string, text: string, transforms: ('typescript' | '
 }
 function parseSource(file: string) {
   let text = readFileSync(file, 'utf8');
+  loadedSources.add(file);
   const transforms: ('typescript' | 'jsx')[] = [];
   if (/\.[cm]?tsx?$/.test(file)) transforms.push('typescript');
   if (/\.[jt]sx$/.test(file)) transforms.push('jsx');
@@ -185,6 +188,7 @@ function catalogSource(file: string) {
   return local;
 }
 export function install() {
+  installSourceLocations(loadedSources);
   return registerHooks({
     load(url, context, next) {
       if (url.startsWith('file:') && !url.includes('/node_modules/')) {
@@ -267,6 +271,7 @@ export class CommonJS {
     });
     this.modules.set(file, mod);
     try {
+      loadedSources.add(file);
       const body = compileFunction(
         readFileSync(file, 'utf8'),
         ['exports', 'require', 'module', '__filename', '__dirname'],
