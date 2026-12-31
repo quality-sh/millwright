@@ -120,8 +120,19 @@ test('custom fixtures named after browser-only options can depend on page', t =>
   assert.equal(p.run('--reporter=json').code,0);
 });
 
+test('context reuse overrides inherit their worker scope', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base,expect} from '@playwright/test';
+      const test=base.extend({reuseContext:false,wk:[({reuseContext},use)=>use(reuseContext),{scope:'worker'}]});
+      test('value',({wk})=>expect(wk).toBe(false));`,
+  });
+  assert.equal(p.run('--reporter=json').code,0);
+});
+
 test('fixture dependency diagnostics use the registration site, boxing and legal scope edges', t => {
   for (const [source, expected] of [
+    ['const test=base.extend({launchOptions:({channel},use)=>use({})});',
+      'Fixtures "launchOptions" -> "launchOptions" form a dependency cycle: case.spec.js:2:17 -> case.spec.js:2:17'],
     ['const test=base.extend({contextOptions:({viewport},use)=>use({})});',
       'Fixtures "contextOptions" -> "contextOptions" form a dependency cycle: case.spec.js:2:17 -> case.spec.js:2:17'],
     [`const f=({b},use)=>use(b);
@@ -593,6 +604,44 @@ test('option selection reads the fixture object after registration', t => {
   const r = spawnSync(process.execPath, [resolve('src/runner.ts'),'--list'], {cwd:p.cwd,encoding:'utf8',timeout:20000});
   assert.equal(r.status,0,r.stderr+r.stdout);
   assert.match(r.stdout,/valid/);
+});
+
+test('test.use reads each getter for registration and option selection per test', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test,expect} from '@playwright/test';
+      let reads=0;
+      test.use({get value(){if(++reads>4)throw Error('extra');return reads}});
+      test('first',({value})=>expect(value).toBe(1));
+      test('second',({value})=>expect(value).toBe(3));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.deepEqual(r.results.map(t=>t.status),['passed','passed']);
+});
+
+test('each test.use layer completes option selection before the next getter', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+      let n=0;
+      test.use({get a(){return ++n}});
+      test.use({get b(){if(n!==2)throw Error('order');return 0}});
+      test('valid',()=>{});`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+});
+
+test('extend reads the live fixture object at collection, after declarations', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test as base,expect} from '@playwright/test';
+      const fixtures={a:[0,{get box(){throw Error('stale')}}]};
+      const test=base.extend(fixtures);
+      delete fixtures.a;
+      test('valid',({added})=>expect(added).toBe(3));
+      fixtures.added=3;`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.deepEqual(r.results.map(t=>t.status),['passed']);
 });
 
 test('a shared factory has only one parameter diagnostic across registrations', t => {

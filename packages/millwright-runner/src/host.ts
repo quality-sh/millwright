@@ -9,6 +9,7 @@ import {
   errorOf,
   Skip,
   type Suite,
+  overridesFor,
   type Spec,
   type Identity,
   type Status,
@@ -20,7 +21,7 @@ import { mkdir, mkdtemp, rm, rmdir } from 'node:fs/promises';
 import { exitedWorkers, isolateEnv, loadingEnv } from './isolation.ts';
 import { pool } from './client.ts';
 import { registerTestIds } from './test-ids.ts';
-import { Artifacts, Fixtures, Scope, fixtureScope, overridesFor } from './fixtures.ts';
+import { Artifacts, Fixtures, Scope, fixtureScope } from './fixtures.ts';
 import { discover, initialize, finish, defaults, reporterPlan, workerPlan, type Case, type Plan } from './plan.ts';
 
 export type Attempt = { id: Identity; test: Case; next: number };

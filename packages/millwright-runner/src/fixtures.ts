@@ -16,6 +16,7 @@ import {
   hookInfo,
   stepContext,
   fixtureLocations,
+  overridesFor,
   Deadline,
   errorOf,
   type ActiveTest,
@@ -24,6 +25,7 @@ import {
   type Use,
   type Values,
   type Definitions,
+  type FixtureList,
 } from './dsl.ts';
 import { pool, firefox, webkit, launchDefaults } from './client.ts';
 import { contextDefaults } from './defaults.ts';
@@ -391,6 +393,7 @@ function builtins(options: Use): Values {
     defaultBrowserType: ['chromium', workerOption],
     launchOptions: [{}, workerOption],
     connectOptions: [undefined, workerOption],
+    reuseContext: [false, { ...workerOption, box: true }],
     headless: [fromLaunch, workerOption],
     channel: [fromLaunch, workerOption],
     screenshot: ['off', workerOption],
@@ -494,9 +497,6 @@ function tuple(value: unknown): value is [unknown, Flags] {
   return Array.isArray(value) && value.length === 2 && value[1] !== null && typeof value[1] === 'object';
 }
 const builtinDefinitions = new Map(Object.entries(builtins({})));
-export function overridesFor(spec: Spec) {
-  return spec.suites.reduce<Use>((use, s) => ({ ...use, ...s.use }), {});
-}
 function fixtureValue(definition: unknown) {
   return tuple(definition) ? definition[0] : definition;
 }
@@ -555,7 +555,7 @@ function builtinDependencies(name: string, def: unknown) {
 }
 const builtinPool = new Map<string, Registration>();
 for (const [name, def] of builtinDefinitions) {
-  const boxed = fixtureValue(def) === fromContext || name === 'contextOptions' || (tuple(def) && !!def[1].box);
+  const boxed = name === 'playwright' || (tuple(def) && !!(def[1].option || def[1].box));
   builtinPool.set(name, { name, boxed, worker: workerFixture(name, def), deps: builtinDependencies(name, def) });
 }
 function fixtureCycles(pool: Map<string, Registration>, report: (message: string, site: FixtureSite) => void) {
@@ -634,7 +634,7 @@ export function parameterErrors(files: Map<string, Spec[]>) {
     const fn = fixtureValue(def);
     pool.set(name, {name, site, base, worker, boxed, deps: factory(fn) ? parameters(fn, site) : []});
   }
-  function extendPool(parent: Map<string, Registration>, layers: Spec['layers'], fallback: FixtureSite) {
+  function extendPool(parent: Map<string, Registration>, layers: FixtureList, fallback: FixtureSite) {
     const pool = new Map(parent);
     for (const layer of layers) {
       for (const [name, def] of layer.entries) register(pool, name, def, layer.site ?? fallback);
@@ -644,14 +644,9 @@ export function parameterErrors(files: Map<string, Spec[]>) {
     return pool;
   }
   function poolFor(spec: Spec, site: FixtureSite) {
-    let pool = pools.get(spec.definitions);
-    if (!pool) {
-      pool = extendPool(builtinPool, spec.layers, site);
-      pools.set(spec.definitions, pool);
-    }
-    for (const suite of spec.suites) {
-      if (suite.useLayers.length) pool = extendPool(pool, suite.useLayers, site);
-    }
+    spec.register(layers => pools.set(spec.definitions, extendPool(builtinPool, layers, site)));
+    let pool = pools.get(spec.definitions)!;
+    overridesFor(spec, layers => { pool = extendPool(pool, layers, site); });
     return pool;
   }
   for (const [file, specs] of files) {
