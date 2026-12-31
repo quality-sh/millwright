@@ -26,6 +26,7 @@ printf %s "$GRAFANA_ADMIN_PASSWORD" | node "$here/login.cjs"
 export GRAFANA_ADMIN_PASSWORD
 args=(node_modules/@playwright/test/cli.js test)
 if [[ "$ARM" != stock ]]; then
+  unset DEBUG
   export MW_BROWSER_EVENTS="$MW_RESULT.browser-events"
   args=("$GITHUB_WORKSPACE/packages/millwright/bin/millwright.mjs" test)
   if [[ "$ARM" == packed ]]; then args+=(--pack-renderers); fi
@@ -35,6 +36,8 @@ redact() {
 import os, sys
 secret = os.environb.get(b"GRAFANA_ADMIN_PASSWORD")
 for line in sys.stdin.buffer:
+    if b"pw:browser" in line:
+        continue
     sys.stdout.buffer.write(line.replace(secret, b"***") if secret else line)
 '
 }

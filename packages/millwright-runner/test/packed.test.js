@@ -93,6 +93,33 @@ test('persistent browser diagnostics report the actual Chromium exit signal', na
   assert.ok(events.some(r => r.event === 'chrome-exit' && r.pid === pid && r.signal === 9 && r.code === null));
 });
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_shim_cbor
+test('Chrome pipe EOF preserves the child exit status before notifying Playwright', native, async t => {
+  const dir = await mkdtemp(resolve('mw-events-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = dir + '/events';
+  const chrome = dir + '/chrome.cjs';
+  await writeFile(chrome, `#!/usr/bin/env node
+    const pipe = new (require('node:net').Socket)({fd:3, readable:true, writable:true, allowHalfOpen:true});
+    pipe.on('data', data => {
+      if (data.includes(0)) pipe.end('{"id":-2000000000,"result":{"product":"Chrome"}}\\0');
+    });
+    pipe.on('end', () => process.exit(42));
+  `, {mode:0o700});
+  const shim = spawn(process.env.MW_CDP_SHIM, [], {
+    env: {...process.env, MW_BROWSER_EVENTS:path, MW_PIPE_FORMAT:'json', MW_REAL_CHROME:chrome},
+    stdio:['ignore','ignore','inherit','pipe','pipe'],
+  });
+  t.after(() => shim.kill());
+  const done = once(shim,'exit');
+  shim.stdio[4].resume();
+  await once(shim.stdio[4],'end');
+  const events = (await readFile(path,'utf8')).trim().split('\n').map(JSON.parse);
+  assert.deepEqual(await done, [0, null]);
+  assert.ok(events.some(r => r.event === 'chrome-exit' && r.code === 42 && r.signal === null), JSON.stringify(events));
+});
+
 test('browser diagnostics distinguish an unexpected exit from a last-client shutdown', {timeout:15000}, async t => {
   const cwd = await mkdtemp(resolve('mw-packed-'));
   t.after(() => rm(cwd, { recursive: true, force: true }));
