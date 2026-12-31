@@ -28,6 +28,55 @@ function project(t, source) {
   return { cwd, run };
 }
 
+function workerOption(t, source) {
+  const { cwd, run } = project(t, `
+    const t1 = base.extend({
+      provisioningRootDir: ['', { option: true, scope: 'worker' }],
+      pluginConfig: [async ({ provisioningRootDir }, use) => use(provisioningRootDir + '/ok'), { scope: 'worker' }],
+    });
+    ${source}
+  `);
+  writeFileSync(join(cwd, 'playwright.config.cjs'), `module.exports = { use: { provisioningRootDir: '/tmp/prov' } };`);
+  const { code, results } = run('--workers=1', '--pack-renderers');
+  assert.equal(code, 0, JSON.stringify(results));
+  assert.deepEqual(results.map((r) => r.status), ['passed']);
+}
+
+test('configured worker option feeds a dependent worker fixture', (t) => {
+  workerOption(t, `
+    t1('configured', ({ provisioningRootDir, pluginConfig }) => {
+      expect(provisioningRootDir).toBe('/tmp/prov');
+      expect(pluginConfig).toBe('/tmp/prov/ok');
+    });
+  `);
+});
+
+test('test.use overrides a configured worker option', (t) => {
+  workerOption(t, `
+    t1.use({ provisioningRootDir: '/override' });
+    t1('override', ({ provisioningRootDir }) => expect(provisioningRootDir).toBe('/override'));
+  `);
+});
+
+test('factory wraps a configured worker option', (t) => {
+  workerOption(t, `
+    const test = t1.extend({
+      provisioningRootDir: async ({ provisioningRootDir }, use) => use(provisioningRootDir + '/wrapped'),
+    });
+    test('wrapped', ({ provisioningRootDir }) => expect(provisioningRootDir).toBe('/tmp/prov/wrapped'));
+  `);
+});
+
+test('a worker option cannot change the scope of the built-in page fixture', (t) => {
+  const { run } = project(t, `
+    const test = base.extend({ page: ['', { option: true, scope: 'worker' }] });
+    test('conflict', () => {});
+  `);
+  const { code, results } = run('--workers=1');
+  assert.equal(code, 1);
+  assert.match(results[0].errors[0].message, /Fixture "page" has already been registered as a \{ scope: 'test' \}/);
+});
+
 test('nonparallel file keeps nested serial segments in order and retries the failing policy', (t) => {
   const { run } = project(
     t,

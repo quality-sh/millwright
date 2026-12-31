@@ -348,13 +348,17 @@ async function requestContext(options?: Parameters<typeof request.newContext>[0]
   });
 }
 const api = browserAPI();
-function builtins(options: Use): Values {
+function builtins(options: Use, definitions: Definitions): Values {
+  const configured = { ...options };
+  for (const [name, [first]] of definitions) {
+    if (tuple(first) && first[1].option) delete configured[name];
+  }
   return {
     browserName: 'chromium',
     playwright: api,
     ...Object.fromEntries(contextKeys.map((key) => [key, undefined])),
     contextOptions: undefined,
-    ...options,
+    ...configured,
     browser: [
       async ({}, use: Provide<Browser>) => {
         const browser = await step('Launch browser', 'pw:api', () => browserFor(options));
@@ -548,7 +552,7 @@ export class Fixtures {
     this.worker = worker;
     this.info = info;
     this.options = options;
-    for (const [name, value] of Object.entries(builtins(options))) {
+    for (const [name, value] of Object.entries(builtins(options, definitions))) {
       this.definitions.set(name, [value]);
     }
     for (const [name, values] of definitions) {
@@ -607,11 +611,9 @@ export class Fixtures {
   async resolve(name: string, chain: string[], workerOnly: boolean): Promise<unknown> {
     const { key, def } = this.layer(name, chain);
     const [value, flags] = tuple(def) ? def : [def, {}];
-    if (flags.option && this.options[name] !== undefined && !factory(this.options[name])) {
-      return this.options[name];
-    }
     if (!factory(value)) {
-      return value;
+      const configured = this.options[name];
+      return flags.option && configured !== undefined && !factory(configured) ? configured : value;
     }
     const worker = flags.scope === 'worker';
     if (workerOnly && !worker) {
