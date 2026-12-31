@@ -39,10 +39,11 @@ const common =
   'baseURL extraHTTPHeaders httpCredentials ignoreHTTPSErrors proxy storageState userAgent clientCertificates'.split(
     ' ',
   );
-const contextKeys = common.concat(
-  'acceptDownloads bypassCSP colorScheme contrast deviceScaleFactor forcedColors geolocation hasTouch isMobile javaScriptEnabled locale offline permissions recordHar recordVideo reducedMotion screen serviceWorkers strictSelectors timezoneId viewport'.split(
-    ' ',
-  ),
+const contextFixtures = common.concat(
+  'acceptDownloads bypassCSP colorScheme deviceScaleFactor geolocation hasTouch isMobile javaScriptEnabled locale offline permissions serviceWorkers timezoneId viewport'.split(' '),
+);
+const contextKeys = contextFixtures.concat(
+  'contrast forcedColors recordHar recordVideo reducedMotion screen strictSelectors'.split(' '),
 );
 const fromLaunch = Symbol('launchOptions');
 const fromContext = Symbol('contextOptions');
@@ -401,7 +402,7 @@ function builtins(options: Use): Values {
     screenshot: ['off', workerOption],
     trace: ['off', workerOption],
     video: ['off', workerOption],
-    ...Object.fromEntries(contextKeys.map((key) => [key, [fromContext, option]])),
+    ...Object.fromEntries(contextFixtures.map((key) => [key, [fromContext, option]])),
     baseURL: [baseURL, { ...option, box: true }],
     contextOptions: [{}, option],
     actionTimeout: [0, option],
@@ -551,7 +552,7 @@ function fixtureDependencies(fn: Function, key?: string) {
   const context = key === 'context:0';
   const request = key === 'request:0';
   const names = dependencies(fn, context || request);
-  if (context || request) names.push('contextOptions', ...(context ? contextKeys : common));
+  if (context || request) names.push('contextOptions', ...(context ? contextFixtures : common));
   return names;
 }
 function builtinDependencies(name: string, def: unknown) {

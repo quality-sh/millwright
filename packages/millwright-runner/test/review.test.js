@@ -120,6 +120,18 @@ test('custom fixtures named after browser-only options can depend on page', t =>
   assert.equal(p.run('--reporter=json').code,0);
 });
 
+test('browser-only keys do not reserve fixture names or supply option flags', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base,expect} from '@playwright/test';
+      const names='screen contrast forcedColors recordHar recordVideo reducedMotion strictSelectors'.split(' ');
+      const test=base.extend(Object.fromEntries(names.map(name=>[name,[42,{option:false}]])));
+      test('custom',({screen})=>expect(screen).toBe(42));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.deepEqual(r.results.map(result=>result.status),['passed']);
+});
+
 test('dependency discovery does not recheck raw array values for settings', t => {
   const p = project(t, {
     'case.spec.js': `import {test as base} from '@playwright/test';
