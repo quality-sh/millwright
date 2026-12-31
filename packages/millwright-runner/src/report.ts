@@ -283,7 +283,9 @@ export async function report(plan: Plan) {
     steps.clear();
 
     Object.assign(result, outcome, { errors, error: errors[0] });
-    if (result.workerIndex !== -1 || result.status !== 'skipped') {
+    if (id.workerIndex === -1) {
+      result.expectedStatus = test.expectedStatus;
+    } else {
       test.expectedStatus = result.expectedStatus;
       test.annotations = result.annotations;
     }

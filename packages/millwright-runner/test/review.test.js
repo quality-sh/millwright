@@ -561,6 +561,54 @@ test('an unexpected pass on the last retry can make an earlier failure expected'
   assert.equal(r.stats.expected,1);
 });
 
+test('a pool failure on a skipped test retains its expectation for the workerless retry', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test as base} from '@playwright/test';
+      const first=base.extend({foo:['a',{scope:'worker'}]});
+      const second=base.extend({foo:[process.env.TEST_WORKER_INDEX?'b':'a',{scope:'worker'}]});
+      first('a',()=>{});
+      second.skip('b',()=>{});`,
+  });
+  const r = p.run('--workers=1','--retries=1','--reporter=json');
+  assert.equal(r.code,0);
+  assert.deepEqual(r.results.map(a=>[a.title,a.status,a.workerIndex]),[
+    ['a','passed',0],['b','failed',-1],['b','skipped',-1],
+  ]);
+  assert.equal(r.suites[0].specs[1].tests[0].expectedStatus,'skipped');
+  assert.equal(r.stats.flaky,1);
+});
+
+test('a pool failure on retry preserves a worker-reported expected failure', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test as base} from '@playwright/test';
+      const first=base.extend({foo:['a',{scope:'worker'}]});
+      const second=base.extend({foo:[process.env.TEST_WORKER_INDEX==='1'?'b':'a',{scope:'worker'}]});
+      base.describe.configure({mode:'serial',retries:1});
+      first('p',()=>{});
+      second('a',()=>{second.fail();throw Error('expected')});
+      base.describe('inner',()=>{
+        base.describe.configure({retries:0});
+        first('b',()=>{throw Error('initial')});
+      });`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.equal(r.code,1);
+  assert.equal(r.stats.unexpected,1);
+  assert.equal(r.suites[0].specs[1].tests[0].expectedStatus,'failed');
+  assert.equal(JSON.parse(p.read('test-results/.last-run.json')).failedTests.length,1);
+});
+
+test('a setup failure leaves unstarted test.fail declarations at the initial expectation', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+      test.beforeAll(()=>{throw Error('setup')});
+      test('a',()=>{});test.skip('b',()=>{});test.fail('c',()=>{});`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.suites[0].specs.map(s=>s.tests[0].expectedStatus),['passed','skipped','passed']);
+});
+
 test('a workerless serial skip preserves the last explicit skip and its annotation', t => {
   const p = project(t, {
     'case.spec.ts': `import {test} from '@playwright/test';

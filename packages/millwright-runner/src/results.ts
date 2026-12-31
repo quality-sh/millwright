@@ -156,8 +156,6 @@ export class Test {
     Object.assign(this, { title, retries, timeout, tags, annotations });
     if (t.skip) {
       this.expectedStatus = 'skipped';
-    } else if (t.fail) {
-      this.expectedStatus = 'failed';
     }
     parent.tests.push(this);
     parent.entries.push(this);

@@ -415,13 +415,13 @@ async function runPlan(plan: Plan) {
     const serial = job.tests[first].serial;
     const prefix = job.tests.slice(0,first).filter(t => serial >= 0 && t.serial === serial);
     const candidates = unreported.concat(prefix);
-    const failed = retryOf(unreported[0]) >= retries(unreported[0], outcome);
-    if (failed) failures++;
     const test = unreported[0];
     const id = identity({ ...job, tests: unreported }, 0, -1, retryOf(test));
     attempts.set(test, id.retry + 1);
     output.begin(id, test);
     output.end(id, outcome);
+    const failed = id.retry >= retries(test, outcome) && unresolved(output.tests.get(test)!);
+    if (failed) failures++;
     const count = Number(failed) + skipSiblings(job, unreported.slice(1), stop);
     if (halt(job, stop, plan.maxFailures, failures)) return count;
     const dispatch = candidates.filter(test => retryOf(test) <= retries(test, outcome));
