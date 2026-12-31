@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { EventEmitter, once } from 'node:events';
+import { createInterface } from 'node:readline';
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
@@ -120,6 +121,33 @@ test('Chrome pipe EOF preserves the child exit status before notifying Playwrigh
   assert.ok(events.some(r => r.event === 'chrome-exit' && r.code === 42 && r.signal === null), JSON.stringify(events));
 });
 
+test('a GPU process exit is recorded even when the Chromium browser survives', native, async t => {
+  const dir = await mkdtemp(resolve('mw-events-'));
+  const path = dir + '/events';
+  const server = await chromium.launchServer();
+  const stop = browserLifetime(server, path);
+  t.after(async () => {
+    await stop('shutdown');
+    await rm(dir, { recursive: true, force: true });
+  });
+  const browser = await chromium.connect(server.wsEndpoint());
+  const page = await browser.newPage();
+  const session = await browser.newBrowserCDPSession();
+  const { processInfo } = await session.send('SystemInfo.getProcessInfo');
+  const gpu = processInfo.find(p => p.type === 'GPU');
+  assert.ok(gpu?.id > 1);
+  const lines = createInterface({ input: server.process().stderr });
+  t.after(() => lines.close());
+  process.kill(gpu.id, 'SIGKILL');
+  for await (const line of lines) {
+    if (line.includes('GPU process exited unexpectedly')) break;
+  }
+  assert.equal(await page.evaluate(() => 42), 42);
+  const events = (await readFile(path, 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.ok(events.some(e => e.event === 'gpu-exit' && e.code === 9), JSON.stringify(events));
+  assert.ok(!events.some(e => e.event === 'exit'));
+});
+
 test('browser diagnostics distinguish an unexpected exit from a last-client shutdown', {timeout:15000}, async t => {
   const cwd = await mkdtemp(resolve('mw-packed-'));
   t.after(() => rm(cwd, { recursive: true, force: true }));
@@ -142,6 +170,11 @@ test('browser diagnostics distinguish an unexpected exit from a last-client shut
     const child = server.process();
     const closed = once(server, 'close');
     if (key === 'crash') {
+      child.stderr.emit('data', Buffer.from(
+        '[123:ERROR:content/browser/gpu/gpu_process_host.cc:1029] GPU process launch failed: error_code=-12 secret\n' +
+        '[123:ERROR:content/browser/gpu/gpu_process_host.cc:631] GPU process failed to initialize. secret\n' +
+        '[123:WARNING:content/browser/gpu/gpu_process_host.cc:1057] Reinitialized the GPU process after a crash. secret\n' +
+        '[123:ERROR:CONSOLE:1] GPU process exited unexpectedly: exit_code=99 secret\n'));
       child.stderr.emit('data', Buffer.from('secret\n[123:FATAL:content/browser/file.cc:22] secret\nReceived sig'));
       child.stderr.emit('data', Buffer.from('nal 6\nmw-cdp-shim: relay exited: secret\n'));
       child.kill('SIGKILL');
@@ -153,6 +186,9 @@ test('browser diagnostics distinguish an unexpected exit from a last-client shut
   const rows = log.trim().split('\n').map(JSON.parse);
   assert.ok(rows.every(r=>Number.isInteger(r.at) && r.pid > 0));
   assert.ok(rows.some(r=>r.event==='fatal' && r.source==='file.cc' && r.line===22));
+  assert.deepEqual(rows.filter(r => r.event.startsWith('gpu-')).map(r => [r.event, r.code]), [
+    ['gpu-launch-failed', -12], ['gpu-init-failed', undefined], ['gpu-restarted', undefined],
+  ]);
   assert.ok(rows.some(r=>r.event==='chrome-signal' && r.signal===6));
   assert.ok(rows.some(r=>r.event==='relay-error'));
   assert.deepEqual(rows.filter(r=>r.event==='exit').map(r=>[r.reason,r.signal]), [

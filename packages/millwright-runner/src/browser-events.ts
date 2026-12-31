@@ -6,7 +6,18 @@ import { checkPath } from './dsl.ts';
 type Stop = 'last-client' | 'shutdown' | 'proxy-exit' | 'startup-error';
 const failure = /unsupported CBOR token [0-9a-f]{1,2}|unsupported CBOR head|invalid CRDTP (?:string|envelope)|oversized CDP frame|truncated CDP item|invalid envelope payload|trailing envelope data|trailing bytes|expected CBOR byte string|recursion limit exceeded|lone leading surrogate|unexpected end of hex escape|broken pipe|connection reset by peer|failed to fill whole buffer/i;
 
+function gpuDiagnostic(message: string) {
+  const exit = /^GPU process exited unexpectedly: exit_code=(-?\d{1,10})\b/.exec(message);
+  if (exit) return { event: 'gpu-exit', code: Number(exit[1]) };
+  const launch = /^GPU process launch failed: error_code=(-?\d{1,10})\b/.exec(message);
+  if (launch) return { event: 'gpu-launch-failed', code: Number(launch[1]) };
+  if (message.startsWith('GPU process failed to initialize.')) return { event: 'gpu-init-failed' };
+  if (message.startsWith('Reinitialized the GPU process after a crash.')) return { event: 'gpu-restarted' };
+}
+
 function diagnostic(line: string) {
+  const gpu = /^\[[\d:/.+-]+:(?:ERROR|WARNING):(?:content\/browser\/gpu\/)?gpu_process_host\.cc[:(]\d{1,7}\)?\] /.exec(line);
+  if (gpu) return gpuDiagnostic(line.slice(gpu[0].length));
   const signal = /^Received signal (\d+)/.exec(line);
   if (signal) return { event: 'chrome-signal', signal: Number(signal[1]) };
   if (line.startsWith('mw-cdp-shim: relay exited:')) {
