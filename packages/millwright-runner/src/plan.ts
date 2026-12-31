@@ -268,8 +268,8 @@ function metadata(spec: Spec, file: string, project: Project) {
     spec.title,
   ];
   return {
-    line: spec.line,
-    column: spec.column,
+    location: spec.location,
+    suiteFile: spec.suites[0].location.file,
     parents: spec.suites.filter((s) => s.title).map((s) => ({ title: s.title, ...s.location })),
     tags,
     titlePath,
@@ -356,8 +356,9 @@ type IdentifiedProject = Project & { name: string; id: string; configIndex: numb
 type Job = { file: string; project: IdentifiedProject; phase: number; repeat: number; locations: ReturnType<typeof paths>; matches: boolean };
 type Selection = Map<Spec, ReturnType<typeof metadata>>;
 function atLocation(spec: Spec, locations: Job['locations']) {
-  return !locations.length || locations.some(({line, column}) => line === null ||
-    spec.suites.some(({location}) => location.line === line && (column === null || location.column === column)));
+  return !locations.length || locations.some(input => spec.suites.some(({location}) =>
+    (input.line === null || location.line === input.line) &&
+    (input.column === null || location.column === input.column) && includes(input, location.file)));
 }
 function matchingSpecs(job: Job, specs: Spec[]) {
   const selection: Selection = new Map();
@@ -696,8 +697,8 @@ async function jobsFor(config: Config, root: string, initial: Map<string, Spec[]
       if (!initial.has(file)) {
         initial.set(file, await collect(file, -1));
       }
-      const locations = paths(cwd).filter(p => includes(p, file));
-      const matches = (!positions.length || !!locations.length) && (!changed || affected(file, changed));
+      const locations = paths(cwd);
+      const matches = (!locations.length || locations.some(p => includes(p, file))) && (!changed || affected(file, changed));
       jobs.push({ file, phase, project, repeat: 0, locations, matches });
     }
   }

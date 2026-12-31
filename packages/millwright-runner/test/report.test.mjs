@@ -67,6 +67,47 @@ test('malformed weights fail before reporters can override the exit status', t =
   assert.match(mismatch.stdout,/reporter ran/);
 });
 
+test('a reporter editing its projects array cannot remove scheduled work', t => {
+  const p = project(t);
+  p.write('playwright.config.ts', `export default {reporter:'./reporter.cjs'};`);
+  p.write('reporter.cjs', `module.exports=class {
+    onBegin(config,suite){config.projects.pop()}
+    onTestEnd(t,r){console.log('outcome',r.status)}
+  }`);
+  p.write('a.spec.ts', `import {test} from '@playwright/test';test('a',()=>{});`);
+  const run = p.run(['--workers=1']);
+  assert.equal(run.status,0,run.stderr);
+  assert.match(run.stdout,/outcome passed/);
+});
+
+test('a deep registration helper owns its declaration without becoming the worker entry point', t => {
+  const p = project(t);
+  p.write('package.json', '{"type":"module"}');
+  p.write('case.spec.ts', `import {test} from '@playwright/test';
+import {register} from './helper.js';
+Error.stackTraceLimit=50;
+register(7,test);`);
+  p.write('helper.js', `export function register(depth,test){
+  if(depth)return register(depth-1,test);
+  test('case',{annotation:{type:'note'}},({},info)=>{
+    if(!info.file.endsWith('/helper.js')||info.line!==3||info.column!==3)throw Error('wrong declaration');
+  });
+}`);
+  const list = p.run(['--list']);
+  assert.equal(list.status,0,list.stderr);
+  assert.match(list.stdout,/helper\.js:3:3 › case/);
+  const entry = p.run(['--list','case.spec.ts:4']);
+  assert.equal(entry.status,1);
+  assert.match(entry.stderr,/No tests found/);
+  const result = p.run(['--reporter=json','case.spec.ts','helper.js:3:3']);
+  assert.equal(result.status,0,result.stderr+result.stdout);
+  const [suite] = JSON.parse(result.stdout).suites;
+  assert.equal(suite.title,'case.spec.ts');
+  assert.equal(suite.file,'helper.js');
+  assert.equal(suite.specs[0].file,'helper.js');
+  assert.deepEqual(suite.specs[0].tests[0].annotations[0].location,{file:resolve(p.cwd,'helper.js'),line:3,column:3});
+});
+
 test('terminal listing reports unowned errors during collection', t => {
   const p = project(t);
   p.write('package.json', '{"type":"module"}');

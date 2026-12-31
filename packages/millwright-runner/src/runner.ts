@@ -267,7 +267,7 @@ function workerFor(job: Group, parallelIndex: number) {
 }
 function identity(job: Group, i: number, parallelIndex: number, retry: number): Identity {
   const workerIndex = workerFor(job, parallelIndex);
-  const { title, titlePath, tags, annotations, expectTimeout, line, column } = job.tests[i];
+  const { title, titlePath, tags, annotations, expectTimeout, location } = job.tests[i];
   const project = projects.get(job.project)!;
   const file = titlePath[1].replace(/(\.(spec|test))?\.[^.]+$/, '');
   const name = [
@@ -299,10 +299,8 @@ function identity(job: Group, i: number, parallelIndex: number, retry: number): 
     annotations,
     expectTimeout,
     project,
-    line,
-    column,
+    ...location,
     repeatEachIndex: job.repeat,
-    file: job.file,
     retry,
     workerIndex,
     parallelIndex,
@@ -330,7 +328,10 @@ function redispatch(job: Group, dispatch: Case[], key: string): Group {
 }
 async function run() {
   const plan = await start();
-  if (!plan.list || plan.errors) configureProxy(plan);
+  if (!plan.list || plan.errors) {
+    configureProxy(plan);
+    for (const project of plan.projects) projects.set(project.id, project);
+  }
   const output = await report(plan);
   if (plan.list && hostErrors) {
     flush();
@@ -367,9 +368,6 @@ async function setup(plan: Plan) {
   environment = setup.vars;
 }
 async function runPlan(plan: Plan, output: Awaited<ReturnType<typeof report>>) {
-  for (const project of plan.projects) {
-    projects.set(project.id, project);
-  }
   if (plan.errors) {
     for (const error of plan.errors) output.error({
       message: error.message,
@@ -459,7 +457,7 @@ async function runPlan(plan: Plan, output: Awaited<ReturnType<typeof report>>) {
       if (halt(job, stop, plan.maxFailures, failures)) return 0;
       const id = identity(job, i, slot, retryOf(test));
       const selected = i ? undefined : job.tests.map(t => t.index);
-      const task = { id, test, next: job.tests[i + 1]?.index ?? -1, selected };
+      const task = { id, test, entry: job.file, next: job.tests[i + 1]?.index ?? -1, selected };
       const outcome = await execute(task, () => output.begin(id, test), capped);
       if (!outcome) return 0;
       if (capped()) {

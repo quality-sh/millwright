@@ -25,7 +25,7 @@ import { registerTestIds } from './test-ids.ts';
 import { Artifacts, Fixtures, Scope, fixtureScope, prepareFixtures, workerProfiles } from './fixtures.ts';
 import { discover, initialize, finish, defaults, reporterPlan, workerPlan, type Case, type Plan } from './plan.ts';
 
-export type Attempt = { id: Identity; test: Case; next: number; selected?: number[] };
+export type Attempt = { id: Identity; entry: string; test: Case; next: number; selected?: number[] };
 export type Outcome = {
   status: Status;
   expectedStatus: Status;
@@ -377,23 +377,23 @@ async function handle(request: Request, seq: number): Promise<Reply> {
   }
   return attempt(request.attempt, seq);
 }
-async function loadGroup(id: Identity) {
+async function loadGroup({id, entry}: Attempt) {
   let slot = slots.get(id.parallelIndex);
   if (slot?.last?.workerIndex !== id.workerIndex) {
     await slot?.dispose();
     slot = new Slot(id);
     slots.set(id.parallelIndex, slot);
   }
-  if (slot.file !== id.file) {
-    slot.specs = slot.catalog.get(id.file) ?? (await catalog(id, slot));
-    slot.catalog.set(id.file, slot.specs);
-    slot.file = id.file;
+  if (slot.file !== entry) {
+    slot.specs = slot.catalog.get(entry) ?? (await catalog(id, slot, entry));
+    slot.catalog.set(entry, slot.specs);
+    slot.file = entry;
   }
   return slot;
 }
 async function attempt(task: Attempt, seq: number): Promise<Reply> {
   const { id } = task;
-  const slot = await loadGroup(id);
+  const slot = await loadGroup(task);
   if (id.attemptId <= cancelledThrough) return { kind: 'cancelled' };
   if (task.selected) {
     const message = prepareGroup(slot, task.selected);
@@ -430,17 +430,17 @@ function prepareGroup(slot: Slot, selected: number[]) {
   const configured = Object.keys(defaults.get(slot.project) ?? {});
   return loadingEnv.run(slot.env, () => {
     for (const index of selected) {
-      const message = prepareFixtures(slot.specs[index], slot.file, slot.project, configured);
+      const message = prepareFixtures(slot.specs[index], slot.project, configured);
       if (message) return message;
     }
   });
 }
-function catalog(id: Identity, slot: Slot) {
+function catalog(id: Identity, slot: Slot, entry: string) {
   Object.assign(slot.env, {
     TEST_WORKER_INDEX: String(id.workerIndex),
     TEST_PARALLEL_INDEX: String(id.parallelIndex),
   });
-  return loadingEnv.run(slot.env, () => collect(id.file, id.workerIndex, native ? null : slot.modules));
+  return loadingEnv.run(slot.env, () => collect(entry, id.workerIndex, native ? null : slot.modules));
 }
 isolateEnv();
 for (const stream of ['stdout', 'stderr'] as const) {

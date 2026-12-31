@@ -684,8 +684,8 @@ function poolValidator(report: (message: string, site: FixtureSite) => void) {
     fixtureCycles(pool, report);
     return pool;
   }
-  return (spec: Spec, file: string, configured?: string[]) => {
-    const site = { file, line: spec.line, column: spec.column };
+  return (spec: Spec, configured?: string[]) => {
+    const site = spec.location;
     spec.register(layers => pools.set(spec.definitions, extendPool(builtinPool, layers, site)));
     const error = configured && configurationError(spec, configured);
     if (error) return error;
@@ -701,9 +701,9 @@ class FixtureLoadError extends Error {}
 const validateWorker = poolValidator((message, {file, line, column}) => {
   throw new FixtureLoadError(`${relative(process.cwd(),file)}:${line}:${column}: ${message}`);
 });
-export function prepareFixtures(spec: Spec, file: string, project: string, configured: string[]) {
+export function prepareFixtures(spec: Spec, project: string, configured: string[]) {
   try {
-    const error = validateWorker(spec, file, configured);
+    const error = validateWorker(spec, configured);
     if (error) return `project#${project}:1:1: ${error}`;
   } catch (error) {
     if (error instanceof FixtureLoadError) return error.message;
@@ -717,8 +717,8 @@ export function parameterErrors(files: Map<string, Spec[]>) {
     error.stack = `${error}\n    at ${file}:${line}:${column}`;
     errors.push(error);
   });
-  for (const [file, specs] of files) {
-    for (const spec of specs) validate(spec, file);
+  for (const specs of files.values()) {
+    for (const spec of specs) validate(spec);
   }
   return errors;
 }

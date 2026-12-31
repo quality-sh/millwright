@@ -1,6 +1,6 @@
 import { stripVTControlCharacters } from 'node:util';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { resolve, dirname, basename } from 'node:path';
+import { resolve, dirname, basename, relative } from 'node:path';
 import { createRequire } from 'node:module';
 import type { Plan } from './plan.ts';
 import {
@@ -76,11 +76,11 @@ function testRow(t: Test) {
     status: t.outcome(),
   };
 }
-function project(nodes: Suite[]): object[] {
+function project(nodes: Suite[], root: string): object[] {
   return Array.from(Map.groupBy(nodes, (s) => JSON.stringify([s.title, s.location])).values(), (group) => {
     const { title, location } = group[0];
-    const file = group[0].titlePath()[2];
-    const suites = project(group.flatMap((s) => s.suites));
+    const file = relative(root, location!.file);
+    const suites = project(group.flatMap((s) => s.suites), root);
     const cases = Map.groupBy(
       group.flatMap((s) => s.tests),
       (t) => JSON.stringify([t.title, t.location]),
@@ -89,7 +89,7 @@ function project(nodes: Suite[]): object[] {
       const { title, id, tags, location } = tests[0];
       return {
         ...location,
-        file,
+        file: tests[0].source,
         title,
         id,
         tags: tags.map((tag) => tag.replace(/^@/, '')),
@@ -124,7 +124,7 @@ function json(run: Run) {
     errors: undefined,
     version: createRequire(import.meta.url)('playwright-core/package.json').version,
   };
-  const suites = project(run.suite.suites.flatMap((s) => s.suites));
+  const suites = project(run.suite.suites.flatMap((s) => s.suites), run.plan.rootDir);
   return JSON.stringify({ config, suites, errors, stats, status, peakOverlap }, null, 2);
 }
 function escape(value: string) {

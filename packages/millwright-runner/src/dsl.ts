@@ -1,12 +1,12 @@
 import type { Plan } from './plan.ts';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { getCallSites } from 'node:util';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { parentPort } from 'node:worker_threads';
 import { mkdirSync, lstatSync } from 'node:fs';
 import { copyFile } from 'node:fs/promises';
 import { expect } from './expect.ts';
-import { dirname, resolve, sep, parse, relative, join } from 'node:path';
+import { dirname, resolve, sep, parse, relative, join, isAbsolute } from 'node:path';
 import type { BrowserContextOptions, LaunchOptions } from 'playwright-core';
 
 export type Values = Record<string, unknown>;
@@ -431,8 +431,13 @@ export type Hook = {
   modifier?: { type: Modifier; apply: () => void };
 };
 export function caller() {
-  const file = active.getStore()?.file ?? catalog().file;
-  return { file, ...location(file) };
+  for (const site of getCallSites()) {
+    const name = site.scriptName;
+    const file = name.startsWith('file:///') ? fileURLToPath(name) : name;
+    if (isAbsolute(file) && !file.startsWith(import.meta.dirname + sep))
+      return { file, line: site.lineNumber, column: site.columnNumber };
+  }
+  return { file: active.getStore()?.file ?? catalog().file, line: 1, column: 1 };
 }
 let sequence = 0;
 export function step<T>(title: string, category: string, fn: () => T, at?: ReturnType<typeof caller>): T;
@@ -512,7 +517,7 @@ export function info() {
   return value;
 }
 export class Suite {
-  location = { line: 0, column: 0 };
+  location = { file: '', line: 0, column: 0 };
   conditions: Hook[] = [];
   title = '';
   tags: string[] = [];
@@ -532,8 +537,7 @@ export class Suite {
 export type Definitions = Map<string, unknown[]>;
 export type Spec = {
   title: string;
-  line: number;
-  column: number;
+  location: ReturnType<typeof caller>;
   body: Body;
   suites: Suite[];
   definitions: Definitions;
@@ -598,11 +602,6 @@ function definitionsFor(layers: FixtureLayer[]) {
     registered = true;
   }
   return { definitions, register };
-}
-function location(file: string) {
-  const url = pathToFileURL(file).href;
-  const site = getCallSites().find(s => s.scriptName === file || s.scriptName === url || s.scriptName.startsWith(url + '?'));
-  return { line: site?.lineNumber ?? 1, column: site?.columnNumber ?? 1 };
 }
 export const collection = new AsyncLocalStorage<{ file: string; suites: Suite[]; specs: Spec[] }>();
 function catalog() {
@@ -698,8 +697,7 @@ function define(layers: FixtureLayer[]) {
       const entry = Object.assign(new Suite(), flags, annotated(flags, details, type));
       state.specs.push({
         title,
-        line: entry.location.line,
-        column: entry.location.column,
+        location: entry.location,
         body,
         definitions,
         register,

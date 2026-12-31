@@ -1,5 +1,6 @@
 import { readFileSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { relative } from 'node:path';
 import { createHash } from 'node:crypto';
 import type { Identity, Status } from './dsl.ts';
 import type { Case, Group, Plan } from './plan.ts';
@@ -124,7 +125,7 @@ export class Suite {
     return this.entries.flatMap((e) => (e instanceof Suite ? e.allTests() : [e]));
   }
   child(title: string, type: string, location?: Location, identity = title) {
-    const key = JSON.stringify([identity, location?.line, location?.column]);
+    const key = JSON.stringify([identity, location?.file, location?.line, location?.column]);
     let child = this.#children.get(key);
     if (!child) {
       child = new Suite(title, type, this, location);
@@ -146,15 +147,17 @@ export class Test {
   id: string;
   parent: Suite;
   location: Location;
+  source: string;
   results: Result[] = [];
   expectedStatus: Status = 'passed';
   repeatEachIndex: number;
   projectName: string;
   projectId: string;
-  constructor(parent: Suite, g: Group, t: Case) {
+  constructor(parent: Suite, g: Group, t: Case, root: string) {
     this.#blocked = g.phase < 0;
     this.parent = parent;
-    this.location = { file: g.file, line: t.line, column: t.column };
+    this.location = { ...t.location };
+    this.source = relative(root, t.location.file);
     this.id = testId(g, t);
     this.projectId = g.project;
     this.projectName = t.titlePath[0];
@@ -200,14 +203,14 @@ export function catalog(plan: Plan) {
   for (const groups of files.values()) {
     const first = groups[0];
     const project = suite.child(first.tests[0].titlePath[0], 'project', undefined, first.project);
-    const file = project.child(first.tests[0].titlePath[1], 'file', { file: first.file, line: 0, column: 0 });
+    const file = project.child(first.tests[0].titlePath[1], 'file', { file: first.tests[0].suiteFile, line: 0, column: 0 });
     const cases = groups.flatMap(g => g.tests.map(t => ({g, t})));
     for (const {g, t} of cases.sort((a,b) => a.t.index - b.t.index)) {
       const parent = t.parents.reduce(
-        (s, p) => s.child(p.title, 'describe', { file: g.file, line: p.line, column: p.column }),
+        (s, p) => s.child(p.title, 'describe', { file: p.file, line: p.line, column: p.column }),
         file,
       );
-      tests.set(t, new Test(parent, g, t));
+      tests.set(t, new Test(parent, g, t, plan.rootDir));
     }
   }
   return { suite, tests };
@@ -215,5 +218,5 @@ export function catalog(plan: Plan) {
 export function label(test: Test) {
   const { line, column } = test.location;
   const project = test.projectName ? `[${test.projectName}] › ` : '';
-  return `${project}${test.titlePath()[2]}:${line}:${column} › ${test.titlePath().slice(3).join(' › ')}`;
+  return `${project}${test.source}:${line}:${column} › ${test.titlePath().slice(3).join(' › ')}`;
 }

@@ -2,7 +2,7 @@ import { flags } from './flags.ts';
 import { Module, registerHooks, createRequire, findPackageJSON } from 'node:module';
 import { compileFunction, constants } from 'node:vm';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { dirname, resolve, isAbsolute } from 'node:path';
+import { dirname, resolve, isAbsolute, extname } from 'node:path';
 import { statSync, readFileSync } from 'node:fs';
 import { getTsconfig, createPathsMatcher, parseTsconfig } from 'get-tsconfig';
 import { parse, tokenizer } from 'acorn';
@@ -314,16 +314,17 @@ function declarationColumns(file: string, specs: Spec[]) {
   const local = localSource(file);
   if (local?.format !== 'module') return;
   const calls = importedCalls(file, local.source);
-  for (const spec of specs) {
-    spec.column += calls.get(`${spec.line}:${spec.column}`) ?? 0;
-    spec.suites.at(-1)!.location.column = spec.column;
+  for (const {location} of specs) {
+    location.column += calls.get(`${location.line}:${location.column}`) ?? 0;
   }
 }
 export async function collect(file: string, worker: number, modules: CommonJS | null = discoveryModules) {
   const specs: Spec[] = [];
   const url = pathToFileURL(file);
   if (modules) url.searchParams.set('mw_slot', String(worker));
-  await collection.run({ file, suites: [new Suite()], specs }, async () => {
+  const root = new Suite();
+  root.location.file = file;
+  await collection.run({ file, suites: [root], specs }, async () => {
     if (needsNativeCache(file)) {
       createRequire(file)(file);
     } else if (modules && commonJS(file)) {
@@ -332,6 +333,12 @@ export async function collect(file: string, worker: number, modules: CommonJS | 
       await import(url.href);
     }
   });
-  if (worker === -1) declarationColumns(file, specs);
+  if (worker === -1) {
+    const sources = Map.groupBy(specs, spec => spec.location.file);
+    for (const [source, declarations] of sources) {
+      if (sources.size === 1 && extname(source) !== extname(file)) root.location.file = source;
+      if (source === file || compiled.has(source)) declarationColumns(source, declarations);
+    }
+  }
   return specs;
 }

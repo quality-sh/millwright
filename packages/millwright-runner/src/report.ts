@@ -319,7 +319,10 @@ export async function report(plan: Plan) {
   return {
     suite,
     tests,
-    start: () => reporters.forEach((r) => r.onBegin?.(plan, suite)),
+    start() {
+      const config = { ...plan, projects: [...plan.projects] };
+      reporters.forEach((r) => r.onBegin?.(config, suite));
+    },
     reportTitles: plan.reporter.some(([name]) => name === 'json'),
     reportSteps,
     event: events(reporters, slots),
