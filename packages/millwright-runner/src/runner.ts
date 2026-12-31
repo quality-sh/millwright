@@ -9,7 +9,7 @@ import { safeName, shortTitle } from './artifact-names.ts';
 import { recordArtifacts, writeReport } from './output.ts';
 import { stripVTControlCharacters } from 'node:util';
 import { loadReporters, report } from './report.ts';
-import { diagnostic, formatted, testId, type Event, type Test } from './results.ts';
+import { diagnostic, formatted, type Event, type Test } from './results.ts';
 import { packed, Supervisor, type Launch } from './engine.ts';
 import { proxyTelemetry, schedule, stopScheduler, type Enqueue } from './scheduler.ts';
 import { projectPhases, workerEnvironment } from './projects.ts';
@@ -185,10 +185,11 @@ async function closeWorkers() {
   }
 }
 let ready: Promise<Plan>;
+let history: Extract<Reply, { kind: 'configured' }>['history'];
 let stopping = false;
 function start(resume = false) {
   if (resume) host = new Host(environment);
-  ready = host.call({ kind: resume ? 'resume' : 'discover' }).then((reply) => {
+  ready = host.call({ kind: resume ? 'resume' : 'discover', failed: history.failed }).then((reply) => {
     if (reply.kind !== 'plan') {
       throw Error('Expected catalog');
     }
@@ -313,7 +314,7 @@ function identity(job: Group, i: number, parallelIndex: number, retry: number): 
     .filter(Boolean)
     .join('-');
   return {
-    testId: testId(job, job.tests[i]),
+    testId: job.tests[i].id,
     reportSteps: reporter?.reportSteps,
     reportTitles: reporter?.reportTitles,
     attemptId: ++attemptId,
@@ -354,6 +355,7 @@ async function run() {
   host = new Host();
   const config = await host.call({ kind: 'configure' });
   if (config.kind !== 'configured') throw Error('Expected runner configuration');
+  history = config.history;
   const loaded = await loadReporters(config.plan.reporter);
   const started = performance.now();
   const createReport = (plan: Plan) => report(plan, loaded, started);
@@ -551,9 +553,8 @@ function runFailed(plan: Plan, tests: Test[], failures: number) {
     tests.some(test => unresolved(test) || (plan.failOnFlakyTests && test.outcome() === 'flaky'));
 }
 async function saveLast(plan: Plan, tests: Test[], failed: boolean) {
-  const last = join(plan.outputDir, '.last-run.json');
   const failedTests = tests.filter((t) => t.outcome() === 'unexpected').map((t) => t.id);
-  await writeReport(last, JSON.stringify({ status: failed ? 'failed' : 'passed', failedTests }), [plan.outputDir]);
+  await writeReport(history.file, JSON.stringify({ status: failed ? 'failed' : 'passed', failedTests }), plan.projects.map(p => p.outputDir));
 }
 function unresolved(test: Test) {
   return test.results.length > 0 && !test.ok();

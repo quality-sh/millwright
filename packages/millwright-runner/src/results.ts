@@ -1,7 +1,6 @@
 import { readFileSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { relative } from 'node:path';
-import { createHash } from 'node:crypto';
 import { types } from 'node:util';
 import { tokenizer, tokTypes, type Position } from 'acorn';
 import type { Identity, Status } from './dsl.ts';
@@ -198,11 +197,6 @@ export class Suite {
   }
 }
 export interface Test extends Pick<Case, 'title' | 'retries' | 'timeout' | 'tags' | 'annotations'> {}
-export function testId(g: Group, t: Case) {
-  return createHash('sha1')
-    .update(JSON.stringify([[g.project, ...t.titlePath.slice(1)], g.repeat, t.index]))
-    .digest('hex');
-}
 export class Test {
   #blocked: boolean;
   id: string;
@@ -219,7 +213,7 @@ export class Test {
     this.parent = parent;
     this.location = { ...t.location };
     this.source = relative(root, t.location.file);
-    this.id = testId(g, t);
+    this.id = t.id;
     this.projectId = g.project;
     this.projectName = t.titlePath[0];
     this.repeatEachIndex = g.repeat;

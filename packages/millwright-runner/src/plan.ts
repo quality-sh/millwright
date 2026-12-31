@@ -4,6 +4,7 @@ import type { Server } from './server.ts';
 import { defaultTerminal, defaultMatch } from './defaults.ts';
 import { existsSync, lstatSync, statSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { glob } from 'node:fs/promises';
 import { dirname, resolve, relative, basename, sep } from 'node:path';
@@ -18,6 +19,7 @@ import { configurePaths } from './source-paths.ts';
 import { parameterErrors, workerProfiles } from './fixtures.ts';
 import { environmentSources, prerequisites, stages, workerCapacity } from './projects.ts';
 export type Case = ReturnType<typeof metadata> & {
+  id: string;
   index: number;
   retries: number;
   rules?: Exclude<Settings['retries'], number>;
@@ -148,6 +150,8 @@ const { values: v, positionals } = parseArgs({
     'repeat-each': str,
     'forbid-only': bool,
     'pass-with-no-tests': bool,
+    'last-failed': bool,
+    'last-failed-file': str,
     'grep-invert': { ...str, short: 'G' },
     list: bool,
     'test-list': str,
@@ -360,9 +364,20 @@ function retryCount(value: Settings['retries']) {
   if (!Array.isArray(value)) return { retries: count(value) };
   return { retries: Math.max(0, ...value.map((rule) => count(rule.count))), rules: value };
 }
-function testCase(index: number, spec: Spec, data: ReturnType<typeof metadata>, config: Settings, serial: number) {
+function digest(text: string) {
+  return createHash('sha1').update(text).digest('hex').slice(0, 20);
+}
+function testId(job: Job, data: ReturnType<typeof metadata>) {
+  const path = relative(job.testDir, data.suiteFile).replaceAll(sep, '/');
+  const [, file, ...titles] = data.titlePath;
+  const repeat = job.repeat ? ` (repeat:${job.repeat})` : '';
+  const name = [file.replaceAll(sep, '/'), ...titles].join('\x1e');
+  return `${digest(path)}-${digest(`[project=${job.project.id}]${name}${repeat}`)}`;
+}
+function testCase(job: Job, index: number, spec: Spec, data: ReturnType<typeof metadata>, config: Settings, serial: number) {
   return {
     ...data,
+    id: testId(job, data),
     index,
     serial,
     ...retryCount(config.retries),
@@ -373,7 +388,7 @@ function testCase(index: number, spec: Spec, data: ReturnType<typeof metadata>, 
   };
 }
 type IdentifiedProject = Project & { name: string; id: string; configIndex: number };
-type Job = { file: string; project: IdentifiedProject; phase: number; repeat: number; locations: ReturnType<typeof paths>; matches: boolean };
+type Job = { file: string; testDir: string; project: IdentifiedProject; phase: number; repeat: number; locations: ReturnType<typeof paths>; matches: boolean };
 type Selection = Map<Spec, ReturnType<typeof metadata>>;
 function atLocation(spec: Spec, locations: Job['locations']) {
   return !locations.length || locations.some(input => spec.suites.some(({location}) =>
@@ -435,12 +450,13 @@ function batchHooks(groups: Group[], parallelism: number) {
     return result;
   });
 }
-function groupedSelection(groups: Group[], projects: IdentifiedProject[], config: Config) {
+function groupedSelection(groups: Group[], projects: IdentifiedProject[], config: Config, failed?: Set<string>) {
   const total = count(v.shard?.split('/')[1] ?? config.shard?.total ?? 0);
-  const selected = shard(total > 0 ? batchHooks(groups, total) : groups, projects, config);
+  const selected = shard(total > 0 ? batchHooks(groups, total) : groups, projects, config, failed);
   return batchHooks(selected, workers(v.workers ?? config.workers ?? 1));
 }
-function groupsFor({ file, project, phase, repeat }: Job, specs: Spec[], selection: Selection | undefined, profile: (spec: Spec) => string) {
+function groupsFor(job: Job, specs: Spec[], selection: Selection | undefined, profile: (spec: Spec) => string) {
+  const { file, project, phase, repeat } = job;
   const profiles = new Map<string, { groups: Group[]; hooked: Group[]; hookBatch: object }>();
   const { id } = project;
   const isolated = needsNativeCache(file);
@@ -490,7 +506,7 @@ function groupsFor({ file, project, phase, repeat }: Job, specs: Spec[], selecti
     const suite = spec.suites.find((s) => s.settings.mode === 'serial');
     const serial = suite ? specs.findIndex((s) => s.suites.includes(suite)) : -1;
     const target = targetFor(spec, index);
-    target.tests.push(testCase(index, spec, data, config, serial));
+    target.tests.push(testCase(job, index, spec, data, config, serial));
   }
   return [...profiles.values()].flatMap(({groups, hooked}) => groups.concat(hooked));
 }
@@ -758,7 +774,7 @@ async function jobsFor(config: Config, root: string, initial: Map<string, Spec[]
       }
       const locations = paths(cwd);
       const matches = (!locations.length || locations.some(p => includes(p, file))) && (!changed || affected(file, changed));
-      jobs.push({ file, phase, project, repeat: 0, locations, matches });
+      jobs.push({ file, testDir: cwd, phase, project, repeat: 0, locations, matches });
     }
   }
   return { jobs, projects };
@@ -777,8 +793,10 @@ function changes(cwd: string, ref: string) {
       .map((path) => resolve(root, path)),
   );
 }
-function shard(groups: Group[], projects: IdentifiedProject[], config: Config) {
-  const selected = new Set(partition(groups.filter(g => g.direct), config));
+function shard(groups: Group[], projects: IdentifiedProject[], config: Config, failed?: Set<string>) {
+  const direct = partition(groups.filter(g => g.direct), config);
+  if (failed) for (const group of direct) group.tests = group.tests.filter(test => failed.has(test.id));
+  const selected = new Set(direct.filter(group => group.tests.length));
   const active = new Set([...selected].map(g => g.project));
   for (const id of prerequisites(projects, active)) active.add(id);
   const included = projects.filter(p => active.has(p.id));
@@ -839,6 +857,20 @@ function partition(groups: Group[], config: Config) {
 function failedPlan(error: unknown, root = process.cwd(), config: Config = {}): Plan {
   return { ...buildPlan([], root, config), errors: [errorOf(error)] };
 }
+function previousFailures(file: string): Set<string> | undefined {
+  try {
+    if (!statSync(file).isFile()) return;
+    const ids: unknown = JSON.parse(readFileSync(file, 'utf8')).failedTests;
+    if (Array.isArray(ids) && ids.every(id => typeof id === 'string')) return new Set(ids);
+  } catch {
+    return;
+  }
+}
+export function lastRun(plan: Plan) {
+  const override = v['last-failed-file'] ?? process.env.PLAYWRIGHT_LAST_RUN_OUTPUT_FILE;
+  const file = override ? resolve(override) : resolve(plan.outputDir, '.last-run.json');
+  return { file, failed: v['last-failed'] ? previousFailures(file) : undefined };
+}
 export async function prepareDiscovery() {
   let loaded: Awaited<ReturnType<typeof configure>>;
   try {
@@ -860,7 +892,7 @@ export async function prepareDiscovery() {
     projects = order(config);
     if (!resume && !v.list) await clearOutput(config, root, outputs);
   }
-  return { plan, outputs, preflight, initialize, collect: () => collectPlan(config, root, projects) };
+  return { plan, outputs, preflight, initialize, collect: (failed?: Set<string>) => collectPlan(config, root, projects, failed) };
 }
 function selectJobs({ jobs, projects }: Awaited<ReturnType<typeof jobsFor>>, initial: Map<string, Spec[]>, forbidOnly: boolean) {
   const profile = workerProfiles();
@@ -881,14 +913,32 @@ function selectJobs({ jobs, projects }: Awaited<ReturnType<typeof jobsFor>>, ini
   const required = prerequisites(projects, [...direct.values()].flatMap(groups => groups.map(g => g.project)));
   return jobs.flatMap(job => required.has(job.project.id) ? create(job) : direct.get(job) ?? []);
 }
-async function collectPlan(config: Config, root: string, projects: IdentifiedProject[]) {
+function duplicateTitles(root: string, specs: Spec[]) {
+  const errors: Error[] = [];
+  const seen = new Map<string, Spec>();
+  for (const spec of specs) {
+    const title = [...spec.suites.map(s => s.title).filter(Boolean), spec.title].join(' › ');
+    const previous = seen.get(title)?.location;
+    seen.set(title, spec);
+    if (!previous) continue;
+    const first = `${relative(root, previous.file)}:${previous.line}`;
+    const error = Error(`Error: duplicate test title "${title}", first declared in ${first}`);
+    const { file, line, column } = spec.location;
+    error.stack = `${error.message}\n    at ${pathToFileURL(file).href}:${line}:${column}`;
+    errors.push(error);
+  }
+  return errors;
+}
+async function collectPlan(config: Config, root: string, projects: IdentifiedProject[], failed?: Set<string>) {
   const initial = new Map<string, Spec[]>();
   const jobs = await jobsFor(config, root, initial, projects);
-  const errors = entryImportErrors(projectPaths(config, root).testDir, initial);
+  const { testDir } = projectPaths(config, root);
+  const errors = [...initial.values()].flatMap(specs => duplicateTitles(testDir, specs));
+  errors.push(...entryImportErrors(testDir, initial));
   if (!errors.length) errors.push(...parameterErrors(initial));
   if (errors.length) return { ...buildPlan([], root, config), errors };
   const byWorker = Map.groupBy(selectJobs(jobs, initial, !!(config.forbidOnly || v['forbid-only'])), group => group.workerKey);
-  const groups = groupedSelection([...byWorker.values()].flat(), jobs.projects, config);
+  const groups = groupedSelection([...byWorker.values()].flat(), jobs.projects, config, failed);
   if (!groups.length && !include && !exclude && !v['pass-with-no-tests'] && !v['only-changed'] && !v.shard && !config.shard) {
     throw Error(
       'No tests found' +

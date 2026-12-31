@@ -23,6 +23,47 @@ function project(t) {
   };
 }
 
+test('last-failed reads before cleanup, distinguishes empty history and leaves it intact in list mode', t => {
+  const p = project(t);
+  p.write('case.spec.ts',`import {test} from '@playwright/test';test('pass',()=>{});`);
+  const args = ['--reporter=json','--last-failed','--pass-with-no-tests'];
+  const initial = p.run(args);
+  assert.equal(initial.status,0,initial.stderr);
+  assert.equal(read(initial.stdout).results.length,1);
+  const original = p.read('test-results/.last-run.json');
+  const listed = p.run([...args,'--list']);
+  assert.equal(listed.status,0,listed.stderr);
+  assert.deepEqual(JSON.parse(listed.stdout).suites,[]);
+  assert.equal(p.read('test-results/.last-run.json'),original);
+  const empty = p.run(args);
+  assert.equal(empty.status,0,empty.stderr);
+  assert.deepEqual(read(empty.stdout).results,[]);
+  p.write('test-results/.last-run.json','bad json');
+  const malformed = p.run(args);
+  assert.equal(malformed.status,0,malformed.stderr);
+  assert.equal(read(malformed.stdout).results.length,1);
+});
+
+test('CLI history overrides environment history and both resolve from cwd', t => {
+  const p = project(t);
+  p.write('case.spec.ts',`import {test} from '@playwright/test';
+    test('pass',()=>{});test('failed',()=>{throw Error('expected')});`);
+  const args = ['--workers=1','--reporter=json'];
+  const env = {PLAYWRIGHT_LAST_RUN_OUTPUT_FILE:'.cache/env.json'};
+  const initial = p.run(args,env);
+  assert.equal(initial.status,1,initial.stderr);
+  const original = p.read('.cache/env.json');
+  assert.throws(()=>p.read('test-results/.last-run.json'),{code:'ENOENT'});
+  const rerun = p.run([...args,'--last-failed'],env);
+  assert.deepEqual(read(rerun.stdout).results.map(r=>r.title),['failed']);
+  p.write('.cache/env.json','{"failedTests":[]}');
+  const cli = [...args,'--last-failed','--last-failed-file=.cache/cli.json'];
+  assert.equal(read(p.run(cli,env).stdout).results.length,2);
+  assert.deepEqual(JSON.parse(p.read('.cache/cli.json')),JSON.parse(original));
+  assert.deepEqual(read(p.run(cli,env).stdout).results.map(r=>r.title),['failed']);
+  assert.equal(p.read('.cache/env.json'),'{"failedTests":[]}');
+});
+
 test('weighted shards allocate remainder to early shards and keep sequential groups intact', t => {
   const p = project(t);
   p.write('a.spec.ts',`import {test} from '@playwright/test';

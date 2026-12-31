@@ -24,7 +24,7 @@ import { exitedWorkers, isolateEnv, loadingEnv } from './isolation.ts';
 import { pool } from './client.ts';
 import { registerTestIds } from './test-ids.ts';
 import { Artifacts, Fixtures, Scope, fixtureScope, prepareFixtures, workerProfiles } from './fixtures.ts';
-import { prepareDiscovery, finish, defaults, reporterPlan, workerPlan, type Case, type Plan } from './plan.ts';
+import { prepareDiscovery, finish, defaults, lastRun, reporterPlan, workerPlan, type Case, type Plan } from './plan.ts';
 
 export type Attempt = { id: Identity; entry: string; test: Case; next: number; selected?: number[] };
 export type Outcome = {
@@ -46,7 +46,8 @@ export type Outcome = {
   bodyEnd?: number;
   interval?: [number, number];
 };
-type CatalogRequest = { kind: 'configure' | 'preflight' | 'discover' | 'resume' } | { kind: 'setup'; vars: NodeJS.ProcessEnv };
+type CatalogRequest = { kind: 'configure' } | { kind: 'preflight' } | { kind: 'discover' | 'resume'; failed?: Set<string> }
+  | { kind: 'setup'; vars: NodeJS.ProcessEnv };
 export type Request =
   | CatalogRequest
   | { kind: 'close'; expired?: number }
@@ -55,7 +56,7 @@ export type Request =
   | { kind: 'prepare'; actualWorkers: number }
   | { kind: 'attempt'; attempt: Attempt };
 export type Reply = { kind: 'plan'; plan: Plan; vars: NodeJS.ProcessEnv } | { kind: 'result'; outcome: Outcome } | { kind: 'closed' }
-  | { kind: 'configured'; plan: Plan; outputs: Set<string> }
+  | { kind: 'configured'; plan: Plan; outputs: Set<string>; history: ReturnType<typeof lastRun> }
   | { kind: 'cancelled' }
   | { kind: 'invalid'; message: string };
 const bodies = new Set<ActiveTest>();
@@ -356,7 +357,8 @@ async function loadCatalog(request: CatalogRequest): Promise<Reply> {
   if (request.kind === 'configure' || request.kind === 'resume') {
     await registerTestIds();
     discovery = await prepareDiscovery();
-    if (request.kind === 'configure') return { kind: 'configured', plan: discovery.plan, outputs: discovery.outputs };
+    if (request.kind === 'configure')
+      return { kind: 'configured', plan: discovery.plan, outputs: discovery.outputs, history: lastRun(discovery.plan) };
   }
   if (request.kind === 'setup') {
     Object.assign(process.env, request.vars);
@@ -365,7 +367,7 @@ async function loadCatalog(request: CatalogRequest): Promise<Reply> {
   }
   if (request.kind !== 'discover') await discovery.preflight(request.kind === 'resume');
   if (request.kind === 'preflight') return { kind: 'closed' };
-  plan = await discovery.collect();
+  plan = await discovery.collect(request.failed);
   return { kind: 'plan', plan: reporterPlan(plan), vars: { ...process.env } };
 }
 async function handle(request: Request, seq: number): Promise<Reply> {

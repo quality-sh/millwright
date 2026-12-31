@@ -6,6 +6,7 @@ import { dirname, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
 import { Supervisor } from '../src/engine.ts';
 import { Zip } from '../src/zip.ts';
 import Reporter from '../bench/reporter.cjs';
@@ -2235,6 +2236,66 @@ test('output cleanup refuses symlink roots before removing any project artifacts
   assert.match(result.errors[0].message,/Symlink/);
   assert.equal(p.read('elsewhere/files/old.txt'),'untouched');
   assert.equal(p.read('local/old.txt'),'local');
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_artifact_scoping
+test('stock and Millwright can rerun each other’s failed project repetitions after a declaration moves', t => {
+  const source = `import {test} from '@playwright/test';
+    test.describe('suite',()=>test('title',({},info)=>{
+      if (info.repeatEachIndex===1) throw Error(info.testId);
+    }));`;
+  const p = project(t, {
+    'playwright.config.js':`export default {testDir:'spec',projects:[{name:'web',testDir:'spec/sub'}],repeatEach:2};`,
+    'spec/sub/case.spec.ts':source,
+  });
+  const stock = (...args) => {
+    const r = spawnSync(process.execPath,[fileURLToPath(import.meta.resolve('@playwright/test/cli')),'test','--workers=1','--reporter=json',...args],
+      {cwd:p.cwd,encoding:'utf8',timeout:20000});
+    assert.equal(r.status,1,r.stderr);
+    return read(r.stdout);
+  };
+  const history = () => JSON.parse(p.read('test-results/.last-run.json'));
+  assert.equal(stock().results.length,2);
+  const original = history();
+  assert.equal(original.failedTests.length,1);
+  writeFileSync(resolve(p.cwd,'spec/sub/case.spec.ts'),`import {test as extra} from '@playwright/test';
+    extra('first',()=>{});\n${source}`);
+  const rerun = p.run('--workers=1','--reporter=json','--last-failed');
+  assert.equal(rerun.code,1);
+  assert.deepEqual(rerun.results.map(r=>r.title),['title']);
+  assert.ok(rerun.results[0].error.message.includes(original.failedTests[0]));
+  assert.deepEqual(history(),original);
+  assert.deepEqual(stock('--last-failed').results.map(r=>r.title),['title']);
+});
+
+test('duplicate identities are diagnosed in every entry before focus or location filtering', t => {
+  const p = project(t, Object.fromEntries(['a','b'].map(name=>[name+'.spec.ts',`import {test} from '@playwright/test';
+test.describe('suite',()=>test('same',()=>{}));
+test.describe('suite',()=>test.only('same',()=>{}));`])));
+  const r = p.run('--reporter=json','a.spec.ts:2','b.spec.ts:3');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results,[]);
+  assert.deepEqual(r.errors.map(e=>e.message),['a','b'].map(name=>
+    `Error: duplicate test title "suite › same", first declared in ${name}.spec.ts:2`));
+  assert.deepEqual(r.errors.map(e=>e.location.line),[3,3]);
+});
+
+test('last-failed filters after sharding and retains dependencies and teardown', t => {
+  const p = project(t, {
+    'playwright.config.js':`export default {projects:[
+      {name:'setup',testMatch:/setup.spec.ts/,teardown:'clean'},
+      {name:'main',testMatch:/[ab]\\.spec.ts/,dependencies:['setup']},
+      {name:'clean',testMatch:/clean.spec.ts/}
+    ]};`,
+    'setup.spec.ts':`import {test} from '@playwright/test';test('setup',()=>{});`,
+    'clean.spec.ts':`import {test} from '@playwright/test';test('cleanup',()=>{});`,
+    'a.spec.ts':`import {test} from '@playwright/test';test('a',()=>{});test('a2',()=>{});`,
+    'b.spec.ts':`import {test} from '@playwright/test';test('b',()=>{});test('failed',()=>{throw Error('b')});`,
+  });
+  const run = (...args) => p.run('--workers=1','--project=main','--shard=2/2','--reporter=json',...args);
+  assert.deepEqual(run().results.map(r=>r.title),['setup','b','failed','cleanup']);
+  assert.deepEqual(run('--last-failed').results.map(r=>r.title),['setup','failed','cleanup']);
 });
 
 test('the first filtered project owns last-run history even with a nested config', t => {
