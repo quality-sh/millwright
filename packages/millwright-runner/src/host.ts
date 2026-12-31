@@ -1,4 +1,5 @@
 import { parentPort } from 'node:worker_threads';
+import { isDeepStrictEqual } from 'node:util';
 import {
   active,
   step,
@@ -74,7 +75,6 @@ class Slot {
   }
   last?: ActiveTest;
   file = '';
-  profile = '';
   previous?: Fixtures;
   async close() {
     const fixtures = this.previous;
@@ -156,22 +156,16 @@ class Slot {
   }
   async fixtures(info: ActiveTest, spec: Spec) {
     const overrides = spec.suites.reduce<Use>((use, s) => ({ ...use, ...s.use }), {});
-    const options = { ...defaults.get(info.project.name), ...overrides };
-    info.project = { ...info.project, use: options };
-    const profile = JSON.stringify([
-      info.project.name,
-      options.browserName,
-      options.launchOptions,
-      options.channel,
-      options.headless,
-    ]);
-    if ((this.profile && this.profile !== profile) || this.scope.disconnected()) {
+    const configDefaults = defaults.get(info.project.name) ?? {};
+    const fixtures = new Fixtures(this.scope, info, spec.definitions, configDefaults, overrides);
+    info.project = { ...info.project, use: fixtures.options };
+    if (this.scope.disconnected() || !isDeepStrictEqual(this.previous?.workerProfile(), fixtures.workerProfile())) {
       await this.close();
       this.scope = new Scope();
+      fixtures.worker = this.scope;
     }
-    this.profile = profile;
     this.reported = undefined;
-    return (this.previous = new Fixtures(this.scope, info, spec.definitions, options, overrides));
+    return (this.previous = fixtures);
   }
   async execute(info: ActiveTest, { test, next }: Attempt) {
     this.last = info;

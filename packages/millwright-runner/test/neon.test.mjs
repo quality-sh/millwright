@@ -28,6 +28,197 @@ function project(t, source) {
   return { cwd, run };
 }
 
+function configuredProject(t, use, source, count = 1) {
+  const { cwd, run } = project(t, source);
+  writeFileSync(join(cwd, 'playwright.config.cjs'), `module.exports = { use: ${JSON.stringify(use)} };`);
+  const { code, results } = run('--workers=1');
+  assert.equal(code, 0, JSON.stringify(results));
+  assert.deepEqual(results.map((r) => r.status), Array(count).fill('passed'));
+}
+
+function workerOption(t, source, count = 1) {
+  configuredProject(t, { provisioningRootDir: '/tmp/prov' }, `
+    const t1 = base.extend({
+      provisioningRootDir: ['', { option: true, scope: 'worker' }],
+      pluginConfig: [async ({ provisioningRootDir }, use) => use(provisioningRootDir + '/ok'), { scope: 'worker' }],
+    });
+    ${source}
+  `, count);
+}
+
+test('configured worker option feeds a dependent worker fixture', (t) => {
+  workerOption(t, `
+    t1('configured', ({ provisioningRootDir, pluginConfig }) => {
+      expect(provisioningRootDir).toBe('/tmp/prov');
+      expect(pluginConfig).toBe('/tmp/prov/ok');
+    });
+  `);
+});
+
+test('test.use overrides a configured worker option', (t) => {
+  workerOption(t, `
+    t1.use({ provisioningRootDir: '/override' });
+    t1('override', ({ provisioningRootDir, pluginConfig }) => {
+      expect(provisioningRootDir).toBe('/override');
+      expect(pluginConfig).toBe('/override/ok');
+    });
+  `);
+});
+
+test('factory wraps a configured worker option', (t) => {
+  workerOption(t, `
+    const test = t1.extend({
+      provisioningRootDir: async ({ provisioningRootDir }, use) => use(provisioningRootDir + '/wrapped'),
+    });
+    test('wrapped', ({ provisioningRootDir }) => expect(provisioningRootDir).toBe('/tmp/prov/wrapped'));
+  `);
+});
+
+test('a worker option cannot change the scope of the built-in page fixture', (t) => {
+  const { run } = project(t, `
+    const test = base.extend({ page: ['', { option: true, scope: 'worker' }] });
+    test('conflict', () => {});
+  `);
+  const { code, results } = run('--workers=1');
+  assert.equal(code, 1);
+  assert.match(results[0].errors[0].message, /Fixture "page" has already been registered as a \{ scope: 'test' \}/);
+});
+
+test('built-in option factories wrap configured base layers', (t) => {
+  configuredProject(t, { baseURL: 'http://cfg', trace: 'on', browserName: 'webkit' }, `
+    const test = base.extend({
+      baseURL: [async ({ baseURL }, use) => use(baseURL + '/api'), { option: true }],
+      browserName: [async ({ browserName }, use) => use(browserName + '-wrapped'), { option: true }],
+      trace: [async ({ trace }, use) => use(trace + '-wrapped'), { option: true }],
+    });
+    test('wrapped', ({ baseURL, browserName, trace }) => {
+      expect([baseURL, browserName, trace]).toEqual(['http://cfg/api', 'webkit-wrapped', 'on-wrapped']);
+    });
+  `);
+});
+
+test('test.use replaces a non-option worker fixture', (t) => {
+  configuredProject(t, {}, `
+    const test = base.extend({ wk: ['original', { scope: 'worker' }] });
+    test.use({ wk: async ({}, use) => use('override') });
+    test('worker', ({ wk }) => expect(wk).toBe('override'));
+  `);
+});
+
+test('worker fixtures can extend and consume built-in worker options', (t) => {
+  configuredProject(t, { launchOptions: { args: ['--x'] }, headless: false, channel: 'chrome' }, `
+    const test = base.extend({
+      launchOptions: [async ({ launchOptions }, use) => use({ ...launchOptions, slowMo: 1 }), { scope: 'worker' }],
+      browserName: [async ({ browserName }, use) => use(browserName), { scope: 'worker' }],
+      summary: [async ({ launchOptions, browserName, headless, channel, playwright, trace, screenshot, video }, use) =>
+        use([launchOptions, browserName, headless, channel, !!playwright.chromium, trace, screenshot, video]), { scope: 'worker' }],
+    });
+    test('worker', ({ summary }) => expect(summary).toEqual([
+      { args: ['--x'], slowMo: 1 }, 'chromium', false, 'chrome', true, 'off', 'off', 'off'
+    ]));
+  `);
+});
+
+test('configuration replaces only configured factory defaults', (t) => {
+  configuredProject(t, { opt: 'fromConfig' }, `
+    const defaultValue = async ({}, use) => use('factoryDefault');
+    const test = base.extend({
+      opt: [defaultValue, { option: true, scope: 'worker' }],
+      other: [defaultValue, { option: true, scope: 'worker' }],
+    });
+    test('defaults', ({ opt, other }) => expect([opt, other]).toEqual(['fromConfig', 'factoryDefault']));
+  `);
+});
+
+test('test.use factory receives the configured worker option', (t) => {
+  workerOption(t, `
+    t1.use({ provisioningRootDir: async ({ provisioningRootDir }, use) => use(provisioningRootDir + '/wrapped') });
+    t1('wrapped', ({ provisioningRootDir }) => expect(provisioningRootDir).toBe('/tmp/prov/wrapped'));
+  `);
+});
+
+test('changing a worker option invalidates cached dependent fixtures', (t) => {
+  workerOption(t, `
+    t1('first', ({ pluginConfig }) => expect(pluginConfig).toBe('/tmp/prov/ok'));
+    t1.describe('changed', () => {
+      t1.use({ provisioningRootDir: '/override' });
+      t1('second', ({ provisioningRootDir, pluginConfig }) => {
+        expect(provisioningRootDir).toBe('/override');
+        expect(pluginConfig).toBe('/override/ok');
+      });
+    });
+  `, 2);
+});
+
+test('distinct worker option factories invalidate cached dependencies', (t) => {
+  workerOption(t, `
+    for (const suffix of ['first', 'second']) {
+      t1.describe(suffix, () => {
+        t1.use({ provisioningRootDir: async ({ provisioningRootDir }, use) => use(provisioningRootDir + '/' + suffix) });
+        t1('wrapped', ({ pluginConfig }) => expect(pluginConfig).toBe('/tmp/prov/' + suffix + '/ok'));
+      });
+    }
+  `, 2);
+});
+
+test('static extend overrides win over configured built-in and custom options', (t) => {
+  const use = { baseURL: 'http://cfg', storageState: 'configured.json', provisioningRootDir: '/tmp/prov' };
+  configuredProject(t, use, `
+    const t1 = base.extend({ provisioningRootDir: ['', { option: true, scope: 'worker' }] });
+    const test = t1.extend({
+      baseURL: 'http://override',
+      storageState: { cookies: [], origins: [] },
+      provisioningRootDir: '/hardcoded',
+    });
+    test('static', ({ baseURL, storageState, provisioningRootDir }) => {
+      expect(baseURL).toBe('http://override');
+      expect(storageState).toEqual({ cookies: [], origins: [] });
+      expect(provisioningRootDir).toBe('/hardcoded');
+    });
+  `);
+});
+
+test('non-option worker overrides invalidate cached dependent fixtures', (t) => {
+  configuredProject(t, {}, `
+    const test = base.extend({
+      wk: [async ({}, use) => use('orig'), { scope: 'worker' }],
+      derived: [async ({ wk }, use) => use(wk + '/derived'), { scope: 'worker' }],
+    });
+    test('original', ({ wk, derived }) => expect([wk, derived]).toEqual(['orig', 'orig/derived']));
+    for (const value of ['override1', 'override2']) {
+      test.describe(value, () => {
+        test.use({ wk: async ({}, use) => use(value) });
+        test('changed', ({ wk, derived }) => expect([wk, derived]).toEqual([value, value + '/derived']));
+      });
+    }
+  `, 3);
+});
+
+test('workers cannot depend on test-scoped option values', (t) => {
+  const { run } = project(t, `
+    const test = base.extend({
+      testOpt: ['default', { option: true }],
+      wk: [async ({ testOpt }, use) => use(testOpt), { scope: 'worker' }],
+    });
+    test('invalid', ({ wk }) => {});
+  `);
+  const { code, results } = run('--workers=1');
+  assert.equal(code, 1);
+  assert.match(results[0].errors[0].message, /worker fixture "wk" cannot depend on a test fixture "testOpt"/);
+});
+
+test('falsy configured options survive worker and test defaults', (t) => {
+  configuredProject(t, { enabled: false, n: 0, text: '', nullable: null }, `
+    const test = base.extend({
+      enabled: [true, { option: true, scope: 'worker' }],
+      n: [1, { option: true }],
+      text: ['default', { option: true, scope: 'worker' }],
+      nullable: ['default', { option: true }],
+    });
+    test('values', ({ enabled, n, text, nullable }) => expect([enabled, n, text, nullable]).toEqual([false, 0, '', null]));
+  `);
+});
+
 test('nonparallel file keeps nested serial segments in order and retries the failing policy', (t) => {
   const { run } = project(
     t,
