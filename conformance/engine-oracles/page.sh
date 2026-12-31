@@ -2,7 +2,7 @@ set -euo pipefail
 here=$(realpath "$(dirname "$0")")
 cd "$PW"
 cli=node_modules/@playwright/test/cli.js
-export MW_PIPE_FORMAT=cbor MW_REQUIRE_CBOR=1
+export MW_PIPE_FORMAT=cbor MW_REQUIRE_CBOR=1 MW_LAZY_PAINT=1
 MW_REAL_CHROME=$(node "$cli" install --dry-run chromium | awk '/Chrome Headless Shell/{getline;print $NF}')/chrome-headless-shell-linux64/chrome-headless-shell
 export MW_REAL_CHROME
 [[ $("$MW_REAL_CHROME" --version) == *151.0.7922.34* ]]

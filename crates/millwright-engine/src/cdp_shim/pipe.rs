@@ -250,7 +250,8 @@ pub async fn run() -> Result<()> {
     }
     let mut input = pipe::Receiver::from_owned_fd_unchecked(unsafe { OwnedFd::from_raw_fd(3) })?;
     let mut out = pipe::Sender::from_owned_fd_unchecked(unsafe { OwnedFd::from_raw_fd(4) })?;
-    let controlled = env::var_os("MW_NO_LAZY_PAINT").is_none()
+    let controlled = env::var("MW_LAZY_PAINT").as_deref() == Ok("1")
+        && env::var_os("MW_NO_LAZY_PAINT").is_none()
         && frame_control(&env::args().skip(1).collect::<Vec<_>>());
     let (mut child, io) = match connect(format, controlled).await {
         Err(e) if format == Format::Cbor && env::var_os("MW_REQUIRE_CBOR").is_none() => {
@@ -415,10 +416,11 @@ fn forward_reply(
     factor: Option<f64>,
 ) -> Result<bool> {
     if let Some(id) = reply_id(bytes) {
-        scheduler.reply(
-            id,
-            id <= -1000000 && memchr::memmem::find(bytes, b"Another frame is pending").is_some(),
-        );
+        let busy = scheduler.waiting_for(id)
+            && memchr::memmem::find(bytes, b"Another frame is pending").is_some()
+            && serde_json::from_slice::<Value>(bytes)
+                .is_ok_and(|m| m["error"]["message"] == "Another frame is pending");
+        scheduler.reply(id, busy);
         return Ok(id > -1000000);
     }
     if needs_inspection(bytes) {

@@ -98,6 +98,7 @@ test('packed slots discard site state and consume shared script bytecode', nativ
     MW_SUT_ORIGIN: baseURL,
     MW_ASSET_MANIFEST: manifest,
     MW_REQUIRE_CBOR: '1',
+    MW_LAZY_PAINT: '1',
     MW_V8_TRACE: dir + '/trace',
     MW_TIMEWARP_FACTOR: '2',
   };

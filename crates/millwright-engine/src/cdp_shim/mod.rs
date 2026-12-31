@@ -337,6 +337,58 @@ mod regression {
         q.complete(next["id"].as_i64().unwrap());
         assert_eq!(q.next().unwrap()["id"], 3);
     }
+    #[test]
+    fn busy_frame_holds_siblings_until_its_target_is_ready() {
+        for method in ["Page.captureScreenshot", "HeadlessExperimental.beginFrame"] {
+            let mut q = Scheduler::default();
+            q.queue(cmd("a", method, 1));
+            q.queue(cmd("b", "Page.captureScreenshot", 2));
+            let first = q.next().unwrap();
+            q.reply(first["id"].as_i64().unwrap(), true);
+            assert!(q.next().is_none());
+            q.tick();
+            let probe = q.next().unwrap();
+            assert_eq!(probe["sessionId"], "a");
+            assert!(probe["id"].as_i64().unwrap() <= -1000000);
+            q.complete(probe["id"].as_i64().unwrap());
+            if method == "Page.captureScreenshot" {
+                assert_eq!(q.next().unwrap()["id"], 1);
+            }
+            assert_eq!(q.next().unwrap()["sessionId"], "b");
+        }
+    }
+    #[test]
+    fn detach_waits_for_its_frame_but_close_can_interrupt_a_barrier() {
+        let mut q = Scheduler::default();
+        q.queue(cmd("page", "HeadlessExperimental.beginFrame", 1));
+        q.next().unwrap();
+        let detach =
+            json!({"method":"Target.detachFromTarget","params":{"sessionId":"page"},"id":2});
+        assert!(q.queue(detach.clone()).is_none());
+        q.queue(cmd("b", "Page.captureScreenshot", 3));
+        assert!(q.next().is_none());
+        q.complete(1);
+        assert_eq!(q.next().unwrap().message, detach);
+        q.next().unwrap();
+        assert_eq!(q.queue(cmd("b", "Page.close", 4)).unwrap()["id"], 4);
+    }
+    #[test]
+    fn detaching_a_parent_releases_descendant_work() {
+        let mut q = Scheduler::default();
+        for (parent, child) in [("a", "child"), ("child", "leaf")] {
+            q.event(
+                &json!({"method":"Target.attachedToTarget","sessionId":parent,
+                "params":{"sessionId":child,"targetInfo":{"type":"iframe"}}}),
+            );
+        }
+        q.queue(cmd("leaf", "DOM.getBoxModel", 1));
+        let first = q.next().unwrap();
+        q.queue(cmd("b", "Page.captureScreenshot", 2));
+        q.detach("a");
+        assert_eq!(q.next().unwrap()["sessionId"], "b");
+        q.complete(first["id"].as_i64().unwrap());
+        assert!(q.next().is_none());
+    }
     #[tokio::test(start_paused = true)]
     async fn finite_animation() {
         let mut q = Scheduler::default();

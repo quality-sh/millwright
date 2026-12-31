@@ -2,9 +2,15 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use tokio::time::{Duration, Instant};
+#[derive(PartialEq)]
+enum FrameState {
+    Waiting(i64),
+    Busy,
+    Retry,
+}
 struct Flight {
-    barrier: bool,
-    id: i64,
+    state: FrameState,
+    display: bool,
     session: String,
 }
 struct Job {
@@ -74,7 +80,8 @@ pub(super) struct BrowserBeginFrameScheduler {
     pages: HashMap<String, Activity>,
     queues: HashMap<String, VecDeque<Job>>,
     ready: VecDeque<String>,
-    deferred: Vec<String>,
+    parents: HashMap<String, String>,
+    detaches: VecDeque<Command>,
     flight: Option<Flight>,
     serial: i64,
 }
@@ -84,16 +91,29 @@ impl BrowserBeginFrameScheduler {
         -999999 - self.serial
     }
     pub fn detach(&mut self, sid: &str) {
+        let mut removed = vec![sid.to_owned()];
+        while let Some(id) = removed.pop() {
+            self.parents.remove(&id);
+            self.parents.retain(|child, parent| {
+                if *parent != id {
+                    return true;
+                }
+                removed.push(child.clone());
+                false
+            });
+            self.remove_session(&id);
+        }
+    }
+    fn remove_session(&mut self, sid: &str) {
         self.pages.remove(sid);
         self.queues.remove(sid);
         self.ready.retain(|s| s != sid);
-        self.deferred.retain(|s| s != sid);
         if self.flight.as_ref().is_some_and(|f| f.session == sid) {
             self.flight = None;
         }
     }
     pub fn complete(&mut self, id: i64) {
-        if self.flight.as_ref().is_some_and(|f| f.id == id) {
+        if self.waiting_for(id) {
             self.flight = None;
         }
         if id > -1000000 {
@@ -104,28 +124,26 @@ impl BrowserBeginFrameScheduler {
         }
     }
     pub fn active(&self) -> bool {
-        self.flight.is_some()
-            || !self.deferred.is_empty()
-            || self.pages.values().any(Activity::active)
+        self.flight.is_some() || self.pages.values().any(Activity::active)
     }
-    fn defer_busy_frame(&mut self) {
-        let flight = self.flight.take().unwrap();
-        let sid = flight.session;
-        if flight.barrier {
-            self.queues.get_mut(&sid).unwrap()[0].ticks += 1;
-            self.ready.retain(|s| s != &sid);
-            self.deferred.push(sid);
-        }
+    pub fn waiting_for(&self, id: i64) -> bool {
+        self.flight
+            .as_ref()
+            .is_some_and(|f| f.state == FrameState::Waiting(id))
     }
     pub fn reply(&mut self, id: i64, busy: bool) {
-        if busy && self.flight.as_ref().is_some_and(|f| f.id == id) {
-            self.defer_busy_frame();
+        if busy && self.waiting_for(id) {
+            self.flight.as_mut().unwrap().state = FrameState::Busy;
         }
         self.complete(id);
     }
     pub fn tick(&mut self) {
         let now = Instant::now();
-        self.ready.extend(self.deferred.drain(..));
+        if let Some(flight) = &mut self.flight {
+            if flight.state == FrameState::Busy {
+                flight.state = FrameState::Retry;
+            }
+        }
         for (sid, a) in &mut self.pages {
             a.animations.retain(|_, t| *t > now);
             if a.active()
@@ -155,8 +173,14 @@ impl BrowserBeginFrameScheduler {
             self.detach(p["sessionId"].as_str()?);
             return None;
         }
-        if method == "Target.attachedToTarget" && p["targetInfo"]["type"] == "page" {
+        if method == "Target.attachedToTarget" {
             let id = p["sessionId"].as_str()?.to_owned();
+            if !sid.is_empty() {
+                self.parents.insert(id.clone(), sid.to_owned());
+            }
+            if p["targetInfo"]["type"] != "page" {
+                return None;
+            }
             let page = self.pages.entry(id.clone()).or_default();
             page.paused = p["waitingForDebugger"] == true;
             page.burst = 3;
@@ -200,10 +224,36 @@ impl BrowserBeginFrameScheduler {
         }
         None
     }
+    fn owns_flight(&self, target: &str) -> bool {
+        let Some(flight) = &self.flight else {
+            return false;
+        };
+        let mut session = &flight.session;
+        for _ in 0..=self.parents.len() {
+            if session == target {
+                return true;
+            }
+            let Some(parent) = self.parents.get(session) else {
+                break;
+            };
+            session = parent;
+        }
+        false
+    }
     pub fn queue(&mut self, msg: impl Into<Command>) -> Option<Command> {
         let msg = msg.into();
         let sid = msg["sessionId"].as_str().unwrap_or_default().to_owned();
         let method = msg["method"].as_str().unwrap_or_default();
+        if method == "Target.detachFromTarget" {
+            if msg["params"]["sessionId"]
+                .as_str()
+                .is_some_and(|target| self.owns_flight(target))
+            {
+                self.detaches.push_back(msg);
+                return None;
+            }
+            return Some(msg);
+        }
         let mut ticks = match method {
             "DOM.getBoxModel" | "DOM.getContentQuads" | "DOM.scrollIntoViewIfNeeded" => 2,
             "Runtime.callFunctionOn"
@@ -244,7 +294,14 @@ impl BrowserBeginFrameScheduler {
         if matches!(
             method,
             "Page.handleJavaScriptDialog"
+                | "Page.close"
+                | "Target.closeTarget"
+                | "Target.disposeBrowserContext"
                 | "Debugger.resume"
+                | "Debugger.disable"
+                | "Fetch.continueRequest"
+                | "Fetch.fulfillRequest"
+                | "Fetch.failRequest"
                 | "Page.stopLoading"
                 | "Runtime.runIfWaitingForDebugger"
         ) || (ticks == 0
@@ -269,8 +326,17 @@ impl BrowserBeginFrameScheduler {
     // @provenance rule: rule_mw_render_capture
     // @provenance rule: rule_mw_render_callbacks
     pub fn next(&mut self) -> Option<Command> {
-        if self.flight.is_some() {
-            return None;
+        if let Some(flight) = &self.flight {
+            if flight.state != FrameState::Retry {
+                return None;
+            }
+            let id = self.id();
+            let flight = self.flight.as_mut().unwrap();
+            flight.state = FrameState::Waiting(id);
+            return Some(begin_frame(id, &flight.session, flight.display));
+        }
+        if let Some(detach) = self.detaches.pop_front() {
+            return Some(detach);
         }
         let sid = self.ready.pop_front()?;
         let q = self.queues.get_mut(&sid)?;
@@ -298,22 +364,23 @@ impl BrowserBeginFrameScheduler {
         } else {
             self.ready.push_back(sid.clone());
         }
-        let message = cmd.unwrap_or_else(|| {
-            json!({
-                "id": self.id(),
-                "method": "HeadlessExperimental.beginFrame",
-                "sessionId": sid,
-                "params": {"noDisplayUpdates": !display}
-            })
-            .into()
-        });
+        let message = cmd.unwrap_or_else(|| begin_frame(self.id(), &sid, display));
         if message["method"] == "HeadlessExperimental.beginFrame" {
             self.flight = Some(Flight {
-                barrier,
-                id: message["id"].as_i64()?,
+                state: FrameState::Waiting(message["id"].as_i64()?),
+                display: message["params"]["noDisplayUpdates"] != true,
                 session: sid,
             });
         }
         Some(message)
     }
+}
+fn begin_frame(id: i64, sid: &str, display: bool) -> Command {
+    json!({
+        "id": id,
+        "method": "HeadlessExperimental.beginFrame",
+        "sessionId": sid,
+        "params": {"noDisplayUpdates": !display}
+    })
+    .into()
 }
