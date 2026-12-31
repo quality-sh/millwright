@@ -706,6 +706,11 @@ export class Fixtures {
   async configureTimeouts() {
     const action = await this.resolve('actionTimeout', [], false);
     const navigation = await this.resolve('navigationTimeout', [], false);
+    const previous = this.info.contextTimeouts;
+    this.local.cleanup.push({
+      name: 'context configuration',
+      dispose: async () => { this.info.contextTimeouts = previous; },
+    });
     this.info.contextTimeouts = {
       action: typeof action === 'number' ? action : 0,
       navigation: typeof navigation === 'number' ? navigation : 0,
@@ -742,13 +747,11 @@ export class Fixtures {
     const hooks = new Fixtures(this.worker, this.info, new Map(), this.options);
     hooks.definitions = this.definitions;
     hooks.sites = this.sites;
-    const previous = this.info.contextTimeouts;
     try {
       await hooks.configureTimeouts();
       return await body(await hooks.args(body, [], false), this.info);
     } finally {
       await hooks.local.close(this.info);
-      this.info.contextTimeouts = previous;
     }
   }
 }

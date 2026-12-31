@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { crc32, inflateRawSync } from 'node:zlib';
 
 export function entries(path) {
-  const b = readFileSync(path),
+  const b = Buffer.isBuffer(path) ? path : readFileSync(path),
     files = new Map();
   let i = 0;
   while (b.readUInt32LE(i) === 0x04034b50) {

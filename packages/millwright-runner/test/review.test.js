@@ -6,6 +6,7 @@ import { dirname, resolve } from 'node:path';
 import { spawnSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { Supervisor } from '../src/engine.ts';
+import { Zip } from '../src/zip.ts';
 import Reporter from '../bench/reporter.cjs';
 
 function project(t, files) {
@@ -119,6 +120,38 @@ test('persistent contexts inherit configured action and navigation limits', t =>
   const calls = zip.get('0-trace.trace').toString().trim().split('\n').map(JSON.parse);
   assert.equal(calls.find(e => e.method === 'goto').params.timeout, 23456);
   assert.equal(calls.find(e => e.method === 'click').params.timeout, 12345);
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_artifact_scoping
+test('worker teardown does not inherit a completed test’s deadlines', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {use:{actionTimeout:12345,navigationTimeout:23456}}`,
+    'a.spec.ts': `import {test as base} from '@playwright/test';
+      const test = base.extend({
+        probe: [async ({browser},use) => {
+          await use(1);
+          const ctx = await browser.newContext();
+          await ctx.tracing.start();
+          try {
+            const page = await ctx.newPage();
+            await page.goto('data:text/html,<button>go</button>');
+            await page.getByText('go').click();
+          } finally {
+            await ctx.tracing.stop({path:'worker.zip'});
+            await ctx.close();
+          }
+        },{scope:'worker',auto:true}],
+      });
+      test('probe', () => {});`,
+  });
+  const r = p.run('--reporter=json', '--workers=1');
+  assert.equal(r.code, 0, JSON.stringify(r.results));
+  const zip = new Zip([]);
+  zip.merge(readFileSync(resolve(p.cwd, 'worker.zip')), 0);
+  const calls = entries(zip.finish()).get('0-trace.trace').toString().trim().split('\n').map(JSON.parse);
+  assert.equal(calls.find(e => e.method === 'goto').params.timeout, 30000);
+  assert.equal(calls.find(e => e.method === 'click').params.timeout, 30000);
 });
 
 test('an erased TypeScript import preserves config discovery, list mode and global hooks', t => {
