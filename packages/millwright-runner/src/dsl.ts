@@ -129,6 +129,11 @@ export class TimeBudget {
 export function errorOf(e: unknown) {
   return e instanceof Error ? e : new Error(String(e));
 }
+export function workerExit(code: number | string) {
+  const error = Error(`worker process exited unexpectedly (code=${code}, signal=null)`);
+  error.stack = error.toString();
+  return error;
+}
 export function inside(root: string, ...parts: string[]) {
   const path = resolve(root, ...parts);
   if (!path.startsWith(resolve(root) + sep)) {

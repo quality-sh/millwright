@@ -2013,7 +2013,7 @@ test('async throws and exits fail only their owning slots', (t) => {
   });
   const { results } = p.run('--workers=3', '--fully-parallel', '--reporter=json', '--timeout=1000');
   assert.deepEqual(results.map((r) => [r.title, r.errors[0]?.message ?? r.status]).sort(), [
-    ['exit', 'Worker exited unexpectedly (17)'],
+    ['exit', 'worker process exited unexpectedly (code=17, signal=null)'],
     ['healthy', 'passed'],
     ['throw', 'owned'],
   ]);
@@ -2160,7 +2160,7 @@ test('a native worker crash during disposal fails the run but preserves sibling 
   });
   const r = p.run('--workers=2','--reporter=json');
   assert.equal(r.code, 1);
-  assert.match(r.errors[0].message, /Worker exited unexpectedly \(17\)/);
+  assert.match(r.errors[0].message, /worker process exited unexpectedly \(code=17, signal=null\)/);
   assert.equal(p.read('log'), 'sibling;clean;');
 });
 
@@ -2552,7 +2552,7 @@ test('disposal failures on reused slots are run errors and never fail the incomi
   const r = p.run('--workers=1','--reporter=json');
   assert.equal(r.code, 1);
   assert.deepEqual(r.results.map(t => t.status), ['passed','passed']);
-  assert.match(r.errors[0].message, /Worker exited unexpectedly \(17\)/);
+  assert.match(r.errors[0].message, /worker process exited unexpectedly \(code=17, signal=null\)/);
 });
 
 test('all worker fixtures finish before a dependent phase begins in a different runtime', t => {

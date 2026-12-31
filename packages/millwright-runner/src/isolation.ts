@@ -1,7 +1,7 @@
 import { flags } from './flags.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { BrowserContextOptions, Browser, Page, BrowserContext } from 'playwright-core';
-import { active, step, caller, tracking, type ActiveTest } from './dsl.ts';
+import { active, step, caller, tracking, workerExit, type ActiveTest } from './dsl.ts';
 import { testIdAttribute, testIdSelector } from './test-ids.ts';
 export const loadingEnv = new AsyncLocalStorage<NodeJS.ProcessEnv>();
 export const exitedWorkers = new WeakSet<NodeJS.ProcessEnv>();
@@ -12,9 +12,9 @@ export function isolateEnv() {
     if (!owner) {
       return exit(code);
     }
-    const error = Error(`Worker exited unexpectedly (${code ?? 0})`);
+    const error = workerExit(code ?? 0);
     exitedWorkers.add(owner.env);
-    owner.deadline.reject(error);
+    owner.interrupt(error);
     throw error;
   };
   const base = process.env;

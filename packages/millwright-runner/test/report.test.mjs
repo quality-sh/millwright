@@ -443,6 +443,18 @@ test('output retention is bounded without losing the next test and line retries 
   assert.deepEqual(report.suites[0].specs[1].tests[0].results[0].stdout, [{ text: 'next\n' }]);
 });
 
+test('an exit during afterAll reports the worker exit code on the active test', t => {
+  const p = project(t);
+  p.write('a.spec.js', `import {test} from '@playwright/test';
+    test('finishing',()=>{});
+    test.afterAll(()=>process.exit(0));`);
+  const r = p.run(['--reporter=line','--workers=1']);
+  assert.equal(r.status,1);
+  assert.match(r.stdout,/\[1\/1\] a.spec.js:2:5 › finishing/);
+  assert.match(r.stdout,/Error: worker process exited unexpectedly \(code=0, signal=null\)/);
+  assert.match(r.stdout,/1 failed/);
+});
+
 test('the terminal summary accounts for fatal cleanup errors outside passing tests', t => {
   const p = project(t);
   p.write('a.spec.ts', `import {test as base} from '@playwright/test';

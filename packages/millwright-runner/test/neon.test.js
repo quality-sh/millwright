@@ -310,7 +310,7 @@ test('abort and exit each report one error when the body and deadline reject tog
   const report = run('--workers=1');
   assert.equal(report.code, 1);
   assert.deepEqual(report.results.map(r => r.errors.map(e => e.message)), [
-    ['Test aborted: stop'], ['Worker exited unexpectedly (17)'],
+    ['Test aborted: stop'], ['worker process exited unexpectedly (code=17, signal=null)'],
   ]);
 });
 

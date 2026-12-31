@@ -3,7 +3,7 @@ import { flags } from './flags.ts';
 import { service, stopServices } from './server.ts';
 import { spawnSync } from 'node:child_process';
 import { writeFile, mkdir } from 'node:fs/promises';
-import { checkPath } from './dsl.ts';
+import { checkPath, workerExit } from './dsl.ts';
 import { Worker } from 'node:worker_threads';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
@@ -94,7 +94,7 @@ class Host {
       }
     });
     this.thread.on('error', (e) => this.fail(e));
-    this.thread.on('exit', (code) => this.fail(Error(`Worker exited unexpectedly (${code})`)));
+    this.thread.on('exit', (code) => this.fail(workerExit(code)));
   }
   fail(e: Error) {
     if (this.exited) return;
