@@ -52,7 +52,13 @@ export type Identity = {
 };
 class StepSkip extends Error {}
 export class Skip extends Error {}
-export class Deadline extends Error {}
+export class Deadline extends Error {
+  readonly limit: number;
+  constructor(message: string, limit: number) {
+    super(message);
+    this.limit = limit;
+  }
+}
 export class TeardownBudget {
   private elapsed = 0;
   private rearm?: () => void;
@@ -80,7 +86,7 @@ export class TeardownBudget {
       const remaining = this.limit - this.elapsed - (performance.now() - start);
       timer = setTimeout(() => {
         this.elapsed = this.limit;
-        timeout.reject(new Deadline(describe(this.limit)));
+        timeout.reject(new Deadline(describe(this.limit), this.limit));
       }, Math.ceil(remaining));
     };
     this.rearm();
@@ -249,7 +255,10 @@ export class ActiveTest {
     this.timeout = ms;
     if (ms > 0) {
       this.timer = setTimeout(
-        () => { this.timer = undefined; (this.separate ?? this.deadline).reject(new Deadline(this.timeoutMessage())); },
+        () => {
+          this.timer = undefined;
+          (this.separate ?? this.deadline).reject(new Deadline(this.timeoutMessage(), this.timeout));
+        },
         ms + this.budgetStart - Date.now(),
       );
     }

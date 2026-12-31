@@ -295,6 +295,33 @@ test('a test.use factory can wrap the preceding test.use registration', t => {
   assert.equal(r.code,0,JSON.stringify(r.results[0].errors));
 });
 
+test('a new test.use tuple replaces the prior timeout and title while a plain factory inherits them', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test} from '@playwright/test';
+      test.use({foo:['x',{scope:'test',timeout:50,title:'old'}],bar:['y',{scope:'test',timeout:50,title:'prior'}]});
+      test.use({foo:[async({},use)=>new Promise(()=>{}),{scope:'test'}],bar:async({},use)=>new Promise(()=>{})});
+      test('tuple',({foo})=>{});
+      test('plain',({bar})=>{});`,
+  });
+  const r = p.run('--workers=1','--reporter=json','--timeout=300');
+  assert.deepEqual(r.results.map(a=>a.status),['timedOut','timedOut']);
+  assert.deepEqual(r.results.map(a=>a.errors[0].message),[
+    'Test timeout of 300ms exceeded while setting up "foo".',
+    'Fixture "prior" timeout of 50ms exceeded during setup.',
+  ]);
+});
+
+test('a setup deadline reports the active fixture timeout after test.setTimeout', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base} from '@playwright/test';
+      const test=base.extend({foo:[async({},use)=>{test.setTimeout(100);await new Promise(()=>{})},{timeout:0}]});
+      test('case',({foo})=>{});`,
+  });
+  const r = p.run('--reporter=json','--timeout=300');
+  assert.equal(r.results[0].errors[0].message,'Fixture "foo" timeout of 100ms exceeded during setup.');
+  assert.equal(r.results[0].status,'timedOut');
+});
+
 test('worker pool identity resolves option resets at discovery and again with project settings', t => {
   const source = `import {test as base,expect} from '@playwright/test';
     const t=base.extend({foo:['a',{scope:'worker',option:true}]});

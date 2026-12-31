@@ -701,7 +701,7 @@ export function parameterErrors(files: Map<string, Spec[]>) {
   return errors;
 }
 function overrideFlags(inherited: Flags | undefined, flags: Flags): Flags {
-  return { ...inherited, ...flags, scope: flags.scope ?? inherited?.scope };
+  return { ...flags, scope: flags.scope ?? inherited?.scope, option: flags.option ?? inherited?.option };
 }
 function optionValue(value: unknown, inherited: Flags | undefined, original: unknown) {
   return value === undefined && inherited?.option && tuple(original) ? original[0] : value;
@@ -801,9 +801,9 @@ export class Fixtures {
     const site = this.sites.get(name);
     return site ? `${relative(this.info.config.rootDir, site.file)}:${site.line}:${site.column}` : '<builtin>';
   }
-  problem(message: string, name?: string) {
+  problem(message: string | Error, name?: string) {
     const { file, line, column } = (name && this.sites.get(name)) || this.info;
-    const error = Error(message);
+    const error = typeof message === 'string' ? Error(message) : message;
     error.stack = `${error}\n    at ${file}:${line}:${column}`;
     return error;
   }
@@ -929,8 +929,10 @@ export class Fixtures {
       if (flags.timeout === undefined) return await start();
       return await this.info.independent(start, flags.timeout);
     } catch (e) {
-      if (e instanceof Deadline)
-        throw this.problem(`Fixture "${title}" timeout of ${flags.timeout}ms exceeded during setup.`, name);
+      if (e instanceof Deadline) {
+        e.message = `Fixture "${title}" timeout of ${e.limit}ms exceeded during setup.`;
+        throw this.problem(e, name);
+      }
       throw e;
     } finally {
       this.info.fixture = previous;
