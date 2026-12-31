@@ -424,6 +424,41 @@ test('repeated serial pool mismatches report failures in dispatch order and exec
   ]);
 });
 
+test('an ordinary serial failure rebuilds dispatch order before the next mismatch', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base} from '@playwright/test';
+      base.describe.configure({mode:'serial',retries:2});
+      for(const [title,index] of [['A','-1'],['B','2'],['C','0']]){
+        const test=base.extend({foo:[process.env.TEST_WORKER_INDEX===index?'b':'a',{scope:'worker'}]});
+        test(title,({foo},info)=>{if(title==='A' && info.retry===1)throw Error('ordinary')});
+      }`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results.filter(a=>a.retry===2).map(a=>[a.title,a.status]),[
+    ['A','passed'],['B','failed'],['C','skipped'],
+  ]);
+});
+
+test('a pool mismatch during a serial retry preserves attempts for tests outside the suite', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base} from '@playwright/test';
+      const first=base.extend({foo:['a',{scope:'worker'}]});
+      const second=base.extend({foo:[process.env.TEST_WORKER_INDEX==='1'?'b':'a',{scope:'worker'}]});
+      base.describe.serial('s',()=>{
+        first('A',({foo},info)=>{if(!info.retry)throw Error('fail')});
+        second('B',({foo})=>{});
+      });
+      first('C',({foo})=>{});`,
+  });
+  const r = p.run('--workers=1','--retries=1','--reporter=json');
+  assert.deepEqual(r.results.map(a=>[a.title,a.status,a.retry]),[
+    ['A','failed',0],['B','skipped',0],['A','passed',1],
+    ['C','failed',0],['B','skipped',1],['C','passed',1],
+  ]);
+  assert.equal(r.code,0);
+});
+
 test('a fatal pool mismatch tears down worker fixtures without entering remaining suite hooks', t => {
   const p = project(t, {
     'case.spec.js': `import {test as base} from '@playwright/test';

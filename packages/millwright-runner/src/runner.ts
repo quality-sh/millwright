@@ -13,7 +13,7 @@ import { packed, Supervisor, type Launch } from './engine.ts';
 import { proxyTelemetry, schedule, stopScheduler } from './scheduler.ts';
 import { projectPhases, workerEnvironment } from './projects.ts';
 import type { Request, Outcome, Attempt, Reply } from './host.ts';
-import type { Group, Plan } from './plan.ts';
+import type { Case, Group, Plan } from './plan.ts';
 import type { Identity } from './dsl.ts';
 
 const supervisor = new Supervisor();
@@ -228,9 +228,6 @@ function unexpected(result: Outcome) {
 function failedAttempt(test: Group['tests'][number], result: Outcome) {
   return { limit: retries(test, result), affected: result.blocked ?? [] };
 }
-function initialRetry(job: Group) {
-  return job.retry ?? 0;
-}
 function flaky(retry: number, plan: Plan) {
   return retry && plan.failOnFlakyTests;
 }
@@ -315,6 +312,12 @@ function loadFailureOrder(job: Group, first: number) {
   const unreported = (job.dispatch ?? job.tests).filter(test => pending.has(test));
   return { unreported, candidates: unreported.concat(job.tests.slice(0, first)) };
 }
+function retryOrder(job: Group, start: number, end: number, failed: Case) {
+  const tail = new Set(job.tests.slice(end + 1));
+  const remaining = (job.dispatch ?? job.tests).filter(test => tail.has(test));
+  const serial = job.tests.slice(start, end + 1).filter(test => test !== failed);
+  return remaining.concat(failed, serial);
+}
 async function run() {
   const plan = await start();
   if (plan.list && !plan.errors) {
@@ -384,11 +387,13 @@ async function runPlan(plan: Plan) {
     return output.finish(1);
   }
   let failures = 0;
+  const attempts = new WeakMap<Case, number>();
+  const retryOf = (test: Case) => attempts.get(test) ?? 0;
   const group: Parameters<typeof schedule>[1] = async (job, slot, stop, defer) => {
     if (!job.tests.every(t => t.skip)) return runGroup(job, slot, stop, defer);
     if (halt(job, stop, plan.maxFailures, failures)) return 0;
     for (const [index, test] of job.tests.entries()) {
-      const id = identity(job, index, -1, initialRetry(job));
+      const id = identity(job, index, -1, retryOf(test));
       output.begin(id, test);
       output.end(id, { status: 'skipped', expectedStatus: 'skipped', errors: [], attachments: [], peakOverlap: 0 });
     }
@@ -401,20 +406,21 @@ async function runPlan(plan: Plan) {
       status: 'failed', expectedStatus: 'passed', errors: [{ message, stack: message }], attachments: [], peakOverlap: 0,
     };
     const { unreported, candidates } = loadFailureOrder(job, first);
-    const dispatch = candidates.filter(test => retry < retries(test, outcome));
-    const failed = !dispatch.includes(unreported[0]);
+    const failed = retryOf(unreported[0]) >= retries(unreported[0], outcome);
     if (failed) failures++;
     const reporting = { ...job, tests: unreported };
     for (const [index, test] of unreported.entries()) {
       if (index && !job.cleanup && plan.maxFailures && failures >= plan.maxFailures) break;
-      const id = identity(reporting, index, -1, retry);
+      const id = identity(reporting, index, -1, retryOf(test));
+      attempts.set(test, id.retry + 1);
       output.begin(id, test);
       output.end(id, index ? { ...outcome, status: 'skipped', errors: [] } : outcome);
     }
     const count = Number(failed);
+    const dispatch = candidates.filter(test => retryOf(test) <= retries(test, outcome));
     if (!dispatch.length) return count;
     const tests = dispatch.toSorted((a,b) => a.index - b.index);
-    const next = { ...job, tests, dispatch, key: `${job.key}:load:${retry}`, retry: retry + 1 };
+    const next = { ...job, tests, dispatch, key: `${job.key}:load:${retry}` };
     if (!plan.deferred) return count + await group(next, slot, stop, defer);
     defer(next);
     return count;
@@ -429,7 +435,7 @@ async function runPlan(plan: Plan) {
         continue;
       }
       const end = segment(job, start);
-      for (let retry = initialRetry(job); ; retry++) {
+      for (let retry = retryOf(job.tests[start]); ; retry++) {
         let limit: number | undefined;
         let affected: number[] = [];
         for (let i = start; i <= end; i++) {
@@ -437,15 +443,17 @@ async function runPlan(plan: Plan) {
             return count;
           }
           const test = job.tests[i];
-          const id = identity(job, i, slot, retry);
+          const id = identity(job, i, slot, retryOf(test));
           const task = attempt(id, i);
           const outcome = await attemptResult(limit !== undefined, task, () => output.begin(id, test));
           if ('invalid' in outcome) {
             const tests = job.tests.slice(start).filter(t => !blocked.has(t.index));
             return count + await failedLoad({ ...job, tests }, tests.indexOf(test), outcome.invalid, retry, slot, stop, defer);
           }
+          attempts.set(test, id.retry + 1);
           output.end(id, outcome);
           if (unexpected(outcome)) {
+            job = { ...job, dispatch: retryOrder(job, start, end, test) };
             ({ limit, affected } = failedAttempt(test, outcome));
           }
         }
@@ -467,7 +475,6 @@ async function runPlan(plan: Plan) {
           defer({
             ...job,
             key: `${job.key}:retry:${start}:${retry}`,
-            retry: retry + 1,
             tests: job.tests.slice(start, end + 1),
           });
           break;

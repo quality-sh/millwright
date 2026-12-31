@@ -30,7 +30,6 @@ export type Group = {
   workerLimit?: number;
   isolated: boolean;
   hookBatch?: object;
-  retry?: number;
   dispatch?: Case[];
   file: string;
   key: string;
