@@ -161,6 +161,39 @@ test('distinct worker option factories invalidate cached dependencies', (t) => {
   `, 2);
 });
 
+test('static extend overrides win over configured built-in and custom options', (t) => {
+  const use = { baseURL: 'http://cfg', storageState: 'configured.json', provisioningRootDir: '/tmp/prov' };
+  configuredProject(t, use, `
+    const t1 = base.extend({ provisioningRootDir: ['', { option: true, scope: 'worker' }] });
+    const test = t1.extend({
+      baseURL: 'http://override',
+      storageState: { cookies: [], origins: [] },
+      provisioningRootDir: '/hardcoded',
+    });
+    test('static', ({ baseURL, storageState, provisioningRootDir }) => {
+      expect(baseURL).toBe('http://override');
+      expect(storageState).toEqual({ cookies: [], origins: [] });
+      expect(provisioningRootDir).toBe('/hardcoded');
+    });
+  `);
+});
+
+test('non-option worker overrides invalidate cached dependent fixtures', (t) => {
+  configuredProject(t, {}, `
+    const test = base.extend({
+      wk: [async ({}, use) => use('orig'), { scope: 'worker' }],
+      derived: [async ({ wk }, use) => use(wk + '/derived'), { scope: 'worker' }],
+    });
+    test('original', ({ wk, derived }) => expect([wk, derived]).toEqual(['orig', 'orig/derived']));
+    for (const value of ['override1', 'override2']) {
+      test.describe(value, () => {
+        test.use({ wk: async ({}, use) => use(value) });
+        test('changed', ({ wk, derived }) => expect([wk, derived]).toEqual([value, value + '/derived']));
+      });
+    }
+  `, 3);
+});
+
 test('workers cannot depend on test-scoped option values', (t) => {
   const { run } = project(t, `
     const test = base.extend({

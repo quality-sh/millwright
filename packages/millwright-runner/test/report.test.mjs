@@ -161,14 +161,14 @@ test('project glob, grep, shard, beforeAll skip, inherited options and slow budg
   const p = project(t);
   p.write(
     'playwright.config.cjs',
-    `module.exports={projects:[{name:'Chrome',grep:/run/,grepInvert:/other/,use:{n:7}}],shard:{current:1,total:2}}`,
+    `module.exports={projects:[{name:'Chrome',grep:/run/,grepInvert:/other/,use:{n:7,configured:7}}],shard:{current:1,total:2}}`,
   );
   p.write(
     'a.spec.ts',
     `import {test as base,expect} from '@playwright/test';
-const test=base.extend({n:[1,{option:true}]}).extend({n:2});
+const test=base.extend({n:[1,{option:true}],configured:[1,{option:true}]}).extend({n:2,configured:[2,{option:true}]});
 test.describe('run',()=>{test.beforeAll(()=>test.skip());test('a',()=>{});test('b',()=>{throw Error()})});
-test('run c',({n},i)=>{test.slow();test.slow();expect(i.timeout).toBe(90000);expect(n).toBe(7)});
+test('run c',({n,configured},i)=>{test.slow();test.slow();expect(i.timeout).toBe(90000);expect(n).toBe(2);expect(configured).toBe(7)});
 test('run other',()=>{throw Error()});test('outside',()=>{throw Error()});`,
   );
   const r = p.run(['--project=ch*', '--reporter=json']);

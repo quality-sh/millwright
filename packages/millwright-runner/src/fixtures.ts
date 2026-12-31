@@ -587,7 +587,8 @@ export class Fixtures {
       : [definition, inherited];
     if (!flags) return value;
     const configured = Object.hasOwn(defaults, name) ? defaults[name] : undefined;
-    if (flags.option && configured !== undefined && !(inherited?.option && factory(value))) {
+    const declared = tuple(definition) && !!definition[1].option;
+    if (declared && configured !== undefined && !(inherited?.option && factory(value))) {
       return [configured, flags];
     }
     return [value, flags];
@@ -596,7 +597,9 @@ export class Fixtures {
     const profile = new Map<string, unknown[]>();
     for (const [name, stack] of this.definitions) {
       const last = stack.at(-1);
-      if (tuple(last) && last[1].scope === 'worker' && last[1].option) profile.set(name, stack);
+      if (tuple(last) && last[1].scope === 'worker') {
+        profile.set(name, name === 'browser' ? stack.slice(1) : stack);
+      }
     }
     return { project: this.info.project.name, options: profile };
   }
