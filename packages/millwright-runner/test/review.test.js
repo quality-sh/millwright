@@ -1,7 +1,7 @@
 import {entries, read} from './read.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { spawnSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -1047,6 +1047,69 @@ test('sanitized snapshot names keep separate failure evidence even after path pr
   assert.equal(r.results[0].errors.length,2);
   assert.equal(p.read('test-results/case-clash/a-b-actual.txt'),'first');
   assert.equal(p.read('test-results/case-clash/a-b-1-actual.txt'),'second');
+});
+
+test('only selected project output is cleared before discovery and never during listing', t => {
+  const p = project(t, {
+    'playwright.config.ts':`export default {projects:[
+      {name:'api',outputDir:'other'}, {name:'api1',outputDir:'similar'}, {name:'api[1]',outputDir:'chosen'}
+    ]};`,
+    'chosen/old.txt':'stale',
+    'similar/old.txt':'similar',
+    'other/old.txt':'other',
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      import {existsSync} from 'node:fs';
+      const stale=existsSync('chosen/old.txt');
+      test('first',()=>expect(stale).toBe(false));`,
+  });
+  const run = (...args) => p.run('--project=api[1]','--workers=1','--reporter=json',...args);
+  const list = run('--list');
+  assert.equal(list.code,0);
+  assert.equal(p.read('chosen/old.txt'),'stale');
+  const result = run();
+  assert.deepEqual(result.results.map(r=>r.status),['passed']);
+  assert.equal(result.code,0);
+  assert.equal(existsSync(resolve(p.cwd,'chosen/old.txt')),false);
+  assert.equal(JSON.parse(p.read('chosen/.last-run.json')).status,'passed');
+  assert.equal(p.read('similar/old.txt'),'similar');
+  assert.equal(p.read('other/old.txt'),'other');
+});
+
+test('an output directory cannot clear the test source tree', t => {
+  const p = project(t, {
+    'playwright.config.ts':`export default {testDir:'specs',outputDir:'specs'};`,
+    'specs/a.spec.ts':`import {test} from '@playwright/test';test('a',()=>{});`,
+  });
+  const result = p.run('--reporter=json');
+  assert.equal(result.code,1);
+  assert.match(result.errors[0].message,/output.*test directory/i);
+  assert.match(p.read('specs/a.spec.ts'),/test\('a'/);
+});
+
+test('output cleanup protects nested source files when the test root is the project', t => {
+  const p = project(t, {
+    'specs/inner/a.spec.ts':`import {test} from '@playwright/test';test('a',()=>{});`,
+  });
+  const result = p.run('--reporter=json','--output=specs');
+  assert.equal(result.code,1);
+  assert.match(p.read('specs/inner/a.spec.ts'),/test\('a'/);
+  assert.match(result.errors[0].message,/output.*source/i);
+});
+
+test('output cleanup refuses symlink roots before removing any project artifacts', t => {
+  const p = project(t, {
+    'playwright.config.ts':`export default {projects:[{outputDir:'local'},{outputDir:'link/files'}]};`,
+    'local/old.txt':'local',
+    'elsewhere/files/old.txt':'untouched',
+    'case.spec.ts':`import {test} from '@playwright/test';test('a',()=>{});`,
+  });
+  symlinkSync(resolve(p.cwd,'elsewhere'),resolve(p.cwd,'link'));
+  const result = p.run('--reporter=json','--workers=1');
+  assert.equal(result.code,1);
+  assert.equal(result.results.length,0);
+  assert.match(result.errors[0].message,/Symlink/);
+  assert.equal(p.read('elsewhere/files/old.txt'),'untouched');
+  assert.equal(p.read('local/old.txt'),'local');
 });
 
 test('the first filtered project owns last-run history even with a nested config', t => {

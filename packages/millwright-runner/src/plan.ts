@@ -5,13 +5,13 @@ import { defaultTerminal, defaultMatch } from './defaults.ts';
 import { existsSync, statSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { glob } from 'node:fs/promises';
+import { glob, readdir, rm } from 'node:fs/promises';
 import { dirname, resolve, relative, basename, sep } from 'node:path';
 import { availableParallelism } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { minimatch } from 'minimatch';
-import { errorOf, type Spec, type Suite, type Use, type Settings } from './dsl.ts';
+import { checkPath, errorOf, type Spec, type Suite, type Use, type Settings } from './dsl.ts';
 import { collect, source, configurePaths, affected, needsNativeCache } from './loader.ts';
 import { parameterErrors, workerProfiles } from './fixtures.ts';
 import { environmentSources, prerequisites, stages, workerCapacity } from './projects.ts';
@@ -523,7 +523,14 @@ function mergedUse(config: Config, project: Project): Use {
   };
 }
 function matchesProject(name: string, pattern: string) {
-  return name === pattern || minimatch(name, pattern, { nocase: true });
+  const query = pattern.toLocaleLowerCase();
+  const label = name.toLocaleLowerCase();
+  if (!query.includes('*')) return label === query;
+  const pieces = query.split('*').map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  return new RegExp(`^${pieces.join('.*')}$`, 'i').test(label);
+}
+function selectedProject(project: { name: string }) {
+  return !v.project || v.project.some(pattern => matchesProject(project.name, pattern));
 }
 function order(config: Config) {
   const projects = linkedProjects(config);
@@ -696,6 +703,7 @@ async function jobsFor(config: Config, root: string, initial: Map<string, Spec[]
   const jobs: Job[] = [];
   const changed = v['only-changed'] ? changes(root, v['only-changed']) : undefined;
   const projects = order(config);
+  await clearOutput(config, root, projects);
   for (const [phase, project] of projects.entries()) {
     project.rootDir = projectPaths(config, root).testDir;
     const cwd = resolve(root, project.testDir ?? '.');
@@ -842,12 +850,47 @@ async function collectPlan(config: Config, root: string) {
   }
   return buildPlan(groups, root, config);
 }
+function packageRoot(root: string) {
+  for (let dir = root; ; dir = dirname(dir)) {
+    if (existsSync(resolve(dir, 'package.json'))) return dir;
+    if (dirname(dir) === dir) return process.cwd();
+  }
+}
 function outputDirectory(project: Config, root: string) {
   if (v.output) return resolve(v.output);
   if (project.outputDir !== undefined) return resolve(root, project.outputDir);
-  for (let dir = root; ; dir = dirname(dir)) {
-    if (existsSync(resolve(dir, 'package.json'))) return resolve(dir, 'test-results');
-    if (dirname(dir) === dir) return resolve('test-results');
+  return resolve(packageRoot(root), 'test-results');
+}
+async function disposableOutput(dir: string, folders: string[]) {
+  if (!folders.some(folder => dir.startsWith(folder + sep))) return false;
+  if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return false;
+  if (dir.split(sep).some(name => name === '.git' || name === 'node_modules')) return false;
+  const entries = await readdir(dir, { recursive: true, withFileTypes: true });
+  for (const { name } of entries) {
+    if (name === '.git' || name === 'package.json' || /\.(?:spec|test)\.[cm]?[jt]sx?$/.test(name))
+      throw Error(`The output directory contains project sources: ${dir}`);
+  }
+  return true;
+}
+async function clearOutput(config: Config, root: string, projects: IdentifiedProject[]) {
+  if (v.list) return;
+  const selected = new Set(projects.filter(selectedProject).map(p => outputDirectory(p, root)));
+  const folders = [root, process.cwd(), packageRoot(root)];
+  const protectedPaths = [...folders, import.meta.dirname];
+  const ready: string[] = [];
+  for (const project of identified(config)) {
+    const testDir = resolve(root, project.testDir ?? config.testDir ?? '.');
+    protectedPaths.push(testDir, resolve(root, project.snapshotDir ?? config.snapshotDir ?? testDir));
+  }
+  for (const dir of selected) {
+    checkPath(dir);
+    if (protectedPaths.some(path => path === dir || path.startsWith(dir + sep)))
+      throw Error(`The output directory cannot contain a project or test directory: ${dir}`);
+    if (await disposableOutput(dir, folders)) ready.push(dir);
+  }
+  for (const dir of ready) {
+    checkPath(dir);
+    await rm(dir, { recursive: true, force: true });
   }
 }
 function projectPaths(project: Config, root: string) {
@@ -897,7 +940,7 @@ function retryStrategy(value: Config['retryStrategy']): Plan['retryStrategy'] {
 }
 function buildPlan(groups: Group[], root: string, config: Config): Plan {
   const projects = identified(config).map(p => projectInfo(root, config, p));
-  const first = projects.find(p => !v.project || v.project.some(pattern => matchesProject(p.name, pattern)));
+  const first = projects.find(selectedProject);
   const limits = {
     groups,
     workers: workers(v.workers ?? config.workers ?? 1),
