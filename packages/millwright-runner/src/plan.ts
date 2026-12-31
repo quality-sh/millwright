@@ -675,14 +675,17 @@ function browserConfig(config: Config): Config {
   }
   return config;
 }
+const configuredReporters = new WeakMap<Config, Plan['reporter']>();
 function reporters(root: string, config: Config): Plan['reporter'] {
+  const existing = configuredReporters.get(config);
+  if (existing) return existing;
   const value = v.reporter || config.reporter || defaultTerminal;
   const entries: Plan['reporter'] = typeof value === 'string' ? value.split(',').map((n) => [n]) : [...value];
   if (process.env.PW_TEST_REPORTER) {
     entries.push([process.env.PW_TEST_REPORTER]);
   }
   const require = createRequire(resolve(root, 'package.json'));
-  return entries.map(([n, o]) => {
+  const resolved: Plan['reporter'] = entries.map(([n, o]) => {
     if (['json', 'junit', 'dot', 'list', 'line', 'null'].includes(n)) {
       return [n, o];
     }
@@ -691,6 +694,8 @@ function reporters(root: string, config: Config): Plan['reporter'] {
     }
     return [source(resolve(root, n)) ?? require.resolve(n), o];
   });
+  configuredReporters.set(config, resolved);
+  return resolved;
 }
 function projectUse(project: Project) {
   const use: Use = { ...project.use };
@@ -877,13 +882,26 @@ function outputDirectory(project: Config, root: string) {
   if (project.outputDir !== undefined) return resolve(root, project.outputDir);
   return resolve(packageRoot(root), 'test-results');
 }
+function previousRun(dir: string) {
+  const path = resolve(dir, '.last-run.json');
+  checkPath(path);
+  const stat = statSync(path, { throwIfNoEntry: false });
+  if (!stat?.isFile() || stat.size > 16 * 1024 * 1024) return false;
+  try {
+    const run = JSON.parse(readFileSync(path, 'utf8'));
+    return Array.isArray(run?.failedTests) && ['passed', 'failed', 'interrupted', 'timedout'].includes(run.status);
+  } catch {
+    return false;
+  }
+}
 async function disposableOutput(dir: string, folders: string[]) {
   if (!folders.some(folder => dir.startsWith(folder + sep))) return false;
   if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return false;
   if (dir.split(sep).some(name => name === '.git' || name === 'node_modules')) return false;
   const entries = await readdir(dir, { recursive: true, withFileTypes: true });
+  const generated = previousRun(dir);
   for (const { name, parentPath } of entries) {
-    if (name === '.git' || (name === 'package.json' && parentPath === dir) || /\.[cm]?[jt]sx?$/.test(name))
+    if (name === '.git' || ((parentPath === dir || !generated) && (name === 'package.json' || /\.[cm]?[jt]sx?$/.test(name))))
       throw Error(`The output directory contains project sources: ${dir}`);
   }
   return true;

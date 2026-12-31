@@ -1098,6 +1098,33 @@ test('a package manifest written as a test artifact does not prevent subsequent 
   }
 });
 
+test('generated source artifacts are cleared when their owning test runs again', t => {
+  const p = project(t, {
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      import {existsSync,writeFileSync} from 'node:fs';
+      test('export',({},info)=>{
+        const file=info.outputPath('bundle.js');
+        expect(existsSync(file)).toBe(false);
+        writeFileSync(file,'export default 42');
+      });`,
+  });
+  for(let i=0;i<2;i++){
+    const r = p.run('--reporter=json');
+    assert.equal(r.code,0,JSON.stringify(r.errors));
+  }
+});
+
+test('test imports cannot reconfigure already loaded reporters', t => {
+  const p = project(t, {
+    'case.spec.ts':`import {test} from '@playwright/test';
+      process.env.PW_TEST_REPORTER='./unknown.cjs';
+      test('pass',()=>{});`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0);
+  assert.equal(r.results[0].status,'passed');
+});
+
 test('a resumed host cannot erase evidence from earlier attempts', t => {
   const p = project(t, {
     'case.spec.ts':`import {test} from '@playwright/test';
