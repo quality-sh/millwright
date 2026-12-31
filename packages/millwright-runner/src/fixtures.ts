@@ -539,6 +539,7 @@ function fixtureDependencies(fn: Function, key?: string) {
   return names;
 }
 function builtinDependencies(name: string, def: unknown) {
+  if (name === 'browser') return ['playwright', 'browserName', 'headless', 'channel', 'launchOptions', 'connectOptions'];
   if (name === 'request') return ['playwright'];
   if (name === 'context') return [
     'browser', 'video', 'acceptDownloads', 'bypassCSP', 'clientCertificates', 'colorScheme', 'deviceScaleFactor',

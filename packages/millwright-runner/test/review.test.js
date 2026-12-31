@@ -133,6 +133,8 @@ test('fixture dependency diagnostics use the registration site, boxing and legal
   for (const [source, expected] of [
     ['const test=base.extend({launchOptions:({channel},use)=>use({})});',
       'Fixtures "launchOptions" -> "launchOptions" form a dependency cycle: case.spec.js:2:17 -> case.spec.js:2:17'],
+    ['const test=base.extend({launchOptions:({headless},use)=>use({})});',
+      'Fixtures "launchOptions" -> "headless" form a dependency cycle: case.spec.js:2:17 -> <builtin>'],
     ['const test=base.extend({contextOptions:({viewport},use)=>use({})});',
       'Fixtures "contextOptions" -> "contextOptions" form a dependency cycle: case.spec.js:2:17 -> case.spec.js:2:17'],
     [`const f=({b},use)=>use(b);
