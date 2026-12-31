@@ -533,6 +533,21 @@ function matchesProject(name: string, pattern: string) {
 function selectedProject(project: { name: string }) {
   return !v.project || v.project.some(pattern => matchesProject(project.name, pattern));
 }
+function selectedOutputs(config: Config, root: string) {
+  const projects = identified(config);
+  const selected = projects.filter(selectedProject);
+  const missing = new Map<string, string>();
+  for (const pattern of v.project ?? []) {
+    if (!pattern.includes('*') && !selected.some(p => matchesProject(p.name, pattern)))
+      missing.set(pattern.toLocaleLowerCase(), pattern);
+  }
+  if (missing.size || (!selected.length && v.project)) {
+    const quote = (items: string[]) => items.map(name => JSON.stringify(name)).join(', ');
+    const message = missing.size ? `Project(s) ${quote([...missing.values()])} not found` : 'No projects matched';
+    throw Error(`${message}. Available projects: ${quote(projects.map(p => p.name))}`);
+  }
+  return new Set(selected.map(p => outputDirectory({ ...config, ...p }, root)));
+}
 function order(config: Config) {
   const projects = linkedProjects(config);
   const sorted = new Map<string, IdentifiedProject>();
@@ -555,23 +570,7 @@ function order(config: Config) {
     }
     visiting.delete(id);
   }
-  const names = projects.map(p => p.name);
-  const missing: string[] = [];
-  if (!v.project) projects.forEach(p => add(p.id));
-  for (const pattern of v.project ?? []) {
-    const matched = projects.filter(({ name }) => matchesProject(name, pattern));
-    if (!matched.length) {
-      if (!pattern.includes('*')) missing.push(pattern);
-    }
-    for (const p of matched) {
-      add(p.id);
-    }
-  }
-  const quote = (items: string[]) => items.map((name) => JSON.stringify(name)).join(', ');
-  if (missing.length || (!sorted.size && v.project)) {
-    const message = missing.length ? `Project(s) ${quote(missing)} not found` : 'No projects matched';
-    throw Error(`${message}. Available projects: ${quote(names)}`);
-  }
+  for (const p of projects.filter(selectedProject)) add(p.id);
   for (const name of teardown) {
     const project = sorted.get(name)!;
     sorted.delete(name);
@@ -818,19 +817,20 @@ export async function prepareDiscovery() {
   } catch (error) {
     if (error instanceof ConfigurationError) throw error;
     const plan = failedPlan(error);
-    return { reporter: plan.reporter, collect: async () => plan };
+    return { reporter: plan.reporter, outputs: new Set<string>(), collect: async () => plan };
   }
   const { config, root } = loaded;
   shardWeights = parseWeights(process.env.PWTEST_SHARD_WEIGHTS);
-  return { reporter: reporters(root, config), collect: (resume: boolean) => discover(config, root, resume) };
+  const outputs = selectedOutputs(config, root);
+  return { reporter: reporters(root, config), outputs, collect: (resume: boolean) => discover(config, root, resume, outputs) };
 }
-async function discover(config: Config, root: string, resume: boolean): Promise<Plan> {
+async function discover(config: Config, root: string, resume: boolean, outputs: Set<string>): Promise<Plan> {
   try {
     if (v['repeat-each'] !== undefined) count(v['repeat-each']);
     include = readList(v['test-list']);
     exclude = readList(v['test-list-invert']);
     const projects = order(config);
-    if (!resume && !v.list) await clearOutput(config, root, projects);
+    if (!resume && !v.list) await clearOutput(config, root, outputs);
     return await collectPlan(config, root, projects);
   } catch (error) {
     return failedPlan(error, root, config);
@@ -877,8 +877,7 @@ function outputDirectory(project: Config, root: string) {
   if (project.outputDir !== undefined) return resolve(root, project.outputDir);
   return resolve(packageRoot(root), 'test-results');
 }
-async function clearOutput(config: Config, root: string, projects: IdentifiedProject[]) {
-  const selected = new Set(projects.filter(selectedProject).map(p => outputDirectory(p, root)));
+async function clearOutput(config: Config, root: string, selected: Set<string>) {
   const protectedPaths = [import.meta.dirname];
   for (const project of identified(config)) {
     const testDir = resolve(root, project.testDir ?? config.testDir ?? '.');

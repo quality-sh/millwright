@@ -68,6 +68,55 @@ test('malformed weights fail before reporters can override the exit status', t =
   assert.match(mismatch.stdout,/reporter ran/);
 });
 
+test('nested selected roots recognize generated scripts across invocations', t => {
+  const p=project(t);
+  p.write('playwright.config.ts',`export default {projects:[
+    {name:'one',outputDir:'out'}, {name:'two',outputDir:'out/second'}
+  ]};`);
+  p.write('a.spec.ts',`import {test} from '@playwright/test';
+    import {writeFileSync} from 'node:fs';
+    test('x',({},info)=>writeFileSync(info.outputPath('bundle.js'),'export default 42'));`);
+  for(let i=0;i<2;i++){
+    const r=p.run(['--reporter=list','--workers=1']);
+    assert.equal(r.status,0,r.stderr+r.stdout);
+  }
+});
+
+test('rerun ownership survives a change in the worker temporary directory', t => {
+  const p=project(t);
+  p.write('a.spec.ts',`import {test} from '@playwright/test';
+    import {writeFileSync} from 'node:fs';
+    test('x',({},info)=>writeFileSync(info.outputPath('bundle.js'),'export default 42'));`);
+  for(let i=0;i<2;i++){
+    const r=p.run(['--reporter=list'],{TMPDIR:mkdtempSync(resolve(p.cwd,'tmp-'))});
+    assert.equal(r.status,0,r.stderr+r.stdout);
+  }
+});
+
+test('report files in a cleared external output root are recognized on rerun', t => {
+  const p=project(t);
+  const dir=mkdtempSync(resolve('external-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const file=resolve(dir,'report.json');
+  p.write('playwright.config.ts',`export default {reporter:[['json',{outputFile:${JSON.stringify(file)}}]]};`);
+  p.write('a.spec.ts',`import {test} from '@playwright/test';test('x',()=>{});`);
+  for(let i=0;i<2;i++){
+    const r=p.run(['--output='+dir]);
+    assert.equal(r.status,0,r.stderr+r.stdout);
+    assert.equal(JSON.parse(p.read(file)).stats.expected,1);
+  }
+});
+
+test('a missing project takes precedence over reporter construction errors', t => {
+  const p=project(t);
+  p.write('playwright.config.ts',`export default {projects:[{name:'yes'}]};`);
+  p.write('bad.cjs',`module.exports=class {constructor(){throw Error('reporter ran')}}`);
+  const r=p.run(['--project=missing','--reporter=./bad.cjs']);
+  assert.equal(r.status,1);
+  assert.match(r.stderr,/Project\(s\) "missing" not found\. Available projects: "yes"/);
+  assert.doesNotMatch(r.stderr,/reporter ran/);
+});
+
 test('reporter construction precedes both cleanup and test discovery', t => {
   const p = project(t);
   p.write('report.cjs',`module.exports=class {constructor(){throw Error('bad reporter')}}`);

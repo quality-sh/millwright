@@ -359,7 +359,9 @@ async function run() {
   output.start();
   flush();
   if (plan.list && !plan.errors) return output.finish(hostErrors ? 1 : 0);
-  return runPlan(plan, output);
+  const status = await runPlan(plan, output);
+  if (!plan.errors && !stopping) await recordArtifacts(plan.configDir, createdOutputs, config.outputs);
+  return status;
 }
 function configureProxy(plan: Plan) {
   const env = process.env;
@@ -529,7 +531,6 @@ async function saveLast(plan: Plan, tests: Test[], failed: boolean) {
   await mkdir(plan.outputDir, { recursive: true });
   const failedTests = tests.filter((t) => t.outcome() === 'unexpected').map((t) => t.id);
   await writeFile(last, JSON.stringify({ status: failed ? 'failed' : 'passed', failedTests }));
-  await recordArtifacts(plan.configDir, createdOutputs, last);
 }
 function unresolved(test: Test) {
   return test.results.length > 0 && !test.ok();

@@ -52,7 +52,7 @@ export type Request =
   | { kind: 'setup'; vars: NodeJS.ProcessEnv }
   | { kind: 'attempt'; attempt: Attempt };
 export type Reply = { kind: 'plan'; plan: Plan } | { kind: 'result'; outcome: Outcome } | { kind: 'closed' }
-  | { kind: 'configured'; reporter: Plan['reporter'] }
+  | { kind: 'configured'; reporter: Plan['reporter']; outputs: Set<string> }
   | { kind: 'cancelled' }
   | { kind: 'invalid'; message: string }
   | { kind: 'environment'; vars: NodeJS.ProcessEnv };
@@ -352,7 +352,7 @@ async function loadCatalog(kind: 'configure' | 'discover' | 'resume'): Promise<R
   if (kind !== 'discover') {
     await registerTestIds();
     discovery = await prepareDiscovery();
-    if (kind === 'configure') return { kind: 'configured', reporter: discovery.reporter };
+    if (kind === 'configure') return { kind: 'configured', reporter: discovery.reporter, outputs: discovery.outputs };
   }
   plan = await discovery.collect(kind === 'resume');
   return { kind: 'plan', plan: reporterPlan(plan) };

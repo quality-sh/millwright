@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { checkPath } from './dsl.ts';
 
@@ -29,7 +29,7 @@ function local(folders: string[], dir: string) {
   return folders.some(folder => dir.startsWith(folder + sep));
 }
 
-const cache = join(tmpdir(), `millwright-output-${process.getuid?.() ?? 'user'}`);
+const cache = join(homedir(), '.cache', 'millwright', 'outputs');
 
 function manifest(dir: string) {
   return join(cache, createHash('sha256').update(dir).digest('hex'));
@@ -55,17 +55,19 @@ async function remember(dir: string, stamps: string[]) {
   await rename(stage, manifest(dir));
 }
 
-export async function recordArtifacts(root: string, attempts: Set<string>, last: string) {
+export async function recordArtifacts(root: string, attempts: Set<string>, selected: Set<string>) {
   const folders = workspace(root);
   const groups = Map.groupBy(attempts, dir => dirname(dir));
-  if (!groups.has(dirname(last))) groups.set(dirname(last), []);
+  for (const output of selected) {
+    if (!local(folders, output)) groups.set(output, [output]);
+  }
   for (const [output, dirs] of groups) {
     const external = !local(folders, output);
-    const stamps = external && output === dirname(last) ? [stamp(last)] : [];
+    const stamps: string[] = [];
     for (const dir of dirs) {
       if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue;
       checkPath(dir);
-      if (external) stamps.push(stamp(dir));
+      if (external && dir !== output) stamps.push(stamp(dir));
       for (const entry of await readdir(dir, { recursive: true, withFileTypes: true })) {
         if (external || sourceEntry(entry.name)) stamps.push(stamp(join(entry.parentPath, entry.name)));
       }
@@ -89,15 +91,17 @@ export async function clearDirectories(root: string, selected: Set<string>, prot
   const folders = workspace(root);
   const protectedRoots = [...folders, ...protectedPaths, cache];
   const ready: string[] = [];
+  const generated = new Set<string>();
   for (const dir of selected) {
     checkPath(dir);
     if (dir === dirname(dir) || protectedRoots.some(path => path === dir || path.startsWith(dir + sep)))
       throw Error(`The output directory cannot contain a project or test directory: ${dir}`);
     if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue;
     if (dir.split(sep).some(name => name === '.git' || name === 'node_modules')) continue;
-    await validateDirectory(dir, history(dir), !local(folders, dir));
+    for (const stamp of history(dir)) generated.add(stamp);
     ready.push(dir);
   }
+  for (const dir of ready) await validateDirectory(dir, generated, !local(folders, dir));
   for (const dir of ready) {
     checkPath(dir);
     await rm(dir, { recursive: true, force: true });
