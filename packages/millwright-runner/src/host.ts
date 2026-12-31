@@ -4,6 +4,7 @@ import {
   step,
   checkPath,
   Deadline,
+  HookFailure,
   ActiveTest,
   errorOf,
   Skip,
@@ -158,13 +159,28 @@ class Slot {
     await fixtures.auto('worker');
     await this.open(spec, fixtures);
     await fixtures.auto('test');
+    entered.push(...spec.suites.slice().reverse());
+    let failure: HookFailure | undefined;
     for (const suite of spec.suites) {
       await this.conditions(suite, fixtures);
-      entered.unshift(suite);
-      for (const fn of suite.beforeEach) {
-        await fixtures.invoke(fn, 'beforeEach');
+      const error = await this.beforeHooks(suite, fixtures, 'beforeEach');
+      failure ??= error;
+    }
+    if (failure) throw failure;
+  }
+  private async beforeHooks(suite: Suite, fixtures: Fixtures, kind: 'beforeAll' | 'beforeEach') {
+    let failure: HookFailure | undefined;
+    for (const fn of suite[kind]) {
+      try {
+        await fixtures.invoke(fn, kind);
+      } catch (error) {
+        if (error instanceof Skip || exitedWorkers.has(fixtures.info.env)) throw failure ?? error;
+        if (kind === 'beforeEach' && error instanceof Deadline) throw error;
+        fixtures.info.record(error);
+        failure ??= new HookFailure(errorOf(error).message);
       }
     }
+    return failure;
   }
   async open(spec: Spec, fixtures: Fixtures) {
     for (const suite of spec.suites) {
@@ -178,9 +194,8 @@ class Slot {
         this.opened.set(suite, state);
         try {
           await this.conditions(suite, fixtures, modifiers);
-          for (const fn of suite.beforeAll) {
-            await fixtures.invoke(fn, 'beforeAll');
-          }
+          const failure = await this.beforeHooks(suite, fixtures, 'beforeAll');
+          if (failure) throw failure;
         } catch (e) {
           if (e instanceof Skip) {
             state.skipped = true;
@@ -194,10 +209,12 @@ class Slot {
   }
   async after(fixtures: Fixtures, hooks: Suite[], kind: 'afterAll' | 'afterEach') {
     for (const fn of hooks.flatMap((s) => s[kind])) {
+      if (exitedWorkers.has(fixtures.info.env) || fixtures.info.teardown?.exhausted) break;
       try {
         await fixtures.invoke(fn, kind);
       } catch (e) {
-        fixtures.info.record(e instanceof Skip ? Error(`Cannot skip in ${kind}`) : e);
+        fixtures.info.record(e);
+        if (kind === 'afterEach' && e instanceof Skip) break;
       }
     }
   }
@@ -269,8 +286,7 @@ class Slot {
       info.finishBody();
       const budget = info.beginTeardown();
       await step('After Hooks', 'hook', async () => {
-        await budget.run(() => this.after(fixtures, entered, 'afterEach'), ms => info.timeoutMessage(ms))
-          .catch(error => info.record(error));
+        await this.after(fixtures, entered, 'afterEach');
         await fixtures.local.close(info);
         await this.finishSuites(info, fixtures, next);
       });

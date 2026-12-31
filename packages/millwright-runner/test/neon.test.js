@@ -332,6 +332,25 @@ test('an unhandled beforeAll rejection blocks later tests and runs suite cleanup
   assert.deepEqual(r.results[0].errors,[{message:'setup rejection'}]);
 });
 
+test('a timed out beforeAll is recorded before its independent fixture releases the hook', t => {
+  const {run} = project(t, `
+    const test=base.extend({
+      pending:[async({},use,info)=>{
+        const deferred=Promise.withResolvers();
+        await use(deferred.promise);
+        deferred.reject(Error('released at '+info.status));
+      },{timeout:500}],
+    });
+    test.beforeAll(async({pending})=>await pending);
+    test('never',()=>{});`);
+  const r = run('--timeout=300');
+  assert.equal(r.code,1);
+  assert.equal(r.results[0].status,'timedOut');
+  assert.deepEqual(r.results[0].errors.map(e=>e.message),[
+    '"beforeAll" hook timeout of 300ms exceeded.','released at timedOut',
+  ]);
+});
+
 test('a timed out beforeAll reports a worker fixture rejection during cleanup', t => {
   const {run} = project(t, `
     const test=base.extend({

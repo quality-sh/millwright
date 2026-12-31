@@ -811,18 +811,15 @@ export class Scope {
   async close(info: ActiveTest, hookBudget?: TimeBudget) {
     this.closed = true;
     const shared = hookBudget ?? info.teardown ?? new TimeBudget(info.timeout);
-    const errors: Error[] = [];
     for (const entry of this.cleanup.splice(0).reverse()) {
       try {
         await this.dispose(entry, info, shared, !!hookBudget);
       } catch (error) {
-        if (hookBudget) errors.push(errorOf(error));
-        else info.record(errorOf(error));
+        info.record(errorOf(error));
       }
     }
     this.cleanup = [];
     this.cache.clear();
-    return errors;
   }
 }
 export class Fixtures {
@@ -1026,7 +1023,10 @@ export class Fixtures {
     this.info.hook = { kind, location: hook?.location };
     try {
       return await step(hook?.title ?? kind, 'hook', () => {
-        const task = this.runHook(body, kind.endsWith('All'));
+        const run = () => this.runHook(body, kind.endsWith('All'));
+        if (kind === 'afterEach' && this.info.teardown)
+          return this.info.teardown.run(run, ms => this.info.timeoutMessage(ms), hook?.location);
+        const task = run();
         return kind === 'beforeEach' ? Promise.race([task, this.info.deadline.promise]) : task;
       }, hook?.location);
     } finally {

@@ -905,6 +905,81 @@ test('exhausting shared teardown time skips dependent cleanup but preserves sepa
   assert.equal(p.read('seen'),'hung;own;');
 });
 
+test('a failed beforeAll runs the remaining hooks in that suite before blocking siblings', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+      test.beforeAll(()=>{throw Error('initial')});
+      test.beforeAll(({},info)=>{throw Error('later '+info.status+':'+info.errors.length)});
+      test.describe('inner',()=>{
+        test.beforeAll(()=>{throw Error('inner')});
+        test('first',()=>{});
+        test('second',()=>{});
+      });`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.deepEqual(r.results.map(a=>[a.status,a.workerIndex]),[['failed',0],['skipped',-1]]);
+  assert.deepEqual(r.results[0].errors.map(e=>e.message),['initial','later failed:1']);
+});
+
+test('beforeEach failures continue nested hooks and a skip stops setup but permits cleanup', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+      import {appendFileSync} from 'node:fs';
+      const note=s=>appendFileSync('events',s+';');
+      test.beforeEach(({},info)=>{
+        if(info.title==='skip')test.skip();
+        throw Error('first');
+      });
+      test.beforeEach(({},info)=>{throw Error('second '+info.status)});
+      test.describe('inner',()=>{
+        test.beforeEach(()=>note('inner'));
+        test.afterEach(()=>note('cleanup'));
+        test('fail',()=>note('body'));
+        test('skip',()=>note('body'));
+      });`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.deepEqual(r.results.map(a=>a.status),['failed','skipped']);
+  assert.deepEqual(r.results[0].errors.map(e=>e.message),['first','second failed']);
+  assert.equal(p.read('events'),'inner;cleanup;cleanup;');
+});
+
+test('an afterEach exit is reported once and prevents the following hook', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+      test.afterEach(()=>process.exit(17));
+      test.afterEach(()=>{throw Error('later')});
+      test('case',()=>{});`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results[0].errors,[{message:'worker process exited unexpectedly (code=17, signal=null)'}]);
+});
+
+test('after hooks retain explicit skips and report subsequent fixture errors separately', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test as base} from '@playwright/test';
+      const test=base.extend({item:async({},use)=>{await use(1);throw Error('teardown')}});
+      test.describe('a',()=>{
+        test.afterEach(()=>test.skip());
+        test.afterEach(()=>{throw Error('later')});
+        test('first',()=>{});
+      });
+      test.describe('b',()=>{
+        test.afterAll(()=>test.skip());
+        test('second',()=>{});
+      });
+      test.describe('c',()=>{
+        test.afterAll(({item})=>test.skip());
+        test('third',()=>{});
+      });`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.deepEqual(r.results.map(a=>[a.status,a.errors.map(e=>e.message)]),[
+    ['skipped',[]],['skipped',[]],['failed',['teardown']],
+  ]);
+});
+
 test('a timed-out beforeEach released by cleanup cannot start another hook', t => {
   const p = project(t, {
     'case.spec.ts': `import {test} from '@playwright/test';
