@@ -17,13 +17,20 @@ if __name__ == '__main__':
     addresses = socket.getaddrinfo('mw-bench.quality.sh', 443, socket.AF_INET, socket.SOCK_STREAM)
     servers = ' '.join(f'server {ip}:443;' for ip in sorted({addr[0] for *_, addr in addresses}))
     config = Path(root) / 'nginx.conf'
+    access = 'access_log off;'
+    if os.environ.get('MW_STOCK_DIAGNOSTIC') == '1':
+        access = '''
+    map $uri $bucket { ~^/api/ api; ~^/public/ static; default other; }
+    log_format diagnostic '$msec $request_time $status $bucket';
+    access_log status.log diagnostic;
+'''
     config.write_text('''
 daemon off;
 pid nginx.pid;
 error_log stderr;
 events { worker_connections 8192; }
 http {
-    access_log off;
+    ACCESS_LOG
     client_body_temp_path body;
     proxy_temp_path proxy;
     fastcgi_temp_path fastcgi;
@@ -50,5 +57,5 @@ http {
         }
     }
 }
-'''.replace('SERVERS', servers).replace('TOKEN', nginx_token(secret)))
+'''.replace('ACCESS_LOG', access).replace('SERVERS', servers).replace('TOKEN', nginx_token(secret)))
     subprocess.run(['/usr/sbin/nginx', '-e', 'stderr', '-p', root, '-c', config], check=True)

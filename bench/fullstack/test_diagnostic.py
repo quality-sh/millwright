@@ -1,0 +1,69 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+class StockDiagnostic(unittest.TestCase):
+    def test_changing_one_discovered_identity_does_not_redefine_the_catalog(self):
+        from diagnostic import validate_catalog
+        with self.assertRaisesRegex(ValueError, 'Grafana catalog'):
+            validate_catalog([f'other{i}' for i in range(87)])
+
+    def test_failure_evidence_contains_counts_and_location_without_error_text(self):
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as tmp:
+            result = Path(tmp) / 'case'
+            run = subprocess.run(['node', '-e', r'''
+                const Reporter = require('./bench/fullstack/diagnostic.cjs');
+                const reporter = new Reporter();
+                const file = '/tmp/e2e-playwright/panels-suite/gauge.spec.ts';
+                const error = {message: 'Error: expect(locator).toHaveCount(expected) failed\n' +
+                    'Expected: \x1b[32m33\x1b[39m\nReceived: 0\nhttps://private.example/secret',
+                    stack: 'password private', location: {file, line: 40, column: 35}};
+                const step = {category: 'expect', title: 'expect.toHaveCount private', error,
+                              location: error.location, steps: []};
+                reporter.onTestEnd({title:'case', location:{file}}, {
+                    startTime:new Date(123), duration:50, status:'failed', retry:0,
+                    steps:[step], error, errors:[error]});
+                reporter.onError(error);
+            '''], cwd=root, capture_output=True, text=True,
+                env=dict(os.environ, MW_RESULT=str(result), GITHUB_WORKSPACE=str(root)))
+            self.assertEqual(run.returncode, 0, run.stderr)
+            text = result.with_suffix('.events').read_text()
+            self.assertNotIn('private', text + run.stderr + run.stdout)
+            first, last = map(json.loads, text.splitlines())
+            self.assertEqual(first['failure'], dict(category='expect', line=40, matcher='toHaveCount',
+                                                    expected=33, received=0))
+            self.assertEqual(last, {'fatal': True})
+
+    def test_http_counts_use_request_start_not_the_next_test(self):
+        from diagnostic import correlate
+        rows = [dict(start=1000, duration=2000), dict(start=4000, duration=500)]
+        correlate(rows, ['4.100 2.000 503 api', '4.100 0.050 403 other', '3.600 0.050 200 static'])
+        self.assertEqual(rows[0]['http'], {'api:503': 1})
+        self.assertEqual(rows[1]['http'], {'other:403': 1})
+        with self.assertRaises(ValueError):
+            correlate(rows, ['4.100 0.050 403 /private'])
+
+    def test_correctness_requires_the_whole_clean_catalog_and_never_earns_throughput(self):
+        from diagnostic import summarize
+        catalog = [f'case{i}' for i in range(87)]
+        rows = [dict(start=i * 2000, duration=1000, title=t, status='passed', retry=0)
+                for i, t in enumerate(catalog)]
+        events = [{'catalog': catalog, 'workers': 1}, *rows, {'verdict': 'passed'}]
+        def check(items, oom=0):
+            return summarize(catalog, items, ['0.500 0.100 200 api'], 0, oom)
+        good = check(events)
+        self.assertTrue(good['complete'])
+        self.assertNotIn('tests_min', good)
+        for items in (events[:-1], events[:1] + events[2:], events[:1] + [rows[0]] + events[1:],
+                      events[:-1] + [{'fatal': True}, events[-1]],
+                      [events[0] | {'workers': 2}, *events[1:]]):
+            self.assertFalse(check(items)['complete'])
+        self.assertFalse(check(events, 1)['complete'])
+        for field in ({'retry': 1}, {'status': 'skipped'}, {'status': 'failed'}, {'title': 'other'},
+                      {'duration': 3000}):
+            self.assertFalse(check([events[0], rows[0] | field, *events[2:]])['complete'])

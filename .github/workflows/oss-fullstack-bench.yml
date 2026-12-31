@@ -1,6 +1,12 @@
 name: Full-stack OSS two-VM proof
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Run the full matrix or diagnose stock Grafana on a fresh server
+        type: choice
+        default: matrix
+        options: [matrix, stock-diagnostic]
 concurrency: { group: mw-bench-named-tunnel, cancel-in-progress: false }
 permissions:
   contents: read
@@ -64,6 +70,8 @@ jobs:
   bench-runner:
     runs-on: ubuntu-24.04
     timeout-minutes: 145
+    env:
+      MW_STOCK_DIAGNOSTIC: ${{ inputs.mode == 'stock-diagnostic' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -100,10 +108,14 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: fullstack-${{ github.run_attempt }}
+          name: ${{ inputs.mode == 'stock-diagnostic' && 'stock-diagnostic' || 'fullstack' }}-${{ github.run_attempt }}
           path: /tmp/mw-results
           if-no-files-found: error
       - name: Enforce strict full-stack results
-        if: always()
+        if: always() && inputs.mode != 'stock-diagnostic'
         shell: bash
         run: python3 -B bench/fullstack/score.py /tmp/mw-results | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Check stock correctness only
+        if: always() && inputs.mode == 'stock-diagnostic'
+        shell: bash
+        run: python3 -B bench/fullstack/diagnostic.py /tmp/mw-results | tee -a "$GITHUB_STEP_SUMMARY"

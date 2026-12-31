@@ -12,15 +12,17 @@ test -s "$out/boot"
 test "$(cat "$out/boot")" != "$(cat "$out/runner-boot")"
 CF_BENCH_AUTH="$CF_BENCH_AUTH" bash packages/millwright-runner/bench/health.sh https://mw-bench.quality.sh 45 | tee "$out/runner-health"
 echo "$GITHUB_SHA" > "$out/commit"
-(
-  cd "$RUNNER_TEMP/web"
-  MW_RESULT="$out/reference" node node_modules/@playwright/test/cli.js test --list --retries=0 \
-    --reporter="$GITHUB_WORKSPACE/bench/fullstack/reporter.cjs"
-)
-jq -es 'select(all(.[]; .fatal != true)) | [.[] | .catalog // empty] |
-  select(length == 1) | .[0] | select(type == "array" and length == 87 and all(.[]; type == "string"))' \
-  "$out/reference.events" > "$out/catalog.json"
-chmod 444 "$out/catalog.json"
+if [[ ${MW_STOCK_DIAGNOSTIC:-0} != 1 ]]; then
+  (
+    cd "$RUNNER_TEMP/web"
+    MW_RESULT="$out/reference" node node_modules/@playwright/test/cli.js test --list --retries=0 \
+      --reporter="$GITHUB_WORKSPACE/bench/fullstack/reporter.cjs"
+  )
+  jq -es 'select(all(.[]; .fatal != true)) | [.[] | .catalog // empty] |
+    select(length == 1) | .[0] | select(type == "array" and length == 87 and all(.[]; type == "string"))' \
+    "$out/reference.events" > "$out/catalog.json"
+  chmod 444 "$out/catalog.json"
+fi
 echo '+cpu +memory' | sudo tee /sys/fs/cgroup/cgroup.subtree_control
 integrity() {
   local path="$RUNNER_TEMP/web/grafana" sha="$GRAFANA_SHA"
@@ -36,6 +38,7 @@ integrity() {
   echo "$W $ARM $1 $sha clean" >> "$out/integrity"
 }
 schedule=$(python3 -B bench/fullstack/score.py --schedule)
+if [[ ${MW_STOCK_DIAGNOSTIC:-0} == 1 ]]; then schedule='1 stock'; fi
 while read -r -u 9 -a row; do
   W=${row[0]}
   for ARM in "${row[@]:1}"; do

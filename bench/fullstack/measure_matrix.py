@@ -7,6 +7,7 @@ import tempfile
 import time
 
 from score import expected_catalog, score
+from diagnostic import summarize
 
 here = Path(__file__).resolve().parent
 sys.path.insert(0, str(here.parents[1] / 'packages/millwright-runner/bench'))
@@ -26,12 +27,13 @@ def events():
 
 
 def run(relay_dir):
+    diagnostic = os.environ.get('MW_STOCK_DIAGNOSTIC') == '1'
     limits = {name: read(name) for name in ('memory.max', 'memory.swap.max', 'cpu.max')}
     if list(limits.values()) != ['8589934592', '0', '400000 100000'] or read('cgroup.procs'):
         raise RuntimeError(limits)
     peaks = {'node': 0, 'chromium': 0}
     start = time.monotonic()
-    proc = sp.Popen(['timeout', '-k', '5', '420', 'bash', str(here / 'arm.sh')],
+    proc = sp.Popen(['timeout', '-k', '5', '7800' if diagnostic else '420', 'bash', str(here / 'arm.sh')],
                     env=dict(os.environ, MW_RELAY_DIR=relay_dir))
     try:
         while proc.poll() is None:
@@ -43,6 +45,18 @@ def run(relay_dir):
         sp.run(['sudo', 'tee', cg / 'cgroup.kill'], input=b'1\n', check=True)
         drain()
     records = events()
+    kills = counter('memory.events', 'oom_kill')
+    oom = counter('memory.events', 'oom')
+    if diagnostic:
+        catalog = json.loads((file.parent / 'catalog.json').read_text())
+        with (Path(relay_dir) / 'status.log').open() as lines:
+            result = summarize(catalog, records, lines, proc.returncode, kills or oom)
+        result.update(limits=limits, memory_peak=int(read('memory.peak')), oom_kill=kills, oom=oom,
+                      exit=proc.returncode)
+        if not peaks['chromium'] or not peaks['node']:
+            result['complete'] = False
+        file.write_text(json.dumps(result))
+        return
     rows = {}
     for event in records:
         if 'attemptKey' in event:
@@ -58,8 +72,6 @@ def run(relay_dir):
             or any(r.get('duplicate') for r in rows.values()) or not peaks['chromium']
             or (web and (len(expected) != 87 or not peaks['node']))):
         verdict = 'invalid'
-    kills = counter('memory.events', 'oom_kill')
-    oom = counter('memory.events', 'oom')
     result = score(list(rows.values()), expected, w, elapsed, proc.returncode, kills or oom, verdict)
     stats = Path(str(file) + '.stats')
     try:

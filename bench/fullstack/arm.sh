@@ -3,7 +3,12 @@ echo $$ | sudo tee "$BENCH_CGROUP/cgroup.procs" >/dev/null
 grep -Fxq "0::${BENCH_CGROUP#/sys/fs/cgroup}" /proc/self/cgroup
 here="$GITHUB_WORKSPACE/bench/fullstack"
 ulimit -n 16384
-python3 "$here/relay.py" &
+if [[ ${MW_STOCK_DIAGNOSTIC:-0} == 1 ]]; then
+  [[ $ARM == stock && $W == 1 ]]
+  python3 "$here/relay.py" 2>/dev/null &
+else
+  python3 "$here/relay.py" &
+fi
 unset CF_BENCH_AUTH
 curl -fsS --retry 8 --retry-connrefused --retry-delay 1 "$RELAY/api/health" | jq -e '.database=="ok" and .version=="12.4.0"'
 if [[ "$ARM" == chromedriver || "$ARM" == rust ]]; then
@@ -24,6 +29,13 @@ GRAFANA_ADMIN_PASSWORD=$(openssl pkeyutl -decrypt -inkey "$RUNNER_TEMP/bench.key
 echo "::add-mask::$GRAFANA_ADMIN_PASSWORD"
 printf %s "$GRAFANA_ADMIN_PASSWORD" | node "$here/login.cjs"
 export GRAFANA_ADMIN_PASSWORD
+if [[ ${MW_STOCK_DIAGNOSTIC:-0} == 1 ]]; then
+  stock=(node node_modules/@playwright/test/cli.js test --workers=1 --retries=0 --reporter="$here/diagnostic.cjs")
+  MW_RESULT="$MW_RESULT.list" "${stock[@]}" --list >/dev/null 2>&1
+  python3 -B "$here/diagnostic.py" --catalog < "$MW_RESULT.list.events" > "$(dirname "$MW_RESULT")/catalog.json"
+  "${stock[@]}" >/dev/null 2>&1
+  exit 0
+fi
 args=(node_modules/@playwright/test/cli.js test)
 if [[ "$ARM" != stock ]]; then
   unset DEBUG
