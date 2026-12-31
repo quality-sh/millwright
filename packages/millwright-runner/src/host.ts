@@ -366,7 +366,7 @@ async function attempt(task: Attempt, seq: number): Promise<Reply> {
   const slot = await loadGroup(id);
   if (task.selected) {
     const message = prepareGroup(slot, task.selected);
-    if (message) return { kind: 'invalid', message: `Error: project#${slot.project}:1:1: ${message}` };
+    if (message) return { kind: 'invalid', message: `Error: ${message}` };
   }
   if (!slot.compatible(task.test.index)) {
     slot.opened.clear();
@@ -399,7 +399,7 @@ function prepareGroup(slot: Slot, selected: number[]) {
   const configured = Object.keys(defaults.get(slot.project) ?? {});
   return loadingEnv.run(slot.env, () => {
     for (const index of selected) {
-      const message = prepareFixtures(slot.specs[index], configured);
+      const message = prepareFixtures(slot.specs[index], slot.file, slot.project, configured);
       if (message) return message;
     }
   });

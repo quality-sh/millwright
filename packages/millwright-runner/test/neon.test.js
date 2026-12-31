@@ -366,17 +366,18 @@ test('a worker option cannot change the scope of the built-in page fixture', (t)
     const test = base.extend({ page: ['', { option: true, scope: 'worker' }] });
     test('conflict', () => {});
   `);
-  const { code, results } = run('--workers=1');
+  const { code, results, errors } = run('--workers=1');
   assert.equal(code, 1);
-  assert.match(results[0].errors[0].message, /Fixture "page" has already been registered as a \{ scope: 'test' \}/);
+  assert.deepEqual(results, []);
+  assert.match(errors[0].message, /Fixture "page" has already been registered as a \{ scope: 'test' \}/);
 });
 
 test('built-in option factories wrap configured base layers', (t) => {
   configuredProject(t, { baseURL: 'http://cfg', trace: 'on', browserName: 'webkit' }, `
     const test = base.extend({
       baseURL: [async ({ baseURL }, use) => use(baseURL + '/api'), { option: true }],
-      browserName: [async ({ browserName }, use) => use(browserName + '-wrapped'), { option: true }],
-      trace: [async ({ trace }, use) => use(trace + '-wrapped'), { option: true }],
+      browserName: [async ({ browserName }, use) => use(browserName + '-wrapped'), { scope: 'worker', option: true }],
+      trace: [async ({ trace }, use) => use(trace + '-wrapped'), { scope: 'worker', option: true }],
     });
     test('wrapped', ({ baseURL, browserName, trace }) => {
       expect([baseURL, browserName, trace]).toEqual(['http://cfg/api', 'webkit-wrapped', 'on-wrapped']);

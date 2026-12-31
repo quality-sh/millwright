@@ -553,6 +553,7 @@ type Registration = {
   base?: Registration;
   boxed: boolean;
   worker: boolean;
+  auto: NonNullable<Flags['auto']>;
   option: boolean;
   deps: string[];
 };
@@ -560,9 +561,17 @@ function registrationLocation({site}: Registration) {
   return site ? `${relative(process.cwd(),site.file)}:${site.line}:${site.column}` : '<builtin>';
 }
 function registrationSettings(base: Registration | undefined, flags: Flags | undefined) {
-  const worker = flags?.scope === undefined ? !!base?.worker : flags.scope === 'worker';
+  const worker = flags ? flags.scope === 'worker' : !!base?.worker;
+  const auto = flags ? flags.auto ?? false : base?.auto ?? false;
   const option = flags ? !!flags.option : !!base?.option;
-  return { worker, option, boxed: !!flags?.box };
+  return { worker, auto, option, boxed: !!flags?.box };
+}
+function registrationConflict(base: Registration, flags?: Flags) {
+  if (!flags) return;
+  const scope = base.worker ? 'worker' : 'test';
+  if ((flags.scope || 'test') !== scope) return `scope: '${scope}'`;
+  if ((flags.auto ?? false) !== base.auto) return `auto: '${scope}'`;
+  if (flags.option !== undefined && flags.option !== base.option) return `option: ${base.option}`;
 }
 function fixtureDependencies(fn: Function, key?: string) {
   const context = key === 'context:0';
@@ -589,7 +598,7 @@ const builtinPool = new Map<string, Registration>();
 for (const [name, def] of builtinDefinitions) {
   const option = tuple(def) && !!def[1].option;
   const boxed = name === 'playwright' || option || (tuple(def) && !!def[1].box);
-  builtinPool.set(name, { name, option, boxed, worker: workerFixture(name, def), deps: builtinDependencies(name, def) });
+  builtinPool.set(name, { name, option, boxed, auto: false, worker: workerFixture(name, def), deps: builtinDependencies(name, def) });
 }
 function fixtureCycles(pool: Map<string, Registration>, report: (message: string, site: FixtureSite) => void) {
   const path: Registration[] = [];
@@ -628,14 +637,7 @@ function fixtureCycles(pool: Map<string, Registration>, report: (message: string
   for (const node of roots) if (!node.boxed) visit(node, false);
   if (!failed) for (const node of roots) if (node.boxed) visit(node, true);
 }
-function prepareLayer(registrations: FixtureList) {
-  for (const {value} of registrations) {
-    const fn = fixtureValue(value);
-    if (factory(fn)) dependencies(fn, false);
-  }
-}
-export function prepareFixtures(spec: Spec, configured: string[]) {
-  spec.register(prepareLayer);
+function configurationError(spec: Spec, configured: string[]) {
   for (const name of configured) {
     const builtin = builtinPool.get(name);
     const layers = spec.definitions.get(name);
@@ -643,18 +645,10 @@ export function prepareFixtures(spec: Spec, configured: string[]) {
     if (builtin?.option || layers?.some(layer => tuple(layer) && layer[1].option)) continue;
     return `Fixture "${name}" cannot be overridden in the configuration "use" section. Only fixtures registered with { option: true } can be set in the config.`;
   }
-  overridesFor(spec, prepareLayer, fn => dependencies(fn, false));
-  dependencies(spec.body, false);
 }
-export function parameterErrors(files: Map<string, Spec[]>) {
-  const errors: Error[] = [];
-  const invalid = new Set<Function>();
-  const pools = new Map<Definitions, Map<string, Registration>>();
-  function report(message: string, { file, line, column }: ReturnType<typeof caller>) {
-    const error = Error(message);
-    error.stack = `${error}\n    at ${file}:${line}:${column}`;
-    errors.push(error);
-  }
+function poolValidator(report: (message: string, site: FixtureSite) => void) {
+  const invalid = new WeakSet<Function>();
+  const pools = new WeakMap<Definitions, Map<string, Registration>>();
   function parameters(fn: Function, site: ReturnType<typeof caller>) {
     if (invalid.has(fn)) return [];
     try {
@@ -669,8 +663,13 @@ export function parameterErrors(files: Map<string, Spec[]>) {
     const base = pool.get(name);
     const [fn, flags] = tuple(def) ? def : [def] as const;
     const settings = registrationSettings(base, flags);
-    if (base && settings.worker === base.worker && flags?.option !== undefined && flags.option !== base.option) {
-      report(`Fixture "${name}" has already been registered as a { option: ${base.option} } fixture defined in ${registrationLocation(base)}.`, site);
+    const conflict = base && registrationConflict(base, flags);
+    if (base && conflict) {
+      report(`Fixture "${name}" has already been registered as a { ${conflict} } fixture defined in ${registrationLocation(base)}.`, site);
+      return;
+    }
+    if (flags?.scope && !['test','worker'].includes(flags.scope)) {
+      report(`Fixture "${name}" has unknown { scope: '${flags.scope}' }.`, site);
       return;
     }
     if (nested && settings.worker) {
@@ -685,22 +684,41 @@ export function parameterErrors(files: Map<string, Spec[]>) {
     fixtureCycles(pool, report);
     return pool;
   }
-  function poolFor(spec: Spec, site: FixtureSite) {
+  return (spec: Spec, file: string, configured?: string[]) => {
+    const site = { file, line: spec.line, column: spec.column };
     spec.register(layers => pools.set(spec.definitions, extendPool(builtinPool, layers, site)));
+    const error = configured && configurationError(spec, configured);
+    if (error) return error;
     let pool = pools.get(spec.definitions)!;
     overridesFor(spec, layers => { pool = extendPool(pool, layers, site); },
       fn => parameters(fn, hookInfo.get(fn)?.location ?? site));
-    return pool;
-  }
-  for (const [file, specs] of files) {
-    for (const spec of specs) {
-      const site = { file, line: spec.line, column: spec.column };
-      const pool = poolFor(spec, site);
-      for (const name of parameters(spec.body, site)) {
-        if (pool.has(name)) continue;
-        report(`Test has unknown parameter "${name}".`, site);
-      }
+    for (const name of parameters(spec.body, site)) {
+      if (!pool.has(name)) report(`Test has unknown parameter "${name}".`, site);
     }
+  };
+}
+class FixtureLoadError extends Error {}
+const validateWorker = poolValidator((message, {file, line, column}) => {
+  throw new FixtureLoadError(`${relative(process.cwd(),file)}:${line}:${column}: ${message}`);
+});
+export function prepareFixtures(spec: Spec, file: string, project: string, configured: string[]) {
+  try {
+    const error = validateWorker(spec, file, configured);
+    if (error) return `project#${project}:1:1: ${error}`;
+  } catch (error) {
+    if (error instanceof FixtureLoadError) return error.message;
+    throw error;
+  }
+}
+export function parameterErrors(files: Map<string, Spec[]>) {
+  const errors: Error[] = [];
+  const validate = poolValidator((message, { file, line, column }) => {
+    const error = Error(message);
+    error.stack = `${error}\n    at ${file}:${line}:${column}`;
+    errors.push(error);
+  });
+  for (const [file, specs] of files) {
+    for (const spec of specs) validate(spec, file);
   }
   return errors;
 }

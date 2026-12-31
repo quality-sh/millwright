@@ -1741,7 +1741,7 @@ test('conflict', ({fruit})=>{});`,
   assert.match(JSON.stringify(r), /a.spec.ts:3:/);
 });
 
-test('an undefined scope preserves a worker option across tests', t => {
+test('an override tuple with undefined scope defaults to test scope', t => {
   const p = project(t, {
     'a.spec.ts': `import {test as base,expect} from '@playwright/test';
       let count = 0;
@@ -1750,6 +1750,21 @@ test('an undefined scope preserves a worker option across tests', t => {
       for (const title of ['one','two']) test(title, ({fruit}) => expect(fruit).toBe(1));`,
   });
   const r = p.run('--reporter=json', '--workers=1');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results,[]);
+  assert.equal(r.errors.length,2);
+  assert.match(r.errors[0].message,/Fixture "fruit" has already been registered as a \{ scope: 'worker' \}/);
+});
+
+test('a plain override preserves a worker option across tests', t => {
+  const p = project(t, {
+    'a.spec.ts': `import {test as base,expect} from '@playwright/test';
+      let count = 0;
+      const test = base.extend({fruit:['apple',{scope:'worker'}]});
+      test.use({fruit:async ({},use)=>use(++count)});
+      for (const title of ['one','two']) test(title, ({fruit}) => expect(fruit).toBe(1));`,
+  });
+  const r = p.run('--reporter=json','--workers=1');
   assert.deepEqual(r.results.map(result => result.status), ['passed', 'passed']);
 });
 
@@ -2151,6 +2166,49 @@ test('nested use rejects inherited worker scope during collection at each test p
     assert.match(error.message,/Cannot use\(\{ foo \}\) in a describe group, because it forces a new worker\.\nMake it top-level in the test file or put in the configuration file\./);
     assert.deepEqual(error.location,{file:resolve(p.cwd,'a.spec.ts'),line:4,column:14});
   }
+});
+
+test('registration conflicts precede nested worker diagnostics for each test type', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test as base} from '@playwright/test';
+const local=base.extend({foo:['a',{scope:'test'}]});
+const shared=base.extend({foo:['a',{scope:'worker'}]});
+const automatic=base.extend({foo:['a',{scope:'worker',auto:true}]});
+base.describe('suite',()=>{
+  base.use({foo:['b',{scope:'worker'}]});
+  local('one',({foo})=>{});shared('two',({foo})=>{});automatic('three',({foo})=>{});
+});`,
+  });
+  const r = p.run('--reporter=json','--list');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results,[]);
+  assert.deepEqual(r.errors.map(e=>e.message.split('\n')[0]),[
+    `Fixture "foo" has already been registered as a { scope: 'test' } fixture defined in case.spec.ts:2:18.`,
+    'Cannot use({ foo }) in a describe group, because it forces a new worker.',
+    `Fixture "foo" has already been registered as a { auto: 'worker' } fixture defined in case.spec.ts:4:22.`,
+  ]);
+  assert.deepEqual(r.errors.map(e=>e.location.line),[6,6,6]);
+});
+
+test('worker-only nested overrides fail the selected group before its first body', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test as base} from '@playwright/test';
+const test=base.extend({foo:['a',{scope:'worker'}]});
+test('first',()=>{});
+test.describe('nested',()=>{
+ if(process.env.TEST_WORKER_INDEX)test.use({foo:'other'});
+ test('second',()=>{});
+});`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results.map(a=>[a.title,a.status,a.workerIndex]),[
+    ['first','failed',-1],['second','skipped',-1],
+  ]);
+  assert.match(r.results[0].error.message,/case\.spec\.ts:5:40: Cannot use\(\{ foo \}\) in a describe group/);
+  const filtered = p.run('--reporter=json','-g','first');
+  assert.equal(filtered.code,0);
+  assert.deepEqual(filtered.results.map(a=>a.title),['first']);
 });
 
 test('nested test-scoped settings keep one effective worker profile', t => {
