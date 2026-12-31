@@ -9,6 +9,15 @@ from score import score
 
 
 class Strict(unittest.TestCase):
+    def test_browser_debug_stderr_cannot_leak_into_the_report(self):
+        arm = Path(__file__).with_name('arm.sh').read_text()
+        script = arm[arm.index('redact()'):arm.index('node "${args[@]}"')]
+        run = subprocess.run(['bash', '-c', script + '\nredact'], check=True, text=True,
+                             env=dict(os.environ, GRAFANA_ADMIN_PASSWORD='password'),
+                             input='pw:browser [FATAL:file.cc:1] private-url\nerror password\n',
+                             capture_output=True)
+        self.assertEqual(run.stdout, 'error ***\n')
+
     def test_workflow_rejects_missing_or_invalid_cells_after_collecting_results(self):
         with tempfile.TemporaryDirectory() as tmp:
             def run():

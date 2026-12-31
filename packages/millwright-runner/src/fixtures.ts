@@ -468,6 +468,9 @@ type Flags = { scope?: string; auto?: boolean; option?: boolean; timeout?: numbe
 function tuple(value: unknown): value is [unknown, Flags] {
   return Array.isArray(value) && value.length === 2 && value[1] !== null && typeof value[1] === 'object';
 }
+function overrideFlags(inherited: Flags | undefined, flags: Flags): Flags {
+  return { ...inherited, ...flags, scope: flags.scope ?? inherited?.scope };
+}
 export const fixtureScope = new AsyncLocalStorage<Scope>();
 export class Scope {
   closed = false;
@@ -597,7 +600,7 @@ export class Fixtures {
   configured(name: string, definition: unknown, previous: unknown, defaults: Use) {
     const inherited = tuple(previous) ? previous[1] : undefined;
     const [value, flags] = tuple(definition)
-      ? [definition[0], { ...inherited, ...definition[1] }]
+      ? [definition[0], overrideFlags(inherited, definition[1])]
       : [definition, inherited];
     if (!flags) return value;
     const configured = Object.hasOwn(defaults, name) ? defaults[name] : undefined;
