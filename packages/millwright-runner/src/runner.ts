@@ -421,7 +421,7 @@ async function runPlan(plan: Plan) {
     if (!dispatch.length) return count;
     const tests = dispatch.toSorted((a,b) => a.index - b.index);
     const next = { ...job, tests, dispatch, key: `${job.key}:load:${retry}` };
-    if (!plan.deferred) return count + await group(next, slot, stop, defer);
+    if (plan.retryStrategy === 'immediate') return count + await group(next, slot, stop, defer);
     defer(next);
     return count;
   }
@@ -471,7 +471,7 @@ async function runPlan(plan: Plan) {
           count++;
           break;
         }
-        if (plan.deferred) {
+        if (plan.retryStrategy !== 'immediate') {
           defer({
             ...job,
             key: `${job.key}:retry:${start}:${retry}`,

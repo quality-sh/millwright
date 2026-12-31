@@ -90,6 +90,7 @@ type Claim = { action: 'done' | 'wait' | 'stop' } | { action: 'run'; group_key: 
 type Acknowledgment = { accepted: boolean; stop: boolean };
 class Queue {
   groups: Map<string, Group>;
+  isolatedRetries: Group[] = [];
   running = new Map<string, number>();
   url = env.MILLWRIGHT_COORDINATOR_URL?.replace(/\/+$/, '');
   leases = new Set<number>();
@@ -126,7 +127,11 @@ class Queue {
     }));
     await this.post('register', { groups, max_failures });
   }
-  localClaim() {
+  localClaim(active: number) {
+    if (!active && !this.groups.size && this.isolatedRetries.length) {
+      const retry = this.isolatedRetries.shift()!;
+      this.groups.set(retry.key, retry);
+    }
     for (const group of this.groups.values()) {
       const count = this.running.get(group.project) ?? 0;
       if (group.workerLimit !== undefined && count >= group.workerLimit) continue;
@@ -270,7 +275,7 @@ export async function schedule(
       let lease;
       claiming++;
       try {
-        lease = queue.url ? await queue.remoteClaim() : queue.localClaim();
+        lease = queue.url ? await queue.remoteClaim() : queue.localClaim(active);
       } finally {
         claiming--;
       }
@@ -293,6 +298,7 @@ export async function schedule(
             const pending = [group];
             const defer = (retry: Group) => {
               if (queue.url) pending.push(retry);
+              else if (plan.retryStrategy === 'isolated') queue.isolatedRetries.push(retry);
               else {
                 queue.groups.set(retry.key, retry);
                 wake();

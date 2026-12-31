@@ -459,6 +459,40 @@ test('a pool mismatch during a serial retry preserves attempts for tests outside
   assert.equal(r.code,0);
 });
 
+test('isolated retries keep later tests separate from a fatal serial pool mismatch', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {retryStrategy:'isolated',retries:1};`,
+    'case.spec.js': `import {test as base} from '@playwright/test';
+      const first=base.extend({foo:['a',{scope:'worker'}]});
+      const second=base.extend({foo:[process.env.TEST_WORKER_INDEX==='1'?'b':'a',{scope:'worker'}]});
+      base.describe.serial('s',()=>{
+        first('A',({foo},info)=>{if(!info.retry)throw Error('fail')});
+        second('B',({foo})=>{});
+      });
+      first('C',({foo})=>{});`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.deepEqual(r.results.map(a=>[a.title,a.status,a.retry]),[
+    ['A','failed',0],['B','skipped',0],['C','passed',0],['A','passed',1],['B','failed',1],
+  ]);
+  assert.equal(r.code,1);
+});
+
+test('isolated retries run in one worker after the original parallel attempts', t => {
+  const spec = name => `import {test} from '@playwright/test';
+    test('${name}',({},info)=>{if(!info.retry)throw Error('retry')});`;
+  const p = project(t, {
+    'playwright.config.ts': `export default {retryStrategy:'isolated',retries:1,workers:2};`,
+    'a.spec.ts': spec('first'),
+    'b.spec.ts': spec('second'),
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0);
+  assert.deepEqual(r.results.map(a=>a.retry),[0,0,1,1]);
+  assert.equal(new Set(r.results.slice(0,2).map(a=>a.workerIndex)).size,2);
+  assert.equal(new Set(r.results.slice(2).map(a=>a.workerIndex)).size,1);
+});
+
 test('a fatal pool mismatch tears down worker fixtures without entering remaining suite hooks', t => {
   const p = project(t, {
     'case.spec.js': `import {test as base} from '@playwright/test';

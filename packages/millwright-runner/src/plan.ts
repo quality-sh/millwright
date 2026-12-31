@@ -45,7 +45,7 @@ export type Group = {
 export type Plan = {
   metadata: { actualWorkers: number };
   argv: string[];
-  deferred?: boolean;
+  retryStrategy: 'immediate' | 'deferred' | 'isolated';
   rootDir: string;
   configDir: string;
   projects: ReturnType<typeof projectInfo>[];
@@ -794,6 +794,9 @@ export function reporterPlan(plan: Plan) {
   const roots = new Set(plan.groups.filter(g => g.direct).map(g => g.project));
   return { ...plan, projects: plan.projects.map(p => roots.has(p.id) ? { ...p, repeatEach } : p) };
 }
+function retryStrategy(value: Config['retryStrategy']): Plan['retryStrategy'] {
+  return value === 'isolated' || value === 'deferred' ? value : 'immediate';
+}
 function buildPlan(groups: Group[], root: string, config: Config): Plan {
   const limits = {
     groups,
@@ -804,7 +807,7 @@ function buildPlan(groups: Group[], root: string, config: Config): Plan {
     ...limits,
     metadata: { ...config.metadata, actualWorkers: workerCapacity(limits) },
     argv: process.argv,
-    deferred: config.retryStrategy === 'deferred',
+    retryStrategy: retryStrategy(config.retryStrategy),
     rootDir: projectPaths(config, root).testDir,
     configDir: root,
     webServer: config.webServer,
