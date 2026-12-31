@@ -574,8 +574,11 @@ export class Fixtures {
       this.definitions.set(name, stack);
     }
     for (const [name, value] of Object.entries(overrides)) {
+      if (value === undefined) continue;
       const stack = this.definitions.get(name);
-      if (stack && value !== undefined) {
+      if (!stack) {
+        this.definitions.set(name, [value]);
+      } else {
         const last = stack.at(-1);
         stack.push(tuple(last) ? [value, last[1]] : value);
       }

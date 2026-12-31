@@ -119,12 +119,27 @@ function modulePackage(file: string) {
   return !!pkg && JSON.parse(readFileSync(pkg, 'utf8')).type === 'module';
 }
 const compiled = new Map<string, ReturnType<typeof transform>>();
+// @provenance rule: rule_mw_error_locations
+function compileSource(file: string, text: string, transforms: ('typescript' | 'jsx')[]) {
+  try {
+    return transpile(text, { transforms, disableESTransforms: true, filePath: file }).code;
+  } catch (error) {
+    if (error instanceof SyntaxError && 'loc' in error) {
+      const loc = error.loc;
+      if (loc && typeof loc === 'object' && 'line' in loc && 'column' in loc &&
+          typeof loc.line === 'number' && typeof loc.column === 'number') {
+        error.stack = `${error}\n    at ${pathToFileURL(file).href}:${loc.line}:${loc.column}`;
+      }
+    }
+    throw error;
+  }
+}
 function parseSource(file: string) {
   let text = readFileSync(file, 'utf8');
   const transforms: ('typescript' | 'jsx')[] = [];
   if (/\.[cm]?tsx?$/.test(file)) transforms.push('typescript');
   if (/\.[jt]sx$/.test(file)) transforms.push('jsx');
-  if (transforms.length) text = transpile(text, { transforms, disableESTransforms: true, filePath: file }).code;
+  if (transforms.length) text = compileSource(file, text, transforms);
   const decorated = transforms.length > 0 && /(?:^|[;{}(,]|\bexport(?:\s+default)?)\s*@/m.test(text);
   if (decorated) {
     const ts: typeof import('typescript') = createRequire(import.meta.url)('typescript');
@@ -137,8 +152,11 @@ function parseSource(file: string) {
 function transform(file: string) {
   const { text, parsed, decorated } = parseSource(file);
   if (!parsed?.esm && !/\.(?:[jt]sx|mts)$/.test(file)) {
-    if (file.endsWith('.cts')) return { format: 'commonjs', source: text, shortCircuit: true };
-    if (!decorated && (!parsed?.assignment || !file.endsWith('.ts') || !modulePackage(file))) return;
+    const assigned = parsed?.assignment && file.endsWith('.ts');
+    if (file.endsWith('.cts') || (assigned && !modulePackage(file))) {
+      return { format: 'commonjs', source: text, shortCircuit: true };
+    }
+    if (!decorated && !assigned) return;
   }
   return { format: 'module', source: render(text, parsed), shortCircuit: true };
 }
