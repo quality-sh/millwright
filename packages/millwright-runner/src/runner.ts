@@ -389,20 +389,20 @@ async function runPlan(plan: Plan) {
     }
     return 0;
   };
-  async function failedLoad(job: Group, message: string, retry: number, slot: number,
+  async function failedLoad(job: Group, first: number, message: string, retry: number, slot: number,
     stop: () => boolean, defer: (retry: Group) => void): Promise<number> {
     indices.delete(slot);
     const outcome: Outcome = {
       status: 'failed', expectedStatus: 'passed', errors: [{ message, stack: message }], attachments: [], peakOverlap: 0,
     };
     const remaining = job.tests.filter(test => retry < retries(test, outcome));
-    const failed = !remaining.includes(job.tests[0]);
+    const failed = !remaining.includes(job.tests[first]);
     if (failed) failures++;
-    for (const [index, test] of job.tests.entries()) {
-      if (index && !job.cleanup && plan.maxFailures && failures >= plan.maxFailures) break;
+    for (let index = first; index < job.tests.length; index++) {
+      if (index > first && !job.cleanup && plan.maxFailures && failures >= plan.maxFailures) break;
       const id = identity(job, index, -1, retry);
-      output.begin(id, test);
-      output.end(id, index ? { ...outcome, status: 'skipped', errors: [] } : outcome);
+      output.begin(id, job.tests[index]);
+      output.end(id, index === first ? outcome : { ...outcome, status: 'skipped', errors: [] });
     }
     const count = Number(failed);
     if (!remaining.length) return count;
@@ -433,8 +433,8 @@ async function runPlan(plan: Plan) {
           const task = attempt(id, i);
           const outcome = await attemptResult(limit !== undefined, task, () => output.begin(id, test));
           if ('invalid' in outcome) {
-            const tests = job.tests.slice(i).filter(t => !blocked.has(t.index));
-            return count + await failedLoad({ ...job, tests }, outcome.invalid, retry, slot, stop, defer);
+            const tests = job.tests.slice(start).filter(t => !blocked.has(t.index));
+            return count + await failedLoad({ ...job, tests }, tests.indexOf(test), outcome.invalid, retry, slot, stop, defer);
           }
           output.end(id, outcome);
           if (unexpected(outcome)) {

@@ -347,6 +347,27 @@ test('a worker profile change within a group fails before the mismatched body', 
   assert.match(r.results[1].errors[0].message,/Playwright detected inconsistent test.use\(\) options/);
 });
 
+test('a pool mismatch retries the entire serial suite including the passed prefix', t => {
+  for (const strategy of ['immediate','isolated','deferred']) {
+    const p = project(t, {
+      'playwright.config.ts': `export default {retryStrategy:'${strategy}'};`,
+      'case.spec.js': `import {test as base} from '@playwright/test';
+        base.describe.configure({mode:'serial',retries:1});
+        const first=base.extend({foo:['a',{scope:'worker'}]});
+        const second=base.extend({foo:[process.env.TEST_WORKER_INDEX==='0'?'b':'a',{scope:'worker'}]});
+        first('first',({foo})=>{});
+        second('second',({foo})=>{});
+        first('last',({foo})=>{});`,
+    });
+    const r = p.run('--workers=1','--reporter=json');
+    assert.equal(r.code,0);
+    assert.deepEqual(r.results.map(a=>[a.title,a.status,a.workerIndex,a.retry]),[
+      ['first','passed',0,0],['second','failed',-1,0],['last','skipped',-1,0],
+      ['first','passed',1,1],['second','passed',1,1],['last','passed',1,1],
+    ]);
+  }
+});
+
 test('worker teardown failures include the last ten test locations without failing those tests', t => {
   const p = project(t, {
     'playwright.config.ts': `export default {name:'web'};`,
