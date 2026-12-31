@@ -1,8 +1,7 @@
-import { flags } from './flags.ts';
 import { Module, registerHooks, createRequire, findPackageJSON } from 'node:module';
 import { compileFunction, constants } from 'node:vm';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { dirname, resolve, isAbsolute, extname } from 'node:path';
+import { dirname, resolve, isAbsolute, extname, relative } from 'node:path';
 import { statSync, readFileSync } from 'node:fs';
 import { getTsconfig, createPathsMatcher, parseTsconfig } from 'get-tsconfig';
 import { parse, tokenizer } from 'acorn';
@@ -19,16 +18,28 @@ export function configurePaths(path?: string) {
   tsconfig = path ? resolve(path) : undefined;
   matchers.clear();
 }
-const imports = flags.some((arg) => arg.split('=')[0] === '--only-changed')
-  ? new Map<string, Set<string>>()
-  : undefined;
+const imports = new Map<string, Set<string>>();
 const files = new Map<string, boolean>();
 function track(from: string, path: string) {
-  if (imports) {
-    const deps = imports.get(from) ?? new Set<string>();
-    deps.add(path);
-    imports.set(from, deps);
+  const deps = imports.get(from) ?? new Set<string>();
+  deps.add(path);
+  imports.set(from, deps);
+}
+export function entryImportErrors(root: string, entries: ReadonlyMap<string, Spec[]>) {
+  const errors: Error[] = [];
+  for (const file of entries.keys()) {
+    const dependencies = new Set(imports.get(file));
+    for (const dependency of dependencies) {
+      if (dependency === file) continue;
+      for (const child of imports.get(dependency) ?? []) dependencies.add(child);
+      if (!entries.has(dependency)) continue;
+      const from = relative(root, file), to = relative(root, dependency);
+      const error = Error(`Error: test file "${from}" should not import test file "${to}"`);
+      error.stack = `${error.message}\n    at ${pathToFileURL(file).href}:1:1`;
+      errors.push(error);
+    }
   }
+  return errors;
 }
 export function affected(file: string, changed: Set<string>, seen = new Set<string>()): boolean {
   if (changed.has(file)) {
@@ -38,7 +49,7 @@ export function affected(file: string, changed: Set<string>, seen = new Set<stri
     return false;
   }
   seen.add(file);
-  return [...(imports?.get(file) ?? [])].some((item) => affected(item, changed, seen));
+  return [...(imports.get(file) ?? [])].some((item) => affected(item, changed, seen));
 }
 function candidates(name: string, dir: string) {
   if (name.startsWith('.') || isAbsolute(name)) {
@@ -145,6 +156,16 @@ function compileSource(file: string, text: string, transforms: ('typescript' | '
     throw error;
   }
 }
+function stripStylesheets(file: string, text: string) {
+  if (!text.includes('.css') || !commonPathBindings(file)) return text;
+  const tree = parse(text, { ecmaVersion: 'latest', sourceType: 'module', allowReturnOutsideFunction: true });
+  for (const node of tree.body) {
+    if (node.type !== 'ImportDeclaration' || !String(node.source.value).endsWith('.css')) continue;
+    const blank = text.slice(node.start, node.end).replace(/[^\r\n]/g, ' ');
+    text = text.slice(0, node.start) + blank + text.slice(node.end);
+  }
+  return text;
+}
 function parseSource(file: string) {
   let text = readFileSync(file, 'utf8');
   loadedSources.add(file);
@@ -159,7 +180,8 @@ function parseSource(file: string) {
       experimentalDecorators: true, target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext,
     } }).outputText;
   }
-  return { text, parsed: syntax(text), decorated };
+  const parsed = syntax(text);
+  return { text: parsed?.esm ? stripStylesheets(file, text) : text, parsed, decorated };
 }
 function transform(file: string) {
   const { text, parsed, decorated } = parseSource(file);

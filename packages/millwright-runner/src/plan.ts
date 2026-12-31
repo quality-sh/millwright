@@ -13,7 +13,7 @@ import { parseArgs } from 'node:util';
 import { minimatch } from 'minimatch';
 import { errorOf, type Spec, type Suite, type Use, type Settings } from './dsl.ts';
 import { clearDirectories, packageRoot } from './output.ts';
-import { collect, source, configurePaths, affected, needsNativeCache } from './loader.ts';
+import { collect, source, configurePaths, affected, entryImportErrors, needsNativeCache } from './loader.ts';
 import { parameterErrors, workerProfiles } from './fixtures.ts';
 import { environmentSources, prerequisites, stages, workerCapacity } from './projects.ts';
 export type Case = ReturnType<typeof metadata> & {
@@ -858,7 +858,8 @@ function selectJobs({ jobs, projects }: Awaited<ReturnType<typeof jobsFor>>, ini
 async function collectPlan(config: Config, root: string, projects: IdentifiedProject[]) {
   const initial = new Map<string, Spec[]>();
   const jobs = await jobsFor(config, root, initial, projects);
-  const errors = parameterErrors(initial);
+  const errors = entryImportErrors(projectPaths(config, root).testDir, initial);
+  if (!errors.length) errors.push(...parameterErrors(initial));
   if (errors.length) return { ...buildPlan([], root, config), errors };
   const byWorker = Map.groupBy(selectJobs(jobs, initial, !!(config.forbidOnly || v['forbid-only'])), group => group.workerKey);
   const groups = groupedSelection([...byWorker.values()].flat(), jobs.projects, config);

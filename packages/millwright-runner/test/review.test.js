@@ -1220,6 +1220,52 @@ test('a selected parent output directory cannot erase an unselected child', t =>
   assert.equal(p.read('out/second/data.txt'),'other');
 });
 
+test('collection rejects imports between selected test files, including through helpers', t => {
+  const p = project(t, {
+    'playwright.config.ts':`export default {testDir:'specs'};`,
+    'specs/a.test.ts':`import {test} from '@playwright/test';
+      import {x} from './bridge';test('first',()=>{if(x!==42)throw Error('wrong')});`,
+    'specs/bridge.ts':`export {x} from './b.test';`,
+    'specs/b.test.ts':`import {test} from '@playwright/test';export const x=42;test('second',()=>{});`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,1);
+  assert.equal(r.results.length,0);
+  assert.equal(r.errors[0].message,'Error: test file "a.test.ts" should not import test file "b.test.ts"');
+  assert.deepEqual(r.errors[0].location,{file:resolve(p.cwd,'specs/a.test.ts'),line:1,column:1});
+  const filtered = p.run('--reporter=json','a.test.ts');
+  assert.equal(filtered.code,0,JSON.stringify(filtered.errors));
+  assert.equal(filtered.results.length,2);
+});
+
+test('CommonJS entry imports are checked after file selection and before grep', t => {
+  const p = project(t, {
+    'a.spec.cjs':`const {test}=require('@playwright/test');require('./b.spec.cjs');test('first',()=>{});`,
+    'b.spec.cjs':`const {test}=require('@playwright/test');test('second',()=>{});`,
+  });
+  const r = p.run('--reporter=json','--grep=first','--list');
+  assert.equal(r.code,1);
+  assert.equal(r.errors[0].message,'Error: test file "a.spec.cjs" should not import test file "b.spec.cjs"');
+});
+
+test('CommonJS static stylesheet imports disappear without intercepting dynamic imports', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'a.spec.ts':`import {test,expect} from '@playwright/test';
+      import './missing.css';
+      import theme, {color} from 'package/theme.css';
+      test('empty',async()=>{
+        expect(typeof theme).toBe('undefined');
+        expect(typeof color).toBe('undefined');
+        expect("import './missing.css';").toContain('missing.css');
+        await expect(import('./missing.css')).rejects.toThrow(/Cannot find module/);
+      });`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.equal(r.results[0].status,'passed');
+});
+
 test('test imports cannot reconfigure already loaded reporters', t => {
   const p = project(t, {
     'case.spec.ts':`import {test} from '@playwright/test';
