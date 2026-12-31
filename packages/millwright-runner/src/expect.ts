@@ -33,6 +33,20 @@ function snapshotExtension(value: string | Buffer) {
   return '.dat';
 }
 type SnapshotName = string | string[];
+function negatedComparison(matched: boolean, kind: 'Snapshot' | 'Screenshot') {
+  return {
+    pass: matched,
+    message: () => `${kind} comparison failed:\n\n  Expected result should be different from the actual one.`,
+  };
+}
+function readBaseline(path: string) {
+  try {
+    return readFileSync(path);
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return;
+    throw error;
+  }
+}
 function snapshot(this: Matcher, value: string | Buffer, input?: SnapshotName | { name?: SnapshotName }) {
   if (info().project.ignoreSnapshots) {
     return ignored(this);
@@ -48,12 +62,11 @@ function snapshot(this: Matcher, value: string | Buffer, input?: SnapshotName | 
       rmSync(tmp, { force: true });
     }
   }
-  let pass = false;
-  try {
-    pass = readFileSync(path).equals(Buffer.from(value));
-  } catch {
-    pass = false;
-  }
+  const expected = readBaseline(path);
+  if (!expected && this.isNot)
+    return { pass: true, message: () => `A snapshot doesn't exist at ${path}, matchers using ".not" won't write them automatically.` };
+  const pass = expected?.equals(Buffer.from(value)) ?? false;
+  if (this.isNot) return negatedComparison(pass, 'Snapshot');
   if (!pass) {
     writeFileSync(info().outputPath(actual), value);
   }
@@ -125,6 +138,7 @@ async function screenshot(this: Matcher, target: Page | Locator, input: string |
   const timeout = options.timeout ?? info().expectTimeout;
   const end = Date.now() + timeout;
   const pass = await poll(async () => {
+    if (last && Date.now() >= end) return false;
     bytes = Buffer.from(
       await target.screenshot({
         animations: 'disabled',
@@ -138,6 +152,7 @@ async function screenshot(this: Matcher, target: Page | Locator, input: string |
     last = image;
     return stable && (write || (!!expected && compare(expected, image, options) !== negative));
   }, timeout);
+  if (negative) return negatedComparison(!pass, 'Screenshot');
   if (pass && write) {
     announce(expected, path);
     await atomic(path, bytes);
@@ -145,7 +160,7 @@ async function screenshot(this: Matcher, target: Page | Locator, input: string |
   if (!pass) {
     await atomic(info().outputPath(actual), bytes);
   }
-  return { pass: pass !== negative, message: () => `Unexpected screenshot comparison: ${path}` };
+  return { pass, message: () => `Unexpected screenshot comparison: ${path}` };
 }
 type Branch = { label: string; children: Branch[]; indent: number };
 function tree(text: string) {

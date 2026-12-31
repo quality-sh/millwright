@@ -127,6 +127,46 @@ test('two entry files sharing a registration helper keep independent snapshot pa
   assert.equal(read(run.stdout).results.length,2);
 });
 
+test('negated snapshots preserve user output and fail when there is no baseline', t => {
+  const p = project(t);
+  p.write('package.json','{}');
+  p.write('playwright.config.ts',`export default {snapshotPathTemplate:'{arg}{ext}'};`);
+  p.write('x.txt','old');
+  p.write('case.spec.ts',`import {test,expect} from '@playwright/test';
+    import {writeFileSync,readFileSync} from 'node:fs';
+    test('different',({},info)=>{
+      const path=info.outputPath('x-actual.txt');
+      writeFileSync(path,'keep');
+      expect('new').not.toMatchSnapshot('x.txt');
+      expect(readFileSync(path,'utf8')).toBe('keep');
+    });
+    test('missing',()=>expect('new').not.toMatchSnapshot('y.txt'));`);
+  const run = p.run(['--workers=1','--reporter=json','--update-snapshots']);
+  const {results} = read(run.stdout);
+  assert.equal(run.status,1);
+  assert.deepEqual(results.map(r=>r.status),['passed','failed']);
+  assert.match(results[1].error.message,/A snapshot doesn't exist at .*y\.txt/);
+});
+
+test('negated screenshot mismatches do not write actual artifacts', t => {
+  const p = project(t);
+  p.write('package.json','{}');
+  p.write('case.spec.ts',`import {test,expect} from '@playwright/test';
+    import {writeFileSync,readFileSync} from 'node:fs';
+    test('same',async({page},info)=>{
+      const path=info.outputPath('same-actual.png');
+      writeFileSync(path,'keep');
+      await page.screenshot({path:info.snapshotPath('same.png',{kind:'screenshot'})});
+      await expect.soft(page).not.toHaveScreenshot('same.png',{timeout:1000});
+      expect(readFileSync(path,'utf8')).toBe('keep');
+    });`);
+  const run = p.run(['--workers=1','--reporter=json']);
+  assert.equal(run.status,1);
+  const [result] = read(run.stdout).results;
+  assert.equal(result.errors.length,1);
+  assert.match(result.error.message,/Expected result should be different/);
+});
+
 test('snapshot paths distinguish project suffixes, kinds and segmented names', t => {
   const p = project(t);
   p.write('playwright.config.ts',`export default {projects:[{name:'Web Kit'}]};`);
