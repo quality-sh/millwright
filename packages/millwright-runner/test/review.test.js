@@ -987,6 +987,23 @@ test('a failed fixture cannot be set up again to turn a hook failure into an exp
   }
 });
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_error_locations
+test('fixture diagnostics point to the declaration inside a registration helper', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+import {register} from './helper';
+register(test);`,
+    'helper.ts': `export function register(test){
+  test('bad',({missing})=>{});
+}`,
+  });
+  const r = p.run('--reporter=json','--list');
+  assert.equal(r.code,1);
+  assert.match(r.errors[0].message,/unknown parameter "missing"/);
+  assert.deepEqual(r.errors[0].location,{file:resolve(p.cwd,'helper.ts'),line:2,column:3});
+});
+
 test('declaration and annotation locations survive a short user stack limit', t => {
   const p = project(t, {
     'case.spec.ts': `import {test} from '@playwright/test';

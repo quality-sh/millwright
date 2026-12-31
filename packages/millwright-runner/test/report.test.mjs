@@ -108,6 +108,45 @@ register(7,test);`);
   assert.deepEqual(suite.specs[0].tests[0].annotations[0].location,{file:resolve(p.cwd,'helper.js'),line:3,column:3});
 });
 
+test('two entry files sharing a registration helper keep independent snapshot paths', t => {
+  const p = project(t);
+  p.write('playwright.config.ts', `export default {snapshotPathTemplate:'{testFilePath}-snapshots/{arg}{ext}'};`);
+  for (const name of ['left','right']) p.write(name+'.spec.ts',`import {test} from '@playwright/test';
+    import {register} from './helper';
+    register(test,'${name}');`);
+  p.write('helper.ts',`export function register(test,name){
+    test('case',({},info)=>{
+      const dir=name+'.spec.ts-snapshots';
+      if(!info.file.endsWith('/helper.ts'))throw Error('wrong declaration');
+      if(!info.snapshotDir.endsWith(dir))throw Error('wrong snapshot directory: '+info.snapshotDir);
+      if(!info.snapshotPath('a.txt').endsWith(dir+'/a.txt'))throw Error('wrong template');
+    });
+  }`);
+  const run = p.run(['--workers=1','--reporter=json']);
+  assert.equal(run.status,0,run.stderr+JSON.stringify(read(run.stdout).results.map(r=>r.errors)));
+  assert.equal(read(run.stdout).results.length,2);
+});
+
+test('list diagnostics map assignment operators to their original source position', t => {
+  const p = project(t);
+  p.write('package.json','{"type":"commonjs"}');
+  for (const [statement,column] of [
+    ['foo    = 1',6],
+    ['foo\n    += 3',6],
+    ['obj.x  = 2',8],
+    ['foo /* comment */ = 3',7],
+    ['throw Error("not an assignment =")',9],
+  ]) {
+    p.write('case.spec.js',`const foo=1,obj=null;\n  ${statement};\n`);
+    const run = p.run(['--list','--reporter=json']);
+    assert.equal(run.status,1);
+    const [error] = JSON.parse(run.stdout).errors;
+    assert.deepEqual(error.location,{file:resolve(p.cwd,'case.spec.js'),line:2,column});
+    assert.match(error.stack,new RegExp(`case.spec.js:2:${column}\\)?$`));
+    assert.equal(error.snippet.split('\n').find(line=>line.endsWith('^')).split('|')[1].indexOf('^'),column);
+  }
+});
+
 test('terminal listing reports unowned errors during collection', t => {
   const p = project(t);
   p.write('package.json', '{"type":"module"}');

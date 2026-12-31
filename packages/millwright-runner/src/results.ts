@@ -2,13 +2,14 @@ import { readFileSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { relative } from 'node:path';
 import { createHash } from 'node:crypto';
+import { tokenizer, tokTypes, type Position } from 'acorn';
 import type { Identity, Status } from './dsl.ts';
 import type { Case, Group, Plan } from './plan.ts';
 import type { Outcome } from './host.ts';
 
 export type Diagnostic = Outcome['errors'][number];
 const sources = new Map<string, string[]>();
-function snippet({ file, line, column }: Location) {
+function sourceLines(file: string) {
   try {
     let lines = sources.get(file);
     if (!lines) {
@@ -21,22 +22,46 @@ function snippet({ file, line, column }: Location) {
       lines = readFileSync(file, 'utf8').split('\n');
       sources.set(file, lines);
     }
-    column = Math.min(300, column);
-    const start = Math.max(0, line - 3);
-    const width = String(Math.min(lines.length, line + 2)).length;
-    const frame = lines.slice(start, line + 2).map((text, i) => {
-      text = text.slice(0, 300);
-      const n = start + i + 1;
-      const prefix = `${String(n).padStart(width)} | `;
-      if (n !== line) {
-        return `  ${prefix}${text}`;
-      }
-      return `> ${prefix}${text}\n  ${' '.repeat(width)} | ${' '.repeat(Math.max(0, column - 1))}^`;
-    });
-    return frame.join('\n');
+    return lines;
   } catch {
     return;
   }
+}
+function snippet({ line, column }: Location, lines: string[]) {
+  column = Math.min(300, column);
+  const start = Math.max(0, line - 3);
+  const width = String(Math.min(lines.length, line + 2)).length;
+  const frame = lines.slice(start, line + 2).map((text, i) => {
+    text = text.slice(0, 300);
+    const n = start + i + 1;
+    const prefix = `${String(n).padStart(width)} | `;
+    if (n !== line) {
+      return `  ${prefix}${text}`;
+    }
+    return `> ${prefix}${text}\n  ${' '.repeat(width)} | ${' '.repeat(Math.max(0, column - 1))}^`;
+  });
+  return frame.join('\n');
+}
+function assignmentSite(location: Location, lines: string[]) {
+  const { file, line, column } = location;
+  if (!lines[line - 1]?.slice(column - 1, column + 3).includes('=')) return location;
+  let previous: Position | undefined;
+  const offset = lines.slice(0, line - 1).reduce((n, text) => n + text.length + 1, column - 1);
+  try {
+    const tokens = tokenizer(lines.join('\n'), {
+      ecmaVersion: 'latest', locations: true,
+      onComment: (_block, _text, _start, _end, start) => { previous = start; },
+    });
+    for (const token of tokens) {
+      if (token.start > offset) break;
+      if (token.start === offset && previous && (token.type === tokTypes.eq || token.type === tokTypes.assign))
+        return { file, line: previous.line, column: previous.column + 1 };
+      previous = token.loc!.end;
+    }
+  } catch {
+    return location;
+  }
+  return location;
 }
 export function diagnostic(error: Diagnostic): Diagnostic {
   if (!error.stack) {
@@ -48,14 +73,18 @@ export function diagnostic(error: Diagnostic): Diagnostic {
       !line.startsWith('    at ') ||
       (!line.includes('node:') && !line.includes('/node_modules/') && !line.includes(import.meta.dirname + '/')),
   );
-  const match = frames.find((line) => line.startsWith('    at '))?.match(/(file:\/\/\/.*?|\/[^()]+):(\d+):(\d+)\)?$/);
-  const stack = frames.join('\n');
+  const first = frames.findIndex((line) => line.startsWith('    at '));
+  const match = frames[first]?.match(/(file:\/\/\/.*?|\/[^()]+):(\d+):(\d+)\)?$/);
   if (!match) {
-    return { ...error, stack };
+    return { ...error, stack: frames.join('\n') };
   }
   const file = match[1].startsWith('file:') ? fileURLToPath(match[1]) : match[1];
-  const location = { file, line: Number(match[2]), column: Number(match[3]) };
-  return { ...error, stack, location, snippet: snippet(location) };
+  const site = { file, line: Number(match[2]), column: Number(match[3]) };
+  const source = sourceLines(file);
+  const location = source ? assignmentSite(site, source) : site;
+  if (site !== location)
+    frames[first] = frames[first].replace(/:\d+:\d+(?=\)?$)/, `:${location.line}:${location.column}`);
+  return { ...error, stack: frames.join('\n'), location, snippet: source && snippet(location, source) };
 }
 export function formatted(error: Diagnostic) {
   if (!error.snippet) {

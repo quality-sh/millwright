@@ -410,7 +410,7 @@ async function attempt(task: Attempt, seq: number): Promise<Reply> {
   }
   parentPort?.postMessage({started:seq});
   id.project = slot.config.projects.find(p => p.id === id.project.id)!;
-  const info = new ActiveTest(id, slot.config, slot.env, await slot.workspace(id));
+  const info = new ActiveTest(id, slot.config, slot.env, await slot.workspace(id), task.entry);
   const outcome = await active.run(info, () => slot.execute(info, task)).finally(() => running.delete(info));
   slot.reported = info.errors.length;
   if (
