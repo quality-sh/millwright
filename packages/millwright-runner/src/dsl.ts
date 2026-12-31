@@ -209,7 +209,7 @@ export class ActiveTest {
   started = Date.now();
   timer?: NodeJS.Timeout;
   fixture?: string;
-  hook?: string;
+  hook?: { kind: 'beforeAll' | 'afterAll' | 'beforeEach' | 'afterEach'; location?: ReturnType<typeof caller> };
   budgetStart = performance.now();
   testDuration = 0;
   finishBody() {
@@ -217,10 +217,10 @@ export class ActiveTest {
     this.testDuration = performance.now() - this.budgetStart;
   }
   timeoutMessage(timeout = this.timeout) {
-    if (this.hook?.endsWith('All')) return `"${this.hook}" hook timeout of ${this.timeout}ms exceeded.`;
+    if (this.hook?.kind.endsWith('All')) return `"${this.hook.kind}" hook timeout of ${timeout}ms exceeded.`;
     const reason = this.fixture ? ` while setting up "${this.fixture}"` : '';
-    const hook = this.hook ? ` while running "${this.hook}" hook` : '';
-    return `Test timeout of ${timeout}ms exceeded${reason || hook}.`;
+    const hook = this.hook ? ` while running "${this.hook.kind}" hook` : '';
+    return `Test timeout of ${timeout}ms exceeded${hook || reason}.`;
   }
   teardown?: TeardownBudget;
   beginTeardown() {
@@ -228,17 +228,17 @@ export class ActiveTest {
     return this.teardown = new TeardownBudget(limit && this.timeout ? Math.max(limit, this.timeout) : 0);
   }
   deadline = Promise.withResolvers<never>();
-  separate?: { deadline: PromiseWithResolvers<never>; site?: ReturnType<typeof caller> };
-  async independent<T>(fn: () => Promise<T>, timeout: number, site?: ReturnType<typeof caller>) {
+  separate?: PromiseWithResolvers<never>;
+  async independent<T>(fn: () => Promise<T>, timeout: number) {
     const previous = this.timeout,
       start = performance.now(),
       origin = this.budgetStart;
     const outer = this.separate, running = !!this.timer, slowed = this.slowed;
     this.budgetStart = start;
-    this.separate = { deadline: Promise.withResolvers<never>(), site };
+    this.separate = Promise.withResolvers<never>();
     this.setTimeout(timeout);
     try {
-      return await Promise.race([fn(), this.separate.deadline.promise]);
+      return await Promise.race([fn(), this.separate.promise]);
     } finally {
       this.separate = outer;
       this.budgetStart = origin + performance.now() - start;
@@ -267,9 +267,9 @@ export class ActiveTest {
         () => {
           this.timer = undefined;
           const error = new Deadline(this.timeoutMessage(), this.timeout);
-          const site = this.separate?.site;
+          const site = this.hook?.location;
           if (site) error.stack = `${error}\n    at ${site.file}:${site.line}:${site.column}`;
-          (this.separate?.deadline ?? this.deadline).reject(error);
+          (this.separate ?? this.deadline).reject(error);
         },
         Math.ceil(ms + this.budgetStart - performance.now()),
       );

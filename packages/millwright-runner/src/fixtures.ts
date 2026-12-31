@@ -1012,13 +1012,16 @@ export class Fixtures {
       if ((flags.scope ?? 'test') === (scope === 'suite' ? 'test' : scope)) await this.resolve(name, [], false);
     }
   }
-  async invoke(body: Body, kind: string) {
+  async invoke(body: Body, kind: NonNullable<ActiveTest['hook']>['kind']) {
     const hook = hookInfo.get(body);
     const worker = kind.endsWith('All');
-    const run = () => step(hook?.title ?? kind, 'hook', () => this.runHook(body, worker), hook?.location);
-    this.info.hook = kind;
+    const run = () => step(hook?.title ?? kind, 'hook', () => {
+      const task = this.runHook(body, worker);
+      return kind === 'beforeEach' ? Promise.race([task, this.info.deadline.promise]) : task;
+    }, hook?.location);
+    this.info.hook = { kind, location: hook?.location };
     try {
-      return await (worker ? this.info.independent(run, this.info.project.timeout, hook?.location) : run());
+      return await (worker ? this.info.independent(run, this.info.project.timeout) : run());
     } finally {
       this.info.hook = undefined;
     }

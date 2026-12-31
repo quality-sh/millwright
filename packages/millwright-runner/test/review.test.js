@@ -905,6 +905,25 @@ test('exhausting shared teardown time skips dependent cleanup but preserves sepa
   assert.equal(p.read('seen'),'hung;own;');
 });
 
+test('a timed-out beforeEach released by cleanup cannot start another hook', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+import {appendFileSync} from 'node:fs';
+import {setImmediate} from 'node:timers/promises';
+const log=s=>appendFileSync('events',s);
+let release;
+test.beforeEach(async()=>{log('before;');await new Promise(r=>release=r)});
+test.beforeEach(()=>log('later;'));
+test.afterEach(async()=>{log('after;');release();await setImmediate()});
+test('body',()=>log('body;'));`,
+  });
+  const r = p.run('--timeout=200','--reporter=json');
+  assert.equal(r.code,1);
+  assert.equal(p.read('events'),'before;after;');
+  assert.equal(r.results[0].status,'timedOut');
+  assert.deepEqual(r.results[0].error.location,{file:resolve(p.cwd,'case.spec.ts'),line:6,column:6});
+});
+
 test('suite hooks use the project timeout and report the declaration after a test changes its limit', t => {
   const p = project(t, {
     'playwright.config.ts': `export default {timeout:200};`,
