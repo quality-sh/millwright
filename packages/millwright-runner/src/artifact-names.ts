@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { extname, isAbsolute, join } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join } from 'node:path';
 
 export function safeName(value: string) {
   return value.replace(/[^a-zA-Z0-9\u0080-\uFFFF-]+/g, '-');
@@ -27,11 +27,15 @@ export function snapshotArgs(args: (string | SnapshotOption)[]) {
   return { kind, name: parts.length > 1 ? parts : parts[0] };
 }
 
-function namedSnapshot(kind: SnapshotKind, name: string | string[]) {
-  const parts = Array.isArray(name) ? name : [name];
-  if (parts.some(p => typeof p !== 'string' || isAbsolute(p) || p.split(/[\\/]/).includes('..')))
+function segmentedName(parts: string[]) {
+  const path = join(...parts);
+  if (isAbsolute(path) || path.split(/[\\/]/).includes('..'))
     throw Error('Invalid snapshot path');
-  const path = Array.isArray(name) ? join(...name) : name;
+  return join(dirname(path), basename(path));
+}
+
+function namedSnapshot(kind: SnapshotKind, name: string | string[]) {
+  const path = Array.isArray(name) ? segmentedName(name) : name;
   const ext = kind === 'aria' && path.endsWith('.aria.yml') ? '.aria.yml' : extname(path);
   const base = path.slice(0, path.length - ext.length);
   if (Array.isArray(name)) return { arg: base, ext, output: path };

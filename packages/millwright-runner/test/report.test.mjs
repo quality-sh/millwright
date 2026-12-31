@@ -186,6 +186,25 @@ test('negated screenshot mismatches do not write actual artifacts', t => {
   assert.match(result.error.message,/Expected result should be different/);
 });
 
+test('single snapshot names are labels and joined segments remain inside the snapshot root', t => {
+  const p = project(t);
+  p.write('case.spec.ts',`import {test,expect} from '@playwright/test';
+    import {relative} from 'node:path';
+    test('paths',({},info)=>{
+      info.snapshotSuffix='os';
+      const path=(...args)=>relative(info.snapshotDir,info.snapshotPath(...args));
+      expect(path('/home.png')).toBe('-home-os.png');
+      expect(path('a/../b.txt')).toBe('a-b-os.txt');
+      expect(path('dir','/bar.txt')).toBe('dir/bar-os.txt');
+      expect(path('dir','sub/')).toBe('dir/sub-os');
+      expect(path('dir','sub','..','bar.txt')).toBe('dir/bar-os.txt');
+      expect('content').toMatchSnapshot(['dir','sub/']);
+    });`);
+  const run = p.run(['--reporter=json','--update-snapshots']);
+  assert.equal(run.status,0,run.stderr+JSON.stringify(read(run.stdout).results[0]?.errors));
+  assert.equal(p.read('case.spec.ts-snapshots/dir/sub-os'),'content');
+});
+
 test('snapshot paths distinguish project suffixes, kinds and segmented names', t => {
   const p = project(t);
   p.write('playwright.config.ts',`export default {projects:[{name:'Web Kit'}]};`);
