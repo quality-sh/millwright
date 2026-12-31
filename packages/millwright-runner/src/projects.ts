@@ -18,10 +18,12 @@ export function prerequisites(projects: Project[], roots: Iterable<string>) {
   return reachable(edges, [...roots].flatMap(id => [...edges.get(id)!]));
 }
 
-export function environmentSources(projects: Project[], running: Set<string>) {
+export function environmentSources(projects: (Project & {configIndex: number})[], running: Set<string>, levels: Map<string, number>) {
   const sources = new Map<string, string[]>();
+  const ordered = projects.filter(p => levels.has(p.id)).sort((a, b) =>
+    levels.get(a.id)! - levels.get(b.id)! || a.configIndex - b.configIndex);
   for (const p of projects) {
-    const owners = projects.filter(owner => owner.teardown === p.id).map(owner => owner.id);
+    const owners = ordered.filter(owner => owner.teardown === p.id).map(owner => owner.id);
     const inputs = [...(p.dependencies ?? []), ...owners];
     sources.set(p.id, inputs.flatMap(id => running.has(id) ? [id] : sources.get(id) ?? []));
   }
