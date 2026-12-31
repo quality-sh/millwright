@@ -302,6 +302,18 @@ test('a worker skip closes the suite without skipping tests in the next worker p
   assert.equal(readFileSync(join(cwd, 'log'), 'utf8'), '][bc]');
 });
 
+test('abort and exit each report one error when the body and deadline reject together', t => {
+  const { run } = project(t, `
+    base('abort', () => base.abort('stop'));
+    base('exit', async () => { await Promise.resolve(); process.exit(17); });
+  `);
+  const report = run('--workers=1');
+  assert.equal(report.code, 1);
+  assert.deepEqual(report.results.map(r => r.errors.map(e => e.message)), [
+    ['Test aborted: stop'], ['Worker exited unexpectedly (17)'],
+  ]);
+});
+
 test('a timed out body reports a worker fixture rejection during cleanup', t => {
   const { run } = project(t, `
     const test = base.extend({
