@@ -8,7 +8,7 @@ import {
   type Browser,
   type BrowserType,
 } from 'playwright-core';
-import { active, info } from './dsl.ts';
+import { active, info, type ActiveTest } from './dsl.ts';
 import { applyTimeouts, observe, protect, checkOptions } from './isolation.ts';
 import { numeric, type Launch } from './engine.ts';
 const roots = numeric('--roots', 1);
@@ -59,23 +59,33 @@ async function connect(data: Awaited<ReturnType<typeof launch>>, retire = data.c
   browser.once('disconnected', () => void retire());
   return browser;
 }
+export const launchDefaults = new WeakMap<ActiveTest, LaunchOptions>();
+function defaults() {
+  const owner = active.getStore();
+  return owner && launchDefaults.get(owner);
+}
+async function launchChromium(options: LaunchOptions = {}) {
+  const settings = { ...defaults(), ...options };
+  const data = await launch(settings);
+  const browser = await connect(data);
+  pool.custom.set(browser, settings);
+  return browser;
+}
 function browserType(type: BrowserType) {
   return new Proxy(type, {
     get(target, key) {
       if (target === raw && key === 'launch') {
-        return async (options: LaunchOptions = {}) => {
-          const data = await launch(options);
-          return connect(data);
-        };
+        return launchChromium;
       }
       if (target === raw && key === 'launchServer') {
         return async (options: Launch['options'] = {}) => {
-          const { endpoint, close } = await launch(options);
+          const { endpoint, close } = await launch({ ...defaults(), ...options });
           return { wsEndpoint: () => endpoint, close, kill: close };
         };
       }
       if (key === 'launchPersistentContext') {
         return async (...args: Parameters<BrowserType['launchPersistentContext']>) => {
+          args[1] = { ...defaults(), ...args[1] };
           args.forEach(checkOptions);
           const context = protect(await target.launchPersistentContext(...args));
           const owner = active.getStore();
@@ -89,6 +99,7 @@ function browserType(type: BrowserType) {
       const value = Reflect.get(target, key);
       if (['launch', 'launchServer', 'connect', 'connectOverCDP'].includes(String(key))) {
         return async (...args: unknown[]) => {
+          if (key === 'launch' || key === 'launchServer') args[0] = Object.assign({}, defaults(), args[0]);
           args.forEach(checkOptions);
           const result = await Reflect.apply(value, target, args);
           return key === 'launchServer' ? result : protect(result);
@@ -116,6 +127,7 @@ class BrowserPool {
   pending = new Map<string, Promise<Browser>>();
   retiring = new Map<string, Promise<void>>();
   profiles = new WeakMap<Browser, LaunchOptions>();
+  custom = new WeakMap<Browser, LaunchOptions>();
   origins?: string[];
   async connect(key: string, root: string, options: LaunchOptions, retry = true): Promise<Browser> {
     await this.retiring.get(key);

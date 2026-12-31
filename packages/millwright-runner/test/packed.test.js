@@ -687,6 +687,31 @@ test('mixed test ID attributes share one packed profile', native, async t => {
     }`, 2);
 });
 
+test('equivalent explicit defaults reuse the packed profile regardless of key order', native, async t => {
+  await run(t, `
+    import {readdirSync} from 'node:fs';
+    for (const contextOptions of [{}, {locale:'en-US', viewport:{height:720,width:1280}}]) {
+      test.describe(JSON.stringify(contextOptions), () => {
+        test.use({contextOptions});
+        test('profile', async ({page}) => {
+          await page.goto('/barrier');
+          assert.equal(readdirSync(process.env.TMPDIR).filter(n=>n.startsWith('mw-cache-')).length, 1);
+        });
+      });
+    }`, 2);
+});
+
+test('custom packed launches retain the caller’s browser options', native, async t => {
+  const { results } = await run(t, `
+    test.use({browser: async ({browser, playwright}, use) => {
+      assert.ok(browser.isConnected());
+      const custom = await playwright.chromium.launch({channel:'chromium-headless-shell'});
+      try { await use(custom); } finally { await custom.close(); }
+    }});
+    test('incompatible', async ({page}) => { await page.close(); });`, 1, [], {expected:0, unexpected:1});
+  assert.match(results[0].error.message, /Packed profiles require the CBOR shim/);
+});
+
 test('closing a packed worker closes only its own pages', native, async t => {
   await run(t, `
     import {writeFileSync,existsSync} from 'node:fs';
@@ -1079,7 +1104,7 @@ test('warmup uses HTML content type, not path, and forwards the timeout', async 
       waits.push(args);
     },
   };
-  const pool = { ready: Promise.resolve(), remaining: 5 };
+  const pool = { remaining: 5 };
   for (const [path, waitUntil] of [
     ['/api/html', undefined],
     ['/html', 'load'],
