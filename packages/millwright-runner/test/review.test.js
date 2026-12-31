@@ -519,6 +519,22 @@ test('extend reads the live fixture object at collection, after declarations', t
   assert.deepEqual(r.results.map(t=>t.status),['passed']);
 });
 
+test('worker fixture pools register options before the first test can mutate later declarations', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base,expect} from '@playwright/test';
+      let reads=0,ready=false;
+      const fixtures={x:1,get value(){
+        if(++reads===2&&!ready)throw Error('order');
+        return [0,{get box(){ready=true;return false}}];
+      }};
+      const test=base.extend(fixtures);
+      base('first',()=>{fixtures.x=2});
+      test('second',({x})=>expect(x).toBe(1));`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.deepEqual(r.results.map(t=>t.status),['passed','passed']);
+});
+
 test('a shared factory has only one parameter diagnostic across registrations', t => {
   const p = project(t, {
     'case.spec.ts': `import {test as base} from '@playwright/test';

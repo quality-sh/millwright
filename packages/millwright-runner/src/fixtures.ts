@@ -26,6 +26,8 @@ import {
   type Values,
   type Definitions,
   type FixtureList,
+  type FixtureFlags as Flags,
+  tuple,
 } from './dsl.ts';
 import { pool, firefox, webkit, launchDefaults } from './client.ts';
 import { contextDefaults } from './defaults.ts';
@@ -491,10 +493,6 @@ type Provided = { value: unknown };
 function factory(value: unknown): value is Factory {
   return typeof value === 'function';
 }
-type Flags = { scope?: string; auto?: boolean | 'all-hooks-included'; option?: boolean; timeout?: number; title?: string; box?: boolean };
-function tuple(value: unknown): value is [unknown, Flags] {
-  return Array.isArray(value) && value.length === 2 && value[1] !== null && typeof value[1] === 'object';
-}
 const builtinNames = new Set(Object.keys(builtins({})));
 export function parameterErrors(files: Map<string, Spec[]>) {
   const errors: Error[] = [];
@@ -518,16 +516,12 @@ export function parameterErrors(files: Map<string, Spec[]>) {
     return names;
   }
   function checkFactory(def: unknown, site: ReturnType<typeof caller>) {
-    if (tuple(def)) {
-      for (const key of ['auto', 'scope', 'option', 'timeout', 'title', 'box']) Reflect.get(def[1], key);
-    }
     const fn = tuple(def) ? def[0] : def;
     if (factory(fn)) parameters(fn, site);
   }
   function checkLayers(layers: FixtureList, fallback: ReturnType<typeof caller>) {
     for (const layer of layers) {
       for (const [, def] of layer.entries) checkFactory(def, layer.site ?? fallback);
-      for (const def of Object.values(layer.source)) if (tuple(def)) Reflect.get(def[1], 'option');
     }
   }
   for (const [file, specs] of files) {
