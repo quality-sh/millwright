@@ -1046,11 +1046,12 @@ export class Fixtures {
       if ((flags.scope ?? 'test') === (scope === 'suite' ? 'test' : scope)) await this.resolve(name, [], false);
     }
   }
-  async invoke({body,title,location}: Hook, kind: NonNullable<ActiveTest['hook']>['kind']) {
-    this.info.hook = { kind, location };
+  async invoke(hook: Hook, kind: NonNullable<ActiveTest['hook']>['kind'], inherited?: Values[]) {
+    const { title, location, modifier } = hook;
+    this.info.hook = { kind, location, modifier: modifier?.type };
     try {
       return await step(title, 'hook', () => {
-        const run = () => this.runHook(body, kind.endsWith('All'));
+        const run = () => this.runHook(hook, kind.endsWith('All'), inherited);
         if (kind === 'afterEach' && this.info.teardown)
           return this.info.teardown.run(run, ms => this.info.timeoutMessage(ms), location);
         return kind === 'beforeEach' ? this.info.beforeEach(run) : run();
@@ -1059,28 +1060,38 @@ export class Fixtures {
       this.info.hook = undefined;
     }
   }
-  async runHook(body: Body, worker: boolean) {
+  private async callHook({ body, modifier }: Hook, params: Values) {
+    if (!modifier) return body(params, this.info);
+    const owner = this.info.hook;
+    if (await Reflect.apply(body, undefined, [params]) && this.info.hook === owner && !this.local.closed)
+      modifier.apply();
+  }
+  private async runHook(hook: Hook, worker: boolean, inherited?: Values[]) {
     if (!worker) {
       await this.prepareTest();
-      const args = await this.args(body, [], false);
-      if (args) return body(args.params, this.info);
+      const args = await this.args(hook.body, [], false);
+      if (args) return this.callHook(hook, args.params);
       return;
     }
     const hooks = new Fixtures(this.worker, this.info, new Map(), this.options);
     hooks.definitions = this.definitions;
     hooks.sites = this.sites;
     const budget = new TimeBudget(this.info.project.timeout);
+    const existing = new Set(this.info.annotations);
     return this.info.independent(async () => {
       await hooks.auto('worker');
       await hooks.auto('suite');
-      const args = await hooks.args(body, [], false);
+      const args = await hooks.args(hook.body, [], false);
       if (!args) return;
       try {
-        return await body(args.params, this.info);
+        return await hooks.callHook(hook, args.params);
       } catch (error) {
         if (!budget.exhausted) throw error;
         this.info.record(error);
       }
-    }, budget, () => hooks.local.close(this.info, budget));
+    }, budget, () => {
+      inherited?.push(...this.info.annotations.filter(a => !existing.has(a)));
+      return hooks.local.close(this.info, budget);
+    });
   }
 }

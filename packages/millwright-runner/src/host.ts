@@ -13,6 +13,7 @@ import {
   type Spec,
   type Identity,
   type Status,
+  type Values,
   type Attachment,
 } from './dsl.ts';
 import { install, collect, CommonJS } from './loader.ts';
@@ -149,14 +150,17 @@ class Slot {
     this.workerKey ??= key;
     return this.workerKey === key;
   }
-  opened = new Map<Suite, { modifiers: (() => void)[]; skipped: boolean }>();
+  opened = new Map<Suite, { annotations: Values[]; skipped: boolean }>();
   blocked?: number[];
-  async conditions(suite: Suite, fixtures: Fixtures, inherited?: (() => void)[]) {
-    for (const { predicate, apply } of suite.conditions) {
-      if (fixtures.workerOnly(predicate) !== !!inherited) continue;
-      if (await fixtures.runHook(predicate, !!inherited)) {
-        inherited?.push(apply);
-        apply();
+  private inherit(spec: Spec, info: ActiveTest) {
+    for (const suite of spec.suites) {
+      const state = this.opened.get(suite);
+      if (!state) continue;
+      for (const annotation of state.annotations) {
+        info.annotations.push(annotation);
+        if (annotation.type === 'slow') info.slow();
+        if (annotation.type === 'fail') info.fail();
+        if (annotation.type === 'skip' || annotation.type === 'fixme') state.skipped = true;
       }
     }
   }
@@ -165,18 +169,18 @@ class Slot {
     entered.push(...spec.suites.slice().reverse());
     let failure: HookFailure | undefined;
     for (const suite of spec.suites) {
-      await this.conditions(suite, fixtures);
       const error = await this.beforeHooks(suite, fixtures, 'beforeEach');
       failure ??= error;
     }
     if (failure) throw failure;
     await fixtures.prepareTest();
   }
-  private async beforeHooks(suite: Suite, fixtures: Fixtures, kind: 'beforeAll' | 'beforeEach') {
+  private async beforeHooks(suite: Suite, fixtures: Fixtures, kind: 'beforeAll' | 'beforeEach', inherited?: Values[]) {
     let failure: HookFailure | undefined;
-    for (const fn of suite[kind]) {
+    const modifiers = suite.conditions.filter(hook => fixtures.workerOnly(hook.body) === (kind === 'beforeAll'));
+    for (const fn of [...modifiers, ...suite[kind]]) {
       try {
-        await fixtures.invoke(fn, kind);
+        await fixtures.invoke(fn, kind, inherited);
       } catch (error) {
         if (error instanceof Skip || exitedWorkers.has(fixtures.info.env)) throw failure ?? error;
         if (fixtures.info.bodyExpired) throw error;
@@ -190,15 +194,12 @@ class Slot {
     for (const suite of spec.suites) {
       const inherited = this.opened.get(suite);
       if (inherited) {
-        for (const apply of inherited.modifiers) apply();
         if (inherited.skipped) throw new Skip();
       } else {
-        const modifiers: (() => void)[] = [];
-        const state = { modifiers, skipped: false };
+        const state = { annotations: [], skipped: false };
         this.opened.set(suite, state);
         try {
-          await this.conditions(suite, fixtures, modifiers);
-          const failure = await this.beforeHooks(suite, fixtures, 'beforeAll');
+          const failure = await this.beforeHooks(suite, fixtures, 'beforeAll', state.annotations);
           if (failure) throw failure;
         } catch (e) {
           if (e instanceof Skip) {
@@ -247,6 +248,7 @@ class Slot {
     info.expectedStatus = test.fail ? 'failed' : 'passed';
     info.slowed = test.slowed;
     info.setTimeout(test.timeout);
+    this.inherit(spec, info);
     let bodyStart: number | undefined;
     let bodyEnd: number | undefined;
     let interval: [number, number] | undefined;

@@ -987,6 +987,67 @@ test('a failed fixture cannot be set up again to turn a hook failure into an exp
   }
 });
 
+test('modifier deadlines use the registration and continue hooks with remaining time', t => {
+  for (const [type,params,events] of [
+    ['skip','{}',['beforeAll','afterAll']],
+    ['fixme','{item}',['beforeAll','afterEach','afterAll']],
+  ]) {
+    const p = project(t, {
+      'case.spec.ts': `import {test as base} from '@playwright/test';
+const test=base.extend({item:1});
+test.${type}(async(${params})=>new Promise(()=>{}));
+for(const hook of ['beforeAll','beforeEach','afterEach','afterAll'])test[hook](()=>console.log(hook));
+test('case',()=>console.log('body'));`,
+    });
+    const r = p.run('--timeout=300','--reporter=json');
+    assert.equal(r.code,1);
+    const [a] = r.results;
+    assert.equal(a.status,'timedOut');
+    assert.deepEqual(a.errors,[{message:`"${type}" modifier timeout of 300ms exceeded.`}]);
+    assert.deepEqual(a.error.location,{file:resolve(p.cwd,'case.spec.ts'),line:3,column:6});
+    assert.deepEqual(a.stdout.map(o=>o.text.trim()),events);
+  }
+});
+
+test('a throwing worker modifier allows remaining suite hooks but blocks the suite', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+      test.skip(()=>{throw Error('modifier')});
+      for(const hook of ['beforeAll','beforeEach','afterEach','afterAll'])test[hook](()=>console.log(hook));
+      test('first',()=>console.log('body'));
+      test('second',()=>console.log('body'));`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results.map(a=>[a.status,a.workerIndex]),[['failed',0],['skipped',-1]]);
+  assert.deepEqual(r.results[0].errors,[{message:'modifier'}]);
+  assert.deepEqual(r.results[0].stdout.map(o=>o.text.trim()),['beforeAll','afterAll']);
+});
+
+test('beforeAll annotations and expectations carry through the active suite only', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+      test.describe('blocked',()=>{
+        test.beforeAll(()=>test.skip(true,'why'));
+        for(const name of ['a','b'])test(name,()=>{throw Error('unreachable')});
+      });
+      test.describe('known',()=>{
+        test.beforeAll(({},info)=>{
+          info.annotations.push({type:'issue',description:'abc'});
+          test.fail(true,'broken');
+        });
+        for(const name of ['c','d'])test(name,()=>{throw Error('body')});
+      });
+      test('outside',()=>{});`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.equal(r.code,0);
+  const rows = r.results.map(a=>[a.status,a.annotations.map(o=>[o.type,o.description])]);
+  const skip = ['skipped',[['skip','why']]], fail = ['failed',[['issue','abc'],['fail','broken']]];
+  assert.deepEqual(rows,[skip,skip,fail,fail,['passed',[]]]);
+  assert.equal(r.stats.expected,3);
+});
+
 test('runtime modifiers reject predicates and nested declarations before changing expectations', t => {
   const p = project(t, {
     'case.spec.ts': `import {test} from '@playwright/test';

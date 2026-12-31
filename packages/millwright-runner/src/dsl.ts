@@ -242,7 +242,7 @@ export class ActiveTest {
   started = Date.now();
   timer?: NodeJS.Timeout;
   fixture?: string;
-  hook?: { kind: 'beforeAll' | 'afterAll' | 'beforeEach' | 'afterEach'; location?: ReturnType<typeof caller> };
+  hook?: { kind: 'beforeAll' | 'afterAll' | 'beforeEach' | 'afterEach'; location: ReturnType<typeof caller>; modifier?: Modifier };
   budgetStart = performance.now();
   testDuration = 0;
   finishBody() {
@@ -250,6 +250,7 @@ export class ActiveTest {
     this.testDuration = performance.now() - this.budgetStart;
   }
   timeoutMessage(timeout = this.timeout) {
+    if (this.hook?.modifier) return `"${this.hook.modifier}" modifier timeout of ${timeout}ms exceeded.`;
     if (this.hook?.kind.endsWith('All')) return `"${this.hook.kind}" hook timeout of ${timeout}ms exceeded.`;
     const reason = this.fixture ? ` while setting up "${this.fixture}"` : '';
     const hook = this.hook ? ` while running "${this.hook.kind}" hook` : '';
@@ -418,7 +419,12 @@ function extend(layers: FixtureLayer[], extra: Values) {
 function stepLocation(category: string) {
   return tracking() && ['test.step', 'expect'].includes(category) ? caller() : undefined;
 }
-export type Hook = { body: Body; title: string; location: ReturnType<typeof caller> };
+export type Hook = {
+  body: Body;
+  title: string;
+  location: ReturnType<typeof caller>;
+  modifier?: { type: Modifier; apply: () => void };
+};
 export function caller() {
   const file = active.getStore()?.file ?? catalog().file;
   return { file, ...location(file) };
@@ -502,7 +508,7 @@ export function info() {
 }
 export class Suite {
   location = { line: 0, column: 0 };
-  conditions: { predicate: Body; apply: () => void }[] = [];
+  conditions: Hook[] = [];
   title = '';
   tags: string[] = [];
   annotations: Values[] = [];
@@ -563,7 +569,7 @@ export function overridesFor(spec: Spec, validate?: (layers: FixtureList) => voi
     }
     if (signature) {
       for (const hook of suite.hooks) signature(hook.body, hook.location);
-      for (const {predicate} of suite.conditions) signature(predicate);
+      for (const hook of suite.conditions) signature(hook.body, hook.location);
     }
   }
   return spec.overrides = overrides;
@@ -707,7 +713,9 @@ function define(layers: FixtureLayer[]) {
         info()[kind]();
       };
       if (typeof condition === 'function') {
-        suite().conditions.push({ predicate: condition, apply: run });
+        suite().conditions.push({
+          body: condition, title: `${type} modifier`, location: annotation.location, modifier: { type, apply: run },
+        });
         return;
       }
       if (typeof condition === 'string' && !current) {
