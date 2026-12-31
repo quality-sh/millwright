@@ -928,6 +928,66 @@ test('each repeat starts a fresh worker even on the same parallel slot', t => {
   assert.deepEqual(report.results.map(r => r.workerIndex), [0, 1]);
 });
 
+test('independent projects share slots while each respects its own worker limit', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {workers:4, projects:[
+      {name:'left', workers:1}, {name:'right', workers:1},
+    ]}`,
+    'case.test.ts': `import {test,expect} from '@playwright/test';
+      import {writeFileSync,readFileSync} from 'node:fs';
+      test.describe.configure({mode:'parallel'});
+      test('first',async ({},info)=>{
+        const port = new BroadcastChannel('projects');
+        try {
+          await new Promise(resolve=>{
+            port.onmessage=()=>{port.postMessage('ack');resolve()};
+            port.postMessage('ready');
+          });
+        } finally {port.close()}
+        writeFileSync(info.project.name,String(info.workerIndex));
+      });
+      test('second',({},info)=>{
+        expect(readFileSync(info.project.name,'utf8')).toBe(String(info.workerIndex));
+      });`,
+  });
+  const r = p.run('--reporter=json', '--timeout=3500');
+  assert.deepEqual(r.results.map(t => t.status), ['passed','passed','passed','passed']);
+  assert.equal(r.peakOverlap, 2);
+});
+
+test('a project can use two slots and must release one before starting a third group', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {workers:4, projects:[{name:'pair',workers:2}]}`,
+    'case.test.ts': `import {test,expect} from '@playwright/test';
+      import {writeFileSync,existsSync} from 'node:fs';
+      test.describe.configure({mode:'parallel'});
+      test('one',async ()=>{
+        const port=new BroadcastChannel('release');
+        try {
+          await new Promise(resolve=>{
+            port.onmessage=({data})=>{if(data==='done')resolve();else port.postMessage('ack')};
+          });
+        } finally {port.close()}
+      });
+      test('two',async ()=>{
+        const port=new BroadcastChannel('release');
+        try {
+          await new Promise(resolve=>{port.onmessage=resolve;port.postMessage('ready')});
+          writeFileSync('released','');
+        } finally {port.close()}
+      });
+      test('three',()=>{
+        const port=new BroadcastChannel('release');
+        port.postMessage('done');
+        port.close();
+        expect(existsSync('released')).toBe(true);
+      });`,
+  });
+  const r = p.run('--reporter=json', '--timeout=3500');
+  assert.deepEqual(r.results.map(t => t.status), ['passed','passed','passed']);
+  assert.equal(r.peakOverlap, 2);
+});
+
 test('project repeat counts determine the exact attempts even when the total is unchanged', t => {
   const p = project(t, {
     'playwright.config.ts': `export default {repeatEach:2, projects:[

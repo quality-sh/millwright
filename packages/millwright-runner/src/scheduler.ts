@@ -90,6 +90,7 @@ type Claim = { action: 'done' | 'wait' | 'stop' } | { action: 'run'; group_key: 
 type Acknowledgment = { accepted: boolean; stop: boolean };
 class Queue {
   groups: Map<string, Group>;
+  running = new Map<string, number>();
   url = env.MILLWRIGHT_COORDINATOR_URL?.replace(/\/+$/, '');
   leases = new Set<number>();
   timer?: NodeJS.Timeout;
@@ -125,15 +126,21 @@ class Queue {
     }));
     await this.post('register', { groups, max_failures });
   }
-  async claim() {
-    if (!this.url) {
-      const group = this.groups.values().next().value;
-      if (group) {
-        this.groups.delete(group.key);
-        return { group, id: 0 };
-      }
-      return null;
+  localClaim() {
+    for (const group of this.groups.values()) {
+      const count = this.running.get(group.project) ?? 0;
+      if (group.workerLimit !== undefined && count >= group.workerLimit) continue;
+      this.groups.delete(group.key);
+      this.running.set(group.project, count + 1);
+      return { group, id: 0 };
     }
+    return null;
+  }
+  release(group: Group) {
+    if (!this.url) this.running.set(group.project, this.running.get(group.project)! - 1);
+  }
+  async claim() {
+    if (!this.url) return this.localClaim();
     while (!this.stopped) {
       const claim = await this.post<Claim>('claim', {
         runner_id: this.runner,
@@ -269,7 +276,7 @@ export async function schedule(
         claiming--;
       }
       if (!lease) {
-        if (!queue.url && active > 0) {
+        if (!queue.url && (active > 0 || queue.groups.size)) {
           await change.promise;
           continue;
         }
@@ -302,8 +309,9 @@ export async function schedule(
         })
         .finally(() => {
           active--;
-          if (queue.url || queue.groups.size || !active) wake();
         });
+      queue.release(group);
+      wake();
       failures += count;
       if (plan.maxFailures && failures >= plan.maxFailures) {
         queue.stopped = true;

@@ -425,22 +425,44 @@ async function saveLast(plan: Plan, tests: Test[], failures: number) {
   const failedTests = tests.filter((t) => t.outcome() === 'unexpected').map((t) => t.id);
   await writeFile(last, JSON.stringify({ status: failures ? 'failed' : 'passed', failedTests }));
 }
+function projectPhases(plan: Plan) {
+  const byProject = Map.groupBy(plan.groups, g => g.phase);
+  if (process.env.MILLWRIGHT_COORDINATOR_URL || plan.workers === 1) return byProject.values();
+  const levels = new Map<string, number>();
+  const phases = new Map<number, Group[]>();
+  for (const jobs of byProject.values()) {
+    const first = jobs[0];
+    const level = first.cleanup ? Infinity : Math.max(0, ...first.dependencies.map(id => (levels.get(id) ?? -1) + 1));
+    levels.set(first.project, level);
+    const batch = phases.get(level) ?? [];
+    batch.push(...jobs);
+    phases.set(level, batch);
+  }
+  return phases.values();
+}
 async function phases(plan: Plan, group: Parameters<typeof schedule>[1]) {
   const failed = new Set<string>();
   const telemetry = proxyTelemetry(async () => (await supervisor.proxy)?.server);
-  for (const groups of Map.groupBy(plan.groups, (g) => g.phase).values()) {
+  for (const batch of projectPhases(plan)) {
     if (stopping) {
       return 1;
     }
     indices.clear();
-    const job = groups[0];
-    if (job.dependencies.some((d) => failed.has(d))) {
+    const groups = batch.filter(job => {
+      if (!job.dependencies.some(d => failed.has(d))) return true;
       failed.add(job.project);
-      continue;
-    }
-    separate = groups.some(g => g.isolated || g.workerKey !== job.workerKey);
+      return false;
+    });
+    if (!groups.length) continue;
+    separate = groups.some(g => g.isolated || g.workerKey !== groups[0].workerKey);
+    const workers = process.env.MILLWRIGHT_COORDINATOR_URL ?
+      Math.min(plan.workers, groups[0].workerLimit ?? plan.workers) : plan.workers;
     try {
-      if (await schedule({ ...plan, groups }, group, telemetry)) failed.add(job.project);
+      await schedule({ ...plan, workers, groups }, async (job, ...args) => {
+        const count = await group(job, ...args);
+        if (count) failed.add(job.project);
+        return count;
+      }, telemetry);
     } finally {
       await closeWorkers();
     }

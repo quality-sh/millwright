@@ -26,6 +26,7 @@ export type Case = ReturnType<typeof metadata> & {
 };
 export type Group = {
   workerKey: string;
+  workerLimit?: number;
   isolated: boolean;
   retry?: number;
   file: string;
@@ -58,6 +59,7 @@ export type Plan = {
 };
 type Pattern = string | RegExp;
 type Project = Partial<Settings> & {
+  workers?: number | string;
   repeatEach?: number;
   dependency?: boolean;
   cleanup?: boolean;
@@ -85,7 +87,6 @@ type Config = Project &
     tsconfig?: string;
     retryStrategy?: string;
     shard?: { current: number; total: number };
-    workers?: string | number;
     reporter?: string | Plan['reporter'];
     projects?: Project[];
     globalSetup?: string | string[];
@@ -342,6 +343,7 @@ function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], 
   function group(index: number, workerKey: string) {
     const g: Group = {
       workerKey,
+      workerLimit: project.workers === undefined ? undefined : workers(project.workers),
       isolated,
       file,
       key: `${id}:${relative(project.rootDir ?? process.cwd(), file)}#${repeat}:${index}`,
@@ -427,7 +429,7 @@ function order(config: Config) {
     for (const dep of p.dependencies ?? []) {
       add(dep, [...stack, id]);
     }
-    sorted.set(id, { ...config, ...p, use: { ...config.use, ...p.use } });
+    sorted.set(id, { ...config, ...p, workers: p.workers, use: { ...config.use, ...p.use } });
     if (p.teardown) {
       teardown.add(p.teardown);
     }
