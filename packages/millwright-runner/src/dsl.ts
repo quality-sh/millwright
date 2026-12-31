@@ -52,6 +52,7 @@ export type Identity = {
 };
 class StepSkip extends Error {}
 export class Skip extends Error {}
+class HookErrors extends AggregateError {}
 export class Deadline extends Error {
   readonly limit: number;
   constructor(message: string, limit: number) {
@@ -260,7 +261,18 @@ export class ActiveTest {
     if (budget) return budget.remaining;
     return this.timeout ? Math.max(1, Math.ceil(this.timeout + this.budgetStart - performance.now())) : 0;
   }
-  async independent<T>(fn: () => Promise<T>, timeout: number | TimeBudget) {
+  private async finishHook<T>(task: Promise<T>, cleanup: () => Promise<Error[]>) {
+    const [outcome] = await Promise.allSettled([task]);
+    this.separate = undefined;
+    const errors = await cleanup();
+    if (errors.length) {
+      if (outcome.status === 'rejected') errors.unshift(errorOf(outcome.reason));
+      throw new HookErrors(errors, errors[0].message);
+    }
+    if (outcome.status === 'rejected') throw outcome.reason;
+    return outcome.value;
+  }
+  async independent<T>(fn: () => Promise<T>, timeout: number | TimeBudget, cleanup?: () => Promise<Error[]>) {
     const start = performance.now(), running = !!this.timer;
     const outer = this.separate;
     const paused = outer ?? this.teardown;
@@ -268,7 +280,8 @@ export class ActiveTest {
     paused?.pause();
     this.separate = typeof timeout === 'number' ? new TimeBudget(timeout) : timeout;
     try {
-      return await this.separate.run(fn, ms => this.timeoutMessage(ms), this.hook?.location);
+      const task = this.separate.run(fn, ms => this.timeoutMessage(ms), this.hook?.location);
+      return await (cleanup ? this.finishHook(task, cleanup) : task);
     } finally {
       this.separate = outer;
       paused?.resume();
@@ -306,6 +319,10 @@ export class ActiveTest {
     }
   }
   record(e: unknown) {
+    if (e instanceof HookErrors) {
+      for (const error of e.errors) this.record(error);
+      return;
+    }
     if (e instanceof Skip && !this.errors.length) {
       this.status = 'skipped';
       this.expectedStatus = 'skipped';

@@ -793,26 +793,36 @@ export class Scope {
     this.cache.set(name, provided.value);
     return provided;
   }
-  async close(info: ActiveTest) {
+  private async dispose(entry: Cleanup, info: ActiveTest, shared: TimeBudget, hook: boolean) {
+    const budget = entry.budget ?? (entry.resource && shared.exhausted ? new TimeBudget(info.timeout) : shared);
+    if (budget.exhausted) return;
+    const previous = info.teardown;
+    info.teardown = budget;
+    try {
+      await budget.run(entry.dispose, ms => {
+        if (entry.budget) return `Fixture "${entry.name}" timeout of ${ms}ms exceeded during teardown.`;
+        if (hook) return info.timeoutMessage(ms);
+        return `Tearing down "${entry.name}" exceeded the test timeout of ${ms}ms.`;
+      }, hook && !entry.budget ? info.hook?.location : undefined);
+    } finally {
+      info.teardown = previous;
+    }
+  }
+  async close(info: ActiveTest, hookBudget?: TimeBudget) {
     this.closed = true;
-    const shared = info.teardown ?? new TimeBudget(info.timeout);
+    const shared = hookBudget ?? info.teardown ?? new TimeBudget(info.timeout);
+    const errors: Error[] = [];
     for (const entry of this.cleanup.splice(0).reverse()) {
-      const budget = entry.budget ?? (entry.resource && shared.exhausted ? new TimeBudget(info.timeout) : shared);
-      if (budget.exhausted) continue;
-      const previous = info.teardown;
-      info.teardown = budget;
       try {
-        await budget.run(entry.dispose, ms => entry.budget
-          ? `Fixture "${entry.name}" timeout of ${ms}ms exceeded during teardown.`
-          : `Tearing down "${entry.name}" exceeded the test timeout of ${ms}ms.`);
+        await this.dispose(entry, info, shared, !!hookBudget);
       } catch (error) {
-        info.record(errorOf(error));
-      } finally {
-        info.teardown = previous;
+        if (hookBudget) errors.push(errorOf(error));
+        else info.record(errorOf(error));
       }
     }
     this.cleanup = [];
     this.cache.clear();
+    return errors;
   }
 }
 export class Fixtures {
@@ -1013,32 +1023,32 @@ export class Fixtures {
   }
   async invoke(body: Body, kind: NonNullable<ActiveTest['hook']>['kind']) {
     const hook = hookInfo.get(body);
-    const budget = kind.endsWith('All') ? new TimeBudget(this.info.project.timeout) : undefined;
-    const run = () => step(hook?.title ?? kind, 'hook', () => {
-      const task = this.runHook(body, !!budget, budget);
-      return kind === 'beforeEach' ? Promise.race([task, this.info.deadline.promise]) : task;
-    }, hook?.location);
     this.info.hook = { kind, location: hook?.location };
     try {
-      return await (budget ? this.info.independent(run, budget) : run());
+      return await step(hook?.title ?? kind, 'hook', () => {
+        const task = this.runHook(body, kind.endsWith('All'));
+        return kind === 'beforeEach' ? Promise.race([task, this.info.deadline.promise]) : task;
+      }, hook?.location);
     } finally {
       this.info.hook = undefined;
     }
   }
-  async runHook(body: Body, worker: boolean, budget?: TimeBudget) {
+  async runHook(body: Body, worker: boolean) {
     if (!worker) return body((await this.args(body, [], false)).params, this.info);
     const hooks = new Fixtures(this.worker, this.info, new Map(), this.options);
     hooks.definitions = this.definitions;
     hooks.sites = this.sites;
-    try {
+    const budget = new TimeBudget(this.info.project.timeout);
+    return this.info.independent(async () => {
       await hooks.configureLaunch();
       await hooks.auto('suite');
-      return await body((await hooks.args(body, [], false)).params, this.info);
-    } catch (error) {
-      if (!budget?.exhausted) throw error;
-      this.info.record(error);
-    } finally {
-      await hooks.local.close(this.info);
-    }
+      const {params} = await hooks.args(body, [], false);
+      try {
+        return await body(params, this.info);
+      } catch (error) {
+        if (!budget.exhausted) throw error;
+        this.info.record(error);
+      }
+    }, budget, () => hooks.local.close(this.info, budget));
   }
 }

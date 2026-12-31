@@ -294,6 +294,20 @@ test('toPass reserves the last 250ms of the active hook even with a longer match
   assert.equal(r.results[0].status,'failed');
   assert.match(r.results[0].error.message,/Received: +1/);
 });
+test('custom toPass matchers receive function subjects and original options unchanged', t => {
+  const p = project(t, `
+    import {mergeExpects} from '@playwright/test';
+    const options={marker:42};
+    const x=expect.extend({toPass(fn,o){
+      return {pass:o===options && fn()===42,message:()=>'missing marker'};
+    }});
+    test('custom',async()=>{
+      await x(()=>42).toPass(options);
+      await mergeExpects(x).configure({soft:true})(()=>42).toPass(options);
+    });`);
+  const r = p.run();
+  assert.equal(r.code,0,JSON.stringify(r.results));
+});
 test('worker fixture and separately timed fixture keep their setup budgets for teardown', t => {
   for (const flags of ["scope:'worker'",'timeout:300']) {
     const p = project(t, `
@@ -311,6 +325,41 @@ test('worker fixture and separately timed fixture keep their setup budgets for t
     const [error] = worker ? r.errors : r.results[0].errors;
     assert.match(error.message,/Fixture "item" timeout of 100ms exceeded during teardown\./);
   }
+});
+test('a failed suite hook keeps its error ahead of fixture cleanup failures', t => {
+  const p = project(t, `
+    const local=test.extend({
+      item:async({},use)=>{await use(1);throw Error('fixture teardown')},
+      other:async({},use)=>{await use(2);throw Error('other teardown')},
+    });
+    local.beforeAll(({item,other})=>{throw Error('hook error')});
+    local('first',()=>{});
+    local('next',()=>{});`);
+  const r = p.run('--workers=1');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results.map(a=>[a.status,a.workerIndex]),[['failed',0],['skipped',-1]]);
+  assert.deepEqual(r.results[0].errors.map(e=>e.message),['hook error','other teardown','fixture teardown']);
+});
+test('suite fixture teardown uses the hook or fixture deadline that owns it', t => {
+  const p = project(t, `
+    const local=test.extend({
+      shared:async({},use)=>{await use(1);await new Promise(()=>{})},
+      timed:[async({},use)=>{await use(1);test.setTimeout(200);await new Promise(()=>{})},{timeout:500}],
+    });
+    local.describe('shared',()=>{
+      local.beforeAll(({shared})=>test.setTimeout(300));
+      local('first',()=>{});
+    });
+    local.describe('timed',()=>{
+      local.beforeAll(({timed})=>{});
+      local('second',()=>{});
+    });`, '{timeout:150}');
+  const r = p.run('--workers=1');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results.map(a=>a.errors.map(e=>e.message)),[
+    ['"beforeAll" hook timeout of 300ms exceeded.'],
+    ['Fixture "timed" timeout of 200ms exceeded during teardown.'],
+  ]);
 });
 test('slow in afterEach triples the active teardown timeout', t => {
   const p = project(t, `test.afterEach(()=>{test.slow();return new Promise(()=>{})});

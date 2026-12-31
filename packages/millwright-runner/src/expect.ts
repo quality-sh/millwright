@@ -289,6 +289,7 @@ function matcherTitle(key: PropertyKey, subject: unknown, message: unknown, modi
 function matchers(
   target: object,
   subject: unknown,
+  customToPass: boolean,
   owner?: ActiveTest,
   check?: Probe,
   negated = false,
@@ -298,9 +299,9 @@ function matchers(
   return new Proxy(target, {
     get(receiver, key) {
       const url = key === 'toHaveURL' ? packedURL(subject, negated, matcherLabel(message), timeout) : undefined;
-      const value = url ?? method(receiver, key, subject, check, negated);
+      const value = key === 'toPass' && customToPass ? Reflect.get(receiver, key) : url ?? method(receiver, key, subject, check, negated);
       if (typeof value === 'object' && value) {
-        return matchers(value, subject, owner, check, negated || key === 'not', message, timeout);
+        return matchers(value, subject, customToPass, owner, check, negated || key === 'not', message, timeout);
       }
       if (typeof value !== 'function') {
         return value;
@@ -337,7 +338,8 @@ function call(target: Function, key: string, args: unknown[]): Function {
   }
   return value;
 }
-function wrapped<T extends Function>(target: T, soft = false, timeout?: number): T {
+const overridesToPass = new WeakSet<Function>();
+function wrapped<T extends Function>(target: T, soft = false, timeout?: number, customToPass = false): T {
   function invoke(args: unknown[], polling = false) {
     const owner = soft ? info() : undefined;
     const ms = timeout ?? active.getStore()?.expectTimeout;
@@ -346,6 +348,7 @@ function wrapped<T extends Function>(target: T, soft = false, timeout?: number):
     return matchers(
       Reflect.apply(receiver, configured, args),
       args[0],
+      customToPass,
       owner,
       polling ? probe(args) : undefined,
       false,
@@ -353,27 +356,30 @@ function wrapped<T extends Function>(target: T, soft = false, timeout?: number):
       ms,
     );
   }
-  return new Proxy(target, {
+  const result = new Proxy(target, {
     apply: (_, __, args) => invoke(args),
     get(obj, key) {
       if (key === 'soft') {
-        return wrapped(obj, true, timeout);
+        return wrapped(obj, true, timeout, customToPass);
       }
       if (key === 'poll') {
         return (...args: unknown[]) => invoke(args, true);
       }
       if (key === 'extend') {
-        return (...args: unknown[]) => wrapped(call(obj, key, args), soft, timeout);
+        return (extensions: object) => wrapped(call(obj, key, [extensions]), soft, timeout,
+          customToPass || Object.hasOwn(extensions, 'toPass'));
       }
       if (key === 'configure') {
         return ({ soft: flag = soft, timeout: ms = timeout, ...opts } = {}) =>
-          wrapped(call(obj, key, [opts]), flag, ms);
+          wrapped(call(obj, key, [opts]), flag, ms, customToPass);
       }
       return Reflect.get(obj, key);
     },
   });
+  if (customToPass) overridesToPass.add(result);
+  return result;
 }
 export const expect = wrapped(real);
 export function mergeExpects(...args: Parameters<typeof merge>) {
-  return wrapped(merge(...args));
+  return wrapped(merge(...args), false, undefined, args.some(arg => overridesToPass.has(arg)));
 }
