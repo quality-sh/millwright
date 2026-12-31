@@ -264,12 +264,12 @@ function locatedFixtures(extra: Values, site = collection.getStore() && caller()
   }
   return { source: extra, entries, site };
 }
-type FixtureLayer = { source: Values; entries: [string, unknown][]; site?: ReturnType<typeof caller> };
+type FixtureLayer = { source: Values; site?: ReturnType<typeof caller> };
 const fixtureLayers = new WeakMap<object, FixtureLayer[]>();
 function extend(layers: FixtureLayer[], extra: Values) {
   if (fixtureLayers.has(extra))
     throw Error('test.extend() accepts fixtures object, not a test object.\nDid you mean to call mergeTests()?');
-  return define([...layers, locatedFixtures(extra)]);
+  return define([...layers, {source: extra, site: collection.getStore() && caller()}]);
 }
 function stepLocation(category: string) {
   return tracking() && ['test.step', 'expect'].includes(category) ? caller() : undefined;
@@ -363,7 +363,7 @@ export class Suite {
   tags: string[] = [];
   annotations: Values[] = [];
   settings: Partial<Settings> = {};
-  useLayers: Pick<FixtureLayer, 'source' | 'site'>[] = [];
+  useLayers: FixtureLayer[] = [];
   only = false;
   skip = false;
   fail = false;
@@ -381,24 +381,28 @@ export type Spec = {
   body: Body;
   suites: Suite[];
   definitions: Definitions;
-  layers: FixtureLayer[];
+  register: (validate?: (layers: FixtureList) => void) => void;
   overrides?: Use;
 };
-export type FixtureList = Iterable<FixtureLayer>;
-export function overridesFor(spec: Spec, validate?: (layers: FixtureList) => void) {
-  if (spec.overrides) return spec.overrides;
-  const entries: [string, unknown][] = [];
-  function* registrations(suite: Suite) {
-    for (const {source,site} of suite.useLayers) {
+export type FixtureList = Iterable<ReturnType<typeof locatedFixtures>>;
+function readLayers(layers: FixtureLayer[], add: (key: string, value: unknown) => void, validate?: (layers: FixtureList) => void) {
+  function* registrations() {
+    for (const {source, site} of layers) {
       const layer = locatedFixtures(source, site);
-      entries.push(...layer.entries);
+      for (const [key, value] of layer.entries) add(key, value);
       yield layer;
     }
   }
+  if (validate) validate(registrations());
+  else for (const layer of registrations()) Object.values(layer.source);
+}
+export function overridesFor(spec: Spec, validate?: (layers: FixtureList) => void) {
+  if (spec.overrides) return spec.overrides;
+  spec.register();
+  const entries: [string, unknown][] = [];
   for (const suite of spec.suites) {
     if (!suite.useLayers.length) continue;
-    if (validate) validate(registrations(suite));
-    else for (const layer of registrations(suite)) Object.values(layer.source);
+    readLayers(suite.useLayers, (name,value) => entries.push([name,value]), validate);
   }
   return spec.overrides = Object.fromEntries(entries);
 }
@@ -412,16 +416,19 @@ function metadata(details: unknown) {
     annotations: [annotation].flat().filter((x): x is Values => !!x && typeof x === 'object'),
   };
 }
-function definitionsFor(layers: FixtureLayer[]): Definitions {
-  const map: Definitions = new Map();
-  for (const layer of layers) {
-    for (const [key, value] of layer.entries) {
-      const stack = map.get(key) ?? [];
+function definitionsFor(layers: FixtureLayer[]) {
+  const definitions: Definitions = new Map();
+  let registered = false;
+  function register(validate?: (layers: FixtureList) => void) {
+    if (registered) return;
+    readLayers(layers, (name,value) => {
+      const stack = definitions.get(name) ?? [];
       stack.push(value);
-      map.set(key, stack);
-    }
+      definitions.set(name, stack);
+    }, validate);
+    registered = true;
   }
-  return map;
+  return { definitions, register };
 }
 function location(file = catalog().file) {
   const match = new Error().stack
@@ -499,7 +506,7 @@ function hook(kind: 'beforeEach' | 'afterEach' | 'beforeAll' | 'afterAll') {
   };
 }
 function define(layers: FixtureLayer[]) {
-  const definitions = definitionsFor(layers);
+  const { definitions, register } = definitionsFor(layers);
   function declare(flags: Partial<Suite>, type?: string) {
     return (title: string, details: Values | Body, callback?: Body) => {
       if (!collection.getStore()) throw Error('Playwright Test did not expect test() to be called here');
@@ -513,7 +520,7 @@ function define(layers: FixtureLayer[]) {
         ...location(),
         body,
         definitions,
-        layers,
+        register,
         suites: [...state.suites, Object.assign(new Suite(), flags, annotated(flags, details, type))],
       });
     };
