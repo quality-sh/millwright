@@ -381,7 +381,7 @@ test('unknown frames fail closed during popup setup and recover after guard fail
 });
 
 const bundle = `document.body.textContent = 'loaded';`;
-async function run(t, source, workers = 1, flags = [], { isolated = false, expected = workers, unexpected = 0 } = {}) {
+async function run(t, source, workers = 1, flags = [], { isolated = false, expected = workers, unexpected = 0, debugAPI = false } = {}) {
   const blocked = [];
   const barrier = [];
   const server = createServer((req, res) => {
@@ -438,6 +438,7 @@ async function run(t, source, workers = 1, flags = [], { isolated = false, expec
       timeout: 35000,
       env: {
         ...process.env,
+        ...(debugAPI && { DEBUG: 'pw:api' }),
         ...(isolated && { MW_ASSET_MANIFEST: manifest, MW_ASSET_PROXY: process.env.MW_PACKED_PROXY }),
         MW_SUT_ORIGIN: baseURL,
         TMPDIR: cwd,
@@ -830,6 +831,37 @@ test('packed pages closed before an assertion still supply their failure snapsho
   assert.ok(context);
   const markdown = await readFile(context.path, 'utf8');
   assert.match(markdown.split('# Page snapshot').at(-1), /before explicit close/);
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_artifact_scoping
+test('a packed failure snapshot prefers the live page over a closed page', native, async t => {
+  const { results } = await run(t, `
+    test('live page', async ({page,context}) => {
+      await page.setContent('<h1>previous screen</h1>');
+      await page.close();
+      const current = await context.newPage();
+      await current.setContent('<h1>current screen</h1>');
+      throw Error('assertion on current screen');
+    });`, 1, [], { expected: 0, unexpected: 1 });
+  const context = results[0].attachments.find(a => a.name === 'error-context');
+  const snapshot = (await readFile(context.path, 'utf8')).split('# Page snapshot').at(-1);
+  assert.match(snapshot, /current screen/);
+  assert.doesNotMatch(snapshot, /previous screen/);
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_artifact_scoping
+test('passing packed teardown skips snapshots unless the user closes a page early', native, async t => {
+  const { results } = await run(t, `
+    test.use({permissions:['clipboard-read']});
+    test('automatic', async ({page}) => { await page.setContent('<h1>automatic</h1>'); });
+    test('explicit', async ({page}) => { await page.setContent('<h1>explicit</h1>'); await page.close(); });
+  `, 1, [], { expected: 2, debugAPI: true });
+  const logs = results.map(r => r.stderr.map(entry => entry.text).join(''));
+  assert.match(logs[0], /setContent/);
+  assert.doesNotMatch(logs[0], /ariaSnapshot/);
+  assert.match(logs[1], /ariaSnapshot/);
 });
 
 test('concurrent packed traces each attach a real zip, including early close', native, async (t) => {

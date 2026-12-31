@@ -113,12 +113,14 @@ export class Artifacts {
     const packedPages = new Set<Page>();
     const failed = () => info.status !== 'skipped' && info.status !== info.expectedStatus;
     let snapshot = '';
+    let closedSnapshot = '';
     let saving = false;
     const fullPage = shot?.fullPage, mode = shot?.mode;
     const photograph = async (page: Page) => {
       if (page.isClosed()) return;
       const closing = !saving && this.owned.has(page);
-      if (failed() || closing) snapshot ||= await snapshotOf(page);
+      if (failed()) snapshot ||= await snapshotOf(page);
+      else if (closing) closedSnapshot = await snapshotOf(page);
       if (captureShot(mode, failed(), info.retry)) {
         const image = await page.screenshot({ fullPage, timeout: 5000 }).catch(() => undefined);
         if (image) photos.set(page, image);
@@ -176,8 +178,10 @@ export class Artifacts {
       if (isSharedContext(context)) {
         if (page) {
           packedPages.add(page);
-          this.owned.add(page);
-          beforeClose.set(page, () => capture(page));
+          beforeClose.set(page, () => {
+            if (!fixtureScope.getStore()?.closed) this.owned.add(page);
+            return capture(page);
+          });
         }
         return;
       }
@@ -187,15 +191,18 @@ export class Artifacts {
       await start;
     });
     await Promise.allSettled([...this.contexts].map(context => watch(context).start));
+    const finishImages = async () => {
+      for (const page of packedPages) if (beforeClose.has(page)) void capture(page);
+      await Promise.allSettled(pending.values());
+      if (failed()) await Promise.allSettled(deferred.map(render => render()));
+      await saveImages(info, failed(), photos, snapshot || closedSnapshot);
+    };
     return async (cleanup: () => Promise<void>) => {
       saving = true;
       observe.delete(info);
       try {
         await Promise.allSettled([...watched.values()].map(state => state.stop()));
-        for (const page of packedPages) if (beforeClose.has(page)) void capture(page);
-        await Promise.allSettled(pending.values());
-        if (failed()) await Promise.allSettled(deferred.map(render => render()));
-        await saveImages(info, failed(), photos, snapshot);
+        await finishImages();
         if (failed()) await cleanup();
         if (trace.capture && (!trace.retain || failed()) && info.status !== 'skipped') await archive(info, paths.filter(path => complete.has(path)));
       } finally {
