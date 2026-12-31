@@ -467,6 +467,26 @@ test('invalid TypeScript points to the original source line', t => {
 });
 // @provenance verification: examples
 // @provenance rule: rule_mw_error_locations
+test('fixture option getter errors precede unknown test parameters at the original throw site', t => {
+  for (const key of ['scope','timeout','box']) {
+    const line = `  bad: [undefined, { get ${key}() { throw new Error('bad ${key}') } }],`;
+    const p = project(t, {
+      'x.spec.ts': `import {test as base} from '@playwright/test';
+const test = base.extend({
+${line}
+});
+test('unrelated', ({missing})=>{});`,
+    });
+    const r = p.run('--reporter=json');
+    assert.equal(r.code, 1);
+    assert.deepEqual(r.results, []);
+    assert.deepEqual(r.errors.map(e=>e.message), [`bad ${key}`]);
+    assert.deepEqual(r.errors[0].location, {file:resolve(p.cwd,'x.spec.ts'),line:3,column:line.indexOf('new Error')+1});
+  }
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_error_locations
 test('fixture parameter errors stop discovery before any test and report each declaration', t => {
   const p = project(t, {
     'a.test.ts': `import {test as base} from '@playwright/test';
