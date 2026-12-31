@@ -1171,6 +1171,21 @@ test.describe('group',()=>{
   }
 });
 
+test('a suite hook and its blocked fixture report the shared deadline once', t => {
+  for (const kind of ['beforeAll','afterAll']) {
+    const p = project(t, {
+      'case.spec.ts': `import {test as base} from '@playwright/test';
+        const test=base.extend({item:async({},use)=>{await new Promise(()=>{});await use(1)}});
+        test.${kind}(({item})=>{});
+        test('case',()=>{});`,
+    });
+    const r = p.run('--timeout=300','--reporter=json');
+    assert.equal(r.code,1);
+    assert.equal(r.results[0].status,'timedOut');
+    assert.deepEqual(r.results[0].errors,[{message:`"${kind}" hook timeout of 300ms exceeded.`}]);
+  }
+});
+
 test('automatic setup released in cleanup cannot resume the expired hook or its dependencies', t => {
   const p = project(t, {
     'case.spec.ts': `import {test as base} from '@playwright/test';import fs from 'node:fs';

@@ -1059,14 +1059,12 @@ export class Fixtures {
       this.info.hook = undefined;
     }
   }
-  private async callHook(body: Body) {
-    const args = await this.args(body, [], false);
-    if (args) return body(args.params, this.info);
-  }
   async runHook(body: Body, worker: boolean) {
     if (!worker) {
       await this.prepareTest();
-      return this.callHook(body);
+      const args = await this.args(body, [], false);
+      if (args) return body(args.params, this.info);
+      return;
     }
     const hooks = new Fixtures(this.worker, this.info, new Map(), this.options);
     hooks.definitions = this.definitions;
@@ -1075,8 +1073,10 @@ export class Fixtures {
     return this.info.independent(async () => {
       await hooks.auto('worker');
       await hooks.auto('suite');
+      const args = await hooks.args(body, [], false);
+      if (!args) return;
       try {
-        return await hooks.callHook(body);
+        return await body(args.params, this.info);
       } catch (error) {
         if (!budget.exhausted) throw error;
         this.info.record(error);
