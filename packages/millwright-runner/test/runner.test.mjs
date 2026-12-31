@@ -242,7 +242,7 @@ test('only selected tests receive option, auto and hook fixtures', (t) => {
  test('excluded',()=>{throw Error('wrong selection')});
  test('selected',async({},info)=>{await info.attach('txt',{body:'ok'})});
  `,
-    ['--grep=^selected$'],
+    ['--grep=case\\.spec\\.ts selected$'],
   );
   assert.equal(code, 0, JSON.stringify(results));
   assert.equal(results.length, 1);

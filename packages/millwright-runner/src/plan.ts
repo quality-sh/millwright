@@ -185,14 +185,15 @@ function matches(file: string, patterns?: Pattern | Pattern[]) {
   });
 }
 const positions = positionals.map((p) => {
-  const [, file, line] = p.match(/^(.*?):(\d+)(?::\d+)?$/) ?? ['', p];
-  return { file, line: Number(line) };
+  const [, file, line, column] = p.match(/^(.*?):(\d+)(?::(\d*))?$/) ?? ['', p];
+  return { file, line: line ? Number(line) : null, column: column ? Number(column) : null };
 });
 function paths(cwd: string) {
-  return positions.map(({ file, line }) => ({
+  return positions.map(({ file, line, column }) => ({
     pattern: file,
     file: existsSync(file) ? resolve(file) : resolve(cwd, file),
     line,
+    column,
   }));
 }
 function includes(input: ReturnType<typeof paths>[number], file: string) {
@@ -232,8 +233,7 @@ async function filesFor(project: Project, cwd: string) {
     !matches(file, project.testIgnore) && matches(file, project.testMatch ?? defaultMatch) && !skip(file);
   const direct = inputs.filter((p) => statSync(p.file, { throwIfNoEntry: false })?.isFile());
   if (inputs.length && direct.length === inputs.length) {
-    return direct
-      .map((p) => p.file)
+    return [...new Set(direct.map(p => p.file))].sort()
       .filter((f) => {
         const path = relative(cwd, f);
         return path.startsWith('../') ? !project.testDir && accepted(basename(f)) : accepted(path);
@@ -294,16 +294,25 @@ function listed(list: ReturnType<typeof readList>, [name, file, ...titles]: stri
       parts.every((part, i) => part === titles[i]),
   );
 }
+function grep(pattern: string, title: string) {
+  const literal = pattern.match(/^\/(.*)\/([gi]*)$/);
+  const expression = literal ? new RegExp(literal[1], literal[2]) : new RegExp(pattern, 'i');
+  return expression.test(title);
+}
 function selected(spec: Spec, data: ReturnType<typeof metadata>, project: Project) {
-  const full = [...data.titlePath, ...data.tags].join(' ');
-  const match = (pat: string) => [full, spec.title].some((x) => new RegExp(pat).test(x));
+  const path = data.titlePath.slice(0, 2);
+  for (const suite of spec.suites.slice(0, -1)) {
+    if (suite.title) path.push(suite.title);
+    path.push(...suite.tags);
+  }
+  const full = [...path, spec.title, ...spec.suites.at(-1)!.tags].join(' ');
   return (
     (!project.grep || matches(full, project.grep)) &&
     !matches(full, project.grepInvert) &&
     listed(include, data.titlePath) !== false &&
     !listed(exclude, data.titlePath) &&
-    (!v.grep || match(v.grep)) &&
-    (!v['grep-invert'] || !match(v['grep-invert']))
+    (!v.grep || grep(v.grep, full)) &&
+    (!v['grep-invert'] || !grep(v['grep-invert'], full))
   );
 }
 function settings(spec: Spec, p: Project) {
@@ -332,12 +341,16 @@ function testCase(index: number, spec: Spec, data: ReturnType<typeof metadata>, 
   };
 }
 type IdentifiedProject = Project & { name: string; id: string; configIndex: number };
-type Job = { file: string; project: IdentifiedProject; phase: number; repeat: number; lines: number[]; matches: boolean };
+type Job = { file: string; project: IdentifiedProject; phase: number; repeat: number; locations: ReturnType<typeof paths>; matches: boolean };
 type Selection = Map<Spec, ReturnType<typeof metadata>>;
+function atLocation(spec: Spec, locations: Job['locations']) {
+  return !locations.length || locations.some(({line, column}) => line === null ||
+    spec.suites.some(({location}) => location.line === line && (column === null || location.column === column)));
+}
 function matchingSpecs(job: Job, specs: Spec[]) {
   const selection: Selection = new Map();
   for (const spec of specs) {
-    if (job.lines.length && !job.lines.includes(spec.line)) continue;
+    if (!atLocation(spec, job.locations)) continue;
     const data = metadata(spec, job.file, job.project);
     if (selected(spec, data, job.project)) selection.set(spec, data);
   }
@@ -670,10 +683,9 @@ async function jobsFor(config: Config, root: string, initial: Map<string, Spec[]
       if (!initial.has(file)) {
         initial.set(file, await collect(file, -1));
       }
-      const matches = paths(cwd).filter(p => includes(p, file));
-      const lines = matches.filter(p => p.line).map(p => p.line);
-      const matched = (!positions.length || !!matches.length) && (!changed || affected(file, changed));
-      jobs.push({ file, phase, project, repeat: 0, lines, matches: matched });
+      const locations = paths(cwd).filter(p => includes(p, file));
+      const matches = (!positions.length || !!locations.length) && (!changed || affected(file, changed));
+      jobs.push({ file, phase, project, repeat: 0, locations, matches });
     }
   }
   return { jobs, projects };

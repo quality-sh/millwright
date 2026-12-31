@@ -207,7 +207,7 @@ async function create(run: Run, name: string, options?: object): Promise<Reporte
     return protectedReporter(new (module.default?.default ?? module.default)(options ?? {}));
   }
   const file = destination(run.plan, name, options);
-  return { printsToStdio: () => !file, onEnd: () => publish(run, name, file) };
+  return { printsToStdio: () => name !== 'null' && !file, onEnd: () => publish(run, name, file) };
 }
 type Current = { test: Test; result: Result; steps: Map<number, Step>; bytes: number };
 function output(reporters: Reporter[], event: Extract<Event, { kind: 'output' }>, current?: Current) {

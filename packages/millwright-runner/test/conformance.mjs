@@ -70,7 +70,7 @@ if (process.argv.includes('--additional')) {
     'work-steal-skewed',
   ]) {
     const args = ['--reporter=json'];
-    if (name === 'realworld-ts-pom') args.push('--grep', '^(process.chdir|context-only)');
+    if (name === 'realworld-ts-pom') args.push('--grep', ' (process\\.chdir|context-only)');
     if (name === 'fast-headless') {
       args.push('--fast-headless');
     }

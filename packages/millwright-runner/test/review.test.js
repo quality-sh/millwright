@@ -1001,6 +1001,60 @@ if (Error.stackTraceLimit!==0) throw Error('stack limit changed');`,
   assert.deepEqual(r.suites[0].specs.map(s=>[s.line,s.tests[0].annotations[0].location.line]),[[3,3],[5,5]]);
 });
 
+test('grep matches the complete title and respects explicit regular expression flags', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {projects:[
+      {name:'setup',testMatch:'setup.ts'},{name:'main',dependencies:['setup']},
+    ]}`,
+    'setup.ts': `import {test} from '@playwright/test';test('seed',()=>{});`,
+    'case.spec.ts': `import {test} from '@playwright/test';
+      test.describe('group @suite',{tag:'@outer'},()=>{
+        test('body @title',{tag:'@test'},()=>{});
+      });`,
+  });
+  const run = (...args) => p.run('--workers=1','--project=main','--reporter=json',...args);
+  assert.equal(run('-g','^seed$').code,1);
+  assert.equal(run('-g','/BODY/').code,1);
+  assert.equal(run('-g','BODY','-G','/body/').code,1);
+  for (const grep of ['seed','BODY','/BoDy/i','^main case.spec.ts group @suite @outer body @title @test$']) {
+    const r = run('-g',grep);
+    assert.equal(r.code,0,JSON.stringify(r.errors));
+    assert.deepEqual(r.results.map(a=>a.title),grep==='seed' ? ['seed'] : ['seed','body @title']);
+  }
+});
+
+test('list falls back to terminal output for the null reporter', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';test('one',()=>{});`,
+  });
+  const r = spawnSync(process.execPath,[resolve('src/runner.ts'),'--list','--reporter=null'],{cwd:p.cwd,encoding:'utf8'});
+  assert.equal(r.status,0,r.stderr);
+  assert.match(r.stdout,/Listing tests:\n  case.spec.ts:1:\d+ › one\nTotal: 1 test in 1 file/);
+});
+
+test('file, suite and test positions form a union without duplicate declarations', t => {
+  const p = project(t, {
+    'package.json': '{"type":"commonjs"}',
+    'case.spec.ts': `import {test} from '@playwright/test';
+test.describe('group',()=>{
+  test('one',()=>{});test('other',()=>{});
+  test('two',()=>{});
+});
+test('outside',()=>{});`,
+    'another.spec.ts': `import {test} from '@playwright/test';test('first',()=>{});`,
+  });
+  function selected(...args) {
+    const r = p.run('--workers=1','--reporter=json',...args);
+    assert.equal(r.code,0,JSON.stringify(r.errors));
+    return r.results.map(a=>a.title);
+  }
+  assert.deepEqual(selected('case.spec.ts:3:7'),['one']);
+  assert.deepEqual(selected('case.spec.ts:2:6'),['one','other','two']);
+  assert.deepEqual(selected('case.spec.ts:3:9999','case.spec.ts:4'),['two']);
+  assert.deepEqual(selected('case.spec.ts:4','case.spec.ts'),['one','other','two','outside']);
+  assert.deepEqual(selected('case.spec.ts:6','case.spec.ts:4','another.spec.ts'),['first','two','outside']);
+});
+
 test('nested focus narrows only the containing suite after grep and line selection', t => {
   const p = project(t, {
     'case.spec.ts': `import {test} from '@playwright/test';
