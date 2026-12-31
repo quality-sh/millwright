@@ -1150,6 +1150,24 @@ test('a filtered dependency can refresh an artifact it generated on the prior ru
   }
 });
 
+test('a dependency can generate source artifacts on a later run after writing only data', t => {
+  const p = project(t, {
+    'playwright.config.ts':`export default {projects:[
+      {name:'main',dependencies:['setup'],outputDir:'main-out'}, {name:'setup',outputDir:'setup-out'}
+    ]};`,
+    'case.spec.ts':`import {test} from '@playwright/test';import {existsSync,writeFileSync} from 'node:fs';
+      test('x',({},info)=>{
+        if(info.project.name!=='setup')return;
+        const state=info.outputPath('state.json');
+        writeFileSync(existsSync(state)?info.outputPath('bundle.js'):state,'42');
+      });`,
+  });
+  for(const name of ['main','main','setup']) {
+    const r = p.run('--reporter=json','--project='+name);
+    assert.equal(r.code,0,JSON.stringify(r.errors));
+  }
+});
+
 test('a dependency cannot claim ownership of a preexisting attempt directory', t => {
   const p = project(t, {
     'playwright.config.ts':`export default {projects:[
@@ -1304,6 +1322,16 @@ test('CommonJS entry imports are checked after file selection and before grep', 
   const r = p.run('--reporter=json','--grep=first','--list');
   assert.equal(r.code,1);
   assert.equal(r.errors[0].message,'Error: test file "a.spec.cjs" should not import test file "b.spec.cjs"');
+});
+
+test('stylesheet text in a comment preserves parse diagnostics in user source', t => {
+  const p=project(t,{
+    'package.json':'{}',
+    'a.spec.ts':`import {test} from '@playwright/test';/* .css */ const x=1; const x=2;test('a',()=>{});`,
+  });
+  const r=p.run('--reporter=json');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.errors[0].location,{file:resolve(p.cwd,'a.spec.ts'),line:1,column:66});
 });
 
 test('CommonJS static stylesheet imports disappear without intercepting dynamic imports', t => {

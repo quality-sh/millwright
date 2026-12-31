@@ -203,7 +203,14 @@ function compileSource(file: string, text: string, transforms: ('typescript' | '
 }
 function stripStylesheets(file: string, text: string) {
   if (!text.includes('.css') || !commonPathBindings(file)) return text;
-  const tree = parse(text, { ecmaVersion: 'latest', sourceType: 'module', allowReturnOutsideFunction: true });
+  let tree;
+  try {
+    tree = parse(text, { ecmaVersion: 'latest', sourceType: 'module', allowReturnOutsideFunction: true });
+  } catch (error) {
+    const loc = syntaxLocation(error);
+    if (loc && error instanceof SyntaxError) throw parseFailure(error, file, loc.line, loc.column);
+    throw error;
+  }
   for (const node of tree.body) {
     if (node.type !== 'ImportDeclaration' || !String(node.source.value).endsWith('.css')) continue;
     const blank = text.slice(node.start, node.end).replace(/[^\r\n]/g, ' ');

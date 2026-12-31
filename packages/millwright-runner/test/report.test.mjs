@@ -135,6 +135,24 @@ test('nested external project roots validate their shared intermediate directori
   }
 });
 
+test('an unused external output path cannot claim an unrelated file', t => {
+  const p=project(t);
+  const dir=mkdtempSync(resolve('external-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const file=resolve(dir,'second');
+  const projects=[{name:'one',outputDir:dir},{name:'two',outputDir:file,testMatch:'never.ts'}];
+  p.write('playwright.config.ts',`export default ${JSON.stringify({projects})}`);
+  p.write('a.spec.ts',`import {test} from '@playwright/test';
+    import {writeFileSync} from 'node:fs';
+    test('x',()=>writeFileSync(${JSON.stringify(file)},'keep',{flag:'wx'}));`);
+  const first=p.run([]);
+  assert.equal(first.status,0,first.stderr+first.stdout);
+  const next=p.run([]);
+  assert.equal(next.status,1);
+  assert.match(next.stderr,/unrecognized files/);
+  assert.equal(p.read(file),'keep');
+});
+
 test('a configured report outside test output can use a linked reports directory', t => {
   const p=project(t);
   const dir=mkdtempSync(resolve(p.cwd,'dest-'));
