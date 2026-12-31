@@ -21,10 +21,10 @@ import { mkdir, mkdtemp, rm, rmdir } from 'node:fs/promises';
 import { exitedWorkers, isolateEnv, loadingEnv } from './isolation.ts';
 import { pool } from './client.ts';
 import { registerTestIds } from './test-ids.ts';
-import { Artifacts, Fixtures, Scope, fixtureScope } from './fixtures.ts';
+import { Artifacts, Fixtures, Scope, fixtureScope, prepareFixtures } from './fixtures.ts';
 import { discover, initialize, finish, defaults, reporterPlan, workerPlan, type Case, type Plan } from './plan.ts';
 
-export type Attempt = { id: Identity; test: Case; next: number };
+export type Attempt = { id: Identity; test: Case; next: number; selected?: number[] };
 export type Outcome = {
   status: Status;
   expectedStatus: Status;
@@ -339,6 +339,7 @@ async function attempt(task: Attempt): Promise<Reply> {
     slot.catalog.set(id.file, slot.specs);
     slot.file = id.file;
   }
+  prepareGroup(slot, task.selected);
   id.project = slot.config.projects.find(p => p.id === id.project.id)!;
   const info = new ActiveTest(id, slot.config, slot.env, await slot.workspace(id));
   const current = slot;
@@ -356,6 +357,12 @@ async function attempt(task: Attempt): Promise<Reply> {
     });
   }
   return { kind: 'result', outcome };
+}
+function prepareGroup(slot: Slot, selected?: number[]) {
+  if (!selected) return;
+  loadingEnv.run(slot.env, () => {
+    for (const index of selected) prepareFixtures(slot.specs[index]);
+  });
 }
 function catalog(id: Identity, slot: Slot) {
   Object.assign(slot.env, {

@@ -7,7 +7,7 @@ import { statSync, readFileSync } from 'node:fs';
 import { getTsconfig, createPathsMatcher, parseTsconfig } from 'get-tsconfig';
 import { parse, tokenizer } from 'acorn';
 import { transform as transpile } from 'sucrase';
-import { collection, overridesFor, Suite, type Spec } from './dsl.ts';
+import { collection, Suite, type Spec } from './dsl.ts';
 import './entry.ts';
 const entry = new URL('./entry.' + import.meta.url.split('.').at(-1), import.meta.url).href;
 const core = new URL('./browser.' + import.meta.url.split('.').at(-1), import.meta.url).href;
@@ -324,6 +324,5 @@ export async function collect(file: string, worker: number, modules: CommonJS | 
     }
   });
   if (worker === -1) declarationColumns(file, specs);
-  else for (const spec of specs) overridesFor(spec);
   return specs;
 }

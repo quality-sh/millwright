@@ -458,7 +458,14 @@ function expression(fn: Function) {
   const prop = expr.type === 'ObjectExpression' ? expr.properties[0] : undefined;
   return prop?.type === 'Property' ? prop.value : expr;
 }
+const signatures = new WeakMap<Function, string[]>();
 function dependencies(fn: Function, builtin: boolean) {
+  if (builtin) return parseDependencies(fn, true);
+  const names = signatures.get(fn) ?? parseDependencies(fn, false);
+  signatures.set(fn, names);
+  return names;
+}
+function parseDependencies(fn: Function, builtin: boolean) {
   const value = expression(fn);
   if (!value || (value.type !== 'FunctionExpression' && value.type !== 'ArrowFunctionExpression')) {
     return [];
@@ -521,40 +528,43 @@ export function workerProfiles() {
     return JSON.stringify(profile);
   };
 }
+export function prepareFixtures(spec: Spec) {
+  overridesFor(spec, registrations => {
+    for (const {value} of registrations) {
+      const fn = fixtureValue(value);
+      if (factory(fn)) dependencies(fn, false);
+    }
+  });
+  dependencies(spec.body, false);
+}
 export function parameterErrors(files: Map<string, Spec[]>) {
   const errors: Error[] = [];
-  const signatures = new Map<Function, string[]>();
+  const invalid = new Set<Function>();
   function report(message: string, { file, line, column }: ReturnType<typeof caller>) {
     const error = Error(message);
     error.stack = `${error}\n    at ${file}:${line}:${column}`;
     errors.push(error);
   }
-  function parseParameters(fn: Function, site: ReturnType<typeof caller>) {
+  function parameters(fn: Function, site: ReturnType<typeof caller>) {
+    if (invalid.has(fn)) return [];
     try {
       return dependencies(fn, false);
     } catch (error) {
+      invalid.add(fn);
       report(errorOf(error).message, site);
       return [];
     }
-  }
-  function parameters(fn: Function, site: ReturnType<typeof caller>) {
-    const names = signatures.get(fn) ?? parseParameters(fn, site);
-    signatures.set(fn, names);
-    return names;
   }
   function checkFactory(def: unknown, site: ReturnType<typeof caller>) {
     const fn = tuple(def) ? def[0] : def;
     if (factory(fn)) parameters(fn, site);
   }
   function checkLayers(layers: FixtureList, fallback: ReturnType<typeof caller>) {
-    for (const layer of layers) {
-      for (const [, def] of layer.entries) checkFactory(def, layer.site ?? fallback);
-    }
+    for (const {value, site} of layers) checkFactory(value, site ?? fallback);
   }
   for (const [file, specs] of files) {
     for (const spec of specs) {
       const site = { file, line: spec.line, column: spec.column };
-      spec.register(layers => checkLayers(layers, site));
       const overrides = overridesFor(spec, layers => checkLayers(layers, site));
       for (const name of parameters(spec.body, site)) {
         if (builtinDefinitions.has(name) || spec.definitions.has(name) || Object.hasOwn(overrides, name)) continue;
