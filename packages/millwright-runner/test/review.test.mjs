@@ -61,6 +61,48 @@ test('invalid TypeScript points to the original source line', t => {
   assert.equal(r.errors[0].location?.line, 2);
   assert.match(r.errors[0].snippet, /wrong: 'value';/);
 });
+// @provenance verifies: rule_mw_error_locations
+test('a CommonJS TypeScript config can export a default after an erased import', t => {
+  const p = project(t, {
+    'package.json': '{}',
+    'playwright.config.ts': `import {PlaywrightTestConfig} from '@playwright/test';
+      const config: PlaywrightTestConfig = { testDir: 'cases' };
+      exports.default = config;`,
+    'cases/a.spec.ts': `import {test} from '@playwright/test';test('selected', () => {});`,
+    'outside.spec.ts': `throw Error('wrong testDir')`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code, 0, JSON.stringify(r.errors));
+  assert.deepEqual(r.results.map(result => result.title), ['selected']);
+});
+
+test('test.use tuple overrides run the factory after project defaults', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {use:{fruit:'banana', color:'blue'}}`,
+    'a.spec.ts': `import {test as base,expect} from '@playwright/test';
+      const test = base.extend({fruit:['apple',{option:true}]});
+      test.use({fruit:[async ({fruit},use)=>use(fruit+' pear'),{scope:'test'}],color:['red',{option:true}]});
+      test('override', ({fruit,color}) => expect([fruit,color]).toEqual(['banana pear','red']));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code, 0, JSON.stringify(r.results));
+  assert.equal(r.results[0].status, 'passed');
+});
+
+// @provenance verifies: rule_mw_error_locations
+test('test.use rejects a conflicting fixture scope at the override site', t => {
+  const p = project(t, {
+    'a.spec.ts': `import {test as base} from '@playwright/test';
+const test = base.extend({fruit:['apple',{scope:'worker'}]});
+test.use({fruit:['pear',{scope:'test'}]});
+test('conflict', ({fruit})=>{});`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code, 1);
+  assert.match(JSON.stringify(r), /scope: 'worker'.*defined in a.spec.ts:2:/);
+  assert.match(JSON.stringify(r), /a.spec.ts:3:/);
+});
+
 test('test.use registers new factories with their automatic scopes and teardown order', t => {
   const p = project(t, {
     'new.spec.ts': `import {test,expect} from '@playwright/test';

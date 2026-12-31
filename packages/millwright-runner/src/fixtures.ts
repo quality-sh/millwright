@@ -575,13 +575,11 @@ export class Fixtures {
     }
     for (const [name, value] of Object.entries(overrides)) {
       if (value === undefined) continue;
-      const stack = this.definitions.get(name);
-      if (!stack) {
-        this.definitions.set(name, [value]);
-      } else {
-        const last = stack.at(-1);
-        stack.push(tuple(last) ? [value, last[1]] : value);
-      }
+      const stack = this.definitions.get(name) ?? [];
+      const previous = stack.at(-1);
+      this.registration(name, value, previous, !!stack.length);
+      stack.push(this.configured(name, value, previous, {}));
+      this.definitions.set(name, stack);
     }
   }
   configured(name: string, definition: unknown, previous: unknown, defaults: Use) {
@@ -609,12 +607,13 @@ export class Fixtures {
   }
   registration(name: string, value: unknown, previous: unknown, defined: boolean) {
     const scope = tuple(previous) ? (previous[1].scope ?? 'test') : 'test';
-    if (defined && tuple(value) && value[1].scope && value[1].scope !== scope)
+    const original = this.site(name);
+    if (value instanceof Object) this.sites.set(name, fixtureLocations.get(value));
+    if (defined && tuple(value) && (value[1].scope ?? 'test') !== scope)
       throw this.problem(
-        `Fixture "${name}" has already been registered as a { scope: '${scope}' } fixture defined in ${this.site(name)}.`,
+        `Fixture "${name}" has already been registered as a { scope: '${scope}' } fixture defined in ${original}.`,
         name,
       );
-    if (value instanceof Object) this.sites.set(name, fixtureLocations.get(value));
   }
   layer(name: string, chain: string[]) {
     const defs = this.definitions.get(name);
