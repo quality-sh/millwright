@@ -1004,6 +1004,19 @@ register(test);`,
   assert.deepEqual(r.errors[0].location,{file:resolve(p.cwd,'helper.ts'),line:2,column:3});
 });
 
+test('renaming a native assignment error preserves the mapped position', t => {
+  const p = project(t,{
+    'package.json':'{"type":"commonjs"}',
+    'case.spec.js':`const foo=1;
+try {
+foo    = 2;
+} catch(e) { e.name='CustomError'; throw e; }`,
+  });
+  const r = p.run('--list','--reporter=json');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.errors[0].location,{file:resolve(p.cwd,'case.spec.js'),line:3,column:4});
+});
+
 test('stack formatting does not invoke user instance checks', t => {
   const p = project(t, {
     'case.spec.ts': `import {test} from '@playwright/test';

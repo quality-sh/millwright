@@ -2,6 +2,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { relative } from 'node:path';
 import { createHash } from 'node:crypto';
+import { types } from 'node:util';
 import { tokenizer, tokTypes, type Position } from 'acorn';
 import type { Identity, Status } from './dsl.ts';
 import type { Case, Group, Plan } from './plan.ts';
@@ -84,10 +85,11 @@ export function installSourceLocations(files: ReadonlySet<string>) {
   const descriptor = Object.getOwnPropertyDescriptor(Error, 'prepareStackTrace');
   if (!descriptor?.writable || typeof descriptor.value !== 'function') return;
   const prepare = Error.prepareStackTrace;
+  const assignmentErrors = new Set([TypeError.prototype, ReferenceError.prototype]);
   Error.prepareStackTrace = (error, frames) => {
     const stack = prepare(error, frames);
     try {
-      if (typeof stack === 'string' && (stack.startsWith('TypeError: ') || stack.startsWith('ReferenceError: ')))
+      if (typeof stack === 'string' && !types.isProxy(error) && assignmentErrors.has(Object.getPrototypeOf(error)))
         return mappedStack(stack, files, frames[0]);
     } catch {
       return stack;
