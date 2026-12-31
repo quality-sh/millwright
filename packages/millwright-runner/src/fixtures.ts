@@ -556,7 +556,7 @@ export function parameterErrors(files: Map<string, Spec[]>) {
   function checkLayers(layers: Spec['layers'], fallback: ReturnType<typeof caller>) {
     for (const layer of layers) {
       for (const [, def] of layer.entries) checkFactory(def, layer.site ?? fallback);
-      for (const [, def] of layer.entries) if (tuple(def)) Reflect.get(def[1], 'option');
+      for (const def of Object.values(layer.source)) if (tuple(def)) Reflect.get(def[1], 'option');
     }
   }
   for (const [file, specs] of files) {
