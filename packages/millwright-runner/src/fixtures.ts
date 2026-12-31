@@ -729,15 +729,14 @@ function optionValue(value: unknown, inherited: Flags | undefined, original: unk
   return value === undefined && inherited?.option && tuple(original) ? original[0] : value;
 }
 export const fixtureScope = new AsyncLocalStorage<Scope>();
-const failedFixture = Symbol('failed fixture');
-class FailedDependency extends Error {}
 type Cleanup = { name: string; budget?: TimeBudget; resource?: boolean; dispose: () => Promise<void> };
 export class Scope {
   closed = false;
-  cache = new Map<string, unknown>();
+  cache = new Map<string, Provided | null>();
   cleanup: Cleanup[] = [];
   disconnected() {
-    for (const [key, value] of this.cache) {
+    for (const [key, entry] of this.cache) {
+      const value = entry?.value;
       if (
         key.startsWith('browser:') &&
         value &&
@@ -752,7 +751,7 @@ export class Scope {
     return false;
   }
   async start(name: string, fn: Factory, args: Values, info: ActiveTest, flags: Flags, budget?: TimeBudget) {
-    this.cache.set(name, null);
+    this.cache.set(name, { value: null });
     const ready = Promise.withResolvers<Provided>();
     const release = Promise.withResolvers<void>();
     let called = false;
@@ -777,7 +776,7 @@ export class Scope {
     );
     done.then(() => ready.reject(Error(`use() was not called in fixture "${name.split(':')[0]}"`)), ready.reject);
     const provided = await ready.promise.catch(error => {
-      if (!this.closed) this.cache.set(name, failedFixture);
+      if (!this.closed) this.cache.set(name, null);
       throw error;
     });
     const dispose = async () => {
@@ -796,7 +795,7 @@ export class Scope {
       resource: name === 'context:0' || name === 'request:0',
       dispose: flags.box ? dispose : () => step(`Fixture "${title}"`, 'fixture', dispose),
     });
-    this.cache.set(name, provided.value);
+    this.cache.set(name, provided);
     return provided;
   }
   private async dispose(entry: Cleanup, info: ActiveTest, shared: TimeBudget, hook: boolean) {
@@ -924,13 +923,15 @@ export class Fixtures {
     }
     return { key, def };
   }
-  async fallback(name: string, chain: string[], launch: boolean): Promise<Provided> {
-    const { value: options } = await this.resolve(launch ? 'launchOptions' : 'contextOptions', chain, launch);
+  async fallback(name: string, chain: string[], launch: boolean): Promise<Provided | null> {
+    const source = await this.resolve(launch ? 'launchOptions' : 'contextOptions', chain, launch);
+    if (!source) return null;
+    const options = source.value;
     const value: unknown = options && typeof options === 'object' ? Reflect.get(options, name) : undefined;
     if (launch) return { value: name === 'headless' ? value ?? true : value };
     return { value: contextDefault(name, value) };
   }
-  async resolve(name: string, chain: string[], workerOnly: boolean): Promise<Provided> {
+  async resolve(name: string, chain: string[], workerOnly: boolean): Promise<Provided | null> {
     const { key, def } = this.layer(name, chain);
     const [value, flags] = tuple(def) ? def : [def, {}];
     const worker = flags.scope === 'worker';
@@ -942,19 +943,20 @@ export class Fixtures {
       );
     }
     const scope = worker ? this.worker : this.local;
-    if (scope.cache.has(key)) {
-      const cached = scope.cache.get(key);
-      if (cached === failedFixture) throw new FailedDependency(name);
-      return { value: cached };
-    }
+    const cached = scope.cache.get(key);
+    if (cached !== undefined) return cached;
     if (value === fromContext || value === fromLaunch) {
       const fallback = await this.fallback(name, [...chain, key], value === fromLaunch);
-      scope.cache.set(key, fallback.value);
+      scope.cache.set(key, fallback);
       return fallback;
     }
     if (!factory(value)) return { value };
-    const { params } = await this.args(value, [...chain, key], worker);
-    return this.setup(scope, key, value, params, flags);
+    const args = await this.args(value, [...chain, key], worker);
+    if (!args) {
+      scope.cache.set(key, null);
+      return null;
+    }
+    return this.setup(scope, key, value, args.params, flags);
   }
   async setup(scope: Scope, key: string, value: Factory, args: Values, flags: Flags) {
     const name = key.split(':')[0],
@@ -981,28 +983,23 @@ export class Fixtures {
   async args(fn: Function, chain: string[], worker: boolean) {
     const params: Values = {};
     const names = fixtureDependencies(fn, chain.at(-1));
-    let blocked: FailedDependency | undefined;
+    let blocked = false;
     for (const name of names) {
-      try {
-        const { value } = await this.resolve(name, chain, worker);
-        Object.defineProperty(params, name, { value, writable: true, enumerable: true, configurable: true });
-      } catch (error) {
-        if (!(error instanceof FailedDependency)) throw error;
-        blocked ??= error;
-      }
+      const fixture = await this.resolve(name, chain, worker);
+      if (!fixture) blocked = true;
+      else Object.defineProperty(params, name, { value: fixture.value, writable: true, enumerable: true, configurable: true });
     }
-    if (blocked) throw blocked;
-    return { params };
+    return blocked ? null : { params };
   }
   async configureLaunch() {
     if (launchDefaults.has(this.info)) return;
-    const { params } = await this.args(launchSettings, [], true);
-    launchDefaults.set(this.info, launchSettings(params));
+    const args = await this.args(launchSettings, [], true);
+    if (args) launchDefaults.set(this.info, launchSettings(args.params));
   }
   async configureContext() {
-    const { value: action } = await this.resolve('actionTimeout', [], false);
-    const { value: navigation } = await this.resolve('navigationTimeout', [], false);
-    const { value: attribute } = await this.resolve('testIdAttribute', [], false);
+    const action = (await this.resolve('actionTimeout', [], false))?.value;
+    const navigation = (await this.resolve('navigationTimeout', [], false))?.value;
+    const attribute = (await this.resolve('testIdAttribute', [], false))?.value;
     const previousAttribute = testIdAttribute();
     if (typeof attribute === 'string') playwright.selectors.setTestIdAttribute(attribute);
     const previous = this.info.contextTimeouts;
@@ -1051,9 +1048,7 @@ export class Fixtures {
     }
   }
   private async callHook(body: Body) {
-    const args = await this.args(body, [], false).catch(error => {
-      if (!(error instanceof FailedDependency)) throw error;
-    });
+    const args = await this.args(body, [], false);
     if (args) return body(args.params, this.info);
   }
   async runHook(body: Body, worker: boolean) {

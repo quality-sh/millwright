@@ -75,6 +75,9 @@ function failures(groups: Map<string, Test[]>) {
         if (r.retry) {
           console.log(`    Retry #${r.retry} ${'─'.repeat(10)}\n`);
         }
+        if (r.status === 'passed' && t.expectedStatus === 'failed') {
+          console.log('    Expected to fail, but passed.\n');
+        }
         for (const error of r.errors) {
           console.log(`    ${formatted(error)}\n`);
         }

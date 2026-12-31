@@ -443,6 +443,19 @@ test('output retention is bounded without losing the next test and line retries 
   assert.deepEqual(report.suites[0].specs[1].tests[0].results[0].stdout, [{ text: 'next\n' }]);
 });
 
+test('unexpected passes have a terminal explanation without a fabricated exception', t => {
+  const p = project(t);
+  p.write('a.spec.ts', `import {test} from '@playwright/test';test.fail('unexpected',()=>{});`);
+  const r = p.run(['--reporter=list']);
+  assert.equal(r.status,1);
+  assert.match(r.stdout,/\n    Expected to fail, but passed\.\n/);
+  const json = p.run(['--reporter=json']);
+  assert.equal(json.status,1);
+  const [result] = read(json.stdout).results;
+  assert.equal(result.status,'passed');
+  assert.deepEqual(result.errors,[]);
+});
+
 test('an exit during afterAll reports the worker exit code on the active test', t => {
   const p = project(t);
   p.write('a.spec.js', `import {test} from '@playwright/test';

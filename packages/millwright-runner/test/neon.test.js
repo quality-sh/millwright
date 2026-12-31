@@ -646,7 +646,9 @@ test('fixture scanner, output directory, duplicate titles, expected failure and 
     ],
   );
   assert.equal(results[0].status, 'passed', JSON.stringify(results));
-  assert.match(results[1].errors[0].message, /Expected to fail/);
+  assert.equal(results[1].status,'passed');
+  assert.deepEqual(results[1].errors,[]);
+  assert.equal(suites[0].suites[1].specs[0].tests[0].status,'unexpected');
 });
 test('zero-argument screenshots, options, animation stability, file ARIA and poll toBeOK', (t) => {
   const { run, cwd } = project(

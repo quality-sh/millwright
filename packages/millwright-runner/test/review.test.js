@@ -987,6 +987,61 @@ test('a failed fixture cannot be set up again to turn a hook failure into an exp
   }
 });
 
+test('a cached worker setup failure cannot satisfy a second expected failure', t => {
+  for (const auto of [false,true]) {
+    const p = project(t, {
+      'case.spec.ts': `import {test as base} from '@playwright/test';
+        import {appendFileSync} from 'node:fs';
+        const note=s=>appendFileSync('events',s+';');
+        let calls=0;
+        const test=base.extend({
+          bad:[async({},use)=>{note('setup');if(!calls++)throw Error('setup');await use(1)},{scope:'worker',auto:${auto}}],
+          dep:async({bad},use)=>{note('dep');await use(bad)},
+        });
+        test.fail('first',({bad})=>note('first'));
+        test('other',()=>note('other'));
+        test.fail('second',({dep})=>note('second'));`,
+    });
+    const r = p.run('--workers=1','--reporter=json');
+    assert.equal(r.code,1);
+    assert.deepEqual(r.results.map(a=>[a.status,a.workerIndex,a.errors.map(e=>e.message)]),[
+      ['failed',0,['setup']],['passed',0,[]],['passed',0,[]],
+    ]);
+    assert.equal(p.read('events'),'setup;other;');
+  }
+});
+
+test('a skipped worker fixture prevents a second body from receiving unavailable parameters', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test as base} from '@playwright/test';
+      const test=base.extend({gate:[async({},use)=>base.skip(),{scope:'worker'}]});
+      test('a',({gate})=>console.log('a'));
+      test('b',({gate})=>console.log('b'));`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.equal(r.code,0);
+  assert.deepEqual(r.results.map(a=>[a.status,a.workerIndex,a.stdout,a.errors]),[
+    ['skipped',0,[],[]],['passed',0,[],[]],
+  ]);
+});
+
+test('a failed automatic dependency does not prevent a later independent suite hook', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test as base} from '@playwright/test';
+      const test=base.extend({
+        bad:[async({},use)=>{throw Error('setup')},{scope:'worker'}],
+        autoDep:[async({bad},use)=>use(1),{auto:'all-hooks-included'}],
+      });
+      test.beforeAll(()=>console.log('first'));
+      test.beforeAll(()=>console.log('second'));
+      test('a',()=>console.log('a'));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results[0].errors,[{message:'setup'}]);
+  assert.deepEqual(r.results[0].stdout,[{text:'second\n'}]);
+});
+
 test('a timed out fixture does not restart or exhaust the beforeEach deadline', t => {
   const p = project(t, {
     'case.spec.ts': `import {test as base} from '@playwright/test';

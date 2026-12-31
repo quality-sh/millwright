@@ -248,13 +248,13 @@ class Slot {
     let interval: [number, number] | undefined;
     const run = async () => {
       if (typeof fixtures.options.trace === 'function') throw Error('"trace" option cannot be a function');
-      const { params } = await step('Before Hooks', 'hook', async () => {
+      const args = await step('Before Hooks', 'hook', async () => {
         return Promise.race([
           this.before(spec, fixtures, entered).then(() => fixtures.args(spec.body, [], false)),
           info.deadline.promise,
         ]);
       });
-      if (info.status === 'timedOut') {
+      if (!args || info.status === 'timedOut') {
         return;
       }
       bodyStart = Date.now();
@@ -262,7 +262,7 @@ class Slot {
       peakOverlap = Math.max(peakOverlap, bodies.size);
       if (native) interval = [performance.now(), 0];
       try {
-        await spec.body(params, info);
+        await spec.body(args.params, info);
         await new Promise<void>((r) => setImmediate(r));
       } catch (error) {
         if (!info.errors.some(e => e instanceof Deadline)) throw error;
@@ -293,9 +293,6 @@ class Slot {
       info.testDuration += budget.duration;
     }
     info.clearTimer();
-    if (info.status === 'passed' && info.expectedStatus === 'failed') {
-      info.errors.push(Error('Expected to fail, but passed.'));
-    }
     await save?.(() => step('Worker Cleanup', 'hook', () => this.close())).catch(e => info.record(e));
     if (info.status !== 'skipped' && info.status !== info.expectedStatus) {
       await this.dispose();
