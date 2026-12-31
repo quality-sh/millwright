@@ -1,6 +1,7 @@
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, closeSync, constants, fstatSync, openSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import type { BrowserServer } from 'playwright-core';
+import { checkPath } from './dsl.ts';
 
 type Stop = 'last-client' | 'shutdown' | 'proxy-exit' | 'startup-error';
 const failure = /unsupported CBOR token [0-9a-f]{1,2}|unsupported CBOR head|invalid CRDTP (?:string|envelope)|oversized CDP frame|truncated CDP item|invalid envelope payload|trailing envelope data|trailing bytes|expected CBOR byte string|recursion limit exceeded|lone leading surrogate|unexpected end of hex escape|broken pipe|connection reset by peer|failed to fill whole buffer/i;
@@ -15,31 +16,50 @@ function diagnostic(line: string) {
   if (line.includes('panicked at')) return { event: 'panic' };
 }
 
-export function browserLifetime(server: BrowserServer) {
-  const path = process.env.MW_BROWSER_EVENTS;
-  if (!path) return (_reason: Stop) => server.kill();
+function append(path: string, record: object) {
+  checkPath(path);
+  const flags = constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  const fd = openSync(path, flags, 0o600);
+  try {
+    if (fstatSync(fd).isFile()) appendFileSync(fd, JSON.stringify(record) + '\n');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function browserLifetime(server: BrowserServer, path = process.env.MW_BROWSER_EVENTS) {
   const child = server.process();
   let reason: Stop | 'unexpected' = 'unexpected';
+  let stopping: Promise<void> | undefined;
   const emit = (data: object) => {
+    if (!path) return;
     const record = { at: Date.now(), pid: child.pid, ...data };
     try {
-      appendFileSync(path, JSON.stringify(record) + '\n');
+      append(path, record);
     } catch {
       console.error('Cannot record browser lifecycle event');
     }
   };
-  emit({ event: 'ready' });
-  if (child.stderr) {
-    createInterface({ input: child.stderr }).on('line', line => {
+  const exited = () => child.exitCode !== null || child.signalCode !== null;
+  const exit = () => emit({ event: 'exit', code: child.exitCode, signal: child.signalCode, reason });
+  if (exited()) exit();
+  else if (path) {
+    emit({ event: 'ready' });
+    child.once('exit', exit);
+  }
+  if (path && child.stderr && !exited()) {
+    const lines = createInterface({ input: child.stderr });
+    child.once('close', () => lines.close());
+    lines.on('line', line => {
       const record = diagnostic(line);
       if (record) emit(record);
     });
   }
-  child.once('exit', (code, signal) => emit({ event: 'exit', code, signal, reason }));
   return (stop: Stop) => {
-    if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
-    if (reason === 'unexpected') reason = stop;
+    if (stopping) return stopping;
+    if (exited()) return Promise.resolve();
+    reason = stop;
     emit({ event: 'stop', reason });
-    return server.kill();
+    return (stopping = server.kill());
   };
 }

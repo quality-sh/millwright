@@ -92,6 +92,7 @@ fn spawn(format: Format, controlled: bool) -> Result<(Child, UnixStream)> {
     parent.set_nonblocking(true)?;
     let fd = child.as_raw_fd();
     let mut cmd = Command::new(process::chrome());
+    cmd.env_remove("MW_BROWSER_EVENTS");
     cmd.args(flags(env::args().skip(1), format, controlled))
         .kill_on_drop(true);
     process::isolate(&mut cmd);
@@ -187,17 +188,17 @@ async fn connect(format: Format, controlled: bool) -> Result<(Child, UnixStream)
     match probe(stream, format).await {
         Ok(stream) => Ok((child, stream)),
         Err(e) => {
-            stop(&mut child).await;
+            let _ = stop(&mut child).await;
             Err(e)
         }
     }
 }
-async fn stop(child: &mut Child) {
+async fn stop(child: &mut Child) -> std::io::Result<std::process::ExitStatus> {
     if let Some(pid) = child.id() {
         process::kill_group(pid);
-        let _ = child.kill().await;
+        let _ = child.start_kill();
     }
-    let _ = child.wait().await;
+    child.wait().await
 }
 async fn probe(stream: UnixStream, format: Format) -> Result<UnixStream> {
     let mut io = BufReader::new(stream);
@@ -265,15 +266,22 @@ pub async fn run() -> Result<()> {
         child.id().unwrap()
     );
     let pid = child.id().unwrap();
-    let result = tokio::select! {
-        status = child.wait() => status.map(|_| ()).map_err(Into::into),
-        result = relay_streams(io, input, out, format, factor, controlled, HIGH_WATER) => result,
+    let events = super::events::Events::start(pid);
+    let (result, status, relay_first) = tokio::select! {
+        status = child.wait() => {
+            process::kill_group(pid);
+            (Ok(()), status, false)
+        },
+        result = relay_streams(io, input, out, format, factor, controlled, HIGH_WATER) =>
+            (result, stop(&mut child).await, true),
     };
     if let Err(e) = &result {
         eprintln!("mw-cdp-shim: relay exited: {e:#}");
     }
-    process::kill_group(pid);
-    stop(&mut child).await;
+    let status = status?;
+    if let Some(events) = events {
+        events.exit(status, relay_first);
+    }
     result
 }
 const HIGH_WATER: usize = 128 * 1024 * 1024;

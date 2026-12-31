@@ -1,6 +1,7 @@
 mod pipe;
 pub use pipe::run;
 mod codec;
+mod events;
 mod paint;
 use codec::{decode, encode};
 use paint::BrowserBeginFrameScheduler;
