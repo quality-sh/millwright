@@ -9,6 +9,27 @@ from score import score
 
 
 class Strict(unittest.TestCase):
+    def test_workflow_rejects_missing_or_invalid_cells_after_collecting_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def run():
+                return subprocess.run(['python3', Path(__file__).with_name('score.py'), tmp],
+                                      capture_output=True, text=True)
+
+            for width in (16, 32, 64):
+                for arm in ('stock', 'isolated', 'packed', 'chromedriver', 'rust'):
+                    path = Path(tmp) / f'{width}-{arm}.json'
+                    row = dict(arm=arm, W=width, valid=True, tests_min=5, passed=width, total=width,
+                               peakOverlap=width, body_peak=width, memory_peak=123456, oom_kill=0)
+                    path.write_text(json.dumps(row))
+            self.assertEqual(run().returncode, 0)
+            path.write_text(json.dumps(row | dict(valid=False, tests_min=0, oom_kill=1)))
+            failed = run()
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn('123456', failed.stdout)
+            self.assertIn('0 valid tests/min', failed.stdout)
+            path.unlink()
+            self.assertNotEqual(run().returncode, 0)
+
     def test_reporter_preserves_disconnect_cause_and_secondary_error(self):
         root = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory() as tmp:

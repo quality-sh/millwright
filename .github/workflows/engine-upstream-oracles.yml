@@ -1,5 +1,11 @@
 name: Engine upstream oracles
 on:
+  pull_request:
+    paths:
+      - 'crates/millwright-engine/**'
+      - 'conformance/engine-oracles/**'
+      - '.github/workflows/engine-upstream-oracles.yml'
+      - 'Cargo.*'
   workflow_dispatch:
   push:
     branches: [exp/engine-upstream-oracles]

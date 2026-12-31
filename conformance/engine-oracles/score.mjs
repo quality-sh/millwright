@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import baseline from './baseline.json' with { type: 'json' }
 import { existsSync, readFileSync } from 'node:fs'
 import { stripVTControlCharacters } from 'node:util'
 
@@ -43,9 +45,13 @@ function compare() {
   const candidate = collect('candidate')
   assert.equal(oracle.size, 2716, 'Incomplete pinned suite')
   assert.equal(oracle.size, candidate.size)
+  const inventory = createHash('sha256').update([...candidate.keys()].sort().join('\n')).digest('hex')
+  assert.equal(inventory, baseline.inventory, 'Unexpected pinned browser inventory')
+  const lost = []
   const pairs = Array.from(oracle, ([id, a]) => {
     const b = candidate.get(id)
     assert.equal(a.name, b.name)
+    if (!passed(b) && (passed(a) || !baseline.gaps.includes(id))) lost.push(a.name)
     return { a, b }
   })
   for (const scope of ['page/', 'library/', '']) {
@@ -62,6 +68,7 @@ function compare() {
       console.log(a.name, a.status, '→', b.status, b.error || a.error)
     }
   }
+  assert.equal(lost.length, 0, `Lost live or pinned browser passes (run ${baseline.run}): ${lost.join(', ')}`)
 }
 
 function totals(rows) {

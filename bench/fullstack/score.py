@@ -1,6 +1,8 @@
 from collections import Counter
 import json
 from math import ceil
+from pathlib import Path
+import sys
 
 
 def expected_catalog(root, arm, catalog):
@@ -38,3 +40,30 @@ def score(rows, expected, width, seconds, exit_code, oom, verdict):
                 p50_ms=durations[ceil(.5 * len(durations))-1] if durations else None,
                 p95_ms=durations[ceil(.95 * len(durations))-1] if durations else None,
                 valid=valid, tests_min=60 * passed / seconds if valid else 0)
+
+
+def matrix(root):
+    valid = True
+    print('| W | Arm | Passed | Peak / body | Memory peak (bytes) | OOM kills | Valid tests/min |')
+    print('|---:|---|---:|---:|---:|---:|---:|')
+    for width in (16, 32, 64):
+        for arm in ('stock', 'isolated', 'packed', 'chromedriver', 'rust'):
+            path = root / f'{width}-{arm}.json'
+            if not path.exists():
+                print(f'| {width} | {arm} | Missing | — | — | — | 0 |')
+                valid = False
+                continue
+            r = json.loads(path.read_text())
+            passed = (r['valid'] is True and r['arm'] == arm and r['W'] == width
+                      and r['body_peak'] == r['peakOverlap'] == width and not r['oom_kill']
+                      and r['passed'] == r['total'] and r['tests_min'] > 0)
+            valid &= passed
+            print(f"| {width} | {arm} | {r['passed']}/{r['total']} | {r['peakOverlap']}/{r['body_peak']} "
+                  f"| {r['memory_peak']} | {r['oom_kill']} | {r['tests_min'] if passed else 0:.2f} |")
+    if not valid:
+        print('\nIncomplete or failed matrix: 0 valid tests/min.')
+    return valid
+
+
+if __name__ == '__main__':
+    sys.exit(not matrix(Path(sys.argv[1])))

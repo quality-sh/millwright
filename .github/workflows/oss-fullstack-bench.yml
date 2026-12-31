@@ -103,3 +103,7 @@ jobs:
           name: fullstack-${{ github.run_attempt }}
           path: /tmp/mw-results
           if-no-files-found: error
+      - name: Enforce strict full-stack results
+        if: always()
+        shell: bash
+        run: python3 -B bench/fullstack/score.py /tmp/mw-results | tee -a "$GITHUB_STEP_SUMMARY"

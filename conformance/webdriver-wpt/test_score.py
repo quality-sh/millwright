@@ -3,6 +3,13 @@ from score import outcome, compare
 
 
 class ScoreTest(unittest.TestCase):
+    def test_previous_rust_only_pass_is_protected(self):
+        import score
+        cases = {'a': 'fail', 'b': 'pass'}
+        self.assertEqual(compare({'a': 'fail', 'b': 'fail'}, cases), [])
+        self.assertEqual(score.regressions(cases, ['b']), ['a'])
+        self.assertEqual(score.regressions({'a':'pass', 'b':'pass'}, ['b']), [])
+
     def test_teardown_error_does_not_double_count(self):
         self.assertEqual(outcome({"setup": "passed", "call": "failed", "teardown": "failed"}), "error")
 
