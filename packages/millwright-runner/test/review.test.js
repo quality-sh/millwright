@@ -70,6 +70,57 @@ test('action and navigation deadlines follow each test across fixture and manual
   }
 });
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_artifact_scoping
+test('worker setup precedes separate timeout fixtures for modifiers, hooks and test bodies', t => {
+  const p = project(t, {
+    'a.spec.ts': `import {test as base} from '@playwright/test';
+      import {appendFileSync} from 'node:fs';
+      const log = s => appendFileSync('calls', s);
+      const test = base.extend({
+        pool:[async ({},use)=>{log('W'); await use(1); log('w');},{auto:true,scope:'worker'}],
+        actionTimeout:async ({},use)=>{log('['); await use(1000); log(']');},
+      });
+      test.describe('conditional', () => {
+        test.skip(({browserName})=>{log('guard'); return browserName==='chromium';});
+        test('conditional skip', ()=>log('unexpected'));
+      });
+      test.describe('suite', () => {
+        test.beforeAll(()=>log('before'));
+        test.afterAll(()=>log('after'));
+        test('real', ()=>log('body'));
+        test.skip('static skip', ()=>log('unexpected'));
+      });`,
+  });
+  const r = p.run('--reporter=json', '--workers=1');
+  assert.equal(r.code, 0, JSON.stringify(r.results));
+  assert.deepEqual(r.results.map(result => result.status), ['skipped', 'passed', 'skipped']);
+  assert.equal(p.read('calls'), 'W[guard][before][body][after]w');
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_artifact_scoping
+test('persistent contexts inherit configured action and navigation limits', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {use:{actionTimeout:12345,navigationTimeout:23456,trace:'on'}}`,
+    'a.spec.ts': `import {test} from '@playwright/test';
+      test('persistent',async({playwright})=>{
+        const ctx=await playwright.chromium.launchPersistentContext('');
+        try {
+          const page=await ctx.newPage();
+          await page.goto('data:text/html,<button>go</button>');
+          await page.getByText('go').click();
+        } finally {await ctx.close();}
+      });`,
+  });
+  const r = p.run('--reporter=json', '--workers=1');
+  assert.equal(r.code, 0, JSON.stringify(r.results));
+  const zip = entries(r.results[0].attachments.find(a => a.name === 'trace').path);
+  const calls = zip.get('0-trace.trace').toString().trim().split('\n').map(JSON.parse);
+  assert.equal(calls.find(e => e.method === 'goto').params.timeout, 23456);
+  assert.equal(calls.find(e => e.method === 'click').params.timeout, 12345);
+});
+
 test('an erased TypeScript import preserves config discovery, list mode and global hooks', t => {
   const p = project(t, {
     'package.json': '{}',

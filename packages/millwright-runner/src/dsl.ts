@@ -153,6 +153,7 @@ export class ActiveTest {
   expectedStatus: Status = 'passed';
   errors: Error[] = [];
   attachments: Attachment[] = [];
+  contextTimeouts?: { action: number; navigation: number };
   timeout = 0;
   started = Date.now();
   timer?: NodeJS.Timeout;

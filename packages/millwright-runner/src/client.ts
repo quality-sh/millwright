@@ -9,7 +9,7 @@ import {
   type BrowserType,
 } from 'playwright-core';
 import { active, info } from './dsl.ts';
-import { protect, checkOptions } from './isolation.ts';
+import { applyTimeouts, observe, protect, checkOptions } from './isolation.ts';
 import { numeric, type Launch } from './engine.ts';
 const roots = numeric('--roots', 1);
 function launch(options: Launch['options'], key?: string) {
@@ -74,12 +74,20 @@ function browserType(type: BrowserType) {
           return { wsEndpoint: () => endpoint, close, kill: close };
         };
       }
+      if (key === 'launchPersistentContext') {
+        return async (...args: Parameters<BrowserType['launchPersistentContext']>) => {
+          args.forEach(checkOptions);
+          const context = protect(await target.launchPersistentContext(...args));
+          const owner = active.getStore();
+          if (owner) {
+            applyTimeouts(context, owner);
+            await observe.get(owner)?.(context);
+          }
+          return context;
+        };
+      }
       const value = Reflect.get(target, key);
-      if (
-        ['launch', 'launchServer', 'launchPersistentContext', 'connect', 'connectOverCDP'].includes(
-          String(key),
-        )
-      ) {
+      if (['launch', 'launchServer', 'connect', 'connectOverCDP'].includes(String(key))) {
         return async (...args: unknown[]) => {
           args.forEach(checkOptions);
           const result = await Reflect.apply(value, target, args);

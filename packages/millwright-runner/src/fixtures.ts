@@ -9,7 +9,6 @@ import { request, type Browser, type BrowserContext, type Page, type BrowserCont
 import { parse } from 'acorn';
 import { resolve, relative } from 'node:path';
 import {
-  active,
   caller,
   tracking,
   step,
@@ -27,7 +26,7 @@ import {
 import { pool, firefox, webkit } from './client.ts';
 import { packed } from './engine.ts';
 import { isSharedContext, packedContext } from './packed.ts';
-import { applyTimeouts, contextTimeouts, validate, beforeClose, observe, tracingOwners } from './isolation.ts';
+import { applyTimeouts, validate, beforeClose, observe, tracingOwners } from './isolation.ts';
 const env = process.env;
 const common =
   'baseURL extraHTTPHeaders httpCredentials ignoreHTTPSErrors proxy storageState userAgent clientCertificates'.split(
@@ -332,7 +331,7 @@ function captureShot(mode: string | undefined, failed: boolean, retry: number) {
   return mode === 'on' || (failed && (mode === 'only-on-failure' || (mode === 'on-first-failure' && !retry)));
 }
 function browserAPI() {
-  const api = {
+  return {
     ...playwright,
     request: new Proxy(playwright.request, {
       get(target, key) {
@@ -340,20 +339,6 @@ function browserAPI() {
       },
     }),
   };
-  for (const key of ['chromium', 'firefox', 'webkit'] as const) {
-    api[key] = new Proxy(playwright[key], {
-      get(target, method) {
-        if (method !== 'launchPersistentContext') return Reflect.get(target, method);
-        return async (...args: Parameters<typeof target.launchPersistentContext>) => {
-          const context = await target.launchPersistentContext(...args);
-          const owner = active.getStore();
-          if (owner) await observe.get(owner)?.(context);
-          return context;
-        };
-      },
-    });
-  }
-  return api;
 }
 async function requestContext(options?: Parameters<typeof request.newContext>[0]) {
   const client = await step('Create request context', 'pw:api', () => playwright.request.newContext(options));
@@ -721,18 +706,23 @@ export class Fixtures {
   async configureTimeouts() {
     const action = await this.resolve('actionTimeout', [], false);
     const navigation = await this.resolve('navigationTimeout', [], false);
-    contextTimeouts.set(this.info, {
+    this.info.contextTimeouts = {
       action: typeof action === 'number' ? action : 0,
       navigation: typeof navigation === 'number' ? navigation : 0,
+    };
+  }
+  workerOnly(predicate: Body) {
+    return dependencies(predicate, false).every(name => {
+      const value = this.definitions.get(name)?.at(-1);
+      return tuple(value) && value[1].scope === 'worker';
     });
   }
-  async auto() {
-    for (const worker of [true, false]) {
-      for (const [name, stack] of this.definitions) {
-        const value = stack.at(-1);
-        if (tuple(value) && value[1].auto && (value[1].scope === 'worker') === worker) {
-          await this.resolve(name, [], false);
-        }
+  async auto(scope: 'worker' | 'test') {
+    if (scope === 'test') await this.configureTimeouts();
+    for (const [name, stack] of this.definitions) {
+      const value = stack.at(-1);
+      if (tuple(value) && value[1].auto && (value[1].scope ?? 'test') === scope) {
+        await this.resolve(name, [], false);
       }
     }
   }
@@ -748,16 +738,17 @@ export class Fixtures {
     }
   }
   async runHook(body: Body, worker: boolean) {
-    if (!worker) {
-      return void (await body(await this.args(body, [], false), this.info));
-    }
+    if (!worker) return body(await this.args(body, [], false), this.info);
     const hooks = new Fixtures(this.worker, this.info, new Map(), this.options);
     hooks.definitions = this.definitions;
     hooks.sites = this.sites;
+    const previous = this.info.contextTimeouts;
     try {
-      await body(await hooks.args(body, [], false), this.info);
+      await hooks.configureTimeouts();
+      return await body(await hooks.args(body, [], false), this.info);
     } finally {
       await hooks.local.close(this.info);
+      this.info.contextTimeouts = previous;
     }
   }
 }

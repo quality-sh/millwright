@@ -106,17 +106,20 @@ class Slot {
   opened = new Set<Suite>();
   skipped = new Set<Suite>();
   blocked?: number[];
-  async before(spec: Spec, fixtures: Fixtures, entered: Suite[]) {
-    await fixtures.configureTimeouts();
+  async conditions(spec: Spec, fixtures: Fixtures, worker: boolean) {
     for (const suite of spec.suites) {
       for (const { predicate, apply } of suite.conditions) {
-        if (await predicate(await fixtures.args(predicate, [], false), fixtures.info)) {
-          apply();
-        }
+        if (fixtures.workerOnly(predicate) !== worker) continue;
+        if (await fixtures.runHook(predicate, worker)) apply();
       }
     }
+  }
+  async before(spec: Spec, fixtures: Fixtures, entered: Suite[]) {
+    await fixtures.auto('worker');
+    await this.conditions(spec, fixtures, true);
     await this.open(spec, fixtures);
-    await fixtures.auto();
+    await fixtures.auto('test');
+    await this.conditions(spec, fixtures, false);
     for (const suite of spec.suites) {
       entered.unshift(suite);
       for (const fn of suite.beforeEach) {

@@ -90,9 +90,8 @@ function eventArgs(method: string, event: unknown, args: unknown[]) {
   return args;
 }
 const owners = new WeakMap<object, number>();
-export const contextTimeouts = new WeakMap<ActiveTest, { action: number; navigation: number }>();
 export function applyTimeouts(context: BrowserContext, owner: ActiveTest) {
-  const limits = contextTimeouts.get(owner);
+  const limits = owner.contextTimeouts;
   if (!limits) return;
   context.setDefaultTimeout(limits.action);
   context.setDefaultNavigationTimeout(limits.navigation);
