@@ -136,6 +136,37 @@ test('dependency discovery does not recheck raw array values for settings', t =>
   assert.equal(r.code,0,JSON.stringify(r.errors));
 });
 
+test('explicit option conflicts fail collection at the overriding declaration', t => {
+  for (const [base, override, previous] of [
+    ['[1,{option:true}]','[2,{option:false}]',true],
+    ['1','[2,{option:true}]',false],
+  ]) {
+    const p = project(t, {
+      'case.spec.js': `import {test as base} from '@playwright/test';
+const first=base.extend({item:${base}});
+const test=first.extend({item:${override}});
+test('unused',()=>{});`,
+    });
+    const r = p.run('--reporter=json');
+    assert.deepEqual(r.results,[]);
+    assert.deepEqual(r.errors.map(e=>e.message),[
+      `Fixture "item" has already been registered as a { option: ${previous} } fixture defined in case.spec.js:2:18.`,
+    ]);
+    assert.equal(r.errors[0].location.line,3);
+  }
+});
+
+test('an explicit non-option cannot replace a built-in worker option', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test as base} from '@playwright/test';
+      const test=base.extend({headless:[async({},use)=>use(true),{scope:'worker',option:false}]});
+      test('unused',()=>{});`,
+  });
+  const r = p.run('--reporter=json');
+  assert.deepEqual(r.results,[]);
+  assert.match(r.errors[0].message,/Fixture "headless" has already been registered as a \{ option: true \} fixture/);
+});
+
 test('context reuse overrides inherit their worker scope', t => {
   const p = project(t, {
     'case.spec.js': `import {test as base,expect} from '@playwright/test';

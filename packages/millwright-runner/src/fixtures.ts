@@ -536,8 +536,17 @@ type Registration = {
   base?: Registration;
   boxed: boolean;
   worker: boolean;
+  option: boolean;
   deps: string[];
 };
+function registrationLocation({site}: Registration) {
+  return site ? `${relative(process.cwd(),site.file)}:${site.line}:${site.column}` : '<builtin>';
+}
+function registrationSettings(base: Registration | undefined, flags: Flags | undefined) {
+  const worker = flags?.scope === undefined ? !!base?.worker : flags.scope === 'worker';
+  const option = flags ? !!flags.option : !!base?.option;
+  return { worker, option, boxed: !!flags?.box };
+}
 function fixtureDependencies(fn: Function, key?: string) {
   const context = key === 'context:0';
   const request = key === 'request:0';
@@ -561,8 +570,9 @@ function builtinDependencies(name: string, def: unknown) {
 }
 const builtinPool = new Map<string, Registration>();
 for (const [name, def] of builtinDefinitions) {
-  const boxed = name === 'playwright' || (tuple(def) && !!(def[1].option || def[1].box));
-  builtinPool.set(name, { name, boxed, worker: workerFixture(name, def), deps: builtinDependencies(name, def) });
+  const option = tuple(def) && !!def[1].option;
+  const boxed = name === 'playwright' || option || (tuple(def) && !!def[1].box);
+  builtinPool.set(name, { name, option, boxed, worker: workerFixture(name, def), deps: builtinDependencies(name, def) });
 }
 function fixtureCycles(pool: Map<string, Registration>, report: (message: string, site: FixtureSite) => void) {
   const path: Registration[] = [];
@@ -570,9 +580,6 @@ function fixtureCycles(pool: Map<string, Registration>, report: (message: string
   const visited = new Set<Registration>();
   const roots = [...pool.keys()].sort().map(name => pool.get(name)!);
   let failed = false;
-  function location({site}: Registration) {
-    return site ? `${relative(process.cwd(),site.file)}:${site.line}:${site.column}` : '<builtin>';
-  }
   function cycleAt(start: number, showBoxed: boolean) {
     const cycle = path.slice(start);
     const visible = cycle.filter(r => !r.boxed);
@@ -580,7 +587,7 @@ function fixtureCycles(pool: Map<string, Registration>, report: (message: string
     const site = cycle.find(r => r.site)?.site;
     if (!site) return;
     const names = chain.map(r => `"${r.name}"`).join(' -> ');
-    report(`Fixtures ${names} form a dependency cycle: ${chain.map(location).join(' -> ')}`, site);
+    report(`Fixtures ${names} form a dependency cycle: ${chain.map(registrationLocation).join(' -> ')}`, site);
     failed = true;
   }
   function visit(node: Registration, showBoxed: boolean) {
@@ -593,7 +600,7 @@ function fixtureCycles(pool: Map<string, Registration>, report: (message: string
       const dep = name === node.name ? node.base : pool.get(name);
       if (!dep) continue;
       if (node.worker && !dep.worker && node.site) {
-        report(`worker fixture "${node.name}" cannot depend on a test fixture "${name}" defined in ${location(dep)}.`, node.site);
+        report(`worker fixture "${node.name}" cannot depend on a test fixture "${name}" defined in ${registrationLocation(dep)}.`, node.site);
         failed = true;
       } else visit(dep, showBoxed);
     }
@@ -635,9 +642,12 @@ export function parameterErrors(files: Map<string, Spec[]>) {
   function register(pool: Map<string, Registration>, name: string, def: unknown, site: FixtureSite) {
     const base = pool.get(name);
     const [fn, flags] = tuple(def) ? def : [def] as const;
-    const worker = flags?.scope === undefined ? base?.worker ?? false : flags.scope === 'worker';
-    const boxed = !!flags?.box;
-    pool.set(name, {name, site, base, worker, boxed, deps: factory(fn) ? parameters(fn, site) : []});
+    const settings = registrationSettings(base, flags);
+    if (base && settings.worker === base.worker && flags?.option !== undefined && flags.option !== base.option) {
+      report(`Fixture "${name}" has already been registered as a { option: ${base.option} } fixture defined in ${registrationLocation(base)}.`, site);
+      return;
+    }
+    pool.set(name, {name, site, base, ...settings, deps: factory(fn) ? parameters(fn, site) : []});
   }
   function extendPool(parent: Map<string, Registration>, layers: FixtureList, fallback: FixtureSite) {
     const pool = new Map(parent);
