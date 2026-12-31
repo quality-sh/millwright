@@ -462,6 +462,27 @@ test('unexpected passes have a terminal explanation without a fabricated excepti
   assert.match(xml.stdout,/<failure [^>]*type="FAILURE">[\s\S]*Expected to fail, but passed\.[\s\S]*<\/failure>/);
 });
 
+test('stackless exceptions retain their names and colon-prefixed messages in JUnit and JSON', t => {
+  const p = project(t);
+  p.write('a.spec.ts', `import {test} from '@playwright/test';
+    for (const kind of [Error, TypeError]) test(kind.name,()=>{
+      const e=new kind('Database: unavailable');
+      if (kind === Error) delete e.stack;
+      else e.stack='';
+      throw e;
+    });`);
+  const r = p.run(['--workers=1', '--reporter=junit,json'], { PLAYWRIGHT_JSON_OUTPUT_NAME: 'run.json' });
+  assert.equal(r.status, 1);
+  assert.deepEqual(r.stdout.match(/<error [^>]*>/g), [
+    '<error message="Database: unavailable" type="Error">',
+    '<error message="Database: unavailable" type="TypeError">',
+  ]);
+  assert.deepEqual(read(p.read('run.json')).results.map(a=>a.error), ['Error','TypeError'].map(name=>{
+    const message = `${name}: Database: unavailable`;
+    return { message, stack: message };
+  }));
+});
+
 test('JUnit classifies a retry by the first reported error even if it ends in an unexpected pass', t => {
   const p = project(t);
   p.write('a.spec.ts', `import {test} from '@playwright/test';
