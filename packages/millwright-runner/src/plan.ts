@@ -85,7 +85,12 @@ type Project = Partial<Settings> & {
   testIgnore?: Pattern | Pattern[];
   dependencies?: string[];
   teardown?: string;
-  expect?: { timeout?: number; toPass?: { timeout?: number; intervals?: number[] } };
+  expect?: {
+    timeout?: number;
+    toPass?: { timeout?: number; intervals?: number[] };
+    toHaveScreenshot?: { pathTemplate?: string };
+    toMatchAriaSnapshot?: { pathTemplate?: string };
+  };
 };
 type Config = Project &
   Pick<Plan, 'webServer' | 'preserveOutput'> & {
@@ -844,6 +849,8 @@ function snapshotSettings(project: Project, root: string) {
   return {
     ignoreSnapshots: !!(project.ignoreSnapshots || v['ignore-snapshots']),
     snapshotPathTemplate: project.snapshotPathTemplate,
+    screenshotTemplate: project.expect?.toHaveScreenshot?.pathTemplate,
+    ariaTemplate: project.expect?.toMatchAriaSnapshot?.pathTemplate,
     snapshotDir: resolve(root, project.snapshotDir ?? project.testDir ?? '.'),
     toPass: project.expect?.toPass,
   };

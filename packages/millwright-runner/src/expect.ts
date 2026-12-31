@@ -15,16 +15,6 @@ type Matcher = { isNot: boolean };
 function ignored(matcher: Matcher) {
   return { pass: !matcher.isNot, message: () => '' };
 }
-const counters = new WeakMap<ActiveTest, number>();
-function autoName(ext: string) {
-  const test = info();
-  const n = (counters.get(test) ?? 0) + 1;
-  counters.set(test, n);
-  return `${test.titlePath
-    .slice(2)
-    .join('-')
-    .replace(/[^\w-]/g, '-')}-${n}.${ext}`;
-}
 async function atomic(path: string, data: string | Buffer) {
   const tmp = path + '.' + randomUUID();
   try {
@@ -34,11 +24,11 @@ async function atomic(path: string, data: string | Buffer) {
     await rm(tmp, { force: true });
   }
 }
-function snapshot(this: Matcher, value: string | Buffer, name = autoName(typeof value === 'string' ? 'txt' : 'bin')) {
+function snapshot(this: Matcher, value: string | Buffer, name?: string | string[]) {
   if (info().project.ignoreSnapshots) {
     return ignored(this);
   }
-  const path = info().snapshotPath(name);
+  const { path, actual } = info().resolveSnapshot('snapshot', name, true, typeof value === 'string' ? '.txt' : '.bin');
   if (update && !this.isNot) {
     const tmp = path + '.' + randomUUID();
     try {
@@ -55,12 +45,12 @@ function snapshot(this: Matcher, value: string | Buffer, name = autoName(typeof 
     pass = false;
   }
   if (!pass) {
-    writeFileSync(info().outputPath('actual', name), value);
+    writeFileSync(info().outputPath('actual', actual), value);
   }
   return { pass, message: () => `Snapshot ${path} ${pass ? 'matched' : 'did not match'}` };
 }
 type Shot = NonNullable<Parameters<Page['screenshot']>[0]> & {
-  name?: string;
+  name?: string | string[];
   maxDiffPixels?: number;
   maxDiffPixelRatio?: number;
   threshold?: number;
@@ -96,23 +86,23 @@ function compare(a: PNG, b: PNG, options: Shot) {
     pixels <= Math.min(options.maxDiffPixels ?? (ratio === undefined ? 0 : Infinity), (ratio ?? 1) * width * height)
   );
 }
-function shotOptions(input: string | Shot, opts: Shot) {
-  return typeof input === 'string' ? { ...opts, name: input } : input;
+function shotOptions(input: string | string[] | Shot, opts: Shot) {
+  return typeof input === 'string' || Array.isArray(input) ? { ...opts, name: input } : input;
 }
 function announce(expected: unknown, path: string) {
   if (!expected) {
     console.log(`A snapshot doesn't exist at ${path}, writing actual`);
   }
 }
-async function screenshot(this: Matcher, target: Page | Locator, input: string | Shot = {}, opts: Shot = {}) {
+async function screenshot(this: Matcher, target: Page | Locator, input: string | string[] | Shot = {}, opts: Shot = {}) {
   if (info().project.ignoreSnapshots) {
     return ignored(this);
   }
   const negative = this.isNot;
   const write = update && !negative;
   const options = shotOptions(input, opts);
-  const { name = autoName('png'), maxDiffPixels, maxDiffPixelRatio, threshold, ...capture } = options;
-  const path = info().snapshotPath(name);
+  const { name, maxDiffPixels, maxDiffPixelRatio, threshold, ...capture } = options;
+  const { path, actual } = info().resolveSnapshot('screenshot', name);
   const expected = await readFile(path).then(
     (data) => PNG.sync.read(data),
     () => undefined,
@@ -143,7 +133,7 @@ async function screenshot(this: Matcher, target: Page | Locator, input: string |
     await atomic(path, bytes);
   }
   if (!pass) {
-    await atomic(info().outputPath('actual', name), bytes);
+    await atomic(info().outputPath('actual', actual), bytes);
   }
   return { pass: pass !== negative, message: () => `Unexpected screenshot comparison: ${path}` };
 }
@@ -206,7 +196,7 @@ async function aria(
   if (info().project.ignoreSnapshots) {
     return ignored(this);
   }
-  const file = typeof input === 'object' && !(input instanceof RegExp) ? info().snapshotPath(input.name) : undefined;
+  const file = typeof input === 'object' && !(input instanceof RegExp) ? info().resolveSnapshot('aria', input.name).path : undefined;
   if (file && update && !this.isNot) {
     await atomic(file, await target.ariaSnapshot());
   }

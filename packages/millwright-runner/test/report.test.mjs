@@ -127,6 +127,85 @@ test('two entry files sharing a registration helper keep independent snapshot pa
   assert.equal(read(run.stdout).results.length,2);
 });
 
+test('snapshot paths distinguish project suffixes, kinds and segmented names', t => {
+  const p = project(t);
+  p.write('playwright.config.ts',`export default {projects:[{name:'Web Kit'}]};`);
+  p.write('case.spec.ts',`import {test} from '@playwright/test';
+    import {writeFileSync} from 'node:fs';
+    import {relative} from 'node:path';
+    test.describe('a suite',()=>test('case',({},info)=>{
+      info.snapshotSuffix='suffix';
+      const path=(...args)=>relative(info.snapshotDir,info.snapshotPath(...args));
+      const paths=[path('bar.txt'),path('test','path','bar.txt'),path('dir/bar.txt'),
+        path(),path(),path('a.aria.yml',{kind:'aria'}),path('card.png',{kind:'screenshot'})];
+      info.snapshotSuffix='';
+      paths.push(path('bar.txt'));
+      writeFileSync('paths',JSON.stringify(paths));
+    }));`);
+  const run = p.run(['--reporter=json']);
+  assert.equal(run.status,0,run.stderr+JSON.stringify(read(run.stdout).results.map(r=>r.errors)));
+  assert.deepEqual(JSON.parse(p.read('paths')),[
+    'bar-Web-Kit-suffix.txt','test/path/bar-Web-Kit-suffix.txt','dir-bar-Web-Kit-suffix.txt',
+    'a-suite-case-1-Web-Kit-suffix.txt','a-suite-case-1-Web-Kit-suffix.txt',
+    'a.aria.yml','card-Web-Kit-suffix.png','bar-Web-Kit.txt',
+  ]);
+});
+
+test('snapshot kind templates override the project template and match the written baseline', t => {
+  const p = project(t);
+  p.write('playwright.config.ts',`export default {name:'web',snapshotPathTemplate:'all/{arg}{ext}',
+    expect:{toHaveScreenshot:{pathTemplate:'images/{arg}{ext}'},
+      toMatchAriaSnapshot:{pathTemplate:'aria/{arg}-{projectName}{ext}'}}};`);
+  p.write('case.spec.ts',`import {test,expect} from '@playwright/test';
+    import {writeFileSync} from 'node:fs';
+    import {relative} from 'node:path';
+    test('case',async({},info)=>{
+      const paths=[['text 1.txt'],['icon.png',{kind:'screenshot'}],['button.aria.yml',{kind:'aria'}]];
+      writeFileSync('paths',JSON.stringify(paths.map(args=>relative(process.cwd(),info.snapshotPath(...args)))));
+      expect('content').toMatchSnapshot('text 1.txt');
+      expect(info.snapshotPath()).toContain('case-1.txt');
+      expect('anonymous').toMatchSnapshot();
+      expect(info.snapshotPath()).toContain('case-2.txt');
+    });`);
+  const run = p.run(['--reporter=json','--update-snapshots']);
+  assert.equal(run.status,0,run.stderr+JSON.stringify(read(run.stdout).results.map(r=>r.errors)));
+  assert.deepEqual(JSON.parse(p.read('paths')),['all/text-1.txt','images/icon.png','aria/button-web.aria.yml']);
+  assert.equal(p.read('all/text-1.txt'),'content');
+  assert.equal(p.read('all/case-1.txt'),'anonymous');
+});
+
+test('screenshot and ARIA matchers write the paths previewed by testInfo', t => {
+  const p = project(t);
+  p.write('playwright.config.ts',`export default {expect:{
+    toHaveScreenshot:{pathTemplate:'shots/{arg}{ext}'},
+    toMatchAriaSnapshot:{pathTemplate:'aria/{arg}{ext}'}
+  }};`);
+  p.write('case.spec.ts',`import {test,expect} from '@playwright/test';
+    import {existsSync} from 'node:fs';
+    test('case',async({page},info)=>{
+      await page.setContent('<button>Ready</button>');
+      const image=info.snapshotPath('one_two','card.png',{kind:'screenshot'});
+      const tree=info.snapshotPath('one_two.aria.yml',{kind:'aria'});
+      await expect(page).toHaveScreenshot(['one_two','card.png']);
+      await expect(page.locator('body')).toMatchAriaSnapshot({name:'one_two.aria.yml'});
+      expect(existsSync(image)).toBe(true);
+      expect(existsSync(tree)).toBe(true);
+    });`);
+  const run = p.run(['--workers=1','--reporter=json','--update-snapshots']);
+  assert.equal(run.status,0,run.stderr+JSON.stringify(read(run.stdout).results.map(r=>r.errors)));
+  assert.match(p.read('aria/one-two.aria.yml'),/Ready/);
+  assert.ok(p.read('shots/one_two/card.png').includes('PNG'));
+});
+
+test('unknown snapshot kinds report the invalid kind', t => {
+  const p = project(t);
+  p.write('case.spec.ts',`import {test} from '@playwright/test';
+    test('invalid',({},info)=>{info.snapshotPath('foo',{kind:'bar'})});`);
+  const run = p.run(['--reporter=json']);
+  assert.equal(run.status,1);
+  assert.match(read(run.stdout).results[0].error.message,/testInfo\.snapshotPath: unknown kind "bar"/);
+});
+
 test('snapshot access works through a transparent testInfo proxy', t => {
   const p = project(t);
   p.write('case.spec.ts',`import {test} from '@playwright/test';
