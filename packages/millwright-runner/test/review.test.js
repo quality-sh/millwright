@@ -1350,6 +1350,40 @@ test('CommonJS entry imports are checked after file selection and before grep', 
   assert.equal(r.errors[0].message,'Error: test file "a.spec.cjs" should not import test file "b.spec.cjs"');
 });
 
+test('top-level TSX uses Playwright JSX values without a global React binding', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'case.spec.tsx':`import {test,expect} from '@playwright/test';
+      const node = <section id="info">Hello <b>world</b></section>;
+      test('element',()=>expect(node).toEqual({__pw_type:'jsx',type:'section',props:{
+        id:'info',children:['Hello ',{__pw_type:'jsx',type:'b',props:{children:'world'}}]
+      }}));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.equal(r.results.length,1);
+});
+
+test('required JSX fragments retain CommonJS exports and worker-local state', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'helper.jsx':`let counter=0;
+      module.exports={next:()=>++counter, render:()=> <><span>label</span></>};`,
+    'case.spec.js':`const {next,render}=require('./helper');
+      import {test,expect} from '@playwright/test';
+      const atLoad=next();
+      test('fragment',()=>{
+        expect(atLoad).toBe(1);
+        expect(render()).toEqual({__pw_type:'jsx',type:{__pw_jsx_fragment:true},props:{
+          children:{__pw_type:'jsx',type:'span',props:{children:'label'}}
+        }});
+      });`,
+  });
+  const r = p.run('--reporter=json','--workers=1');
+  assert.equal(r.code,0,JSON.stringify([r.errors,r.results]));
+  assert.equal(r.results.length,1);
+});
+
 test('stylesheet text in a comment preserves parse diagnostics in user source', t => {
   const p=project(t,{
     'package.json':'{}',

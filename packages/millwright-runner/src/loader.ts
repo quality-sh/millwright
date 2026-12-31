@@ -144,6 +144,7 @@ function modulePackage(file: string) {
 }
 const compiled = new Map<string, ReturnType<typeof transform>>();
 const loadedSources = new Set<string>();
+const nativeSources = new Set<string>();
 function typeOnly(ts: typeof import('typescript'), node: import('typescript').ImportDeclaration | import('typescript').ExportDeclaration) {
   const clause = ts.isImportDeclaration(node) ? node.importClause : node;
   if (!clause || clause.isTypeOnly) return !!clause;
@@ -198,10 +199,18 @@ function syntaxLocation(error: unknown) {
       typeof loc.line === 'number' && typeof loc.column === 'number')
     return { line: loc.line, column: loc.column };
 }
+function commonJSX(file: string, text: string) {
+  if (!commonPathBindings(file)) return false;
+  const ts: typeof import('typescript') = createRequire(import.meta.url)('typescript');
+  return !ts.isExternalModule(ts.createSourceFile(file, text, ts.ScriptTarget.Latest));
+}
 // @provenance rule: rule_mw_error_locations
-function compileSource(file: string, text: string, transforms: ('typescript' | 'jsx')[]) {
+function compileSource(file: string, text: string, transforms: ('typescript' | 'jsx' | 'imports')[]) {
   try {
-    return transpile(text, { transforms, disableESTransforms: true, filePath: file }).code;
+    return transpile(text, {
+      transforms, disableESTransforms: true, filePath: file, preserveDynamicImport: true,
+      jsxRuntime: 'automatic', jsxImportSource: 'playwright', production: true,
+    }).code;
   } catch (error) {
     const loc = syntaxLocation(error);
     if (loc && error instanceof SyntaxError) throw parseFailure(error, file, loc.line, Math.max(0, loc.column - 1));
@@ -228,9 +237,12 @@ function stripStylesheets(file: string, text: string) {
 function parseSource(file: string) {
   let text = readFileSync(file, 'utf8');
   loadedSources.add(file);
-  const transforms: ('typescript' | 'jsx')[] = [];
+  const transforms: ('typescript' | 'jsx' | 'imports')[] = [];
   if (/\.[cm]?tsx?$/.test(file)) transforms.push('typescript');
-  if (/\.[jt]sx$/.test(file)) transforms.push('jsx');
+  if (/\.[jt]sx$/.test(file)) {
+    transforms.push('jsx');
+    if (commonJSX(file, text)) transforms.push('imports');
+  }
   if (transforms.length) text = compileSource(file, text, transforms);
   const decorated = transforms.length > 0 && /(?:^|[;{}(,]|\bexport(?:\s+default)?)\s*@/m.test(text);
   if (decorated) {
@@ -240,10 +252,14 @@ function parseSource(file: string) {
     } }).outputText;
   }
   const parsed = syntax(text);
-  return { text: parsed?.esm ? stripStylesheets(file, text) : text, parsed, decorated };
+  return { text: parsed?.esm ? stripStylesheets(file, text) : text, parsed, decorated, common: transforms.includes('imports') };
 }
 function transform(file: string) {
-  const { text, parsed, decorated } = parseSource(file);
+  const { text, parsed, decorated, common } = parseSource(file);
+  if (common) {
+    nativeSources.add(file);
+    return { format: 'commonjs', source: text, shortCircuit: true };
+  }
   if (!parsed?.esm && !/\.(?:[jt]sx|mts)$/.test(file)) {
     const assigned = parsed?.assignment && file.endsWith('.ts');
     if (file.endsWith('.cts') || (file.endsWith('.ts') && !modulePackage(file))) {
@@ -408,7 +424,10 @@ export class CommonJS {
   }
 }
 export function needsNativeCache(file: string) {
-  return /\.[c]?ts$/.test(file) && localSource(file)?.format === 'commonjs';
+  return nativeEntry(file) || affected(file, nativeSources);
+}
+function nativeEntry(file: string) {
+  return /\.(?:cts|tsx?|jsx)$/.test(file) && localSource(file)?.format === 'commonjs';
 }
 const discoveryModules = new CommonJS();
 function importedCalls(file: string, text: string) {
@@ -448,7 +467,7 @@ export async function collect(file: string, worker: number, modules: CommonJS | 
   const root = new Suite();
   root.location.file = file;
   await collection.run({ file, suites: [root], specs }, async () => {
-    if (needsNativeCache(file)) {
+    if (nativeEntry(file)) {
       createRequire(file)(file);
     } else if (modules && commonJS(file)) {
       modules.load(file);
