@@ -160,12 +160,11 @@ const { values: v, positionals } = parseArgs({
 export const defaults = new Map<string, Use>();
 type Cleanup = { phase: 'global setup' | 'global teardown'; load: () => Promise<() => unknown> };
 const cleanups: Cleanup[] = [];
-export async function finish(report: (error: Error) => void, expired?: { timeout: number; begin: () => void }) {
+export async function finish(report: (error: Error) => void, expired?: number) {
   for (const { load, phase } of cleanups.splice(0).reverse()) {
     try {
-      if (expired) report(Error(`Timed out waiting ${expired.timeout / 1000}s for the teardown for ${phase} to run`));
+      if (expired) report(Error(`Timed out waiting ${expired / 1000}s for the teardown for ${phase} to run`));
       const run = await load();
-      expired?.begin();
       const done = Promise.resolve(run());
       if (!expired) {
         await done;

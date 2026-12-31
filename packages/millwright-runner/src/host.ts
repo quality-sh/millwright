@@ -389,8 +389,7 @@ async function handle(request: Request, seq: number): Promise<Reply> {
     slots.clear();
     if (request.kind === 'drain') return { kind: 'closed' };
     await pool.close();
-    const expired = request.expired ? { timeout: request.expired, begin: () => parentPort?.postMessage({ started: seq }) } : undefined;
-    await finish(unowned => parentPort?.postMessage({ unowned }), expired);
+    await finish(unowned => parentPort?.postMessage({ unowned }), request.expired);
     return { kind: 'closed' };
   }
   if (request.kind === 'attempt') return attempt(request.attempt, seq);

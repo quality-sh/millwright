@@ -972,6 +972,21 @@ test('a suspended teardown import after timeout does not invent a host error', t
   ]);
 });
 
+test('a starving teardown cannot claim a second global setup timeout', t => {
+  const p = project(t);
+  p.write('playwright.config.cjs', `module.exports={globalSetup:'./setup.cjs',globalTeardown:'./end.cjs'}`);
+  p.write('setup.cjs', `module.exports=()=>new Promise(()=>{})`);
+  p.write('end.cjs', `module.exports=async()=>{
+    require('node:fs').writeFileSync('entered',String(Date.now()));
+    while(true)await Promise.resolve();
+  }`);
+  p.write('case.spec.ts', `throw Error('collected after timeout')`);
+  const r = p.run(['--global-timeout=1500','--reporter=json']);
+  assert.equal(r.status,1);
+  assert.ok(Date.now()-Number(p.read('entered'))<1000);
+  assert.equal(JSON.parse(r.stdout).errors.length,2);
+});
+
 test('global timeout cancels retries and finishes reporters exactly once', (t) => {
   const p = project(t);
   p.write(

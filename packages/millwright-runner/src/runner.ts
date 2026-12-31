@@ -51,6 +51,7 @@ function flush() {
 }
 const inherited = new Map<string, NodeJS.ProcessEnv>();
 const produced = new Map<string, NodeJS.ProcessEnv>();
+const shutdownLimitMs = 500;
 type HostMessage =
   | { started: number }
   | { ownedOutput: string }
@@ -136,11 +137,8 @@ class Host {
         return;
       }
       const cutoff = Promise.withResolvers<void>();
-      watchdog = setTimeout(cutoff.resolve, 100);
-      const closed = this.call({ kind: 'close', expired }, () => {
-        clearTimeout(watchdog);
-        watchdog = setTimeout(cutoff.resolve, expired);
-      });
+      watchdog = setTimeout(cutoff.resolve, shutdownLimitMs);
+      const closed = this.call({ kind: 'close', expired });
       await Promise.race([closed, cutoff.promise]);
     } finally {
       clearTimeout(watchdog);
