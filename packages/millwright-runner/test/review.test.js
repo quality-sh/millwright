@@ -1039,6 +1039,32 @@ test('shared cleanup breaks phase ties in declaration order even for hoisted dep
   assert.deepEqual(r.results.map(t=>t.status),Array(4).fill('passed'));
 });
 
+for (const mode of ['restored','published','unchanged']) {
+  test(`dependent worker config and metadata reflect the ${mode} environment`, t => {
+    const p = project(t, {
+      'playwright.config.ts': `if(process.env.TEST_WORKER_INDEX==='1')process.env.AT_START='worker';
+        export default {projects:[{name:'seed'},{name:'consumer',dependencies:['seed'],
+          metadata:{value:process.env.TRANSFER}}]}`,
+      'case.spec.js': `import {test,expect} from '@playwright/test';
+        test('env',({},info)=>{
+          const mode='${mode}';
+          if(info.project.name==='seed'){
+            const original={...process.env};
+            if(mode!=='unchanged') process.env.TRANSFER='value';
+            if(mode==='restored') process.env=original;
+          } else {
+            const expected=mode==='published'?'value':undefined;
+            expect([info.project.metadata.value,process.env.TRANSFER,process.env.AT_START])
+              .toEqual([expected,expected,'worker']);
+          }
+        });`,
+    });
+    const r = p.run('--workers=1','--reporter=json');
+    assert.deepEqual(r.results.map(t=>t.status),['passed','passed']);
+    assert.deepEqual(r.config.projects.find(p=>p.name==='consumer').metadata,{});
+  });
+}
+
 test('a config write on first worker startup reaches dependent workers', t => {
   const p = project(t, {
     'playwright.config.ts': `if(process.env.TEST_WORKER_INDEX==='0') process.env.FIRST_VALUE='ready';

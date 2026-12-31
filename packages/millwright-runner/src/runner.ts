@@ -458,7 +458,7 @@ async function phases(plan: Plan, group: Parameters<typeof schedule>[1]) {
     });
     if (!groups.length) continue;
     separate = groups.some(g => g.isolated || g.workerKey !== groups[0].workerKey ||
-      producers.has(g.project) || Object.keys(inherited.get(g.project)!).length > 0);
+      producers.has(g.project) || g.envFrom.length > 0);
     const workers = process.env.MILLWRIGHT_COORDINATOR_URL ?
       Math.min(plan.workers, groups[0].workerLimit ?? plan.workers) : plan.workers;
     try {

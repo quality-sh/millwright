@@ -66,6 +66,7 @@ async function bounded(info: ActiveTest, task: () => Promise<void>) {
     clearTimeout(timer);
   }
 }
+const nativeEnv = process.env;
 let workerStart: NodeJS.ProcessEnv | undefined;
 class Slot {
   reported?: number;
@@ -106,9 +107,10 @@ class Slot {
   async dispose() {
     const start = workerStart;
     if (start && !exitedWorkers.has(this.env)) {
-      const keys = new Set([...Object.keys(start), ...Object.keys(this.env)]);
-      const changed = [...keys].filter(key => start[key] !== this.env[key]);
-      const produced = Object.fromEntries(changed.map(key => [key, this.env[key]]));
+      const current = process.env;
+      const keys = new Set([...Object.keys(start), ...Object.keys(current)]);
+      const changed = [...keys].filter(key => start[key] !== current[key]);
+      const produced = Object.fromEntries(changed.map(key => [key, current[key]]));
       if (changed.length) parentPort?.postMessage({ project: this.project, produced });
     }
     await this.close();
@@ -305,6 +307,7 @@ async function handle(request: Request): Promise<Reply> {
   }
   if (request.kind === 'prepare') {
     native = true;
+    process.env = nativeEnv;
     workerStart = { ...process.env };
     await registerTestIds();
     plan = await workerPlan();
@@ -323,7 +326,7 @@ async function handle(request: Request): Promise<Reply> {
 }
 async function attempt(task: Attempt): Promise<Reply> {
   const { id } = task;
-  id.project.repeatEach = plan.projects.find(p => p.id === id.project.id)!.repeatEach;
+  id.project = plan.projects.find(p => p.id === id.project.id)!;
   let slot = slots.get(id.parallelIndex);
   if (slot?.last?.workerIndex !== id.workerIndex) {
     await slot?.dispose();
