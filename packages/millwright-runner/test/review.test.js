@@ -905,6 +905,66 @@ test('exhausting shared teardown time skips dependent cleanup but preserves sepa
   assert.equal(p.read('seen'),'hung;own;');
 });
 
+test('suite hooks use the project timeout and report the declaration after a test changes its limit', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {timeout:200};`,
+    'case.spec.ts': `import {test} from '@playwright/test';
+test.describe('before',()=>{
+  test.describe.configure({timeout:600});
+  test.beforeAll(()=>new Promise(()=>{}));
+  test('first',()=>{});
+});
+test.describe('after',()=>{
+  test.afterAll(()=>new Promise(()=>{}));
+  test('second',()=>test.setTimeout(600));
+});`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results.map(a=>a.status),['timedOut','timedOut']);
+  for (const [index,kind] of ['beforeAll','afterAll'].entries()) {
+    const {error} = r.results[index];
+    assert.ok(error.message.includes(`"${kind}" hook timeout of 200ms exceeded.`),error.message);
+    assert.deepEqual(error.location,{file:resolve(p.cwd,'case.spec.ts'),line:index ? 8 : 4,column:8});
+  }
+});
+
+test('a worker fixture gets its own project deadline even inside a shorter test', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {timeout:300};`,
+    'case.spec.ts': `import {test as base} from '@playwright/test';
+const test=base.extend({item:[async({},use)=>new Promise(()=>{}),{scope:'worker'}]});
+test.describe.configure({timeout:100});
+test('worker',({item})=>{});`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,1);
+  const [a] = r.results;
+  assert.equal(a.status,'timedOut');
+  assert.match(a.error.message,/Fixture "item" timeout of 300ms exceeded during setup\./);
+  assert.equal(a.error.location.line,2);
+});
+
+test('time spent in suite hooks and independently timed fixtures is excluded from reported duration', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test as base} from '@playwright/test';
+const test=base.extend({item:[async({},use)=>new Promise(()=>{}),{timeout:400}]});
+test.describe('suite',()=>{
+  test.beforeAll(()=>{test.setTimeout(400);return new Promise(()=>{})});
+  test('first',()=>{});
+});
+test('second',({item})=>{});
+test('third',()=>{test.setTimeout(200);return new Promise(()=>{})});`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results.map(a=>a.status),['timedOut','timedOut','timedOut']);
+  const [hook,fixture,body] = r.results;
+  assert.ok(hook.duration < 300,hook.duration);
+  assert.ok(fixture.duration < 300,fixture.duration);
+  assert.ok(body.duration >= 190,body.duration);
+});
+
 test('shared teardown uses the larger project budget after the test shortens its timeout', t => {
   const p = project(t, {
     'case.spec.js': `import {test as base} from '@playwright/test';

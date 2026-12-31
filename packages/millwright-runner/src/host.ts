@@ -266,7 +266,7 @@ class Slot {
       bodyEnd = Date.now();
       bodies.delete(info);
       if (interval) interval[1] = performance.now();
-      info.clearTimer();
+      info.finishBody();
       const budget = info.beginTeardown();
       await step('After Hooks', 'hook', async () => {
         await budget.run(() => this.after(fixtures, entered, 'afterEach'), ms => info.timeoutMessage(ms))
@@ -274,6 +274,7 @@ class Slot {
         await fixtures.local.close(info);
         await this.finishSuites(info, fixtures, next);
       });
+      info.testDuration += budget.duration;
     }
     info.clearTimer();
     if (info.status === 'passed' && info.expectedStatus === 'failed') {
@@ -288,7 +289,7 @@ class Slot {
       blocked: this.blocked,
       status: info.status,
       startTime: new Date(info.started),
-      duration: info.duration,
+      duration: Math.floor(info.testDuration),
       bodyStart,
       bodyEnd,
       interval,

@@ -948,8 +948,9 @@ export class Fixtures {
     const previous = this.info.fixture;
     this.info.fixture = title;
     try {
-      if (flags.timeout === undefined) return await start();
-      return await this.info.independent(start, flags.timeout);
+      const timeout = flags.timeout ?? (scope === this.worker ? this.info.project.timeout : undefined);
+      if (timeout === undefined) return await start();
+      return await this.info.independent(start, timeout);
     } catch (e) {
       if (e instanceof Deadline) {
         e.message = `Fixture "${title}" timeout of ${e.limit}ms exceeded during setup.`;
@@ -1017,7 +1018,7 @@ export class Fixtures {
     const run = () => step(hook?.title ?? kind, 'hook', () => this.runHook(body, worker), hook?.location);
     this.info.hook = kind;
     try {
-      return await (worker ? this.info.independent(run, this.info.timeout) : run());
+      return await (worker ? this.info.independent(run, this.info.project.timeout, hook?.location) : run());
     } finally {
       this.info.hook = undefined;
     }
