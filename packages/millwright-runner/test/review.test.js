@@ -1080,6 +1080,24 @@ test('import syntax in CommonJS projects retains the entry and helper file globa
   assert.equal(r.code,0,JSON.stringify([r.errors,r.results[0]?.errors]));
 });
 
+test('unique output folders fit the byte limit even when sanitized names collide', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {projects:[{name:'p'.repeat(245)},{name:'界'.repeat(82)}]};`,
+    'case.spec.ts': `import {test} from '@playwright/test';
+      import {appendFileSync,writeFileSync} from 'node:fs';
+      for(const title of ['a_b','a-b'])test(title,({},info)=>{
+        const file=info.outputPath('owner');
+        writeFileSync(file,title);
+        appendFileSync('files',file+'\\n');
+      });`,
+  });
+  const r = p.run('--reporter=json','--workers=1');
+  assert.equal(r.code,0,JSON.stringify(r.results.map(result=>result.errors)));
+  const files = p.read('files').trim().split('\n');
+  assert.equal(new Set(files).size,4);
+  assert.deepEqual(files.map(p.read),['a_b','a-b','a_b','a-b']);
+});
+
 test('output directories retain Unicode and shorten the entry and title before adding worker suffixes', t => {
   const p = project(t, {
     'package.json':'{}',

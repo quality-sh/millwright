@@ -266,6 +266,21 @@ function workerFor(job: Group, parallelIndex: number) {
   indices.set(parallelIndex, { key: job.workerKey, index: workerIndex });
   return workerIndex;
 }
+function reserveOutput(root: string, name: string) {
+  const candidate = (suffix: string) => {
+    const stem = Buffer.byteLength(name + suffix) > 255 ? shortTitle(name, 80) : name;
+    return join(root, stem.toWellFormed() + suffix);
+  };
+  const base = candidate('');
+  let path = base;
+  while (outputs.has(path)) {
+    const count = (outputs.get(base) ?? 0) + 1;
+    outputs.set(base, count);
+    path = candidate(`-${count}`);
+  }
+  outputs.set(path, 0);
+  return path;
+}
 function identity(job: Group, i: number, parallelIndex: number, retry: number): Identity {
   const workerIndex = workerFor(job, parallelIndex);
   const { title, titlePath, tags, annotations, expectTimeout, location } = job.tests[i];
@@ -280,14 +295,6 @@ function identity(job: Group, i: number, parallelIndex: number, retry: number): 
   ]
     .filter(Boolean)
     .join('-');
-  const base = join(project.outputDir, name);
-  let outputDir = base;
-  while (outputs.has(outputDir)) {
-    const count = (outputs.get(base) ?? 0) + 1;
-    outputs.set(base, count);
-    outputDir = `${base}-${count}`;
-  }
-  outputs.set(outputDir, 0);
   return {
     testId: testId(job, job.tests[i]),
     reportSteps: reporter?.reportSteps,
@@ -304,7 +311,7 @@ function identity(job: Group, i: number, parallelIndex: number, retry: number): 
     retry,
     workerIndex,
     parallelIndex,
-    outputDir,
+    outputDir: reserveOutput(project.outputDir, name),
   };
 }
 function pendingTests(job: Group, first: number) {
