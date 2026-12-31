@@ -1238,6 +1238,18 @@ test('a prior run cannot authorize removing new source files in any project root
   }
 });
 
+test('an output override can run when the unselected nested root does not exist', t => {
+  const p = project(t, {
+    'playwright.config.ts':`export default {projects:[{name:'one'},{name:'two',outputDir:'out/two'}]};`,
+    'case.spec.ts':`import {test} from '@playwright/test';test('a',()=>{});`,
+  });
+  for (let i = 0; i < 2; ++i) {
+    const r = p.run('--reporter=json','--project=one','--output=out');
+    assert.equal(r.code,0,JSON.stringify(r.errors));
+    assert.equal(r.results.length,1);
+  }
+});
+
 test('a selected parent output directory cannot erase an unselected child', t => {
   const p = project(t, {
     'playwright.config.ts':`export default {projects:[
@@ -1249,6 +1261,9 @@ test('a selected parent output directory cannot erase an unselected child', t =>
   const r = p.run('--reporter=json','--project=one');
   assert.equal(r.code,1);
   assert.match(r.errors[0].message,/output.*project/i);
+  assert.equal(p.read('out/second/data.txt'),'other');
+  const override = p.run('--reporter=json','--project=one','--output=out');
+  assert.equal(override.code,1);
   assert.equal(p.read('out/second/data.txt'),'other');
 });
 

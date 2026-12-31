@@ -2,7 +2,7 @@ import { flags } from './flags.ts';
 import ignore from 'ignore';
 import type { Server } from './server.ts';
 import { defaultTerminal, defaultMatch } from './defaults.ts';
-import { existsSync, statSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, statSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { glob } from 'node:fs/promises';
@@ -887,9 +887,10 @@ async function clearOutput(config: Config, root: string, selected: Set<string>) 
     const testDir = resolve(root, project.testDir ?? config.testDir ?? '.');
     protectedPaths.push(testDir, resolve(root, project.snapshotDir ?? config.snapshotDir ?? testDir));
     const output = configuredOutput({ ...config, ...project }, root);
+    if (selected.has(output) || ![...selected].some(parent => output.startsWith(parent + sep))) continue;
     if (!selectedProject(project)) {
-      if (!selected.has(output)) protectedPaths.push(output);
-    } else if (v.output && output.startsWith(resolve(v.output) + sep)) {
+      if (lstatSync(output, { throwIfNoEntry: false })) protectedPaths.push(output);
+    } else if (v.output) {
       roots.add(output);
     }
   }
