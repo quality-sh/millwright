@@ -928,6 +928,61 @@ test('each repeat starts a fresh worker even on the same parallel slot', t => {
   assert.deepEqual(report.results.map(r => r.workerIndex), [0, 1]);
 });
 
+test('one failing cleanup cannot stop another project cleanup at max failures', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {maxFailures:1,projects:[
+      {name:'left',teardown:'first'}, {name:'right',teardown:'second'},
+      {name:'extra',teardown:'third'}, {name:'first'}, {name:'second'}, {name:'third'},
+    ]}`,
+    'case.test.ts': `import {test} from '@playwright/test';
+      test('run',({},info)=>{if(['first','second'].includes(info.project.name)) throw Error('cleanup')});`,
+  });
+  const r = p.run('--workers=2','--reporter=json');
+  assert.equal(r.code, 1);
+  assert.deepEqual(r.results.map(t => [t.project.name,t.status]), [
+    ['left','passed'],['right','passed'],['extra','passed'],['first','failed'],['second','failed'],['third','passed'],
+  ]);
+});
+
+test('disposal failures on reused slots are run errors and never fail the incoming test', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default { projects:[{name:'left'},{name:'right'}] }`,
+    'case.spec.ts': `import {test as base} from '@playwright/test';
+      import {AsyncResource} from 'node:async_hooks';
+      const external = new AsyncResource('external');
+      const test = base.extend({worker:[async ({},use,info)=>{
+        await use(1);
+        if(info.project.name==='left') external.runInAsyncScope(()=>process.exit(17));
+      },{scope:'worker'}]});
+      test('ok',({worker})=>{});`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.equal(r.code, 1);
+  assert.deepEqual(r.results.map(t => t.status), ['passed','passed']);
+  assert.match(r.errors[0].message, /Worker exited unexpectedly \(17\)/);
+});
+
+test('all worker fixtures finish before a dependent phase begins in a different runtime', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default { projects:[
+      {name:'seed',testMatch:'seed.spec.ts'},
+      {name:'consumer',testMatch:'use.spec.ts',dependencies:['seed'],repeatEach:2},
+    ]}`,
+    'seed.spec.ts': `import {test as base} from '@playwright/test';
+      import {writeFileSync} from 'node:fs';
+      const test = base.extend({worker:[async ({},use)=>{
+        await use(1);
+        writeFileSync('marker','ready');
+      },{scope:'worker'}]});
+      test('prepare',({worker})=>{});`,
+    'use.spec.ts': `import {test,expect} from '@playwright/test';
+      import {readFileSync} from 'node:fs';
+      test('consume',()=>expect(readFileSync('marker','utf8')).toBe('ready'));`,
+  });
+  const r = p.run('--workers=2','--reporter=json');
+  assert.deepEqual(r.results.map(t => t.status), ['passed','passed','passed']);
+});
+
 test('independent projects share slots while each respects its own worker limit', t => {
   const p = project(t, {
     'playwright.config.ts': `export default {workers:4, projects:[

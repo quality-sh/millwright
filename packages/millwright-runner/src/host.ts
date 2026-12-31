@@ -43,7 +43,7 @@ export type Outcome = {
   interval?: [number, number];
 };
 export type Request =
-  | { kind: 'discover' | 'close' | 'resume' | 'prepare' }
+  | { kind: 'discover' | 'close' | 'resume' | 'prepare' | 'drain' }
   | { kind: 'setup'; vars: NodeJS.ProcessEnv }
   | { kind: 'attempt'; attempt: Attempt };
 export type Reply = { kind: 'plan'; plan: Plan } | { kind: 'result'; outcome: Outcome } | { kind: 'closed' }
@@ -297,6 +297,8 @@ async function handle(request: Request): Promise<Reply> {
   }
   if (request.kind !== 'attempt') {
     await Promise.all([...slots.values()].map((s) => s.dispose()));
+    slots.clear();
+    if (request.kind === 'drain') return { kind: 'closed' };
     await pool.close();
     await finish();
     return { kind: 'closed' };

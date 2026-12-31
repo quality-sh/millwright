@@ -121,11 +121,15 @@ let host: Host;
 let environment: NodeJS.ProcessEnv;
 const isolated = new Map<number, { index: number; host: Host }>();
 let separate = false;
+function workerError(error: Error) {
+  hostErrors++;
+  receive(error);
+}
 async function executionHost({ parallelIndex, workerIndex }: Identity) {
   if (!separate) return host;
   const previous = isolated.get(parallelIndex);
   if (previous?.index === workerIndex && !previous.host.exited) return previous.host;
-  await previous?.host.close();
+  await previous?.host.close().catch(workerError);
   const next = new Host({
     ...environment, TEST_WORKER_INDEX: String(workerIndex), TEST_PARALLEL_INDEX: String(parallelIndex),
   });
@@ -145,8 +149,7 @@ async function closeWorkers() {
   isolated.clear();
   for (const result of results) {
     if (result.status === 'rejected') {
-      hostErrors++;
-      receive(result.reason);
+      workerError(result.reason);
     }
   }
 }
@@ -458,6 +461,7 @@ async function phases(plan: Plan, group: Parameters<typeof schedule>[1]) {
       }, telemetry);
     } finally {
       await closeWorkers();
+      if (!separate && !host.exited) await host.call({kind:'drain'}).catch(workerError);
     }
   }
 }

@@ -663,6 +663,29 @@ test('clock marker is configurable in the installed clock realm', { skip: !proce
     }
   }
 });
+test('project-limited dispatch preserves deferred retries across completion orderings', async () => {
+  for (const workers of [2, 3, 4]) {
+    for (let a = 0; a < 5; a++) {
+      for (let b = 0; b < 5; b++) {
+        const groups = ['A1','A2','B1'].map(key => ({key,project:key[0],workerLimit:1}));
+        const active = new Set();
+        const trace = [];
+        await schedule({ groups, workers, maxFailures: 0 }, async (job, slot, stop, defer) => {
+          const {project,key} = job;
+          assert.ok(!active.has(project));
+          active.add(project);
+          trace.push(key);
+          const turns = project === 'A' ? a : b;
+          for (let n = 0; n < turns; n++) await Promise.resolve();
+          if (key === 'A2') defer({...job,key:'retry'});
+          active.delete(project);
+          return 0;
+        });
+        assert.deepEqual(trace, ['A1','B1','A2','retry'], JSON.stringify({workers,a,b}));
+      }
+    }
+  }
+});
 test('coordinator waits for reclaim and stop does not schedule another job', async (t) => {
   const previous = process.env.MILLWRIGHT_COORDINATOR_URL;
   process.env.MILLWRIGHT_COORDINATOR_URL = 'https://coord.invalid/';

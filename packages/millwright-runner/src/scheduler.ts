@@ -139,8 +139,7 @@ class Queue {
   release(group: Group) {
     if (!this.url) this.running.set(group.project, this.running.get(group.project)! - 1);
   }
-  async claim() {
-    if (!this.url) return this.localClaim();
+  async remoteClaim() {
     while (!this.stopped) {
       const claim = await this.post<Claim>('claim', {
         runner_id: this.runner,
@@ -271,12 +270,12 @@ export async function schedule(
       let lease;
       claiming++;
       try {
-        lease = await queue.claim();
+        lease = queue.url ? await queue.remoteClaim() : queue.localClaim();
       } finally {
         claiming--;
       }
       if (!lease) {
-        if (!queue.url && (active > 0 || queue.groups.size)) {
+        if (!queue.url && active > 0) {
           await change.promise;
           continue;
         }
@@ -286,8 +285,8 @@ export async function schedule(
       }
       const { group, id } = lease;
       active++;
-      const count = await queue
-        .execute(group, id, async () => {
+      try {
+        const count = await queue.execute(group, id, async () => {
           const start = performance.now();
           await gate?.send('dispatch', { slot, job: group.key });
           try {
@@ -306,13 +305,13 @@ export async function schedule(
           } finally {
             await gate?.send('complete', { slot, duration_ms: performance.now() - start });
           }
-        })
-        .finally(() => {
-          active--;
         });
-      queue.release(group);
-      wake();
-      failures += count;
+        failures += count;
+      } finally {
+        active--;
+        queue.release(group);
+        wake();
+      }
       if (plan.maxFailures && failures >= plan.maxFailures) {
         queue.stopped = true;
         wake();
