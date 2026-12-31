@@ -542,6 +542,12 @@ function fixtureDependencies(fn: Function, key?: string) {
 }
 function builtinDependencies(name: string, def: unknown) {
   if (name === 'request') return ['playwright'];
+  if (name === 'context') return [
+    'browser', 'video', 'acceptDownloads', 'bypassCSP', 'clientCertificates', 'colorScheme', 'deviceScaleFactor',
+    'extraHTTPHeaders', 'hasTouch', 'geolocation', 'httpCredentials', 'ignoreHTTPSErrors', 'isMobile',
+    'javaScriptEnabled', 'locale', 'offline', 'permissions', 'proxy', 'storageState', 'viewport', 'timezoneId',
+    'userAgent', 'baseURL', 'contextOptions', 'serviceWorkers',
+  ];
   const value = fixtureValue(def);
   if (value === fromContext) return ['contextOptions'];
   if (value === fromLaunch) return ['launchOptions'];
