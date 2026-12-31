@@ -374,6 +374,7 @@ export class Suite {
   skip = false;
   fail = false;
   slow = false;
+  hooks: Body[] = [];
   beforeAll: Body[] = [];
   afterAll: Body[] = [];
   beforeEach: Body[] = [];
@@ -406,13 +407,16 @@ function readLayers(layers: FixtureLayer[], add: (key: string, value: unknown) =
   if (validate) validate(registrations());
   else for (const layer of registrations()) void layer;
 }
-export function overridesFor(spec: Spec, validate?: (layers: FixtureList) => void) {
+export function overridesFor(spec: Spec, validate?: (layers: FixtureList) => void, signature?: (fn: Body) => void) {
   if (spec.overrides) return spec.overrides;
   spec.register(validate);
   const entries: [string, unknown][] = [];
   for (const suite of spec.suites) {
-    if (!suite.useLayers.length) continue;
-    readLayers(suite.useLayers, (name,value) => entries.push([name,value]), validate);
+    if (suite.useLayers.length) readLayers(suite.useLayers, (name,value) => entries.push([name,value]), validate);
+    if (signature) {
+      for (const hook of suite.hooks) signature(hook);
+      for (const {predicate} of suite.conditions) signature(predicate);
+    }
   }
   return spec.overrides = Object.fromEntries(entries);
 }
@@ -513,6 +517,7 @@ function hook(kind: 'beforeEach' | 'afterEach' | 'beforeAll' | 'afterAll') {
     }
     hookInfo.set(body, { title: typeof name === 'string' ? name : `${kind} hook`, location: caller() });
     suite()[kind].push(body);
+    suite().hooks.push(body);
   };
 }
 function define(layers: FixtureLayer[]) {

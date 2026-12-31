@@ -27,6 +27,7 @@ export type Case = ReturnType<typeof metadata> & {
 export type Group = {
   workerKey: string;
   isolated: boolean;
+  hookBatch?: object;
   retry?: number;
   file: string;
   key: string;
@@ -334,12 +335,32 @@ function parallelized(project: Project, spec: Spec) {
 function prerequisite(project: Project) {
   return project.cleanup || project.dependency;
 }
+function batchHooks(groups: Group[], parallelism: number) {
+  const batches = Map.groupBy(groups, group => group.hookBatch ?? group);
+  return [...batches.values()].flatMap(batch => {
+    const first = batch[0];
+    if (!first.hookBatch) return batch;
+    const tests = batch.flatMap(group => group.tests);
+    const size = Math.ceil(tests.length / parallelism);
+    const result: Group[] = [];
+    for (let i = 0; i < tests.length; i += size)
+      result.push({ ...first, key: `${first.key}:hooks:${tests[i].index}`, tests: tests.slice(i, i + size) });
+    return result;
+  });
+}
+function groupedSelection(groups: Group[], config: Config) {
+  const total = v.shard ? Number(v.shard.split('/')[1]) : config.shard?.total;
+  const selected = shard(total && total > 0 ? batchHooks(groups, total) : groups, config);
+  return batchHooks(selected, workers(v.workers ?? config.workers ?? 1));
+}
 function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], focused: boolean, profile: (spec: Spec) => string) {
   const groups: Group[] = [];
+  const hooked: Group[] = [];
   const { id } = project;
   const isolated = needsNativeCache(file);
   const shared = new Map<string, Group>();
-  function group(index: number, workerKey: string) {
+  const batches = new Map<string, object>();
+  function group(index: number, workerKey: string, bucket = groups) {
     const g: Group = {
       workerKey,
       isolated,
@@ -352,8 +373,25 @@ function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], 
       repeat,
       dependencies: project.dependencies ?? [],
     };
-    groups.push(g);
+    bucket.push(g);
     return g;
+  }
+  function targetFor(spec: Spec, index: number) {
+    const workerKey = `${phase}:${repeat}:${profile(spec)}`;
+    const sequential = spec.suites.find(s => s.settings.mode === 'serial' || s.settings.mode === 'default');
+    if (parallelized(project, spec) && !sequential) {
+      const hooks = spec.suites.some(s => s.beforeAll.length || s.afterAll.length);
+      if (!hooks) return group(index, workerKey);
+      const target = group(index, workerKey, hooked);
+      target.hookBatch = batches.get(workerKey) ?? {};
+      batches.set(workerKey, target.hookBatch);
+      return target;
+    }
+    const suite = sequential && parallelized(project, spec) ? specs.findIndex(s => s.suites.includes(sequential)) : -1;
+    const key = `${workerKey}:${suite}`;
+    const target = shared.get(key) ?? group(index, workerKey);
+    shared.set(key, target);
+    return target;
   }
   for (const [index, spec] of specs.entries()) {
     const data = metadata(spec, file, project);
@@ -366,14 +404,10 @@ function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], 
     const config = settings(spec, project);
     const suite = spec.suites.find((s) => s.settings.mode === 'serial');
     const serial = suite ? specs.findIndex((s) => s.suites.includes(suite)) : -1;
-    const parallel = parallelized(project, spec);
-    const workerKey = `${phase}:${repeat}:${profile(spec)}`;
-    const key = `${workerKey}:${parallel ? serial : 'default'}`;
-    const target = shared.get(key) ?? group(index, workerKey);
-    if (!parallel || suite) shared.set(key, target);
+    const target = targetFor(spec, index);
     target.tests.push(testCase(index, spec, data, config, serial));
   }
-  return groups;
+  return groups.concat(hooked);
 }
 function identified(config: Config): IdentifiedProject[] {
   const used = new Set<string>();
@@ -689,7 +723,7 @@ async function collectPlan(config: Config, root: string) {
     throw Error('Focused tests forbidden');
   }
   const byWorker = Map.groupBy(selectJobs(jobs, initial, focused), group => group.workerKey);
-  const groups = shard([...byWorker.values()].flat(), config);
+  const groups = groupedSelection([...byWorker.values()].flat(), config);
   if (!groups.length && !v['pass-with-no-tests'] && !v['only-changed'] && !v.shard && !config.shard) {
     throw Error(
       'No tests found' +
