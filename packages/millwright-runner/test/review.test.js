@@ -1045,6 +1045,42 @@ test('only selected projects get CLI repeats and pull in their own prerequisites
   check(['main.spec.ts'], ['setup','main','main','clean'], [1,2,1,1]);
 });
 
+test('empty project links keep their prerequisites, failure barriers and cleanup', t => {
+  const spec = `import {test} from '@playwright/test';test('ok',()=>{});`;
+  const p = project(t, {
+    'playwright.config.ts': `export default {projects:[
+      {name:'base',testMatch:'base.spec.ts'},
+      {name:'middle',testMatch:'none.ts',dependencies:['base'],teardown:'clean'},
+      {name:'main',testMatch:'main.spec.ts',dependencies:['middle']},
+      {name:'clean',testMatch:'clean.spec.ts'},
+    ]}`,
+    'base.spec.ts': spec, 'main.spec.ts': spec, 'clean.spec.ts': spec,
+  });
+  const run = () => p.run('--project=main','--workers=2','--reporter=json','--repeat-each=2');
+  const r = run();
+  assert.deepEqual(r.results.map(t => t.project.name), ['base','main','main','clean']);
+  assert.deepEqual(r.config.projects.map(p => p.repeatEach), [1,1,2,1]);
+  writeFileSync(resolve(p.cwd,'base.spec.ts'), `import {test} from '@playwright/test';test('bad',()=>{throw Error()});`);
+  assert.deepEqual(run().results.map(t => [t.project.name,t.status]), [['base','failed'],['clean','passed']]);
+});
+
+test('teardown chains leave mutually blocked projects in the report without running them', t => {
+  const spec = `import {test} from '@playwright/test';test('ok',()=>{});`;
+  const p = project(t, {
+    'playwright.config.ts': `export default {projects:[
+      {name:'setup',testMatch:'setup.spec.ts',teardown:'clean'},
+      {name:'clean',testMatch:'clean.spec.ts',teardown:'last'},
+      {name:'last',testMatch:'last.spec.ts'},
+    ]}`,
+    'setup.spec.ts': spec, 'clean.spec.ts': spec, 'last.spec.ts': spec,
+  });
+  const r = p.run('--project=setup','--reporter=json');
+  assert.deepEqual(r.results.map(t => t.project.name), ['setup']);
+  assert.equal(r.stats.skipped, 2);
+  const direct = p.run('--project=clean','--reporter=json');
+  assert.deepEqual(direct.results.map(t => t.project.name), ['clean','last']);
+});
+
 test('invalid repeat count still produces a structured discovery failure without files', t => {
   const r = project(t, {}).run('--pass-with-no-tests','--reporter=json','--repeat-each=abc');
   assert.equal(r.code, 1);

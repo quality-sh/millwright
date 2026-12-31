@@ -426,19 +426,11 @@ async function saveLast(plan: Plan, tests: Test[], failures: number) {
   await writeFile(last, JSON.stringify({ status: failures ? 'failed' : 'passed', failedTests }));
 }
 function projectPhases(plan: Plan) {
-  const byProject = Map.groupBy(plan.groups, g => g.phase);
-  if (process.env.MILLWRIGHT_COORDINATOR_URL || plan.workers === 1) return byProject.values();
-  const levels = new Map<string, number>();
-  const phases = new Map<number, Group[]>();
-  for (const jobs of byProject.values()) {
-    const first = jobs[0];
-    const level = first.cleanup ? Infinity : Math.max(0, ...first.dependencies.map(id => (levels.get(id) ?? -1) + 1));
-    levels.set(first.project, level);
-    const batch = phases.get(level) ?? [];
-    batch.push(...jobs);
-    phases.set(level, batch);
-  }
-  return phases.values();
+  const phases = Map.groupBy(plan.groups.filter(g => g.phase >= 0), g =>
+    g.phase * 2 + Number(plan.maxFailures > 0 && g.cleanup));
+  const batches = [...phases].sort(([a], [b]) => a - b).map(([, groups]) => groups);
+  if (!process.env.MILLWRIGHT_COORDINATOR_URL) return batches;
+  return batches.flatMap(groups => [...Map.groupBy(groups, g => g.project).values()]);
 }
 async function phases(plan: Plan, group: Parameters<typeof schedule>[1]) {
   const failed = new Set<string>();
@@ -458,7 +450,8 @@ async function phases(plan: Plan, group: Parameters<typeof schedule>[1]) {
     const workers = process.env.MILLWRIGHT_COORDINATOR_URL ?
       Math.min(plan.workers, groups[0].workerLimit ?? plan.workers) : plan.workers;
     try {
-      await schedule({ ...plan, workers, groups }, async (job, ...args) => {
+      const maxFailures = groups[0].cleanup ? 0 : plan.maxFailures;
+      await schedule({ ...plan, workers, groups, maxFailures }, async (job, ...args) => {
         const count = await group(job, ...args);
         if (count) failed.add(job.project);
         return count;

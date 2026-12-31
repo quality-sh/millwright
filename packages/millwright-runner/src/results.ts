@@ -135,6 +135,7 @@ export function testId(g: Group, t: Case) {
     .digest('hex');
 }
 export class Test {
+  #blocked: boolean;
   id: string;
   parent: Suite;
   location: Location;
@@ -144,6 +145,7 @@ export class Test {
   projectName: string;
   projectId: string;
   constructor(parent: Suite, g: Group, t: Case) {
+    this.#blocked = g.phase < 0;
     this.parent = parent;
     this.location = { file: g.file, line: t.line, column: t.column };
     this.id = testId(g, t);
@@ -164,6 +166,7 @@ export class Test {
     return [...this.parent.titlePath(), this.title];
   }
   outcome() {
+    if (this.#blocked && !this.results.length) return 'skipped';
     if (!this.results.length || this.results.at(-1)?.status === 'interrupted') {
       return 'unexpected';
     }

@@ -14,6 +14,7 @@ import { minimatch } from 'minimatch';
 import type { Spec, Use, Settings } from './dsl.ts';
 import { collect, source, configurePaths, affected, needsNativeCache } from './loader.ts';
 import { parameterErrors, workerProfiles } from './fixtures.ts';
+import { prerequisites, stages } from './projects.ts';
 export type Case = ReturnType<typeof metadata> & {
   index: number;
   retries: number;
@@ -35,6 +36,7 @@ export type Group = {
   project: string;
   repeat: number;
   phase: number;
+  direct: boolean;
   cleanup: boolean;
   dependencies: string[];
 };
@@ -350,6 +352,7 @@ function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], 
       tests: [],
       project: id,
       phase,
+      direct: !prerequisite(project),
       cleanup: !!project.cleanup,
       repeat,
       dependencies: project.dependencies ?? [],
@@ -584,7 +587,8 @@ function baseURL(config: Config) {
 async function jobsFor(config: Config, root: string, initial: Map<string, Spec[]>) {
   const jobs: Job[] = [];
   const changed = v['only-changed'] ? changes(root, v['only-changed']) : undefined;
-  for (const [phase, project] of order(config).entries()) {
+  const projects = order(config);
+  for (const [phase, project] of projects.entries()) {
     project.rootDir = projectPaths(config, root).testDir;
     const cwd = resolve(root, project.testDir ?? '.');
     defaults.set(project.id, projectUse(project, root));
@@ -598,7 +602,7 @@ async function jobsFor(config: Config, root: string, initial: Map<string, Spec[]
       jobs.push({ file, phase, project, repeat: 0, lines, direct });
     }
   }
-  return jobs;
+  return { jobs, projects };
 }
 function changes(cwd: string, ref: string) {
   const git = (...args: string[]) =>
@@ -614,17 +618,23 @@ function changes(cwd: string, ref: string) {
       .map((path) => resolve(root, path)),
   );
 }
-function shard(groups: Group[], config: Config) {
-  const dependencies = new Set(groups.flatMap((g) => g.dependencies));
-  const roots = groups.filter((g) => !dependencies.has(g.project) && !g.cleanup);
-  const selected = new Set(partition(roots, config));
-  const required = new Set([...selected].flatMap((g) => g.dependencies));
-  for (const g of groups.toReversed()) {
-    if (required.has(g.project)) {
-      g.dependencies.forEach((d) => required.add(d));
-    }
+function shard(groups: Group[], projects: IdentifiedProject[], config: Config) {
+  const selected = new Set(partition(groups.filter(g => g.direct), config));
+  const active = new Set([...selected].map(g => g.project));
+  for (const id of prerequisites(projects, active)) active.add(id);
+  const included = projects.filter(p => active.has(p.id));
+  const levels = stages(included);
+  const result = groups.filter(g => selected.has(g) || (!g.direct && active.has(g.project)));
+  const ancestors = new Map<string, string[]>();
+  for (const p of included) {
+    const deps = p.dependencies ?? [];
+    ancestors.set(p.id, [...new Set(deps.flatMap(id => [id, ...ancestors.get(id)!]))]);
   }
-  return groups.filter((g) => selected.has(g) || required.has(g.project) || (selected.size && g.cleanup));
+  for (const g of result) {
+    g.phase = levels.get(g.project) ?? -1;
+    g.dependencies = ancestors.get(g.project)!;
+  }
+  return result;
 }
 function partition(groups: Group[], config: Config) {
   if (!v.shard && !config.shard) {
@@ -656,7 +666,7 @@ export async function discover(): Promise<Plan> {
     return { ...buildPlan([], root, config), errors: [error instanceof Error ? error : Error(String(error))] };
   }
 }
-function selectJobs(jobs: Job[], initial: Map<string, Spec[]>, focused: boolean) {
+function selectJobs({ jobs, projects }: Awaited<ReturnType<typeof jobsFor>>, initial: Map<string, Spec[]>, focused: boolean) {
   const profile = workerProfiles();
   function create(job: Job) {
     const cli = prerequisite(job.project) ? undefined : v['repeat-each'];
@@ -672,12 +682,7 @@ function selectJobs(jobs: Job[], initial: Map<string, Spec[]>, focused: boolean)
   for (const job of jobs) {
     if (job.direct) direct.set(job, create({ ...job, project: { ...job.project, dependency: false, cleanup: false } }));
   }
-  const required = new Set<string>();
-  for (const job of jobs.toReversed()) {
-    if (!direct.get(job)?.length && !required.has(job.project.id)) continue;
-    for (const id of job.project.dependencies ?? []) required.add(id);
-    if (job.project.teardown) required.add(job.project.teardown);
-  }
+  const required = prerequisites(projects, [...direct.values()].flatMap(groups => groups.map(g => g.project)));
   return jobs.flatMap(job => required.has(job.project.id) ? create({ ...job, lines: [] }) : direct.get(job) ?? []);
 }
 async function collectPlan(config: Config, root: string) {
@@ -690,7 +695,7 @@ async function collectPlan(config: Config, root: string) {
     throw Error('Focused tests forbidden');
   }
   const byWorker = Map.groupBy(selectJobs(jobs, initial, focused), group => group.workerKey);
-  const groups = shard([...byWorker.values()].flat(), config);
+  const groups = shard([...byWorker.values()].flat(), jobs.projects, config);
   if (!groups.length && !v['pass-with-no-tests'] && !v['only-changed'] && !v.shard && !config.shard) {
     throw Error(
       'No tests found' +
@@ -738,8 +743,7 @@ function projectInfo(root: string, config: Config, p: IdentifiedProject) {
 export function reporterPlan(plan: Plan) {
   if (v['repeat-each'] === undefined || plan.errors) return plan;
   const repeatEach = count(v['repeat-each']);
-  const deps = new Set(plan.groups.flatMap(g => g.dependencies));
-  const roots = new Set(plan.groups.filter(g => !g.cleanup && !deps.has(g.project)).map(g => g.project));
+  const roots = new Set(plan.groups.filter(g => g.direct).map(g => g.project));
   return { ...plan, projects: plan.projects.map(p => roots.has(p.id) ? { ...p, repeatEach } : p) };
 }
 function buildPlan(groups: Group[], root: string, config: Config): Plan {
