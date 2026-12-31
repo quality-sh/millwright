@@ -243,6 +243,17 @@ function ok({ fn, options }: Probe, negated: boolean) {
     }
   };
 }
+function toPassOptions(options: Probe['options']) {
+  const test = info();
+  const remaining = test.remaining;
+  const configured = test.project.toPass;
+  const limit = options.timeout ?? configured?.timeout ?? 0;
+  const intervals = options.intervals ?? configured?.intervals;
+  if (!remaining) return { timeout: limit, intervals };
+  const available = remaining - 250;
+  if (available <= 0) throw Error(`Test timeout of ${test.timeout}ms exceeded`);
+  return { timeout: limit ? Math.min(limit, available) : available, intervals };
+}
 function method(
   receiver: object,
   key: PropertyKey,
@@ -251,10 +262,8 @@ function method(
   negated: boolean,
 ): unknown {
   if (key === 'toPass' && typeof subject === 'function') {
-    return (options: object = {}) =>
-      Reflect.apply(Reflect.get(receiver, key), receiver, [
-        { timeout: info().remaining, ...info().project.toPass, ...options },
-      ]);
+    return async (options: Probe['options'] = {}) =>
+      Reflect.apply(Reflect.get(receiver, key), receiver, [toPassOptions(options)]);
   }
   if (key === 'toBeOK' && check) {
     return ok(check, negated);

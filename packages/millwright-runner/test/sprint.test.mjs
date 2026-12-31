@@ -281,6 +281,19 @@ test('toPass uses the active hook deadline while testInfo exposes the test timeo
   const r = p.run();
   assert.equal(r.code,0,JSON.stringify(r.results));
 });
+test('toPass reserves the last 250ms of the active hook even with a longer matcher timeout', t => {
+  const p = project(t, `
+    test.describe.configure({timeout:500});
+    test.beforeAll(async()=>{
+      let n=0;
+      await expect(()=>expect(++n).toBe(2)).toPass({timeout:3000,intervals:[850]});
+    });
+    test('body',()=>{});`, '{timeout:1000}');
+  const r = p.run();
+  assert.equal(r.code,1);
+  assert.equal(r.results[0].status,'failed');
+  assert.match(r.results[0].error.message,/Received: +1/);
+});
 test('worker fixture and separately timed fixture keep their setup budgets for teardown', t => {
   for (const flags of ["scope:'worker'",'timeout:300']) {
     const p = project(t, `
