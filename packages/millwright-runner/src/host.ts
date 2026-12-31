@@ -56,7 +56,7 @@ export type Request =
   | { kind: 'prepare'; actualWorkers: number }
   | { kind: 'attempt'; attempt: Attempt };
 export type Reply = { kind: 'plan'; plan: Plan; vars: NodeJS.ProcessEnv } | { kind: 'result'; outcome: Outcome } | { kind: 'closed' }
-  | { kind: 'configured'; plan: Plan; history: ReturnType<typeof lastRun> }
+  | { kind: 'configured'; plan: Plan; outputs: Set<string>; history: ReturnType<typeof lastRun> }
   | { kind: 'cancelled' }
   | { kind: 'invalid'; message: string };
 const bodies = new Set<ActiveTest>();
@@ -358,7 +358,7 @@ async function loadCatalog(request: CatalogRequest): Promise<Reply> {
     await registerTestIds();
     discovery = await prepareDiscovery();
     if (request.kind === 'configure')
-      return { kind: 'configured', plan: discovery.plan, history: lastRun(discovery.plan) };
+      return { kind: 'configured', plan: discovery.plan, outputs: discovery.outputs, history: lastRun(discovery.plan) };
   }
   if (request.kind === 'setup') {
     Object.assign(process.env, request.vars);

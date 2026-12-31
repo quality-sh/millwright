@@ -359,11 +359,13 @@ async function run() {
   const started = performance.now();
   const checked = await preflight(config.plan);
   const artifacts = checked.errors || checked.list ? undefined : {
-    historyFile: history.file, attempts: ownedOutputs, outputs: new Set(checked.projects.map(p => p.outputDir)),
+    historyFile: history.file, attempts: ownedOutputs, outputs: config.outputs,
   };
   const createReport = (plan: Plan) => report(plan, loaded, started, artifacts);
   const plan = await discover(checked, createReport);
   if (stopping) return 1;
+  const active = new Set(plan.groups.map(group => group.project));
+  for (const project of plan.projects) if (active.has(project.id)) config.outputs.add(project.outputDir);
   configureProjects(plan);
   const output = createReport(plan);
   if (plan.list && hostErrors) {

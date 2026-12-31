@@ -1204,6 +1204,19 @@ test('filtering projects preserves artifact ownership independently of last-run 
   }
 });
 
+test('unselected project roots do not restrict explicitly linked history paths', t => {
+  const p = project(t, {
+    'playwright.config.js':`export default {projects:[{name:'main'},{name:'other',outputDir:'cache'}]};`,
+    'case.spec.ts':`import {test} from '@playwright/test';test('case',()=>{});`,
+    'real/keep':'untouched',
+  });
+  symlinkSync('real',resolve(p.cwd,'cache'),'dir');
+  const r = p.run('--reporter=json','--project=main','--last-failed-file=cache/history.json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.deepEqual(JSON.parse(p.read('real/history.json')),{status:'passed',failedTests:[]});
+  assert.equal(p.read('real/keep'),'untouched');
+});
+
 test('a custom history file in the dependency output remains owned when selected directly', t => {
   const p = project(t, {
     'work/package.json':'{}',
