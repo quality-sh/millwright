@@ -6,7 +6,6 @@ import { workerExit } from './dsl.ts';
 import { Worker } from 'node:worker_threads';
 import { join, relative, sep } from 'node:path';
 import { safeName, shortTitle } from './artifact-names.ts';
-import { recordArtifacts, writeReport } from './output.ts';
 import { stripVTControlCharacters } from 'node:util';
 import { loadReporters, report } from './report.ts';
 import { diagnostic, formatted, type Event, type Test } from './results.ts';
@@ -358,8 +357,12 @@ async function run() {
   history = config.history;
   const loaded = await loadReporters(config.plan.reporter);
   const started = performance.now();
-  const createReport = (plan: Plan) => report(plan, loaded, started);
-  const plan = await discover(config.plan, createReport);
+  const checked = await preflight(config.plan);
+  const artifacts = checked.errors || checked.list ? undefined : {
+    historyFile: history.file, attempts: ownedOutputs, outputs: config.outputs,
+  };
+  const createReport = (plan: Plan) => report(plan, loaded, started, artifacts);
+  const plan = await discover(checked, createReport);
   if (stopping) return 1;
   configureProjects(plan);
   const output = createReport(plan);
@@ -371,9 +374,7 @@ async function run() {
   output.start();
   flush();
   if (plan.list && !plan.errors) return output.finish(hostErrors ? 1 : 0);
-  const status = await runPlan(plan, output);
-  if (!plan.errors && !stopping) await recordArtifacts(plan.configDir, ownedOutputs, config.outputs);
-  return status;
+  return runPlan(plan, output);
 }
 function configureProjects(plan: Plan) {
   if (plan.list && !plan.errors) return;
@@ -407,10 +408,18 @@ async function expire(plan: Plan, createReport: (plan: Plan) => ReturnType<typeo
   await Promise.allSettled([reporter.finish(1, 'timedout'), stopServices(), supervisor.close()]);
   process.exit(1);
 }
-async function discover(plan: Plan, createReport: (plan: Plan) => ReturnType<typeof report>): Promise<Plan> {
+async function preflight(plan: Plan): Promise<Plan> {
   if (plan.errors) return plan;
   try {
     await host.call({ kind: 'preflight' });
+    return plan;
+  } catch (error) {
+    return { ...plan, errors: [error instanceof Error ? error : Error(String(error))] };
+  }
+}
+async function discover(plan: Plan, createReport: (plan: Plan) => ReturnType<typeof report>): Promise<Plan> {
+  if (plan.errors) return plan;
+  try {
     const vars = {};
     let phase: StartupPhase = 'web server';
     if (!plan.list) {
@@ -542,7 +551,6 @@ async function runPlan(plan: Plan, output: Awaited<ReturnType<typeof report>>) {
   await host.close();
   const tests = output.suite.allTests();
   const failed = runFailed(plan, tests, failures);
-  await saveLast(plan, tests, failed);
   return output.finish(Number(failed));
 }
 function runFailed(plan: Plan, tests: Test[], failures: number) {
@@ -551,10 +559,6 @@ function runFailed(plan: Plan, tests: Test[], failures: number) {
   }
   return failures > 0 || hostErrors > 0 ||
     tests.some(test => unresolved(test) || (plan.failOnFlakyTests && test.outcome() === 'flaky'));
-}
-async function saveLast(plan: Plan, tests: Test[], failed: boolean) {
-  const failedTests = tests.filter((t) => t.outcome() === 'unexpected').map((t) => t.id);
-  await writeReport(history.file, JSON.stringify({ status: failed ? 'failed' : 'passed', failedTests }), plan.projects.map(p => p.outputDir));
 }
 function unresolved(test: Test) {
   return test.results.length > 0 && !test.ok();

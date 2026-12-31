@@ -31,6 +31,7 @@ import {
   type Event,
 } from './results.ts';
 import { destination, publish, type Run } from './formats.ts';
+import { recordArtifacts, writeReport } from './output.ts';
 
 type Output = (chunk: Chunk, test?: Test, result?: Result) => void;
 interface Reporter {
@@ -269,7 +270,13 @@ function events(reporters: Reporter[], slots: Map<number, Current>) {
     }
   };
 }
-export function report(plan: Plan, loaded: (Reporter | undefined)[], started: number) {
+type RunArtifacts = { historyFile: string; attempts: Set<string>; outputs: Set<string> };
+async function saveHistory(run: Run, artifacts?: RunArtifacts) {
+  if (!artifacts) return;
+  const failedTests = run.tests.filter(test => !test.ok()).map(test => test.id);
+  await writeReport(artifacts.historyFile, JSON.stringify({ status: run.status, failedTests }), [...artifacts.outputs]);
+}
+export function report(plan: Plan, loaded: (Reporter | undefined)[], started: number, artifacts?: RunArtifacts) {
   const { suite, tests } = catalog(plan);
   if (plan.list) for (const test of tests.values()) test.block();
   const run: Run = {
@@ -377,9 +384,11 @@ export function report(plan: Plan, loaded: (Reporter | undefined)[], started: nu
         run.status = override.status;
       }
     }
+    await saveHistory(run, artifacts);
     for (const r of reporters) {
       await r.onExit?.();
     }
+    if (artifacts) await recordArtifacts(plan.configDir, artifacts.attempts, artifacts.outputs);
     return run.status === 'passed' ? 0 : 1;
   }
 }

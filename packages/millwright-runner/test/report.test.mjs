@@ -44,6 +44,18 @@ test('last-failed reads before cleanup, distinguishes empty history and leaves i
   assert.equal(read(malformed.stdout).results.length,1);
 });
 
+test('empty last-failed runs remain empty after a no-tests error', t => {
+  const p = project(t);
+  p.write('case.spec.ts',`import {test} from '@playwright/test';test('pass',()=>{});`);
+  assert.equal(p.run(['--reporter=json']).status,0);
+  for (let i=0;i<2;i++) {
+    const r = p.run(['--reporter=json','--last-failed']);
+    assert.equal(r.status,1,r.stderr);
+    assert.match(read(r.stdout).errors[0].message,/No tests found/);
+    assert.deepEqual(JSON.parse(p.read('test-results/.last-run.json')),{status:'failed',failedTests:[]});
+  }
+});
+
 test('CLI history overrides environment history and both resolve from cwd', t => {
   const p = project(t);
   p.write('case.spec.ts',`import {test} from '@playwright/test';

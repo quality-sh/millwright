@@ -1204,6 +1204,24 @@ test('filtering projects preserves artifact ownership independently of last-run 
   }
 });
 
+test('history from a setup timeout remains owned in an external output directory', t => {
+  const p = project(t, {
+    'work/package.json':'{}',
+    'work/playwright.config.cjs':`module.exports={outputDir:'../out',globalSetup:'./setup.cjs'};`,
+    'work/setup.cjs':`module.exports=()=>new Promise(()=>{});`,
+    'work/case.spec.ts':`import {test} from '@playwright/test';test('a',()=>{});`,
+  });
+  const run = (...args)=>spawnSync(process.execPath,[resolve('src/runner.ts'),'--reporter=json',...args],{
+    cwd:resolve(p.cwd,'work'),encoding:'utf8',timeout:20000,
+  });
+  assert.equal(run('--global-timeout=500').status,1);
+  assert.deepEqual(JSON.parse(p.read('out/.last-run.json')),{status:'timedout',failedTests:[]});
+  writeFileSync(resolve(p.cwd,'work/setup.cjs'),`module.exports=()=>{};`);
+  const next = run();
+  assert.equal(next.status,0,next.stdout+next.stderr);
+  assert.equal(read(next.stdout).results.length,1);
+});
+
 test('a file named .last-run.json cannot authorize deleting an external directory', t => {
   const p = project(t, {
     'work/package.json':'{}',
