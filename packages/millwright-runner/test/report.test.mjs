@@ -80,6 +80,29 @@ test('a',()=>{});`);
   assert.match(run.stderr,/case\.spec\.ts:2:16/);
 });
 
+test('fatal list collection constructs reporters without starting or finishing the run', t => {
+  const p = project(t);
+  p.write('package.json', '{"type":"module"}');
+  p.write('playwright.config.ts', `export default {reporter:'./reporter.cjs'};`);
+  p.write('reporter.cjs', `const note=x=>require('fs').appendFileSync('events',x+';');
+    module.exports=class {
+      constructor(){note('constructed')}
+      onBegin(){note('begin')}
+      onError(){note('error')}
+      onEnd(){note('end');return {status:'passed'}}
+      onExit(){note('exit')}
+    }`);
+  p.write('case.spec.ts', `import {test} from '@playwright/test';
+Promise.reject(Error('fatal rejection'));
+await new Promise(r=>setImmediate(r));
+test('a',()=>{});`);
+  p.write('events','');
+  const run = p.run(['--list']);
+  assert.equal(run.status,1);
+  assert.match(run.stderr,/Error: fatal rejection/);
+  assert.equal(p.read('events'),'constructed;');
+});
+
 test('invalid shard weights cannot start a test', t => {
   const p = project(t);
   p.write('a.spec.ts',`import {test} from '@playwright/test';test('body',()=>console.log('ran body'));`);

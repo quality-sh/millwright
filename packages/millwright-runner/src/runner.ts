@@ -330,16 +330,17 @@ function redispatch(job: Group, dispatch: Case[], key: string): Group {
 }
 async function run() {
   const plan = await start();
+  if (!plan.list || plan.errors) configureProxy(plan);
+  const output = await report(plan);
   if (plan.list && hostErrors) {
     flush();
     return 1;
   }
-  if (plan.list && !plan.errors) {
-    reporter = await report(plan);
-    flush();
-    return reporter.finish(hostErrors ? 1 : 0);
-  }
-  return runPlan(plan);
+  reporter = output;
+  output.start();
+  flush();
+  if (plan.list && !plan.errors) return output.finish(hostErrors ? 1 : 0);
+  return runPlan(plan, output);
 }
 function configureProxy(plan: Plan) {
   const env = process.env;
@@ -365,13 +366,10 @@ async function setup(plan: Plan) {
   if (setup.kind !== 'environment') throw Error('Expected worker environment');
   environment = setup.vars;
 }
-async function runPlan(plan: Plan) {
-  configureProxy(plan);
+async function runPlan(plan: Plan, output: Awaited<ReturnType<typeof report>>) {
   for (const project of plan.projects) {
     projects.set(project.id, project);
   }
-  const output = (reporter = await report(plan));
-  flush();
   if (plan.errors) {
     for (const error of plan.errors) output.error({
       message: error.message,

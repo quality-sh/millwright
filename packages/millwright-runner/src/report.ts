@@ -286,7 +286,6 @@ export async function report(plan: Plan) {
   if (!reporters.some((r) => r.printsToStdio?.() ?? true)) reporters.unshift(terminal(defaultTerminal, run));
   if (!plan.quiet && plan.reporter.every(([name]) => name.startsWith('/')) && !reporters.some(r => 'onStdOut' in r))
     reporters.push({ onStdOut: (chunk, test) => { if (!test) process.stdout.write(chunk); } });
-  reporters.forEach((r) => r.onBegin?.(plan, suite));
   const slots = new Map<number, Current>();
   function end(id: Identity, outcome: Outcome) {
     const current = slots.get(id.attemptId);
@@ -320,6 +319,7 @@ export async function report(plan: Plan) {
   return {
     suite,
     tests,
+    start: () => reporters.forEach((r) => r.onBegin?.(plan, suite)),
     reportTitles: plan.reporter.some(([name]) => name === 'json'),
     reportSteps,
     event: events(reporters, slots),
