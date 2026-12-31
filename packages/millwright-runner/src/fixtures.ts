@@ -585,7 +585,7 @@ function fixtureCycles(pool: Map<string, Registration>, report: (message: string
 }
 export function parameterErrors(files: Map<string, Spec[]>) {
   const errors: Error[] = [];
-  const checked = new Map<object, string[]>();
+  const checked = new Map<object, Pick<Registration, 'deps' | 'boxed'>>();
   const pools = new Map<Definitions, Map<string, Registration>>();
   function report(message: string, { file, line, column }: ReturnType<typeof caller>) {
     const error = Error(message);
@@ -600,17 +600,23 @@ export function parameterErrors(files: Map<string, Spec[]>) {
       return [];
     }
   }
-  function register(pool: Map<string, Registration>, name: string, def: unknown, fallback: FixtureSite) {
-    const fn = fixtureValue(def);
-    const site = def instanceof Object ? fixtureLocations.get(def) ?? fallback : fallback;
-    const base = pool.get(name);
-    let deps: string[] = [];
-    if (def instanceof Object && factory(fn)) {
-      deps = checked.get(def) ?? parameters(fn, site);
-      checked.set(def, deps);
+  function inspect(def: unknown, site: FixtureSite) {
+    if (!(def instanceof Object)) return { deps: [], boxed: false };
+    const cached = checked.get(def);
+    if (cached) return cached;
+    let boxed = false;
+    if (tuple(def)) {
+      for (const key of ['auto', 'scope', 'option', 'timeout', 'title']) Reflect.get(def[1], key);
+      boxed = !!def[1].box;
     }
-    const boxed = tuple(def) ? !!def[1].box : base?.boxed ?? false;
-    pool.set(name, {name, site, base, deps, boxed});
+    const fn = fixtureValue(def);
+    const result = { boxed, deps: factory(fn) ? parameters(fn, site) : [] };
+    checked.set(def, result);
+    return result;
+  }
+  function register(pool: Map<string, Registration>, name: string, def: unknown, fallback: FixtureSite) {
+    const site = def instanceof Object ? fixtureLocations.get(def) ?? fallback : fallback;
+    pool.set(name, { name, site, base: pool.get(name), ...inspect(def, site) });
   }
   function poolFor(spec: Spec, site: FixtureSite) {
     let pool = pools.get(spec.definitions);
