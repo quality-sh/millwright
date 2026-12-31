@@ -504,6 +504,29 @@ test('a skipped final serial retry cannot erase a failure or unblock dependent p
   }
 });
 
+test('an unresolved failure reaches max failures on its final workerless skip', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+      test.describe.serial('outer',()=>{
+        test.describe.configure({retries:2});
+        test('a',({},info)=>{if(info.retry===1)throw Error('on retry')});
+        test.describe('inner',()=>{
+          test.describe.configure({retries:1});
+          test('b',()=>{throw Error('always')});
+        });
+      });
+      test('c',()=>{});`,
+  });
+  const r = p.run('--workers=1','--max-failures=1','--reporter=json');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results.map(a=>[a.title,a.status,a.retry]),[
+    ['a','passed',0],['b','failed',0],['a','failed',1],['b','skipped',1],
+  ]);
+  assert.equal(r.stats.unexpected,1);
+  assert.equal(r.stats.skipped,1);
+  assert.equal(r.stats.flaky,1);
+});
+
 test('a workerless serial skip preserves the last explicit skip and its annotation', t => {
   const p = project(t, {
     'case.spec.ts': `import {test} from '@playwright/test';

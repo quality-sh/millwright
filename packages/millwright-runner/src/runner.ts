@@ -417,15 +417,13 @@ async function runPlan(plan: Plan) {
     const candidates = unreported.concat(prefix);
     const failed = retryOf(unreported[0]) >= retries(unreported[0], outcome);
     if (failed) failures++;
-    const reporting = { ...job, tests: unreported };
-    for (const [index, test] of unreported.entries()) {
-      if (index && !job.cleanup && plan.maxFailures && failures >= plan.maxFailures) break;
-      const id = identity(reporting, index, -1, retryOf(test));
-      attempts.set(test, id.retry + 1);
-      output.begin(id, test);
-      output.end(id, index ? { ...outcome, status: 'skipped', errors: [] } : outcome);
-    }
-    const count = Number(failed);
+    const test = unreported[0];
+    const id = identity({ ...job, tests: unreported }, 0, -1, retryOf(test));
+    attempts.set(test, id.retry + 1);
+    output.begin(id, test);
+    output.end(id, outcome);
+    const count = Number(failed) + skipSiblings(job, unreported.slice(1), stop);
+    if (halt(job, stop, plan.maxFailures, failures)) return count;
     const dispatch = candidates.filter(test => retryOf(test) <= retries(test, outcome));
     if (!dispatch.length) return count;
     const next = redispatch(job, dispatch, `${job.key}:load:${retry}`);
@@ -433,14 +431,21 @@ async function runPlan(plan: Plan) {
     defer(next);
     return count;
   }
-  function skipSiblings(job: Group, tests: Case[]) {
+  function skipSiblings(job: Group, tests: Case[], stop: () => boolean) {
+    let count = 0;
     const reporting = { ...job, tests };
     for (const [index, test] of tests.entries()) {
+      if (halt(job, stop, plan.maxFailures, failures)) break;
       const id = identity(reporting, index, -1, retryOf(test));
       attempts.set(test, id.retry + 1);
       output.begin(id, test);
       output.end(id, { status: 'skipped', expectedStatus: 'passed', errors: [], attachments: [], peakOverlap: 0 });
+      if (id.retry >= test.retries && unresolved(output.tests.get(test)!)) {
+        failures++;
+        count++;
+      }
     }
+    return count;
   }
   async function runGroup(job: Group, slot: number, stop: () => boolean, defer: (retry: Group) => void): Promise<number> {
     for (const [i, test] of job.tests.entries()) {
@@ -461,11 +466,12 @@ async function runPlan(plan: Plan) {
     stop: () => boolean, defer: (retry: Group) => void): Promise<number> {
     indices.delete(slot);
     const test = job.tests[index];
-    const count = Number(retryOf(test) > retries(test, outcome));
+    let count = Number(retryOf(test) > retries(test, outcome));
     failures += count;
     if (halt(job, stop, plan.maxFailures, failures)) return count;
     const { skipped, remaining, candidates } = retryOrder(job, index, outcome);
-    skipSiblings(job, skipped);
+    count += skipSiblings(job, skipped, stop);
+    if (halt(job, stop, plan.maxFailures, failures)) return count;
     const retry = candidates.filter(t => retryOf(t) <= retries(t, outcome));
     if (plan.retryStrategy === 'immediate') remaining.push(...retry);
     else if (retry.length) defer(redispatch(job, retry, `${job.key}:retry:${test.index}:${retryOf(test)}`));
@@ -478,16 +484,23 @@ async function runPlan(plan: Plan) {
   }
   await host.close();
   const tests = output.suite.allTests();
-  if (tests.some(test => unresolved(test) || (plan.failOnFlakyTests && test.outcome() === 'flaky'))) failures++;
-  await saveLast(plan, tests, failures + hostErrors);
-  return output.finish(failures + hostErrors);
+  const failed = runFailed(plan, tests, failures);
+  await saveLast(plan, tests, failed);
+  return output.finish(Number(failed));
 }
-async function saveLast(plan: Plan, tests: Test[], failures: number) {
+function runFailed(plan: Plan, tests: Test[], failures: number) {
+  if (plan.maxFailures && failures >= plan.maxFailures) {
+    for (const test of tests) if (!test.results.length) test.block();
+  }
+  return failures > 0 || hostErrors > 0 ||
+    tests.some(test => unresolved(test) || (plan.failOnFlakyTests && test.outcome() === 'flaky'));
+}
+async function saveLast(plan: Plan, tests: Test[], failed: boolean) {
   const last = join(plan.outputDir, '.last-run.json');
   checkPath(last);
   await mkdir(plan.outputDir, { recursive: true });
   const failedTests = tests.filter((t) => t.outcome() === 'unexpected').map((t) => t.id);
-  await writeFile(last, JSON.stringify({ status: failures ? 'failed' : 'passed', failedTests }));
+  await writeFile(last, JSON.stringify({ status: failed ? 'failed' : 'passed', failedTests }));
 }
 function unresolved(test: Test) {
   return test.results.length > 0 && !test.ok();
