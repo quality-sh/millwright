@@ -4,6 +4,7 @@ import { readFile, writeFile, rename, rm } from 'node:fs/promises';
 import { readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
+import { dirname, join } from 'node:path';
 import type { Page, Locator } from 'playwright-core';
 import { PNG } from 'pngjs';
 import pixelmatch from 'pixelmatch';
@@ -16,7 +17,7 @@ function ignored(matcher: Matcher) {
   return { pass: !matcher.isNot, message: () => '' };
 }
 async function atomic(path: string, data: string | Buffer) {
-  const tmp = path + '.' + randomUUID();
+  const tmp = join(dirname(path), randomUUID());
   try {
     await writeFile(tmp, data, { mode: 0o600 });
     await rename(tmp, path);
@@ -24,13 +25,22 @@ async function atomic(path: string, data: string | Buffer) {
     await rm(tmp, { force: true });
   }
 }
-function snapshot(this: Matcher, value: string | Buffer, name?: string | string[]) {
+function snapshotExtension(value: string | Buffer) {
+  if (typeof value === 'string') return '.txt';
+  if (value.subarray(0, 8).toString('hex') === '89504e470d0a1a0a') return '.png';
+  if (value.subarray(0, 3).toString('hex') === 'ffd8ff') return '.jpg';
+  if (value.toString('ascii', 0, 4) === 'RIFF' && value.toString('ascii', 8, 12) === 'WEBP') return '.webp';
+  return '.dat';
+}
+type SnapshotName = string | string[];
+function snapshot(this: Matcher, value: string | Buffer, input?: SnapshotName | { name?: SnapshotName }) {
   if (info().project.ignoreSnapshots) {
     return ignored(this);
   }
-  const { path, actual } = info().resolveSnapshot('snapshot', name, true, typeof value === 'string' ? '.txt' : '.bin');
+  const name = typeof input === 'object' && !Array.isArray(input) ? input.name : input;
+  const { path, actual } = info().resolveSnapshot('snapshot', name, true, snapshotExtension(value));
   if (update && !this.isNot) {
-    const tmp = path + '.' + randomUUID();
+    const tmp = join(dirname(path), randomUUID());
     try {
       writeFileSync(tmp, value, { mode: 0o600 });
       renameSync(tmp, path);
@@ -45,7 +55,7 @@ function snapshot(this: Matcher, value: string | Buffer, name?: string | string[
     pass = false;
   }
   if (!pass) {
-    writeFileSync(info().outputPath('actual', actual), value);
+    writeFileSync(info().outputPath(actual), value);
   }
   return { pass, message: () => `Snapshot ${path} ${pass ? 'matched' : 'did not match'}` };
 }
@@ -133,7 +143,7 @@ async function screenshot(this: Matcher, target: Page | Locator, input: string |
     await atomic(path, bytes);
   }
   if (!pass) {
-    await atomic(info().outputPath('actual', actual), bytes);
+    await atomic(info().outputPath(actual), bytes);
   }
   return { pass: pass !== negative, message: () => `Unexpected screenshot comparison: ${path}` };
 }

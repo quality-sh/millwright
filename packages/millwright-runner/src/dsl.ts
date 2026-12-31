@@ -1,13 +1,13 @@
 import type { Plan } from './plan.ts';
 import { fileURLToPath } from 'node:url';
 import { getCallSites } from 'node:util';
-import { createHash } from 'node:crypto';
+import { SnapshotNames, snapshotArgs, safeName, shortTitle, extensions, type SnapshotKind, type SnapshotOption } from './artifact-names.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { parentPort } from 'node:worker_threads';
 import { mkdirSync, lstatSync } from 'node:fs';
 import { copyFile } from 'node:fs/promises';
 import { expect } from './expect.ts';
-import { dirname, resolve, sep, parse, relative, join, isAbsolute, extname } from 'node:path';
+import { dirname, resolve, sep, parse, relative, isAbsolute } from 'node:path';
 import type { BrowserContextOptions, LaunchOptions } from 'playwright-core';
 
 export type Values = Record<string, unknown>;
@@ -156,36 +156,6 @@ export function checkPath(path: string) {
     }
   }
 }
-type SnapshotKind = 'snapshot' | 'screenshot' | 'aria';
-type SnapshotOption = {kind?: SnapshotKind};
-const extensions = { snapshot: '.txt', screenshot: '.png', aria: '.aria.yml' };
-function snapshotArgs(args: (string | SnapshotOption)[]) {
-  const last = args.at(-1);
-  const options = last && typeof last === 'object' ? last : undefined;
-  const kind = options?.kind ?? 'snapshot';
-  if (!Object.hasOwn(extensions, kind))
-    throw Error(`testInfo.snapshotPath: unknown kind "${kind}", must be one of "snapshot", "screenshot" or "aria"`);
-  const parts = options ? args.slice(0, -1) : args;
-  if (!parts.every(p => typeof p === 'string')) throw Error('Invalid snapshot path');
-  return { kind, name: parts.length > 1 ? parts : parts[0] };
-}
-function safeName(value: string) {
-  return value.replace(/[^a-zA-Z0-9\u0080-\uFFFF-]+/g, '-');
-}
-function shortTitle(value: string) {
-  if (value.length <= 100) return value;
-  const tag = createHash('sha1').update(value).digest('hex').slice(0,5);
-  return `${value.slice(0,46)}-${tag}-${value.slice(-47)}`;
-}
-function snapshotName(kind: SnapshotKind, name: string | string[]) {
-  const parts = [name].flat();
-  if (parts.some(p => typeof p !== 'string' || isAbsolute(p) || p.split(/[\\/]/).includes('..')))
-    throw Error('Invalid snapshot path');
-  const path = join(...parts);
-  const ext = kind === 'aria' && path.endsWith('.aria.yml') ? '.aria.yml' : extname(path);
-  const base = path.slice(0, path.length - ext.length);
-  return { arg: Array.isArray(name) ? base : safeName(base), ext };
-}
 export interface ActiveTest extends Identity {}
 export class ActiveTest {
   private readonly entryFile: string;
@@ -204,24 +174,19 @@ export class ActiveTest {
   get snapshotDir() {
     return resolve(this.project.snapshotDir, relative(this.project.testDir, this.entryFile) + '-snapshots');
   }
-  private snapshotIndex = { aria: 0, snapshot: 0 };
+  private snapshots = new SnapshotNames();
+  private ariaSnapshots = new SnapshotNames();
   snapshotPath(...args: (string | SnapshotOption)[]) {
     const { kind, name } = snapshotArgs(args);
     return this.resolveSnapshot(kind, name, false).path;
   }
   resolveSnapshot(kind: SnapshotKind, name?: string | string[], consume = true, extension = extensions[kind]) {
     const title = this.titlePath.slice(2).join(' ');
-    if (!name) {
-      const key = kind === 'aria' ? 'aria' : 'snapshot';
-      const index = this.snapshotIndex[key] + 1;
-      if (consume) this.snapshotIndex[key] = index;
-      name = safeName(shortTitle(`${title} ${index}`)) + extension;
-    }
-    const { arg, ext } = snapshotName(kind, name);
+    const names = kind === 'aria' ? this.ariaSnapshots : this.snapshots;
+    const { arg, ext, actual } = names.resolve(kind, title, name, consume, extension);
     const { snapshotDir, testDir, screenshotTemplate, ariaTemplate, snapshotPathTemplate } = this.project;
     const template = {aria: ariaTemplate, screenshot: screenshotTemplate, snapshot: undefined}[kind] || snapshotPathTemplate;
     const projectName = safeName(this.project.name);
-    const actual = arg + ext;
     if (!template) {
       const suffix = kind === 'aria' ? '' : [projectName, this.snapshotSuffix].filter(Boolean).map(x => '-' + x).join('');
       return { actual, path: inside(this.snapshotDir, arg + suffix + ext) };

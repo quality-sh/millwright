@@ -1004,6 +1004,51 @@ register(test);`,
   assert.deepEqual(r.errors[0].location,{file:resolve(p.cwd,'helper.ts'),line:2,column:3});
 });
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_artifact_scoping
+test('long snapshot baselines fit without appending temporary suffixes to their names', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test,expect} from '@playwright/test';
+      test('long',()=>expect('body').toMatchSnapshot('a'.repeat(210)+'.txt'));`,
+  });
+  const r = p.run('--reporter=json','--update-snapshots');
+  assert.equal(r.code,0,JSON.stringify(r.results[0]?.errors));
+  assert.equal(p.read(`case.spec.ts-snapshots/${'a'.repeat(210)}-${process.platform}.txt`),'body');
+});
+
+test('snapshot option names and anonymous buffers use their own baseline paths', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test,expect} from '@playwright/test';
+      test('data',()=>{
+        expect('text').toMatchSnapshot({name:['dir_one','x.txt']});
+        expect(Buffer.from('hello')).toMatchSnapshot();
+      });`,
+  });
+  const r = p.run('--reporter=json','--update-snapshots');
+  assert.equal(r.code,0,JSON.stringify(r.results[0]?.errors));
+  assert.equal(p.read(`case.spec.ts-snapshots/dir_one/x-${process.platform}.txt`),'text');
+  assert.equal(p.read(`case.spec.ts-snapshots/data-1-${process.platform}.dat`),'hello');
+});
+
+test('sanitized snapshot names keep separate failure evidence even after path previews', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    [`case.spec.ts-snapshots/a-b-${process.platform}.txt`]:'baseline',
+    'case.spec.ts': `import {test,expect} from '@playwright/test';
+      test('clash',({},info)=>{
+        info.snapshotPath('a_b.txt');
+        expect.soft('first').toMatchSnapshot('a_b.txt');
+        info.snapshotPath('a-b.txt');
+        expect.soft('second').toMatchSnapshot('a-b.txt');
+      });`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,1);
+  assert.equal(r.results[0].errors.length,2);
+  assert.equal(p.read('test-results/case-clash/a-b-actual.txt'),'first');
+  assert.equal(p.read('test-results/case-clash/a-b-1-actual.txt'),'second');
+});
+
 test('renaming a native assignment error preserves the mapped position', t => {
   const p = project(t,{
     'package.json':'{"type":"commonjs"}',
