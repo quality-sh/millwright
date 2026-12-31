@@ -646,16 +646,16 @@ function configurationError(spec: Spec, configured: string[]) {
     return `Fixture "${name}" cannot be overridden in the configuration "use" section. Only fixtures registered with { option: true } can be set in the config.`;
   }
 }
+const pools = new WeakMap<Definitions, Map<string, Registration>>();
 function poolValidator(report: (message: string, site: FixtureSite) => void) {
   const invalid = new WeakSet<Function>();
-  const pools = new WeakMap<Definitions, Map<string, Registration>>();
   function parameters(fn: Function, site: ReturnType<typeof caller>) {
     if (invalid.has(fn)) return [];
     try {
       return dependencies(fn, false);
     } catch (error) {
-      invalid.add(fn);
       report(errorOf(error).message, site);
+      invalid.add(fn);
       return [];
     }
   }

@@ -2190,6 +2190,22 @@ base.describe('suite',()=>{
   assert.deepEqual(r.errors.map(e=>e.location.line),[6,6,6]);
 });
 
+test('a virtual worker resolves builtin fixtures on the base test shared with discovery', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test,expect} from '@playwright/test';
+      test('base',({locale})=>expect(locale).toBe('en-US'));
+      test.describe('nested',()=>{
+        test.use({locale:'fr-FR'});
+        test('override',({locale})=>expect(locale).toBe('fr-FR'));
+      });`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.deepEqual(r.results.map(a=>[a.title,a.status,a.workerIndex]),[
+    ['base','passed',0],['override','passed',0],
+  ]);
+  assert.equal(r.code,0);
+});
+
 test('worker-only nested overrides fail the selected group before its first body', t => {
   const p = project(t, {
     'case.spec.ts': `import {test as base} from '@playwright/test';

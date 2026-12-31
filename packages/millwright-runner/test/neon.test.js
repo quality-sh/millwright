@@ -429,8 +429,8 @@ test('changing a worker option invalidates cached dependent fixtures', (t) => {
   workerOption(t, `
     t1('first', ({ pluginConfig }) => expect(pluginConfig).toBe('/tmp/prov/ok'));
     t1.describe('changed', () => {
-      t1.use({ provisioningRootDir: '/override' });
-      t1('second', ({ provisioningRootDir, pluginConfig }) => {
+      const variant = t1.extend({ provisioningRootDir: '/override' });
+      variant('second', ({ provisioningRootDir, pluginConfig }) => {
         expect(provisioningRootDir).toBe('/override');
         expect(pluginConfig).toBe('/override/ok');
       });
@@ -442,8 +442,8 @@ test('distinct worker option factories invalidate cached dependencies', (t) => {
   workerOption(t, `
     for (const suffix of ['first', 'second']) {
       t1.describe(suffix, () => {
-        t1.use({ provisioningRootDir: async ({ provisioningRootDir }, use) => use(provisioningRootDir + '/' + suffix) });
-        t1('wrapped', ({ pluginConfig }) => expect(pluginConfig).toBe('/tmp/prov/' + suffix + '/ok'));
+        const variant = t1.extend({ provisioningRootDir: async ({ provisioningRootDir }, use) => use(provisioningRootDir + '/' + suffix) });
+        variant('wrapped', ({ pluginConfig }) => expect(pluginConfig).toBe('/tmp/prov/' + suffix + '/ok'));
       });
     }
   `, 2);
@@ -475,8 +475,8 @@ test('non-option worker overrides invalidate cached dependent fixtures', (t) => 
     test('original', ({ wk, derived }) => expect([wk, derived]).toEqual(['orig', 'orig/derived']));
     for (const value of ['override1', 'override2']) {
       test.describe(value, () => {
-        test.use({ wk: async ({}, use) => use(value) });
-        test('changed', ({ wk, derived }) => expect([wk, derived]).toEqual([value, value + '/derived']));
+        const variant = test.extend({ wk: async ({}, use) => use(value) });
+        variant('changed', ({ wk, derived }) => expect([wk, derived]).toEqual([value, value + '/derived']));
       });
     }
   `, 3);
