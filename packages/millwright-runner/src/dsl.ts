@@ -381,7 +381,7 @@ export const active = new AsyncLocalStorage<ActiveTest>();
 type Frame = { id: number; titles: string[]; parent?: Frame; error?: unknown; attachment?: number };
 export const stepContext = new AsyncLocalStorage<Frame>();
 export function tracking(owner = active.getStore()) { return !!(owner?.traceEvents || owner?.reportSteps); }
-export const fixtureLocations = new WeakMap<object, ReturnType<typeof caller>>();
+export const fixtureLocations = new WeakMap<unknown[], ReturnType<typeof caller>[]>();
 export type FixtureFlags = { scope?: string; auto?: boolean | 'all-hooks-included'; option?: boolean; timeout?: number; title?: string; box?: boolean };
 export function tuple(value: unknown): value is [unknown, FixtureFlags] {
   if (!Array.isArray(value) || value.length !== 2) return false;
@@ -407,7 +407,7 @@ function extend(layers: FixtureLayer[], extra: Values) {
 function stepLocation(category: string) {
   return tracking() && ['test.step', 'expect'].includes(category) ? caller() : undefined;
 }
-export const hookInfo = new WeakMap<Body, { title: string; location: ReturnType<typeof caller> }>();
+export type Hook = { body: Body; title: string; location: ReturnType<typeof caller> };
 export function caller() {
   const file = active.getStore()?.file ?? catalog().file;
   return { file, ...location(file) };
@@ -501,11 +501,11 @@ export class Suite {
   skip = false;
   fail = false;
   slow = false;
-  hooks: Body[] = [];
-  beforeAll: Body[] = [];
-  afterAll: Body[] = [];
-  beforeEach: Body[] = [];
-  afterEach: Body[] = [];
+  hooks: Hook[] = [];
+  beforeAll: Hook[] = [];
+  afterAll: Hook[] = [];
+  beforeEach: Hook[] = [];
+  afterEach: Hook[] = [];
 }
 export type Definitions = Map<string, unknown[]>;
 export type Spec = {
@@ -524,8 +524,12 @@ function readLayers(layers: FixtureLayer[], definitions: Definitions, validate?:
     for (const {source, site, nested} of layers) {
       for (const [name, definition] of Object.entries(source)) {
         const value = registeredValue(definition);
-        if (site && value instanceof Object) fixtureLocations.set(value, site);
         const stack = definitions.get(name) ?? [];
+        if (site) {
+          const locations = fixtureLocations.get(stack) ?? [];
+          locations[stack.length] = site;
+          fixtureLocations.set(stack, locations);
+        }
         stack.push(value);
         definitions.set(name, stack);
         yield {name, value, site, nested};
@@ -536,7 +540,7 @@ function readLayers(layers: FixtureLayer[], definitions: Definitions, validate?:
   if (validate) validate(registrations());
   else for (const layer of registrations()) void layer;
 }
-export function overridesFor(spec: Spec, validate?: (layers: FixtureList) => void, signature?: (fn: Body) => void) {
+export function overridesFor(spec: Spec, validate?: (layers: FixtureList) => void, signature?: (fn: Body, site?: ReturnType<typeof caller>) => void) {
   if (spec.overrides) return spec.overrides;
   spec.register(validate);
   const overrides: Definitions = new Map();
@@ -547,7 +551,7 @@ export function overridesFor(spec: Spec, validate?: (layers: FixtureList) => voi
       for (const [name, stack] of local) overrides.set(name, stack);
     }
     if (signature) {
-      for (const hook of suite.hooks) signature(hook);
+      for (const hook of suite.hooks) signature(hook.body, hook.location);
       for (const {predicate} of suite.conditions) signature(predicate);
     }
   }
@@ -644,9 +648,9 @@ function hook(kind: 'beforeEach' | 'afterEach' | 'beforeAll' | 'afterAll') {
     if (!body) {
       throw Error('Missing hook');
     }
-    hookInfo.set(body, { title: typeof name === 'string' ? name : `${kind} hook`, location: caller() });
-    suite()[kind].push(body);
-    suite().hooks.push(body);
+    const entry = { body, title: typeof name === 'string' ? name : `${kind} hook`, location: caller() };
+    suite()[kind].push(entry);
+    suite().hooks.push(entry);
   };
 }
 function define(layers: FixtureLayer[]) {

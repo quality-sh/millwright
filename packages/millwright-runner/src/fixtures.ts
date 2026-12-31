@@ -13,7 +13,7 @@ import {
   caller,
   tracking,
   step,
-  hookInfo,
+  type Hook,
   stepContext,
   fixtureLocations,
   overridesFor,
@@ -691,7 +691,7 @@ function poolValidator(report: (message: string, site: FixtureSite) => void) {
     if (error) return error;
     let pool = pools.get(spec.definitions)!;
     overridesFor(spec, layers => { pool = extendPool(pool, layers, site); },
-      fn => parameters(fn, hookInfo.get(fn)?.location ?? site));
+      (fn, location) => parameters(fn, location ?? site));
     for (const name of parameters(spec.body, site)) {
       if (!pool.has(name)) report(`Test has unknown parameter "${name}".`, site);
     }
@@ -729,7 +729,7 @@ function optionValue(value: unknown, inherited: Flags | undefined, original: unk
   return value === undefined && inherited?.option && tuple(original) ? original[0] : value;
 }
 export const fixtureScope = new AsyncLocalStorage<Scope>();
-type Cleanup = { name: string; budget?: TimeBudget; resource?: boolean; dispose: () => Promise<void> };
+type Cleanup = { name: string; budget?: TimeBudget; site?: FixtureSite; resource?: boolean; dispose: () => Promise<void> };
 export class Scope {
   closed = false;
   cache = new Map<string, Provided | null>();
@@ -750,7 +750,7 @@ export class Scope {
     }
     return false;
   }
-  async start(name: string, fn: Factory, args: Values, info: ActiveTest, flags: Flags, budget?: TimeBudget) {
+  async start(name: string, fn: Factory, args: Values, info: ActiveTest, flags: Flags, budget?: TimeBudget, site?: FixtureSite) {
     this.cache.set(name, { value: null });
     const ready = Promise.withResolvers<Provided>();
     const release = Promise.withResolvers<void>();
@@ -792,8 +792,9 @@ export class Scope {
     this.cleanup.push({
       name: title,
       budget,
+      site,
       resource: name === 'context:0' || name === 'request:0',
-      dispose: flags.box ? dispose : () => step(`Fixture "${title}"`, 'fixture', dispose),
+      dispose: flags.box ? dispose : () => step(`Fixture "${title}"`, 'fixture', dispose, site),
     });
     this.cache.set(name, provided);
     return provided;
@@ -808,7 +809,7 @@ export class Scope {
         if (entry.budget) return `Fixture "${entry.name}" timeout of ${ms}ms exceeded during teardown.`;
         if (hook) return info.timeoutMessage(ms);
         return `Tearing down "${entry.name}" exceeded the test timeout of ${ms}ms.`;
-      }, hook && !entry.budget ? info.hook?.location : undefined);
+      }, entry.budget ? entry.site : info.hook?.location);
     } finally {
       info.teardown = previous;
     }
@@ -831,7 +832,7 @@ export class Scope {
   }
 }
 export class Fixtures {
-  sites = new Map<string, ReturnType<typeof fixtureLocations.get>>();
+  sites = new Map<string, FixtureSite>();
   site(name: string) {
     const site = this.sites.get(name);
     return site ? `${relative(this.info.config.rootDir, site.file)}:${site.line}:${site.column}` : '<builtin>';
@@ -865,9 +866,10 @@ export class Fixtures {
   private register(definitions: Definitions, defaults: Use) {
     for (const [name, values] of definitions) {
       const stack = this.definitions.get(name) ?? [];
-      for (const value of values) {
+      const locations = fixtureLocations.get(values);
+      for (const [index, value] of values.entries()) {
         const previous = stack.at(-1);
-        this.registration(name, value, previous, !!stack.length);
+        this.registration(name, value, previous, stack.length, locations?.[index]);
         stack.push(this.configured(name, value, stack, defaults));
       }
       this.definitions.set(name, stack);
@@ -887,11 +889,14 @@ export class Fixtures {
     }
     return [optionValue(value, inherited, stack[0]), flags];
   }
-  registration(name: string, value: unknown, previous: unknown, defined: boolean) {
+  registration(name: string, value: unknown, previous: unknown, index: number, site?: FixtureSite) {
     const scope = tuple(previous) ? (previous[1].scope ?? 'test') : 'test';
     const original = this.site(name);
-    if (value instanceof Object) this.sites.set(name, fixtureLocations.get(value));
-    if (defined && tuple(value) && value[1].scope !== undefined && value[1].scope !== scope)
+    if (site) {
+      this.sites.set(name, site);
+      this.sites.set(`${name}:${index}`, site);
+    }
+    if (index && tuple(value) && value[1].scope !== undefined && value[1].scope !== scope)
       throw this.problem(
         `Fixture "${name}" has already been registered as a { scope: '${scope}' } fixture defined in ${original}.`,
         name,
@@ -963,8 +968,9 @@ export class Fixtures {
       title = flags.title ?? name;
     const timeout = flags.timeout ?? (scope === this.worker ? this.info.project.timeout : undefined);
     const budget = timeout === undefined ? undefined : new TimeBudget(timeout);
-    const run = () => scope.start(key, value, args, this.info, flags, budget);
-    const start = () => (flags.box ? run() : step(`Fixture "${title}"`, 'fixture', run, this.sites.get(name)));
+    const site = this.sites.get(key);
+    const run = () => scope.start(key, value, args, this.info, flags, budget, site);
+    const start = () => (flags.box ? run() : step(`Fixture "${title}"`, 'fixture', run, site));
     const previous = this.info.fixture;
     this.info.fixture = title;
     try {
@@ -973,7 +979,7 @@ export class Fixtures {
     } catch (e) {
       if (e instanceof Deadline) {
         e.message = `Fixture "${title}" timeout of ${e.limit}ms exceeded during setup.`;
-        throw this.problem(e, name);
+        throw this.problem(e, key);
       }
       throw e;
     } finally {
@@ -1033,16 +1039,15 @@ export class Fixtures {
       if ((flags.scope ?? 'test') === (scope === 'suite' ? 'test' : scope)) await this.resolve(name, [], false);
     }
   }
-  async invoke(body: Body, kind: NonNullable<ActiveTest['hook']>['kind']) {
-    const hook = hookInfo.get(body);
-    this.info.hook = { kind, location: hook?.location };
+  async invoke({body,title,location}: Hook, kind: NonNullable<ActiveTest['hook']>['kind']) {
+    this.info.hook = { kind, location };
     try {
-      return await step(hook?.title ?? kind, 'hook', () => {
+      return await step(title, 'hook', () => {
         const run = () => this.runHook(body, kind.endsWith('All'));
         if (kind === 'afterEach' && this.info.teardown)
-          return this.info.teardown.run(run, ms => this.info.timeoutMessage(ms), hook?.location);
+          return this.info.teardown.run(run, ms => this.info.timeoutMessage(ms), location);
         return kind === 'beforeEach' ? this.info.beforeEach(run) : run();
-      }, hook?.location);
+      }, location);
     } finally {
       this.info.hook = undefined;
     }

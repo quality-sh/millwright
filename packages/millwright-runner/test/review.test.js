@@ -1113,6 +1113,42 @@ test('after hooks retain explicit skips and report subsequent fixture errors sep
   ]);
 });
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_error_locations
+test('the first registration of a reused hook owns its timeout location', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+const hook=()=>new Promise(()=>{});
+test.beforeEach('first',hook);
+test.beforeEach('second',hook);
+test('case',()=>{});`,
+  });
+  const r = p.run('--reporter=json','--timeout=200');
+  assert.equal(r.results[0].status,'timedOut');
+  assert.deepEqual(r.results[0].error.location,{file:resolve(p.cwd,'case.spec.ts'),line:3,column:6});
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_error_locations
+test('independent fixture deadlines point to their own registration inside a hook and an override', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test as base} from '@playwright/test';
+const t=base.extend({item:[async({},use)=>{await use(1);await new Promise(()=>{})},{timeout:100}]});
+const test=t.extend({item:async({item},use)=>use(item)});
+test('direct',({item})=>{});
+test.describe('group',()=>{
+  test.beforeAll(({item})=>{});
+  test('from hook',()=>{});
+});`,
+  });
+  const r = p.run('--workers=1','--reporter=json','--timeout=500');
+  assert.deepEqual(r.results.map(a=>a.status),['timedOut','timedOut']);
+  for (const a of r.results) {
+    assert.deepEqual(a.error.location,{file:resolve(p.cwd,'case.spec.ts'),line:2,column:14});
+    assert.deepEqual(a.errors,[{message:'Fixture "item" timeout of 100ms exceeded during teardown.'}]);
+  }
+});
+
 test('a timed-out beforeEach released by cleanup cannot start another hook', t => {
   const p = project(t, {
     'case.spec.ts': `import {test} from '@playwright/test';
