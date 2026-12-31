@@ -58,6 +58,7 @@ export type Plan = {
 };
 type Pattern = string | RegExp;
 type Project = Partial<Settings> & {
+  repeatEach?: number;
   dependency?: boolean;
   cleanup?: boolean;
   rootDir?: string;
@@ -92,7 +93,6 @@ type Config = Project &
     maxFailures?: number;
     globalTimeout?: number;
     failOnFlakyTests?: boolean;
-    repeatEach?: number;
     forbidOnly?: boolean;
   };
 const str = { type: 'string' } as const;
@@ -576,7 +576,6 @@ function baseURL(config: Config) {
 }
 async function jobsFor(config: Config, root: string, initial: Map<string, Spec[]>) {
   const jobs: Job[] = [];
-  const repeats = count(v['repeat-each'] ?? config.repeatEach ?? 1);
   for (const [phase, project] of order(config).entries()) {
     project.rootDir = projectPaths(config, root).testDir;
     const cwd = resolve(root, project.testDir ?? '.');
@@ -588,9 +587,7 @@ async function jobsFor(config: Config, root: string, initial: Map<string, Spec[]
       const lines = paths(cwd)
         .filter((p) => includes(p, file) && p.line)
         .map((p) => p.line);
-      for (let repeat = 0; repeat < (prerequisite(project) ? 1 : repeats); repeat++) {
-        jobs.push({ file, phase, project, repeat, lines });
-      }
+      jobs.push({ file, phase, project, repeat: 0, lines });
     }
   }
   return v['only-changed'] ? changedJobs(jobs, changes(root, v['only-changed'])) : jobs;
@@ -666,7 +663,16 @@ export async function discover(): Promise<Plan> {
 }
 function selectJobs(jobs: Job[], initial: Map<string, Spec[]>, focused: boolean) {
   const profile = workerProfiles();
-  const create = (job: Job) => groupsFor(job, initial.get(job.file) ?? [], focused, profile);
+  function create(job: Job) {
+    const cli = prerequisite(job.project) ? undefined : v['repeat-each'];
+    const repeats = count(cli ?? job.project.repeatEach ?? 1);
+    const specs = initial.get(job.file) ?? [];
+    const groups = groupsFor(job, specs, focused, profile);
+    for (let repeat = 1; repeat < repeats; repeat++) {
+      groups.push(...groupsFor({ ...job, repeat }, specs, focused, profile));
+    }
+    return groups;
+  }
   const groups = jobs.flatMap(create);
   const prerequisites = new Set(jobs.filter((j) => prerequisite(j.project)).map((j) => j.phase));
   if (groups.some((g) => !prerequisites.has(g.phase))) {
@@ -728,11 +734,18 @@ function projectInfo(root: string, config: Config, p: IdentifiedProject) {
     ...projectPaths(project, root),
     retries: retryCount(project.retries ?? 0).retries,
     timeout: count(v.timeout ?? project.timeout ?? 30000),
-    repeatEach: count(v['repeat-each'] ?? project.repeatEach ?? 1),
+    repeatEach: count(project.repeatEach ?? 1),
     dependencies: project.dependencies ?? [],
     testMatch: [project.testMatch ?? defaultMatch].flat().map(String),
     testIgnore: [project.testIgnore ?? []].flat().map(String),
   };
+}
+export function reporterPlan(plan: Plan) {
+  if (v['repeat-each'] === undefined || plan.errors) return plan;
+  const repeatEach = count(v['repeat-each']);
+  const deps = new Set(plan.groups.flatMap(g => g.dependencies));
+  const roots = new Set(plan.groups.filter(g => !g.cleanup && !deps.has(g.project)).map(g => g.project));
+  return { ...plan, projects: plan.projects.map(p => roots.has(p.id) ? { ...p, repeatEach } : p) };
 }
 function buildPlan(groups: Group[], root: string, config: Config): Plan {
   return {

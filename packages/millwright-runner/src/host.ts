@@ -21,7 +21,7 @@ import { isolateEnv, loadingEnv } from './isolation.ts';
 import { pool } from './client.ts';
 import { registerTestIds } from './test-ids.ts';
 import { Artifacts, Fixtures, Scope, fixtureScope, overridesFor } from './fixtures.ts';
-import { discover, initialize, finish, defaults, workerPlan, type Case, type Plan } from './plan.ts';
+import { discover, initialize, finish, defaults, reporterPlan, workerPlan, type Case, type Plan } from './plan.ts';
 
 export type Attempt = { id: Identity; test: Case; next: number };
 export type Outcome = {
@@ -282,7 +282,7 @@ async function handle(request: Request): Promise<Reply> {
   if (request.kind === 'discover' || request.kind === 'resume') {
     await registerTestIds();
     plan = await discover();
-    return { kind: 'plan', plan };
+    return { kind: 'plan', plan: reporterPlan(plan) };
   }
   if (request.kind === 'setup') {
     Object.assign(process.env, request.vars);
@@ -305,6 +305,7 @@ async function handle(request: Request): Promise<Reply> {
 }
 async function attempt(task: Attempt): Promise<Reply> {
   const { id } = task;
+  id.project.repeatEach = plan.projects.find(p => p.id === id.project.id)!.repeatEach;
   let slot = slots.get(id.parallelIndex);
   if (slot?.last?.workerIndex !== id.workerIndex) {
     await slot?.dispose();
