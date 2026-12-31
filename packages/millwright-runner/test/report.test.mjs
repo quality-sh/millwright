@@ -148,6 +148,24 @@ test('negated snapshots preserve user output and fail when there is no baseline'
   assert.match(results[1].error.message,/A snapshot doesn't exist at .*y\.txt/);
 });
 
+test('a wall clock jump between screenshots does not exhaust the comparison deadline', t => {
+  const p = project(t);
+  p.write('package.json','{}');
+  p.write('case.spec.ts',`import {test,expect} from '@playwright/test';
+    test('clock',async({page},info)=>{
+      const png=await page.screenshot({path:info.snapshotPath('x.png')});
+      const now=Date.now;
+      page.screenshot=async()=>{
+        if(Date.now===now)setImmediate(()=>{Date.now=()=>now()+10000});
+        return png;
+      };
+      try { await expect(page).toHaveScreenshot('x.png',{timeout:1000}); }
+      finally { Date.now=now; }
+    });`);
+  const run = p.run(['--workers=1','--reporter=json']);
+  assert.equal(run.status,0,run.stderr+JSON.stringify(read(run.stdout).results[0]?.errors));
+});
+
 test('negated screenshot mismatches do not write actual artifacts', t => {
   const p = project(t);
   p.write('package.json','{}');

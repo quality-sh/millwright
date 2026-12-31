@@ -5,7 +5,8 @@ import { readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
-import type { Page, Locator } from 'playwright-core';
+import { performance } from 'node:perf_hooks';
+import { errors, type Page, type Locator } from 'playwright-core';
 import { PNG } from 'pngjs';
 import pixelmatch from 'pixelmatch';
 import { active, info, step, tracking, type ActiveTest } from './dsl.ts';
@@ -79,7 +80,7 @@ type Shot = NonNullable<Parameters<Page['screenshot']>[0]> & {
   threshold?: number;
 };
 async function poll(check: () => Promise<boolean>, timeout = info().expectTimeout, intervals = [60, 120, 250]) {
-  const end = Date.now() + timeout;
+  const end = performance.now() + timeout;
   let i = 0;
   do {
     try {
@@ -87,14 +88,14 @@ async function poll(check: () => Promise<boolean>, timeout = info().expectTimeou
         return true;
       }
     } catch (error) {
-      if (Date.now() >= end) {
+      if (performance.now() >= end) {
         throw error;
       }
     }
-    if (Date.now() >= end) {
+    if (performance.now() >= end) {
       break;
     }
-    await delay(Math.min(end - Date.now(), intervals[Math.min(i++, intervals.length - 1)] ?? 100));
+    await delay(Math.ceil(Math.min(end - performance.now(), intervals[Math.min(i++, intervals.length - 1)] ?? 100)));
   } while (true);
   return false;
 }
@@ -136,22 +137,26 @@ async function screenshot(this: Matcher, target: Page | Locator, input: string |
   let last: PNG | undefined;
   let bytes = Buffer.alloc(0);
   const timeout = options.timeout ?? info().expectTimeout;
-  const end = Date.now() + timeout;
+  const end = performance.now() + timeout;
   const pass = await poll(async () => {
-    if (last && Date.now() >= end) return false;
+    const remaining = Math.ceil(end - performance.now());
+    if (last && remaining <= 0) return false;
     bytes = Buffer.from(
       await target.screenshot({
         animations: 'disabled',
         ...capture,
         type: 'png',
-        timeout: Math.max(1, end - Date.now()),
+        timeout: Math.max(1, remaining),
       }),
     );
     const image = PNG.sync.read(bytes);
     const stable = !!last && compare(last, image, options);
     last = image;
     return stable && (write || (!!expected && compare(expected, image, options) !== negative));
-  }, timeout);
+  }, timeout).catch(error => {
+    if (negative && last && error instanceof errors.TimeoutError && performance.now() >= end) return false;
+    throw error;
+  });
   if (negative) return negatedComparison(!pass, 'Screenshot');
   if (pass && write) {
     announce(expected, path);
