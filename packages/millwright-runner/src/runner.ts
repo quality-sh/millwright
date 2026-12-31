@@ -466,7 +466,7 @@ async function runPlan(plan: Plan) {
     stop: () => boolean, defer: Enqueue) {
     indices.delete(slot);
     const test = job.tests[index];
-    let count = Number(retryOf(test) > retries(test, outcome));
+    let count = Number(retryOf(test) > retries(test, outcome) && unresolved(output.tests.get(test)!));
     failures += count;
     if (halt(job, stop, plan.maxFailures, failures)) return count;
     const { skipped, remaining, candidates } = retryOrder(job, index, outcome);

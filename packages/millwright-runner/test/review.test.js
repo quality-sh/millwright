@@ -527,6 +527,40 @@ test('an unresolved failure reaches max failures on its final workerless skip', 
   assert.equal(r.stats.flaky,1);
 });
 
+test('retry outcomes use the latest expected status even after a workerless skip', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+      test.describe.configure({mode:'serial',retries:3});
+      test('a',({},info)=>{if(info.retry===2)throw Error('on second retry')});
+      test.describe('inner',()=>{
+        test.describe.configure({retries:2});
+        test('b',({},info)=>{
+          if(!info.retry)throw Error('initial');
+          test.fail();
+        });
+      });`,
+  });
+  const r = p.run('--workers=1','--max-failures=1','--reporter=json');
+  assert.equal(r.code,0);
+  assert.equal(r.stats.flaky,2);
+  assert.deepEqual(r.results.map(a=>[a.title,a.status,a.retry]),[
+    ['a','passed',0],['b','failed',0],['a','passed',1],['b','passed',1],
+    ['a','failed',2],['b','skipped',2],['a','passed',3],
+  ]);
+});
+
+test('an unexpected pass on the last retry can make an earlier failure expected', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test} from '@playwright/test';
+      test('switch',({},info)=>{if(!info.retry)throw Error('initial');test.fail()});
+      test('next',()=>{});`,
+  });
+  const r = p.run('--workers=1','--retries=1','--max-failures=1','--reporter=json');
+  assert.equal(r.code,0);
+  assert.equal(r.stats.flaky,1);
+  assert.equal(r.stats.expected,1);
+});
+
 test('a workerless serial skip preserves the last explicit skip and its annotation', t => {
   const p = project(t, {
     'case.spec.ts': `import {test} from '@playwright/test';

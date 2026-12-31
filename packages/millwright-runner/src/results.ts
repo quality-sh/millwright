@@ -178,7 +178,7 @@ export class Test {
       return 'skipped';
     }
     if (this.expectedStatus === 'skipped' && this.results.some(r => r.status === 'skipped')) return 'flaky';
-    const passed = attempts.filter((r) => r.status === r.expectedStatus).length;
+    const passed = attempts.filter((r) => r.status === this.expectedStatus).length;
     if (!passed) {
       return 'unexpected';
     }
