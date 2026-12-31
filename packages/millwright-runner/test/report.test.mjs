@@ -137,6 +137,8 @@ test('nested external project roots validate their shared intermediate directori
   assert.equal(child.status,0,child.stderr+child.stdout);
   const all=p.run(['--workers=1']);
   assert.equal(all.status,0,all.stderr+all.stdout);
+  const shared=p.run(['--workers=1','--output='+dir]);
+  assert.equal(shared.status,0,shared.stderr+shared.stdout);
 });
 
 test('an unused external output path cannot claim an unrelated file', t => {

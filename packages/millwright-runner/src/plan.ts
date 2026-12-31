@@ -874,19 +874,26 @@ async function collectPlan(config: Config, root: string, projects: IdentifiedPro
   return buildPlan(groups, root, config);
 }
 function outputDirectory(project: Config, root: string) {
-  if (v.output) return resolve(v.output);
+  return v.output ? resolve(v.output) : configuredOutput(project, root);
+}
+function configuredOutput(project: Config, root: string) {
   if (project.outputDir !== undefined) return resolve(root, project.outputDir);
   return resolve(packageRoot(root), 'test-results');
 }
 async function clearOutput(config: Config, root: string, selected: Set<string>) {
   const protectedPaths = [import.meta.dirname];
+  const roots = new Set(selected);
   for (const project of identified(config)) {
     const testDir = resolve(root, project.testDir ?? config.testDir ?? '.');
     protectedPaths.push(testDir, resolve(root, project.snapshotDir ?? config.snapshotDir ?? testDir));
-    const output = outputDirectory({ ...config, ...project }, root);
-    if (!selected.has(output)) protectedPaths.push(output);
+    const output = configuredOutput({ ...config, ...project }, root);
+    if (!selectedProject(project)) {
+      if (!selected.has(output)) protectedPaths.push(output);
+    } else if (v.output && output.startsWith(resolve(v.output) + sep)) {
+      roots.add(output);
+    }
   }
-  await clearDirectories(root, selected, protectedPaths);
+  await clearDirectories(root, roots, protectedPaths);
 }
 function projectPaths(project: Config, root: string) {
   return {
