@@ -121,26 +121,60 @@ test('Chrome pipe EOF preserves the child exit status before notifying Playwrigh
   assert.ok(events.some(r => r.event === 'chrome-exit' && r.code === 42 && r.signal === null), JSON.stringify(events));
 });
 
-// @provenance verification: examples
-// @provenance rule: rule_mw_render_callbacks
-test('a slow animation frame cannot crash the GPU when a sibling requests a frame', native, async t => {
+async function frameBrowser(t, env = {}) {
   const supervisor = new Supervisor();
   t.after(() => supervisor.close());
   const {port1, port2} = new MessageChannel();
   t.after(() => port1.close());
   const ready = once(port1, 'message');
-  await supervisor.serve({key: 'frames', options: {}, port: port2});
+  await supervisor.serve({key: 'frames', options: {args: ['--enable-automation'], env}, port: port2});
   const [{endpoint}] = await ready;
   const browser = await chromium.connect(endpoint);
   t.after(() => browser.close());
   const {server} = await supervisor.roots.get('frames').ready;
   const errors = [];
   const lines = createInterface({input: server.process().stderr});
+  server.process().once('close', () => lines.close());
   lines.on('line', line => {
     if (/Got overlapping IssueExternalBeginFrame|GPU process exited unexpectedly/.test(line)) errors.push(line);
   });
   const session = await browser.newBrowserCDPSession();
   const gpu = async () => (await session.send('SystemInfo.getProcessInfo')).processInfo.find(p => p.type === 'GPU').id;
+  const {arguments: args} = await session.send('Browser.getBrowserCommandLine');
+  assert.ok(args.includes('--remote-debugging-pipe=cbor'));
+  return {browser, gpu, errors, args};
+}
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_render_callbacks
+test('a dialog inside a frame can wait for a sibling click before dismissal', native, async t => {
+  const {browser, gpu, errors, args} = await frameBrowser(t);
+  const [page, sibling] = await Promise.all([browser.newPage(), browser.newPage()]);
+  const original = await gpu();
+  await sibling.setContent('<button onclick="this.textContent=\'clicked\'">click</button>');
+  const opening = page.waitForEvent('dialog');
+  const rendering = page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => {
+    alert('wait');
+    resolve('done');
+  })));
+  const dialog = await opening;
+  try {
+    await sibling.getByRole('button').click({timeout: 3000});
+    assert.equal(await sibling.textContent('button'), 'clicked');
+  } finally {
+    await dialog.dismiss();
+    await rendering;
+  }
+  assert.deepEqual(errors, []);
+  assert.equal(await gpu(), original);
+  assert.ok(!args.includes('--enable-begin-frame-control'));
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_render_callbacks
+test('a slow animation frame cannot crash the GPU when a sibling requests a frame', native, async t => {
+  const {browser, gpu, errors, args} = await frameBrowser(t, {MW_LAZY_PAINT: '1'});
+  assert.ok(args.includes('--enable-begin-frame-control'));
   const [slow, sibling] = await Promise.all([browser.newPage(), browser.newPage()]);
   const original = await gpu();
   const entered = slow.waitForEvent('console', m => m.text() === 'frame started');
