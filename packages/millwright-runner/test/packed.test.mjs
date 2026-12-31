@@ -19,6 +19,46 @@ const native = { skip: !process.env.MW_CDP_SHIM && !process.env.MW_PACKED_PROXY,
 const options = { baseURL: 'http://127.0.0.1' };
 const origin = 'https://abcd.localhost';
 
+test('browser diagnostics distinguish an unexpected exit from a last-client shutdown', {timeout:15000}, async t => {
+  const cwd = await mkdtemp(resolve('mw-packed-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const path = cwd + '/lifecycle';
+  const previous = process.env.MW_BROWSER_EVENTS;
+  process.env.MW_BROWSER_EVENTS = path;
+  t.after(() => {
+    if (previous === undefined) delete process.env.MW_BROWSER_EVENTS;
+    else process.env.MW_BROWSER_EVENTS = previous;
+  });
+  const supervisor = new Supervisor();
+  t.after(() => supervisor.close());
+  for (const key of ['crash', 'release']) {
+    const {port1, port2} = new MessageChannel();
+    t.after(() => port1.close());
+    const ready = once(port1,'message');
+    await supervisor.serve({key, options:{}, port:port2});
+    assert.ok((await ready)[0].endpoint);
+    const {server} = await supervisor.roots.get(key).ready;
+    const child = server.process();
+    const closed = once(server, 'close');
+    if (key === 'crash') {
+      child.stderr.emit('data', Buffer.from('secret\n[123:FATAL:file.cc:22] secret\nReceived sig'));
+      child.stderr.emit('data', Buffer.from('nal 6\nmw-cdp-shim: relay exited: secret\n'));
+      child.kill('SIGKILL');
+    } else port1.postMessage('close');
+    await closed;
+  }
+  const log = await readFile(path, 'utf8');
+  assert.doesNotMatch(log, /secret/);
+  const rows = log.trim().split('\n').map(JSON.parse);
+  assert.ok(rows.every(r=>Number.isInteger(r.at) && r.pid > 0));
+  assert.ok(rows.some(r=>r.event==='fatal'));
+  assert.ok(rows.some(r=>r.event==='chrome-signal' && r.signal===6));
+  assert.ok(rows.some(r=>r.event==='relay-error'));
+  assert.deepEqual(rows.filter(r=>r.event==='exit').map(r=>[r.reason,r.signal]), [
+    ['unexpected','SIGKILL'], ['last-client','SIGKILL'],
+  ]);
+});
+
 test('an abandoned launch cannot retire a root with a second waiter', { timeout: 15000 }, async t => {
   const supervisor = new Supervisor();
   t.after(() => supervisor.close());

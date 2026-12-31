@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { MessagePort } from 'node:worker_threads';
 import { checkOptions } from './isolation.ts';
+import { browserLifetime } from './browser-events.ts';
 const env = process.env;
 export const packed = flags.includes('--pack-renderers') || env.MW_PACK_RENDERERS === '1';
 export function numeric(name: string, fallback: number) {
@@ -37,6 +38,7 @@ async function gateway(options: Options, forget: () => void) {
     handleSIGTERM: false,
     handleSIGHUP: false,
   });
+  const stop = browserLifetime(server);
   const upstream = new URL(server.wsEndpoint());
   const front = createServer((_, res) => res.writeHead(404).end());
   const path = '/' + (options.wsPath ?? upstream.pathname).replace(/^\/+/, '');
@@ -88,10 +90,10 @@ async function gateway(options: Options, forget: () => void) {
       throw Error('Missing gateway');
     }
     endpoint = `ws://127.0.0.1:${addr.port}${path}`;
-    return { server, endpoint };
+    return { server, endpoint, stop };
   } catch (e) {
     front.close();
-    await server.kill().catch(() => {});
+    await stop('startup-error').catch(() => {});
     throw e;
   }
 }
@@ -223,7 +225,7 @@ export class Supervisor {
     proxy.child.once('exit', () => {
       this.proxy = undefined;
       for (const root of this.roots.values()) {
-          void root.ready.then((r) => r.server.kill()).catch(() => {});
+        void root.ready.then((r) => r.stop('proxy-exit')).catch(() => {});
       }
       this.roots.clear();
     });
@@ -267,13 +269,13 @@ export class Supervisor {
         throw Error('Supervisor closed');
       }
       const { clients, ready, forget } = this.reserve(key ?? crypto.randomUUID(), options, port, proxy);
-      const { endpoint, server } = await ready;
+      const { endpoint, stop } = await ready;
       port.off('close', abandon);
       const release = async () => {
         if (!clients.delete(port)) return;
         if (!clients.size) {
           forget();
-          await server.kill().catch(() => {});
+          await stop('last-client').catch(() => {});
         }
         port.postMessage('closed');
         port.close();
@@ -291,7 +293,7 @@ export class Supervisor {
   }
   async close() {
     this.closed = true;
-    await Promise.allSettled([...this.roots.values()].map(async (root) => (await root.ready).server.kill()));
+    await Promise.allSettled([...this.roots.values()].map(async (root) => (await root.ready).stop('shutdown')));
     const proxy = await this.proxy?.catch(() => undefined);
     if (!proxy) {
       return;
