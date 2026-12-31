@@ -193,6 +193,41 @@ test('a configured non-option fails the selected worker group before hooks or bo
   assert.deepEqual(filtered.results.map(a=>a.status),['passed']);
 });
 
+test('global use getters run before project option getters', t => {
+  const p = project(t, {
+    'playwright.config.ts': `let ready=false;
+      export default {use:{get locale(){ready=true;return 'fr'}},projects:[{
+        name:'web',use:{get timezoneId(){if(!ready)throw Error('wrong order');return 'UTC'}}
+      }]};`,
+    'case.spec.js': `import {test,expect} from '@playwright/test';
+      test('valid',({locale,timezoneId})=>expect([locale,timezoneId]).toEqual(['fr','UTC']));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.deepEqual(r.results.map(a=>a.status),['passed']);
+});
+
+test('undefined project options neither register a key nor erase an inherited setting', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {use:{locale:'fr'},projects:[
+      {name:'web',use:{item:undefined,locale:undefined}}
+    ]};`,
+    'case.spec.js': `import {test as base,expect} from '@playwright/test';
+      const test=base.extend({item:1});
+      test('valid',({item,locale})=>expect([item,locale]).toEqual([1,'fr']));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.results[0].errors));
+  const inherited = project(t, {
+    'playwright.config.ts': `export default {use:{item:undefined},projects:[{name:'web'}]};`,
+    'case.spec.js': `import {test as base} from '@playwright/test';
+      base.extend({item:1})('invalid',()=>{});`,
+  });
+  const bad = inherited.run('--reporter=json');
+  assert.equal(bad.code,1);
+  assert.match(bad.results[0].errors[0].message,/project#web:1:1: Fixture "item" cannot be overridden/);
+});
+
 test('invalid project fixture configuration retries the group and honors max failures', t => {
   const p = project(t, {
     'playwright.config.ts': `export default {use:{foo:2}};`,
@@ -239,6 +274,25 @@ test('afterEach timeout consumes the shared fixture budget', t => {
   const r = p.run('--reporter=json','--timeout=300');
   assert.equal(r.results[0].status,'timedOut');
   assert.equal(p.read('seen'),'after');
+});
+
+test('a load retry containing only static skips keeps its retry number without starting a worker', t => {
+  for (const retryStrategy of ['immediate','deferred']) {
+    const p = project(t, {
+      'playwright.config.ts': `export default {use:{foo:2},retryStrategy:'${retryStrategy}'};`,
+      'case.spec.js': `import {test as base} from '@playwright/test';
+        const test=base.extend({foo:1});
+        test('first',()=>{});
+        test.describe('more',()=>{
+          test.describe.configure({retries:1});
+          test.skip('second',()=>{});
+        });`,
+    });
+    const r = p.run('--workers=1','--reporter=json');
+    assert.deepEqual(r.results.map(a=>[a.title,a.status,a.workerIndex,a.retry]),[
+      ['first','failed',-1,0],['second','skipped',-1,0],['second','skipped',-1,1],
+    ]);
+  }
 });
 
 test('explicit option conflicts fail collection at the overriding declaration', t => {
