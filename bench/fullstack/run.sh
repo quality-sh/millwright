@@ -19,11 +19,20 @@ if [[ ${MW_STOCK_DIAGNOSTIC:-0} == 1 ]]; then
   test "$cell" = 1-stock
 else
   site=$(python3 -B bench/fullstack/fresh.py verify "$cell")
-  observed=$(curl -fsS --max-time 15 -H @- -o /dev/null -w '%header{x-mw-site}' \
+  body=$(mktemp "$RUNNER_TEMP/health.XXXXXXXX")
+  trap 'rm -f "$body"' EXIT
+  observed=$(curl -fsS --max-time 15 -H @- -o "$body" -w '%header{x-mw-site}' \
     "https://mw-bench.quality.sh/api/health?generation=$site" <<<"x-mw-bench-auth: $CF_BENCH_AUTH")
   test "$observed" = "$site"
+  jq -e '.database=="ok" and .version=="12.4.0"' "$body" >/dev/null
+  php=$(curl -fsS --max-time 15 -H @- -o "$body" -w '%header{x-mw-php}' \
+    "https://mw-bench.quality.sh/cart/?generation=$site" <<<"x-mw-bench-auth: $CF_BENCH_AUTH")
+  test "$php" = "$(jq -er .php "$out/$cell.ready")"
+  grep -qi 'Your Store' "$body"
+  rm -f "$body"
+  trap - EXIT
+  printf '%s\n' "$observed" "$php" > "$out/$cell.observed"
   if [[ ${MW_RESET_CHECK:-0} == 1 ]]; then
-    printf '%s\n' "$observed" > "$out/$cell.observed"
     exit 0
   fi
   export MW_SITE="$observed"
@@ -44,14 +53,18 @@ integrity() {
   echo "$W $ARM $1 $sha clean" >> "$out/integrity"
 }
 export BENCH_CGROUP="/sys/fs/cgroup/mw-$GITHUB_RUN_ID-$cell" MW_RESULT="$out/$cell.json"
+export TMPDIR="$RUNNER_TEMP/mw-$cell"
+cleanup() {
+  sudo tee "$BENCH_CGROUP/cgroup.kill" >/dev/null <<<1 || true
+  rm -rf -- "$TMPDIR" "$RUNNER_TEMP/web/auth.json" "$RUNNER_TEMP/web/playwright/.auth"
+  sudo rmdir "$BENCH_CGROUP"
+}
 integrity before
 sudo mkdir "$BENCH_CGROUP"
+trap cleanup EXIT
 echo 8589934592 | sudo tee "$BENCH_CGROUP/memory.max"
 echo 0 | sudo tee "$BENCH_CGROUP/memory.swap.max"
 echo '400000 100000' | sudo tee "$BENCH_CGROUP/cpu.max"
-export TMPDIR="$RUNNER_TEMP/mw-$cell"
 mkdir -m700 "$TMPDIR"
-trap 'rm -rf "$TMPDIR" "$RUNNER_TEMP/web/auth.json" "$RUNNER_TEMP/web/playwright/.auth"' EXIT
 CF_BENCH_AUTH="$CF_BENCH_AUTH" python3 -B bench/fullstack/measure_matrix.py
 integrity after
-sudo rmdir "$BENCH_CGROUP"

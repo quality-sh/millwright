@@ -32,6 +32,10 @@ server {
         include /etc/nginx/mw-site;
         proxy_pass http://127.0.0.1:3100;
     }
+    location = /cart/ {
+        include /etc/nginx/mw-cart;
+        proxy_pass http://127.0.0.1:3200;
+    }
     location /cart/ { proxy_pass http://127.0.0.1:3200; }
     location / { proxy_pass http://127.0.0.1:3100; }
 }
