@@ -160,15 +160,21 @@ export class ActiveTest {
   fixture?: string;
   hook?: string;
   budgetStart = this.started;
-  timeoutMessage() {
+  timeoutMessage(timeout = this.timeout) {
     if (this.hook?.endsWith('All')) return `"${this.hook}" hook timeout of ${this.timeout}ms exceeded.`;
     const reason = this.fixture ? ` while setting up "${this.fixture}"` : '';
     const hook = this.hook ? ` while running "${this.hook}" hook` : '';
-    return `Test timeout of ${this.timeout}ms exceeded${reason || hook}.`;
+    return `Test timeout of ${timeout}ms exceeded${reason || hook}.`;
   }
   teardownEnd?: number;
+  teardownTimeout?: number;
+  beginTeardown() {
+    const limit = this.project.timeout;
+    this.teardownTimeout = limit && this.timeout ? Math.max(limit, this.timeout) : 0;
+    this.teardownEnd = performance.now() + this.teardownTimeout;
+  }
   teardownBudget() {
-    return this.teardownEnd ? Math.max(1, this.teardownEnd - Date.now()) : this.timeout || 30000;
+    return this.teardownEnd === undefined ? this.timeout : Math.max(0, this.teardownEnd - performance.now());
   }
   deadline = Promise.withResolvers<never>();
   separate?: PromiseWithResolvers<never>;

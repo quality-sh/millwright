@@ -284,6 +284,32 @@ test('exhausting shared teardown time skips dependent cleanup but preserves sepa
   assert.equal(p.read('seen'),'hung;own;');
 });
 
+test('shared teardown uses the larger project budget after the test shortens its timeout', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base} from '@playwright/test';
+      const test=base.extend({item:async({},use)=>{await use();await new Promise(()=>{})}});
+      test('case',({item})=>test.setTimeout(100));`,
+  });
+  const r = p.run('--reporter=json','--timeout=400');
+  assert.equal(r.results[0].status,'timedOut');
+  assert.deepEqual(r.results[0].errors,[{message:'Tearing down "item" exceeded the test timeout of 400ms.'}]);
+});
+
+test('wall clock changes during afterEach do not exhaust shared cleanup time', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base} from '@playwright/test';
+      import {appendFileSync} from 'node:fs';
+      const test=base.extend({item:async({},use)=>{await use();appendFileSync('seen','cleanup')}});
+      const now=Date.now;
+      test.afterEach(()=>{appendFileSync('seen','after;');Date.now=()=>now()+1000});
+      test.afterAll(()=>{Date.now=now});
+      test('case',({item})=>{});`,
+  });
+  const r = p.run('--reporter=json','--timeout=300');
+  assert.equal(r.code,0);
+  assert.equal(p.read('seen'),'after;cleanup');
+});
+
 test('afterEach timeout consumes the shared fixture budget', t => {
   const p = project(t, {
     'case.spec.js': `import {test as base} from '@playwright/test';

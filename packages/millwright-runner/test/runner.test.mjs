@@ -351,6 +351,7 @@ test('worker fixtures reuse slots and teardown timeout cannot stall exit', (t) =
   const { results } = run(
     t,
     `import {test as base,expect} from '@playwright/test';let setups=0;const test=base.extend({shared:[async({},use)=>use(++setups),{scope:'worker'}],hung:async({},use)=>{await use(1);await new Promise(()=>{})}});test.describe.configure({mode:'parallel'});for(let i=0;i<4;i++)test('case '+i,({shared})=>expect(shared).toBe(1));test('hang',({hung})=>test.setTimeout(100))`,
+    ['--timeout=100'],
   );
   assert.deepEqual(
     results.map((r) => r.status),

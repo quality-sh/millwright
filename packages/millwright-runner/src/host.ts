@@ -57,10 +57,10 @@ let peakOverlap = 0;
 let native = false;
 async function bounded(info: ActiveTest, task: () => Promise<void>) {
   const timeout = Promise.withResolvers<never>();
-  const timer = setTimeout(
-    () => timeout.reject(new Deadline(info.hook ? info.timeoutMessage() : 'Teardown timeout')),
-    info.teardownBudget(),
-  );
+  const timer = info.teardownTimeout ? setTimeout(
+    () => timeout.reject(new Deadline(info.hook ? info.timeoutMessage(info.teardownTimeout) : 'Teardown timeout')),
+    Math.ceil(info.teardownBudget()),
+  ) : undefined;
   try {
     await Promise.race([task(), timeout.promise]);
   } catch (e) {
@@ -275,7 +275,7 @@ class Slot {
       bodies.delete(info);
       if (interval) interval[1] = performance.now();
       info.clearTimer();
-      info.teardownEnd = Date.now() + (info.timeout || 30000);
+      info.beginTeardown();
       await step('After Hooks', 'hook', async () => {
         await bounded(info, () => this.after(fixtures, entered, 'afterEach'));
         await fixtures.local.close(info);
@@ -310,6 +310,7 @@ class Slot {
     const following = info.status === info.expectedStatus || info.status === 'skipped' ? this.specs[next] : null;
     const closing = [...this.opened.keys()].reverse().filter((s) => !following?.suites.includes(s));
     info.teardownEnd = undefined;
+    info.teardownTimeout = undefined;
     await this.after(fixtures, closing, 'afterAll');
     for (const s of closing) this.opened.delete(s);
   }

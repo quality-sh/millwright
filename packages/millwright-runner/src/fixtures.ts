@@ -756,18 +756,19 @@ export class Scope {
   }
   async close(info: ActiveTest, worker = false) {
     this.closed = true;
-    let remaining = info.teardownEnd === undefined ? info.timeout : info.teardownEnd - Date.now();
+    const budget = info.teardownTimeout ?? info.timeout;
+    let remaining = info.teardownBudget();
     for (const entry of this.cleanup.splice(0).reverse()) {
       if (worker || entry.timeout !== undefined) {
         await this.dispose(entry, info, entry.timeout ?? info.timeout, true);
         continue;
       }
-      if (info.timeout && remaining <= 0) {
-        if (entry.resource) await this.dispose(entry, info, info.timeout, false);
+      if (budget && remaining <= 0) {
+        if (entry.resource) await this.dispose(entry, info, budget, false);
         continue;
       }
       const start = performance.now();
-      const timedOut = await this.dispose(entry, info, info.timeout && remaining, false);
+      const timedOut = await this.dispose(entry, info, budget && Math.ceil(remaining), false);
       remaining = timedOut ? 0 : remaining - (performance.now() - start);
     }
     this.cleanup = [];
@@ -777,7 +778,7 @@ export class Scope {
     const timeout = Promise.withResolvers<never>();
     const message = independent
       ? `Fixture "${name}" timeout of ${ms}ms exceeded during teardown.`
-      : `Tearing down "${name}" exceeded the test timeout of ${info.timeout}ms.`;
+      : `Tearing down "${name}" exceeded the test timeout of ${info.teardownTimeout ?? info.timeout}ms.`;
     let expired = false;
     const timer = ms ? setTimeout(() => {
       expired = true;
