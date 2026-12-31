@@ -110,6 +110,38 @@ test('undefined resets an option to its configured or declared value across exte
   `, 2);
 });
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_artifact_scoping
+test('mergeTests keeps common ancestors once and distinct overrides in declaration order', t => {
+  configuredProject(t, {}, `
+    import {mergeTests} from '@playwright/test';
+    const root = base.extend({ value: 'root' });
+    const suffix = async ({value},use) => use(value + '!');
+    const left = root.extend({value: suffix});
+    const right = root.extend({value: suffix});
+    const test = mergeTests(mergeTests(left, right), left);
+    test('merged', ({value}) => expect(value).toBe('root!!'));
+  `);
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_artifact_scoping
+test('extend and mergeTests reject swapped argument types during collection', t => {
+  for (const [expression, hint] of [
+    ['base.extend(base.extend({}))', 'Did you mean to call mergeTests()?'],
+    ['mergeTests(base, {})', 'Did you mean to call test.extend() with fixtures instead?'],
+  ]) {
+    const { run } = project(t, `
+      import {mergeTests} from '@playwright/test';
+      ${expression}('never runs', () => {});
+    `);
+    const result = run();
+    assert.equal(result.code, 1);
+    assert.equal(result.results.length, 0);
+    assert.ok(result.errors[0].message.includes(hint), result.errors[0].message);
+  }
+});
+
 test('configured worker option feeds a dependent worker fixture', (t) => {
   workerOption(t, `
     t1('configured', ({ provisioningRootDir, pluginConfig }) => {

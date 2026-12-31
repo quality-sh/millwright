@@ -265,8 +265,12 @@ function locatedFixtures(extra: Values) {
   }
   return entries;
 }
-function extend(definitions: Definitions, extra: Values) {
-  return define(layers(definitions, new Map(locatedFixtures(extra).map(([k, v]) => [k, [v]]))));
+type FixtureLayer = { source: Values; entries: [string, unknown][] };
+const fixtureLayers = new WeakMap<object, FixtureLayer[]>();
+function extend(layers: FixtureLayer[], extra: Values) {
+  if (fixtureLayers.has(extra))
+    throw Error('test.extend() accepts fixtures object, not a test object.\nDid you mean to call mergeTests()?');
+  return define([...layers, { source: extra, entries: locatedFixtures(extra) }]);
 }
 function stepLocation(category: string) {
   return tracking() && ['test.step', 'expect'].includes(category) ? caller() : undefined;
@@ -389,10 +393,14 @@ function metadata(details: unknown) {
     annotations: [annotation].flat().filter((x): x is Values => !!x && typeof x === 'object'),
   };
 }
-function layers(base: Definitions, extra: Definitions) {
-  const map = new Map(base);
-  for (const [key, defs] of extra) {
-    map.set(key, [...(map.get(key) ?? []), ...defs]);
+function definitionsFor(layers: FixtureLayer[]): Definitions {
+  const map: Definitions = new Map();
+  for (const layer of layers) {
+    for (const [key, value] of layer.entries) {
+      const stack = map.get(key) ?? [];
+      stack.push(value);
+      map.set(key, stack);
+    }
   }
   return map;
 }
@@ -471,7 +479,8 @@ function hook(kind: 'beforeEach' | 'afterEach' | 'beforeAll' | 'afterAll') {
     suite()[kind].push(body);
   };
 }
-function define(definitions: Definitions) {
+function define(layers: FixtureLayer[]) {
+  const definitions = definitionsFor(layers);
   function declare(flags: Partial<Suite>, type?: string) {
     return (title: string, details: Values | Body, callback?: Body) => {
       if (!collection.getStore()) throw Error('Playwright Test did not expect test() to be called here');
@@ -519,7 +528,7 @@ function define(definitions: Definitions) {
     }
     return apply;
   }
-  return Object.assign(declare({}), {
+  const type = Object.assign(declare({}), {
     definitions,
     abort(reason: string) {
       const error = Error(`Test aborted: ${reason}`);
@@ -551,7 +560,7 @@ function define(definitions: Definitions) {
     afterEach: hook('afterEach'),
     beforeAll: hook('beforeAll'),
     afterAll: hook('afterAll'),
-    extend: (extra: Values) => extend(definitions, extra),
+    extend: (extra: Values) => extend(layers, extra),
     step: Object.assign(
       async <T>(
         title: string,
@@ -605,8 +614,19 @@ function define(definitions: Definitions) {
       },
     ),
   });
+  fixtureLayers.set(type, layers);
+  return type;
 }
-export const test = define(new Map());
-export function mergeTests(...tests: { definitions: Definitions }[]) {
-  return define(tests.reduce<Definitions>((defs, t) => layers(defs, t.definitions), new Map()));
+export const test = define([]);
+export function mergeTests(...tests: object[]) {
+  const merged: FixtureLayer[] = [];
+  const seen = new Set<Values>();
+  for (const test of tests) {
+    const layers = fixtureLayers.get(test);
+    if (!layers)
+      throw Error('mergeTests() accepts "test" functions as parameters.\nDid you mean to call test.extend() with fixtures instead?');
+    merged.push(...layers.filter(layer => !seen.has(layer.source)));
+    for (const layer of layers) seen.add(layer.source);
+  }
+  return define(merged);
 }
