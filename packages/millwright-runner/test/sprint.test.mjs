@@ -4,7 +4,6 @@ import { EventEmitter, once } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { crc32, inflateRawSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { setImmediate as tick } from 'node:timers/promises';
@@ -12,7 +11,7 @@ import { ActiveTest, active, step, stepContext } from '../src/dsl.ts';
 import { Artifacts, Scope } from '../src/fixtures.ts';
 import { observe, protect } from '../src/isolation.ts';
 import { Zip } from '../src/zip.ts';
-import { read } from './read.mjs';
+import { entries, read } from './read.mjs';
 
 function project(t, body = '', config = '{}') {
   mkdirSync('evidence', { recursive: true });
@@ -56,26 +55,6 @@ function context(tracing = {}) {
     screenshot: async () => Buffer.from('png'),
   };
   return { ctx, page };
-}
-function entries(path) {
-  const b = readFileSync(path),
-    files = new Map();
-  let i = 0;
-  while (b.readUInt32LE(i) === 0x04034b50) {
-    const start = i + 30 + b.readUInt16LE(i + 26),
-      data = start + b.readUInt16LE(i + 28);
-    const name = b.toString('utf8', i + 30, start),
-      bytes = b.subarray(data, data + b.readUInt32LE(i + 18));
-    const body = b.readUInt16LE(i + 8) === 8 ? inflateRawSync(bytes) : bytes;
-    assert.equal(crc32(body), b.readUInt32LE(i + 14));
-    assert.ok(!files.has(name));
-    files.set(name, body);
-    i = data + bytes.length;
-  }
-  assert.equal(b.readUInt32LE(i), 0x02014b50);
-  assert.equal(b.readUInt16LE(b.length - 12), files.size);
-  assert.equal(b.readUInt32LE(b.length - 6), i);
-  return files;
 }
 // @provenance verifies: rule_mw_virtual_artifact_scoping
 test('Zip.merge deduplicates resources and rejects malformed trace archives', (t) => {

@@ -1,4 +1,4 @@
-import {read} from './read.mjs';
+import {entries, read} from './read.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
@@ -31,6 +31,45 @@ function project(t, files) {
     },
   };
 }
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_artifact_scoping
+test('action and navigation deadlines follow each test across fixture and manual contexts', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {timeout:90000, use:{trace:'on'}, fullyParallel:true}`,
+    'a.spec.ts': `import {test as base} from '@playwright/test';
+      const exercise = async page => {
+        await page.goto('data:text/html,<button>go</button>');
+        await page.getByText('go').click();
+      };
+      for (const [title, options] of Object.entries({
+        defaults: {}, action: {actionTimeout:12345},
+        factories: {actionTimeout:async ({},use)=>use(9876), navigationTimeout:async ({},use)=>use(7654)}
+      })) {
+        const test = base.extend(options);
+        test(title, async ({page, browser}) => {
+          await exercise(page);
+          const manual = await browser.newContext();
+          await exercise(await manual.newPage());
+          await manual.close();
+          const direct = await browser.newPage();
+          await exercise(direct);
+          await direct.close();
+        });
+      }`,
+  });
+  const r = p.run('--reporter=json', '--workers=2');
+  assert.equal(r.code, 0, JSON.stringify(r.results));
+  const expected = { defaults:[0,0], action:[0,12345], factories:[7654,9876] };
+  assert.equal(r.results.length, 3);
+  for (const result of r.results) {
+    const zip = entries(result.attachments.find(a => a.name === 'trace').path);
+    const calls = [...zip].filter(([key]) => key.endsWith('.trace') && key !== 'test.trace')
+      .map(([, data]) => data.toString().trim().split('\n').map(JSON.parse)
+        .filter(e => e.method === 'goto' || e.method === 'click').map(e => e.params.timeout ?? 0));
+    assert.deepEqual(calls, Array(3).fill(expected[result.title]), result.title);
+  }
+});
+
 test('an erased TypeScript import preserves config discovery, list mode and global hooks', t => {
   const p = project(t, {
     'package.json': '{}',

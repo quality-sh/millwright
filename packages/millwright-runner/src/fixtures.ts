@@ -27,7 +27,7 @@ import {
 import { pool, firefox, webkit } from './client.ts';
 import { packed } from './engine.ts';
 import { isSharedContext, packedContext } from './packed.ts';
-import { validate, beforeClose, observe, tracingOwners } from './isolation.ts';
+import { applyTimeouts, contextTimeouts, validate, beforeClose, observe, tracingOwners } from './isolation.ts';
 const env = process.env;
 const common =
   'baseURL extraHTTPHeaders httpCredentials ignoreHTTPSErrors proxy storageState userAgent clientCertificates'.split(
@@ -253,12 +253,7 @@ async function withContext(options: Use, browser: Browser, use: Provide<BrowserC
   const unbind = packed && bindPackedRelease(browser, context);
   const videos: Video[] = [];
   try {
-    if (options.actionTimeout !== undefined) {
-      context.setDefaultTimeout(options.actionTimeout);
-    }
-    if (options.navigationTimeout !== undefined) {
-      context.setDefaultNavigationTimeout(options.navigationTimeout);
-    }
+    if (packed) applyTimeouts(context, info);
     if (config.recordVideo) {
       context.on('page', (page) => {
         const v = page.video();
@@ -722,6 +717,14 @@ export class Fixtures {
       args[name] = await this.resolve(name, chain, worker);
     }
     return args;
+  }
+  async configureTimeouts() {
+    const action = await this.resolve('actionTimeout', [], false);
+    const navigation = await this.resolve('navigationTimeout', [], false);
+    contextTimeouts.set(this.info, {
+      action: typeof action === 'number' ? action : 0,
+      navigation: typeof navigation === 'number' ? navigation : 0,
+    });
   }
   async auto() {
     for (const worker of [true, false]) {

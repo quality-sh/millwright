@@ -1,7 +1,7 @@
 import { flags } from './flags.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { BrowserContextOptions, Browser, Page, BrowserContext } from 'playwright-core';
-import { active, step, caller, tracking } from './dsl.ts';
+import { active, step, caller, tracking, type ActiveTest } from './dsl.ts';
 export const loadingEnv = new AsyncLocalStorage<NodeJS.ProcessEnv>();
 export function isolateEnv() {
   const exit = process.exit;
@@ -90,6 +90,13 @@ function eventArgs(method: string, event: unknown, args: unknown[]) {
   return args;
 }
 const owners = new WeakMap<object, number>();
+export const contextTimeouts = new WeakMap<ActiveTest, { action: number; navigation: number }>();
+export function applyTimeouts(context: BrowserContext, owner: ActiveTest) {
+  const limits = contextTimeouts.get(owner);
+  if (!limits) return;
+  context.setDefaultTimeout(limits.action);
+  context.setDefaultNavigationTimeout(limits.navigation);
+}
 export const observe = new WeakMap<object, (context: BrowserContext, page?: Page, owned?: boolean) => Promise<void>>();
 function contextObject(value: object): value is BrowserContext {
   return 'pages' in value && 'tracing' in value;
@@ -102,10 +109,12 @@ async function created(method: string, value: unknown, owned: boolean) {
   const current = active.getStore();
   const result = wrap(value);
   if (current && method === 'newContext' && contextObject(value)) {
+    applyTimeouts(value, current);
     owners.set(value, current.workerIndex);
     await observe.get(current)?.(wrap(value));
   }
   if (current && (method === 'newPage' || method === 'waitForEvent') && pageObject(value)) {
+    if (owned) applyTimeouts(value.context(), current);
     owners.set(value.context(), current.workerIndex);
     await observe.get(current)?.(wrap(value.context()), wrap(value), owned);
   }

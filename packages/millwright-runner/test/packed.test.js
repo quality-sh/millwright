@@ -879,6 +879,26 @@ test('a packed failure snapshot prefers the live page over a closed page', nativ
 
 // @provenance verification: examples
 // @provenance rule: rule_mw_virtual_artifact_scoping
+test('shared packed pages use the owning test’s action and navigation limits', native, async t => {
+  await run(t, `
+    test.use({permissions:['clipboard-read']});
+    for (const ms of [101,207]) {
+      const scoped = test.extend({
+        actionTimeout: async ({},use) => use(ms),
+        navigationTimeout: async ({},use) => use(ms+1),
+      });
+      scoped('timeout '+ms, async ({page,context}) => {
+        await Promise.all([page, await context.newPage()].map(async p => {
+          await assert.rejects(p.waitForSelector('#absent'), new RegExp('Timeout '+ms+'ms exceeded'));
+          await assert.rejects(p.waitForURL('/never'), new RegExp('Timeout '+(ms+1)+'ms exceeded'));
+        }));
+      });
+    }
+  `, 2);
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_artifact_scoping
 test('passing packed teardown skips snapshots unless the user closes a page early', native, async t => {
   const { results } = await run(t, `
     test.use({permissions:['clipboard-read']});
