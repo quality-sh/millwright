@@ -165,6 +165,9 @@ export class Test {
   titlePath() {
     return [...this.parent.titlePath(), this.title];
   }
+  block() {
+    this.#blocked = true;
+  }
   outcome() {
     if (this.#blocked && !this.results.length) return 'skipped';
     if (!this.results.length || this.results.at(-1)?.status === 'interrupted') {

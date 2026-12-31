@@ -292,6 +292,7 @@ export async function report(plan: Plan) {
   let finished: Promise<number> | undefined;
   return {
     suite,
+    tests,
     reportTitles: plan.reporter.some(([name]) => name === 'json'),
     reportSteps,
     event: events(reporters, slots),

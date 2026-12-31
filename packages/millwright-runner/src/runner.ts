@@ -472,13 +472,13 @@ async function runPlan(plan: Plan) {
     if (!remaining.length) return count;
     return count + await group(redispatch(job, remaining, job.key), slot, stop, defer);
   }
-  await phases(plan, group);
+  await phases(plan, group, output.tests);
   if (stopping) {
     return 1;
   }
   await host.close();
   const tests = output.suite.allTests();
-  if (plan.failOnFlakyTests && tests.some(test => test.outcome() === 'flaky')) failures++;
+  if (tests.some(test => unresolved(test) || (plan.failOnFlakyTests && test.outcome() === 'flaky'))) failures++;
   await saveLast(plan, tests, failures + hostErrors);
   return output.finish(failures + hostErrors);
 }
@@ -489,7 +489,15 @@ async function saveLast(plan: Plan, tests: Test[], failures: number) {
   const failedTests = tests.filter((t) => t.outcome() === 'unexpected').map((t) => t.id);
   await writeFile(last, JSON.stringify({ status: failures ? 'failed' : 'passed', failedTests }));
 }
-async function phases(plan: Plan, group: RunGroup) {
+function unresolved(test: Test) {
+  return test.results.length > 0 && !test.ok();
+}
+function checkPhase(groups: Group[], tests: ReadonlyMap<Case, Test>, failed: Set<string>) {
+  for (const g of groups) {
+    if (hostErrors || g.tests.some(t => unresolved(tests.get(t)!))) failed.add(g.project);
+  }
+}
+async function phases(plan: Plan, group: RunGroup, tests: ReadonlyMap<Case, Test>) {
   const failed = new Set<string>();
   const producers = new Set(plan.groups.flatMap(g => g.envFrom));
   const telemetry = proxyTelemetry(async () => (await supervisor.proxy)?.server);
@@ -506,6 +514,7 @@ async function phases(plan: Plan, group: RunGroup) {
     const groups = batch.filter(job => {
       if (!job.dependencies.some(d => failed.has(d))) return true;
       failed.add(job.project);
+      for (const test of job.tests) tests.get(test)!.block();
       return false;
     });
     if (!groups.length) continue;
@@ -525,7 +534,7 @@ async function phases(plan: Plan, group: RunGroup) {
     } finally {
       await closeWorkers();
       if (!separate && !host.exited) await host.call({kind:'drain'}).catch(workerError);
-      if (hostErrors) for (const g of groups) failed.add(g.project);
+      checkPhase(groups, tests, failed);
     }
   }
 }

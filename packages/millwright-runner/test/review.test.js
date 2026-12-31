@@ -477,6 +477,33 @@ test('an explicit skip on retry reports a flaky test and keeps its annotation', 
   assert.equal(r.stats.unexpected,0);
 });
 
+test('a skipped final serial retry cannot erase a failure or unblock dependent projects', t => {
+  for (const retryStrategy of ['immediate','isolated']) {
+    const p = project(t, {
+      'playwright.config.js': `export default {workers:1,retryStrategy:'${retryStrategy}',projects:[
+        {name:'first',testMatch:'a.spec.ts'},
+        {name:'dependent',testMatch:'b.spec.ts',dependencies:['first']}
+      ]};`,
+      'a.spec.ts': `import {test} from '@playwright/test';
+        test.describe.configure({mode:'serial',retries:2});
+        test('a',({},info)=>{if(info.retry===1)throw Error('on retry')});
+        test.describe('inner',()=>{
+          test.describe.configure({retries:1});
+          test('b',()=>{throw Error('always')});
+        });`,
+      'b.spec.ts': `import {test} from '@playwright/test';test('dependent',()=>{});`,
+    });
+    const r = p.run('--reporter=json');
+    assert.equal(r.code,1);
+    assert.deepEqual(r.results.map(a=>[a.title,a.status,a.retry]),[
+      ['a','passed',0],['b','failed',0],['a','failed',1],['b','skipped',1],['a','passed',2],
+    ]);
+    assert.equal(r.stats.unexpected,1);
+    assert.equal(r.stats.skipped,1);
+    assert.equal(r.stats.flaky,1);
+  }
+});
+
 test('fail-on-flaky-tests fails the final run without consuming max failures', t => {
   const p = project(t, {
     'case.spec.ts': `import {test} from '@playwright/test';
