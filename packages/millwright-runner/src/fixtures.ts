@@ -665,7 +665,7 @@ export function parameterErrors(files: Map<string, Spec[]>) {
       return [];
     }
   }
-  function register(pool: Map<string, Registration>, name: string, def: unknown, site: FixtureSite) {
+  function register(pool: Map<string, Registration>, name: string, def: unknown, site: FixtureSite, nested = false) {
     const base = pool.get(name);
     const [fn, flags] = tuple(def) ? def : [def] as const;
     const settings = registrationSettings(base, flags);
@@ -673,11 +673,15 @@ export function parameterErrors(files: Map<string, Spec[]>) {
       report(`Fixture "${name}" has already been registered as a { option: ${base.option} } fixture defined in ${registrationLocation(base)}.`, site);
       return;
     }
+    if (nested && settings.worker) {
+      report(`Cannot use({ ${name} }) in a describe group, because it forces a new worker.\nMake it top-level in the test file or put in the configuration file.`, site);
+      return;
+    }
     pool.set(name, {name, site, base, ...settings, deps: factory(fn) ? parameters(fn, site) : []});
   }
   function extendPool(parent: Map<string, Registration>, layers: FixtureList, fallback: FixtureSite) {
     const pool = new Map(parent);
-    for (const {name, value, site} of layers) register(pool, name, value, site ?? fallback);
+    for (const {name, value, site, nested} of layers) register(pool, name, value, site ?? fallback, nested);
     fixtureCycles(pool, report);
     return pool;
   }

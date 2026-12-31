@@ -439,9 +439,14 @@ test('a skipped step continues the test', (t) => {
 test('strict browser and launch options, changing profiles in one slot', (t) => {
   const { results } = run(
     t,
-    `import {test} from '@playwright/test';test('safe',async({browser})=>{await browser.newContext()});test.describe('unsafe',()=>{test.use({launchOptions:{args:['--ignore-certificate-errors']}});test('args',async({browser})=>{})});test('context',async({browser})=>{await browser.newContext({ignoreHTTPSErrors:true})})`,
+    `import {test} from '@playwright/test';
+    const unsafe=test.extend({launchOptions:[{args:['--ignore-certificate-errors']},{scope:'worker',option:true}]});
+    test('safe',async({browser})=>{await browser.newContext()});
+    unsafe('args',async({browser})=>{});
+    test('context',async({browser})=>{await browser.newContext({ignoreHTTPSErrors:true})})`,
     ['--strict-isolation'],
   );
+  assert.equal(results.length, 3);
   assert.equal(results[0].status, 'passed');
   for (const r of results.slice(1)) {
     assert.match(r.errors[0]?.message ?? '', /Strict isolation/);

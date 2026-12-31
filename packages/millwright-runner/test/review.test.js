@@ -2116,7 +2116,7 @@ test('typed CommonJS and ESM share one native graph per worker, including aliase
   assert.equal(new Set(r.results.map(t => t.workerIndex)).size, 2);
 });
 
-test('matching nested use settings keep one effective worker profile', t => {
+test('matching nested worker settings are rejected even when the outer value is identical', t => {
   const p = project(t, {
     'a.test.ts': `import {test} from '@playwright/test';
       test.use({trace:'off'});
@@ -2127,7 +2127,45 @@ test('matching nested use settings keep one effective worker profile', t => {
       });`,
   });
   const r = p.run('--workers=2', '--reporter=json');
-  assert.deepEqual(r.results.map(t => t.workerIndex), [0,0]);
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results,[]);
+  assert.match(r.errors[0].message,/Cannot use\(\{ trace \}\) in a describe group/);
+  assert.equal(r.errors[0].location.line,5);
+});
+
+test('nested use rejects inherited worker scope during collection at each test pool', t => {
+  const p = project(t, {
+    'a.spec.ts': `import {test as base} from '@playwright/test';
+      const test=base.extend({foo:[undefined,{scope:'worker'}]});
+      test.describe('suite',()=>{
+        test.use({foo:'bar'});
+        test('one',({foo})=>{});
+        test('two',({foo})=>{});
+      });`,
+  });
+  const r = p.run('--reporter=json','-g','one');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results,[]);
+  assert.equal(r.errors.length,2);
+  for (const error of r.errors) {
+    assert.match(error.message,/Cannot use\(\{ foo \}\) in a describe group, because it forces a new worker\.\nMake it top-level in the test file or put in the configuration file\./);
+    assert.deepEqual(error.location,{file:resolve(p.cwd,'a.spec.ts'),line:4,column:14});
+  }
+});
+
+test('nested test-scoped settings keep one effective worker profile', t => {
+  const p = project(t, {
+    'a.spec.ts': `import {test} from '@playwright/test';
+      test.use({locale:'en-US'});
+      test('a',()=>{});
+      test.describe('nested',()=>{
+        test.use({locale:'fr-FR'});
+        test('b',({locale})=>{if(locale!=='fr-FR')throw Error(locale)});
+      });`,
+  });
+  const r = p.run('--workers=2','--reporter=json');
+  assert.equal(r.code,0);
+  assert.deepEqual(r.results.map(t=>t.workerIndex),[0,0]);
 });
 
 test('worker fixture identity follows the factory even when separate extensions have different flags', t => {

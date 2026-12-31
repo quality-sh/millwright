@@ -324,7 +324,7 @@ function registeredValue(value: unknown) {
   }
   return [value[0], flags];
 }
-type FixtureLayer = { source: Values; site?: ReturnType<typeof caller> };
+type FixtureLayer = { source: Values; site?: ReturnType<typeof caller>; nested?: boolean };
 const fixtureLayers = new WeakMap<object, FixtureLayer[]>();
 function extend(layers: FixtureLayer[], extra: Values) {
   if (fixtureLayers.has(extra))
@@ -445,17 +445,17 @@ export type Spec = {
   register: (validate?: (layers: FixtureList) => void) => void;
   overrides?: Definitions;
 };
-export type FixtureList = Iterable<{ name: string; value: unknown; site?: ReturnType<typeof caller> }>;
+export type FixtureList = Iterable<{ name: string; value: unknown; site?: ReturnType<typeof caller>; nested?: boolean }>;
 function readLayers(layers: FixtureLayer[], definitions: Definitions, validate?: (layers: FixtureList) => void) {
   function* registrations() {
-    for (const {source, site} of layers) {
+    for (const {source, site, nested} of layers) {
       for (const [name, definition] of Object.entries(source)) {
         const value = registeredValue(definition);
         if (site && value instanceof Object) fixtureLocations.set(value, site);
         const stack = definitions.get(name) ?? [];
         stack.push(value);
         definitions.set(name, stack);
-        yield {name, value, site};
+        yield {name, value, site, nested};
       }
       for (const def of Object.values(source)) if (tuple(def)) Reflect.get(def[1], 'option');
     }
@@ -660,7 +660,7 @@ function define(layers: FixtureLayer[]) {
         '  when one of the dependencies in your package.json depends on @playwright/test.',
         '- You are calling test.use() from an async test.describe() block. Only sync ones are supported.',
       ].join('\n'));
-      suite().useLayers.push({source:options,site:caller()});
+      suite().useLayers.push({source:options,site:caller(),nested:catalog().suites.length > 1});
     },
     beforeEach: hook('beforeEach'),
     afterEach: hook('afterEach'),
