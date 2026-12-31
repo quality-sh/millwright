@@ -21,27 +21,28 @@ mkdir -p /tmp/mw-results
 echo "$GITHUB_SHA" > /tmp/mw-results/commit
 test -x "$MW_BIN/mw-cdp-shim"
 test -x "$MW_BIN/mw-asset-proxy"
-test -x "$MW_BIN/millwright-sched"
 cp /tmp/tunnel-handoff/{boot,image.txt} /tmp/mw-results/
 cat /proc/sys/kernel/random/boot_id > /tmp/mw-results/bench-boot
 cd "$RUNNER_TEMP/grafana"
 cat > playwright.config.cjs <<'JS'
-module.exports = {fullyParallel:true,timeout:30000,testDir:'e2e/plugin-e2e/plugin-e2e-api-tests/as-admin-user',
+module.exports = {fullyParallel:true,timeout:90000,testDir:'e2e/plugin-e2e/plugin-e2e-api-tests/as-admin-user',
   use:{baseURL:process.env.TARGET_URL,extraHTTPHeaders: { 'x-mw-bench-auth': process.env.CF_BENCH_AUTH },
     storageState:'auth.json',provisioningRootDir:require('node:path').resolve('conf/provisioning')}};
 JS
 echo '+cpu +memory' | sudo tee /sys/fs/cgroup/cgroup.subtree_control
-for W in 16 32 64 128; do
-  arms='A B C'
-  if [[ $W != 16 ]]; then arms+=' D'; fi
+test -x "$MW_BIN/millwright-sched"
+test -s "$MW_BIN/joint.wasm"
+export MILLWRIGHT_SCHED="$MW_BIN/millwright-sched" MW_SUITE=joint
+for W in 32 64 128; do
+  arms='D J'
+  if [[ $W == 64 ]]; then arms='J D'; fi
   for ARM in $arms; do
-    export MW_SUITE=scale
-    if [[ $ARM == D ]]; then export MW_SUITE=adaptive; fi
     export W ARM BENCH_CGROUP="/sys/fs/cgroup/mw-$GITHUB_RUN_ID-$W-$ARM" MW_RESULT="/tmp/mw-results/$W-$ARM.json"
     sudo mkdir "$BENCH_CGROUP"
     echo 8589934592 | sudo tee "$BENCH_CGROUP/memory.max"
     echo 0 | sudo tee "$BENCH_CGROUP/memory.swap.max"
     echo '400000 100000' | sudo tee "$BENCH_CGROUP/cpu.max"
+    grep -q '^some .*total=' "$BENCH_CGROUP/cpu.pressure"
     python3 "$here/measure.py"
     rm -f auth.json
     sudo rmdir "$BENCH_CGROUP"
@@ -51,9 +52,11 @@ python3 - <<'PY'
 import json
 from pathlib import Path
 rows = [json.loads(p.read_text()) for p in Path('/tmp/mw-results').glob('*.json')]
-expected = {(w,a) for w in [16,32,64,128] for a in 'ABC'} | {(w,'D') for w in [32,64,128]}
+expected = {(w,a) for w in (32,64,128) for a in 'DJ'}
+assert len({r['catalog_hash'] for r in rows}) == 1 and all(r['catalog_hash'] and r['catalog'] == 129 for r in rows)
+assert all(Path(f"/tmp/mw-results/{w}-J.json.joint").exists() for w in (32,64,128))
 assert {(r['W'],r['arm']) for r in rows} == expected
-assert any(r["catalog"] for r in rows), "No arm reached test discovery"
+assert all(r['body_peak'] > 0 for r in rows), "No test body reached"
 for row in rows:
     if not row['valid']:
         print(f"::warning::{row['arm']} W={row['W']}: 0 valid tests/min")

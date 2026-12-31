@@ -30,23 +30,17 @@ async function main() {
   delete env.ADMIN_PASSWORD;
   const args = invocation(env);
   args.push('datasourceConfigPage.spec.ts', `--workers=${W}`, '--retries=0', `--reporter=${join(__dirname, 'reporter.cjs')}`);
-  args.push('--grep', '^.*invalid credentials should return an error$', `--repeat-each=${ARM === 'D' ? 128 : W}`);
+  args.push('--repeat-each=43', '--timeout=90000');
   const child = spawn(process.execPath, args, { env, stdio: 'ignore' });
   const [code] = await once(child, 'close');
   process.exitCode = code ?? 1;
 }
 function invocation(env) {
-  if (ARM === 'A') { return ['node_modules/@playwright/test/cli.js', 'test']; }
-  assert.ok(['B', 'C', 'D'].includes(ARM));
+  assert.ok(env.MW_SUITE === 'joint' && ['D', 'J'].includes(ARM));
   Object.assign(env, { MW_SUT_ORIGIN: TARGET_URL, MW_ROOTS: '1', MW_RENDERER_LIMIT: '8', MW_REQUIRE_CBOR: '1' });
   const args = [join(__dirname, '../../millwright/bin/millwright.mjs'), 'test'];
-  if (ARM !== 'B') { args.push('--pack-renderers'); }
-  if (ARM === 'D') {
-    if (env.MW_BENCH_SHADOW === '1') env.MW_SHADOW = '1';
-    assert.ok(['32','64','128'].includes(W));
-    env.MILLWRIGHT_SCHED = join(env.MW_BIN, 'millwright-sched');
-    args.push('--adaptive');
-  }
+  args.push('--pack-renderers');
+  if (ARM === 'D') { args.push('--adaptive'); }
   return args;
 }
 main()

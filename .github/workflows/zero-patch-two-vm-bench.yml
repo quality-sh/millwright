@@ -1,9 +1,9 @@
-name: Strict two-VM Grafana packed V8 and adaptive
+name: Strict two-VM Grafana packed AIMD and frozen joint control
 on:
   workflow_dispatch:
     inputs:
       shadow:
-        description: Record pressure and lifecycle traces for adaptive runs
+        description: Record pressure and lifecycle traces for both policies
         type: boolean
         default: false
 concurrency: { group: mw-bench-named-tunnel, cancel-in-progress: false }
@@ -93,6 +93,14 @@ jobs:
           export MW_BIN="$PWD/target/release" NODE_PATH="$RUNNER_TEMP/grafana/node_modules"
           export MW_REAL_CHROME="$HOME/.cache/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-linux64/chrome-headless-shell"
           test -x "$MW_BIN/mw-asset-proxy"
+      - name: Build and check the frozen controller
+        run: |
+          rustup target add wasm32-unknown-unknown
+          rustc --target=wasm32-unknown-unknown --edition=2021 --crate-type=cdylib -O \
+            packages/millwright-runner/bench/joint.rs -o target/release/joint.wasm
+          cd packages/millwright-runner
+          node --test bench/joint.test.mjs
+          python3 -B -m unittest discover -s test -p bench_test.py
       - name: Download Grafana handoff
         run: |
           for n in {1..100}; do
@@ -102,7 +110,7 @@ jobs:
           done
       - name: Verify separate hosts and run scaling and adaptive workloads
         env:
-          MW_BENCH_SHADOW: ${{ inputs.shadow && '1' || '0' }}
+          MW_SHADOW: ${{ inputs.shadow && '1' || '0' }}
           CF_BENCH_AUTH: ${{ secrets.CF_BENCH_AUTH }}
         run: |
           unset GH_TOKEN

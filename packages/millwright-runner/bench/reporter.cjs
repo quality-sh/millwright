@@ -8,15 +8,25 @@ function attemptKey(test, result) {
 function diagnostic(error) {
   if (!error) { return; }
   const frames = String(error.stack).match(/[\w.-]+\.(?:ts|js|cjs):\d+:\d+/g);
-  const kinds = ['Timeout', 'fixture', 'Cannot read', 'browser closed', 'net::ERR', 'Expected', 'not a function', 'ECONNREFUSED'];
-  return { kind: kinds.find(k => error.message?.includes(k)) ?? 'other', frames: frames?.slice(0, 5) };
+  const text = String(error.message ?? error.value ?? '');
+  const kinds = ['ECONNREFUSED', 'ECONNRESET', 'Timeout', 'timeout', 'fixture', 'Cannot read',
+    'browser closed', 'net::ERR', 'Expected', 'not a function', 'Target closed', 'Page crashed',
+    'Connection closed', 'Browser disconnected', 'Protocol error', 'Executable doesn', 'socket hang up',
+    'Test ended', 'Test failed', 'ENOENT', 'EMFILE', 'has been disposed', 'was closed', 'has been closed'];
+  const operation = text.match(/\b(?:browserContext|browserType|browser|page|locator|apiRequestContext|cdpSession)\.(?:newPage|newContext|connect|goto|waitForResponse|waitForEvent|click|fill|close|send|newCDPSession|addCookies|clearCookies|get|post|delete|evaluate|route)\b/)?.[0];
+  const timeout = text.match(/timeout(?: of)? (\d+)ms/i);
+  const kind = text.includes('Target page, context or browser has been closed') ? 'target closed'
+    : kinds.find(k => text.includes(k)) ?? 'other';
+  return { kind, operation, timeout_ms: timeout ? Number(timeout[1]) : undefined, frames: frames?.slice(0, 5) };
 }
 module.exports = class Reporter {
   onError(error) {
     emit({ diagnostic: diagnostic(error) });
   }
   onBegin(config, suite) {
-    emit({ total: suite.allTests().length, workers: config.workers });
+    const tests = suite.allTests();
+    const keys = ['joint','single'].includes(process.env.MW_SUITE) ? tests.map(test => attemptKey(test, { retry: 0 })) : undefined;
+    emit({ total: tests.length, workers: config.workers, keys });
   }
   onTestBegin(test, result) {
     emit({

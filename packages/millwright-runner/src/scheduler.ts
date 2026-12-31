@@ -55,7 +55,7 @@ class Admission {
           throw Error(line);
         }
         this.target = reply.target_workers ?? this.target;
-        shadow?.limit(this.target);
+        if (env.ARM !== 'J') shadow?.limit(this.target);
         if (env.MW_RESULT && ['init', 'sample', 'stats'].includes(first.cmd)) {
           this.curve.push(JSON.stringify({ at: Date.now(), cmd: first.cmd, ...reply }));
         }
@@ -90,6 +90,22 @@ class Admission {
 }
 type Claim = { action: 'done' | 'wait' | 'stop' } | { action: 'run'; group_key: string; lease_id: number };
 type Acknowledgment = { accepted: boolean; stop: boolean };
+type BenchmarkPolicy = {
+  target: number;
+  full(): boolean;
+  reserve(ready: Map<string, Group>): Group | undefined;
+  complete(group: Group): void;
+  sample(): void;
+  finish(): void;
+};
+async function benchmarkPolicy(plan: Plan): Promise<BenchmarkPolicy | undefined> {
+  if (env.MW_SUITE !== 'joint' || env.ARM !== 'J') return;
+  if (env.MILLWRIGHT_COORDINATOR_URL || flags.includes('--adaptive')) {
+    throw Error('Joint benchmark requires local scheduling without AIMD');
+  }
+  const adapter = new URL('../../../millwright-runner/bench/joint.mjs', import.meta.url);
+  return (await import(adapter.href)).createPolicy(plan, env);
+}
 class Queue {
   groups: Map<string, Group>;
   url = env.MILLWRIGHT_COORDINATOR_URL?.replace(/\/+$/, '');
@@ -127,9 +143,9 @@ class Queue {
     }));
     await this.post('register', { groups, max_failures });
   }
-  async claim() {
+  async claim(policy?: BenchmarkPolicy) {
     if (!this.url) {
-      const group = this.groups.values().next().value;
+      const group = policy ? policy.reserve(this.groups) : this.groups.values().next().value;
       if (group) {
         this.groups.delete(group.key);
         return { group, id: 0 };
@@ -213,6 +229,7 @@ export async function schedule(
   plan: Plan,
   run: (group: Group, slot: number, stop: () => boolean, defer: (retry: Group) => void) => Promise<number>,
 ) {
+  const policy = await benchmarkPolicy(plan);
   const queue = new Queue(plan.groups);
   await queue.register(plan.maxFailures);
   const adaptive = flags.includes('--adaptive');
@@ -227,6 +244,7 @@ export async function schedule(
     change = Promise.withResolvers<void>();
   }
   function blocked(slot: number) {
+    if (policy) return policy.full();
     return adaptive && gate && (slot >= gate.target || active + claiming >= gate.target);
   }
   async function loop(slot: number) {
@@ -238,7 +256,7 @@ export async function schedule(
       let lease;
       claiming++;
       try {
-        lease = await queue.claim();
+        lease = await queue.claim(policy);
       } finally {
         claiming--;
       }
@@ -276,6 +294,7 @@ export async function schedule(
         })
         .finally(() => {
           active--;
+          policy?.complete(group);
           if (queue.url || queue.groups.size || !active) wake();
         });
       failures += count;
@@ -305,16 +324,39 @@ export async function schedule(
       });
   }
   let timer: NodeJS.Timeout | undefined;
-  try {
-    await gate?.send('init', { workers: plan.workers });
+  let sensorError: unknown;
+  function beginSampling() {
+    if (policy) {
+      shadow?.limit(policy.target);
+      timer = setInterval(() => {
+        try {
+          policy.sample();
+          shadow?.limit(policy.target);
+        } catch (error) {
+          sensorError = error;
+          queue.stopped = true;
+          clearInterval(timer);
+        }
+        wake();
+      }, 1000);
+    }
     if (adaptive) timer = setInterval(sample, 250);
-    await Promise.all(Array.from({ length: plan.workers }, (_, slot) => loop(slot)));
-    clearInterval(timer);
+  }
+  async function finish() {
     await sampling;
+    if (sensorError) throw sensorError;
     await gate?.send('stats');
     await gate?.send('quit');
+    policy?.finish();
     if (env.MW_RESULT && gate?.curve.length)
       await appendFile(env.MW_RESULT + '.aimd', gate.curve.join('\n') + '\n');
+  }
+  try {
+    await gate?.send('init', { workers: plan.workers });
+    beginSampling();
+    await Promise.all(Array.from({ length: plan.workers }, (_, slot) => loop(slot)));
+    clearInterval(timer);
+    await finish();
     return failures;
   } finally {
     queue.stopped = true;
