@@ -438,7 +438,7 @@ function contain(e: unknown) {
     parentPort?.postMessage({ unowned: errorOf(e) });
     return;
   }
-  owner.deadline.reject(e);
+  owner.interrupt(e);
 }
 process.on('unhandledRejection', contain);
 process.on('uncaughtException', contain);

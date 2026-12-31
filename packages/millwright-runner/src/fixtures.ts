@@ -1013,19 +1013,19 @@ export class Fixtures {
   }
   async invoke(body: Body, kind: NonNullable<ActiveTest['hook']>['kind']) {
     const hook = hookInfo.get(body);
-    const worker = kind.endsWith('All');
+    const budget = kind.endsWith('All') ? new TimeBudget(this.info.project.timeout) : undefined;
     const run = () => step(hook?.title ?? kind, 'hook', () => {
-      const task = this.runHook(body, worker);
+      const task = this.runHook(body, !!budget, budget);
       return kind === 'beforeEach' ? Promise.race([task, this.info.deadline.promise]) : task;
     }, hook?.location);
     this.info.hook = { kind, location: hook?.location };
     try {
-      return await (worker ? this.info.independent(run, this.info.project.timeout) : run());
+      return await (budget ? this.info.independent(run, budget) : run());
     } finally {
       this.info.hook = undefined;
     }
   }
-  async runHook(body: Body, worker: boolean) {
+  async runHook(body: Body, worker: boolean, budget?: TimeBudget) {
     if (!worker) return body((await this.args(body, [], false)).params, this.info);
     const hooks = new Fixtures(this.worker, this.info, new Map(), this.options);
     hooks.definitions = this.definitions;
@@ -1034,6 +1034,9 @@ export class Fixtures {
       await hooks.configureLaunch();
       await hooks.auto('suite');
       return await body((await hooks.args(body, [], false)).params, this.info);
+    } catch (error) {
+      if (!budget?.exhausted) throw error;
+      this.info.record(error);
     } finally {
       await hooks.local.close(this.info);
     }

@@ -314,6 +314,43 @@ test('abort and exit each report one error when the body and deadline reject tog
   ]);
 });
 
+test('an unhandled beforeAll rejection blocks later tests and runs suite cleanup once', t => {
+  const {run,cwd} = project(t, `
+    import {appendFileSync} from 'node:fs';
+    base.beforeAll(async()=>{
+      Promise.reject(Error('setup rejection'));
+      await new Promise(()=>{});
+    });
+    base.afterAll(()=>appendFileSync('events','cleanup;'));
+    base('first',()=>{});
+    base('later',()=>{});`);
+  const r = run('--workers=1','--timeout=500');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results.map(a=>[a.status,a.workerIndex]),[['failed',0],['skipped',-1]]);
+  assert.equal(readFileSync(join(cwd,'events'),'utf8'),'cleanup;');
+  assert.equal(r.results[0].error.location.line,5);
+  assert.deepEqual(r.results[0].errors,[{message:'setup rejection'}]);
+});
+
+test('a timed out beforeAll reports a worker fixture rejection during cleanup', t => {
+  const {run} = project(t, `
+    const test=base.extend({
+      pending:[async({},use)=>{
+        const deferred=Promise.withResolvers();
+        await use(deferred.promise);
+        deferred.reject(Error('worker rejected'));
+      },{scope:'worker'}],
+    });
+    test.beforeAll(async({pending})=>await pending);
+    test('never',()=>{});`);
+  const r = run('--timeout=300');
+  assert.equal(r.code,1);
+  assert.equal(r.results[0].status,'timedOut');
+  assert.deepEqual(r.results[0].errors.map(e=>e.message),[
+    '"beforeAll" hook timeout of 300ms exceeded.','worker rejected',
+  ]);
+});
+
 test('a timed out body reports a worker fixture rejection during cleanup', t => {
   const { run } = project(t, `
     const test = base.extend({

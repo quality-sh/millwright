@@ -63,6 +63,7 @@ export class TimeBudget {
   private elapsed = 0;
   private expired = false;
   private rearm?: () => void;
+  private reject?: (error: unknown) => void;
   private timer?: NodeJS.Timeout;
   private start?: number;
   private limit: number;
@@ -77,6 +78,11 @@ export class TimeBudget {
   }
   get remaining() {
     return this.limit ? Math.max(1, Math.ceil(this.limit - this.duration)) : 0;
+  }
+  interrupt(error: unknown) {
+    if (!this.reject) return false;
+    this.reject(error);
+    return true;
   }
   slow() {
     this.setTimeout(this.limit * 3);
@@ -98,6 +104,7 @@ export class TimeBudget {
   }
   async run<T>(task: () => Promise<T>, describe: (ms: number) => string, site?: ReturnType<typeof caller>) {
     const timeout = Promise.withResolvers<never>();
+    this.reject = timeout.reject;
     this.rearm = () => {
       clearTimeout(this.timer);
       if (!this.limit || this.start === undefined) return;
@@ -114,6 +121,7 @@ export class TimeBudget {
     } finally {
       this.pause();
       this.rearm = undefined;
+      this.reject = undefined;
     }
   }
 }
@@ -244,6 +252,9 @@ export class ActiveTest {
   }
   deadline = Promise.withResolvers<never>();
   private separate?: TimeBudget;
+  interrupt(error: unknown) {
+    if (!(this.separate ?? this.teardown)?.interrupt(error)) this.deadline.reject(error);
+  }
   get remaining() {
     const budget = this.separate ?? this.teardown;
     if (budget) return budget.remaining;
