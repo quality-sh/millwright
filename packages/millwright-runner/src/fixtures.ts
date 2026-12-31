@@ -805,8 +805,7 @@ export class Fixtures {
     hooks.sites = this.sites;
     try {
       await hooks.configureLaunch();
-      if (this.info.hook?.endsWith('All')) await hooks.auto('suite');
-      else await hooks.configureContext();
+      await hooks.auto('suite');
       return await body((await hooks.args(body, [], false)).params, this.info);
     } finally {
       await hooks.local.close(this.info);

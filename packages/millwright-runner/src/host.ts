@@ -49,6 +49,18 @@ export type Request =
 export type Reply = { kind: 'plan'; plan: Plan } | { kind: 'result'; outcome: Outcome } | { kind: 'closed' };
 const bodies = new Set<ActiveTest>();
 let peakOverlap = 0;
+async function runWithDeadline(info: ActiveTest, work: Promise<void>) {
+  try {
+    await Promise.race([work, info.deadline.promise]);
+  } catch (error) {
+    info.record(error);
+    if (bodies.has(info) && error instanceof Deadline) {
+      void work.catch(late => {
+        if (late !== error) info.record(late);
+      });
+    }
+  }
+}
 async function bounded(info: ActiveTest, task: () => Promise<void>) {
   const timeout = Promise.withResolvers<never>();
   const timer = setTimeout(
@@ -82,7 +94,7 @@ class Slot {
     if (fixtures) {
       const { info } = fixtures;
       await active.run(info, async () => {
-        await this.after(fixtures, [...this.opened].reverse(), 'afterAll');
+        await this.after(fixtures, [...this.opened.keys()].reverse(), 'afterAll');
         this.opened.clear();
         await this.scope.close(info, true);
         info.clearTimer();
@@ -104,24 +116,24 @@ class Slot {
   catalog = new Map<string, Spec[]>();
   modules = new CommonJS();
   scope = new Scope();
-  opened = new Set<Suite>();
+  opened = new Map<Suite, (() => void)[]>();
   skipped = new Set<Suite>();
   blocked?: number[];
-  async conditions(spec: Spec, fixtures: Fixtures, worker: boolean) {
-    for (const suite of spec.suites) {
-      for (const { predicate, apply } of suite.conditions) {
-        if (fixtures.workerOnly(predicate) !== worker) continue;
-        if (await fixtures.runHook(predicate, worker)) apply();
+  async conditions(suite: Suite, fixtures: Fixtures, inherited?: (() => void)[]) {
+    for (const { predicate, apply } of suite.conditions) {
+      if (fixtures.workerOnly(predicate) !== !!inherited) continue;
+      if (await fixtures.runHook(predicate, !!inherited)) {
+        inherited?.push(apply);
+        apply();
       }
     }
   }
   async before(spec: Spec, fixtures: Fixtures, entered: Suite[]) {
     await fixtures.auto('worker');
-    await this.conditions(spec, fixtures, true);
     await this.open(spec, fixtures);
     await fixtures.auto('test');
-    await this.conditions(spec, fixtures, false);
     for (const suite of spec.suites) {
+      await this.conditions(suite, fixtures);
       entered.unshift(suite);
       for (const fn of suite.beforeEach) {
         await fixtures.invoke(fn, 'beforeEach');
@@ -130,12 +142,15 @@ class Slot {
   }
   async open(spec: Spec, fixtures: Fixtures) {
     for (const suite of spec.suites) {
-      if (this.skipped.has(suite)) {
-        throw new Skip();
-      }
-      if (!this.opened.has(suite)) {
-        this.opened.add(suite);
+      const inherited = this.opened.get(suite);
+      if (inherited) {
+        for (const apply of inherited) apply();
+        if (this.skipped.has(suite)) throw new Skip();
+      } else {
+        const modifiers: (() => void)[] = [];
+        this.opened.set(suite, modifiers);
         try {
+          await this.conditions(suite, fixtures, modifiers);
           for (const fn of suite.beforeAll) {
             await fixtures.invoke(fn, 'beforeAll');
           }
@@ -206,11 +221,7 @@ class Slot {
       info.status = 'skipped';
       info.expectedStatus = 'skipped';
     } else {
-      try {
-        await Promise.race([run(), info.deadline.promise]);
-      } catch (e) {
-        info.record(e);
-      }
+      await runWithDeadline(info, run());
       bodyEnd = Date.now();
       bodies.delete(info);
       info.clearTimer();
@@ -247,7 +258,7 @@ class Slot {
   }
   async finishSuites(info: ActiveTest, fixtures: Fixtures, next: number) {
     const following = info.status === info.expectedStatus || info.status === 'skipped' ? this.specs[next] : null;
-    const closing = [...this.opened].reverse().filter((s) => !following?.suites.includes(s));
+    const closing = [...this.opened.keys()].reverse().filter((s) => !following?.suites.includes(s));
     info.teardownEnd = undefined;
     await this.after(fixtures, closing, 'afterAll');
     for (const s of closing) this.opened.delete(s);

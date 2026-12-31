@@ -263,6 +263,43 @@ test('all-hooks-included fixtures use a fresh scope for each suite hook', t => {
   assert.equal(readFileSync(join(cwd, 'log'),'utf8'), '[start][(beforetestafter)][end]');
 });
 
+test('worker modifiers run once per suite with their own all-hooks-included fixtures', t => {
+  const { run, cwd } = project(t, `
+    import {appendFileSync} from 'node:fs';
+    const log = text => appendFileSync('log', text);
+    const test = base.extend({
+      hook:[async ({},use) => { log('['); await use(); log(']'); },{auto:'all-hooks-included'}],
+    });
+    test.skip(({browserName}) => { log(browserName); return false; });
+    test.beforeAll(() => log('start'));
+    test('first', () => log('a'));
+    test('second', () => log('b'));
+    test.afterAll(() => log('end'));
+  `);
+  const report = run('--workers=1');
+  assert.equal(report.code, 0, JSON.stringify(report.results));
+  assert.equal(readFileSync(join(cwd, 'log'), 'utf8'), '[chromium][start][a][b][end]');
+});
+
+test('a timed out body reports a worker fixture rejection during cleanup', t => {
+  const { run } = project(t, `
+    const test = base.extend({
+      pending: [async ({}, use) => {
+        const deferred = Promise.withResolvers();
+        await use(deferred.promise);
+        deferred.reject(Error('worker rejected'));
+      }, {scope:'worker'}],
+    });
+    test('timeout', async ({pending}) => { await pending; });
+  `);
+  const report = run('--timeout=500');
+  assert.equal(report.code, 1);
+  assert.equal(report.results[0].status, 'timedOut');
+  assert.deepEqual(report.results[0].errors.map(e => e.message), [
+    'Test timeout of 500ms exceeded.', 'worker rejected',
+  ]);
+});
+
 test('configured worker option feeds a dependent worker fixture', (t) => {
   workerOption(t, `
     t1('configured', ({ provisioningRootDir, pluginConfig }) => {
