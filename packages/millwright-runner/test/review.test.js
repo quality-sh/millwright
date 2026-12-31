@@ -1001,6 +1001,16 @@ if (Error.stackTraceLimit!==0) throw Error('stack limit changed');`,
   assert.deepEqual(r.suites[0].specs.map(s=>[s.line,s.tests[0].annotations[0].location.line]),[[3,3],[5,5]]);
 });
 
+test('distinct directory entries with equivalent names retain separate shard order', t => {
+  const p = project(t, {
+    'a/z.spec.ts': `import {test} from '@playwright/test';test('first',()=>{});`,
+    'a\u200b/a.spec.ts': `import {test} from '@playwright/test';test('second',()=>{});`,
+  });
+  const r = p.run('--workers=1','--shard=1/2','--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.deepEqual(r.results.map(a=>a.title),['first']);
+});
+
 test('shards follow directory traversal for discovered and explicitly selected files', t => {
   const p = project(t, {
     'a/z.spec.ts': `import {test} from '@playwright/test';test('nested',()=>{});`,

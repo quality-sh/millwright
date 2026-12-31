@@ -228,8 +228,7 @@ function ignored(cwd: string, project: Project) {
 function directoryOrder(left: string, right: string) {
   const a = left.split(sep), b = right.split(sep);
   for (let i = 0; i < Math.min(a.length, b.length); i++) {
-    const order = a[i].localeCompare(b[i]);
-    if (order) return order;
+    if (a[i] !== b[i]) return a[i].localeCompare(b[i]) || Buffer.compare(Buffer.from(a[i]), Buffer.from(b[i]));
   }
   return a.length - b.length;
 }
@@ -738,6 +737,28 @@ function shard(groups: Group[], projects: IdentifiedProject[], config: Config) {
   }
   return result;
 }
+let shardWeights: number[] | undefined;
+function parseWeights(value?: string) {
+  if (!value) return;
+  const weights = value.split(':').map(part => parseInt(part, 10));
+  if (weights.some(weight => Number.isNaN(weight) || weight < 0))
+    throw Error(`PWTEST_SHARD_WEIGHTS="${value}" weights must be non-negative numbers`);
+  return weights;
+}
+function shardRange(size: number, current: number, total: number, weights?: number[]) {
+  if (!weights) {
+    const boundary = (k: number) => Math.floor(size / total) * k + Math.min(size % total, k);
+    return [boundary(current - 1), boundary(current)];
+  }
+  if (weights.length !== total)
+    throw Error(`PWTEST_SHARD_WEIGHTS number of weights must match the shard total of ${total}`);
+  const sum = weights.reduce((a, b) => a + b, 0);
+  if (!sum) return [0, 0];
+  const sizes = weights.map(weight => Math.floor(weight * size / sum));
+  const remainder = size - sizes.reduce((a, b) => a + b, 0);
+  const start = sizes.slice(0, current - 1).reduce((a, b) => a + b, 0) + Math.min(remainder, current - 1);
+  return [start, start + sizes[current - 1] + Number(current <= remainder)];
+}
 function partition(groups: Group[], config: Config) {
   if (!v.shard && !config.shard) {
     return groups;
@@ -747,18 +768,19 @@ function partition(groups: Group[], config: Config) {
     throw Error('Invalid shard');
   }
   const size = groups.reduce((n, g) => n + g.tests.length, 0);
-  const boundary = (k: number) => Math.floor(size / n) * k + Math.min(size % n, k);
+  const [from, to] = shardRange(size, i, n, shardWeights);
   let offset = 0;
   return groups.filter((g) => {
     const start = offset;
     offset += g.tests.length;
-    return start >= boundary(i - 1) && start < boundary(i);
+    return start >= from && start < to;
   });
 }
 export async function discover(): Promise<Plan> {
   let config: Config = {},
     root = process.cwd();
   try {
+    shardWeights = parseWeights(process.env.PWTEST_SHARD_WEIGHTS);
     ({ config, root } = await configure());
     if (v['repeat-each'] !== undefined) count(v['repeat-each']);
     include = readList(v['test-list']);

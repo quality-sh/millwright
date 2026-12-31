@@ -22,6 +22,38 @@ function project(t) {
   };
 }
 
+test('weighted shards allocate remainder to early shards and keep sequential groups intact', t => {
+  const p = project(t);
+  p.write('a.spec.ts',`import {test} from '@playwright/test';
+    for(let i=0;i<3;i++)test('a'+i,()=>{});`);
+  p.write('b.spec.ts',`import {test} from '@playwright/test';
+    test.describe.configure({mode:'parallel'});
+    for(let i=0;i<8;i++)test('b'+i,()=>{});`);
+  function selected(shard, weights) {
+    const r = p.run(['--workers=1','--reporter=json','--shard='+shard],{PWTEST_SHARD_WEIGHTS:weights});
+    assert.equal(r.status,0,r.stderr);
+    return read(r.stdout).results.map(a=>a.title);
+  }
+  assert.deepEqual(selected('1/3','1:2:3'),['a0','a1','a2']);
+  assert.deepEqual(selected('2/3','1:2:3'),['b0','b1','b2']);
+  assert.deepEqual(selected('3/3','1:2:3'),['b3','b4','b5','b6','b7']);
+  assert.deepEqual(selected('1/2','0:1'),[]);
+});
+
+test('invalid shard weights cannot start a test', t => {
+  const p = project(t);
+  p.write('a.spec.ts',`import {test} from '@playwright/test';test('body',()=>console.log('ran body'));`);
+  for (const [weights,args,reason] of [
+    ['1:-1',[],/weights must be non-negative numbers/],
+    ['1:2',['--shard=1/3'],/number of weights must match the shard total of 3/],
+  ]) {
+    const r = p.run(args,{PWTEST_SHARD_WEIGHTS:weights});
+    assert.equal(r.status,1);
+    assert.match(r.stdout+r.stderr,reason);
+    assert.doesNotMatch(r.stdout,/ran body/);
+  }
+});
+
 test('reported worker capacity reflects concurrent projects and the largest runnable phase', t => {
   const p = project(t);
   p.write('playwright.config.ts', `export default {workers:8,metadata:{build:'local'},projects:[
