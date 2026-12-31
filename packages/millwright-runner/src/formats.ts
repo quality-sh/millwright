@@ -1,10 +1,9 @@
 import { stripVTControlCharacters } from 'node:util';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { resolve, dirname } from 'node:path';
+import { resolve, dirname, basename } from 'node:path';
 import { createRequire } from 'node:module';
 import type { Plan } from './plan.ts';
 import {
-  label,
   failureDetails,
   formatted,
   type Suite,
@@ -140,14 +139,17 @@ function details(test: Test) {
   return test.results.flatMap(r => failureDetails(test, r)).join('\n');
 }
 function problem(test: Test) {
-  const last = test.results.at(-1);
-  if (last?.status === 'passed' && test.expectedStatus === 'failed')
-    return { tag: 'failure', type: 'FAILURE', message: label(test) };
-  const error = last?.error;
-  const message = stripVTControlCharacters(error?.message ?? label(test));
-  const matcher = message.match(/expect\([^\n]*?\)\.(?:not\.)?(\w+)/);
+  const error = test.results.find(result => result.error)?.error;
+  if (!error) {
+    const { file, line, column } = test.location;
+    return { tag: 'failure', type: 'FAILURE', message: `${basename(file)}:${line}:${column} ${test.title}` };
+  }
+  const text = stripVTControlCharacters(error.message);
+  const prefix = text.match(/^(\w+): /);
+  const message = text.slice(prefix?.[0].length ?? 0).split('\n')[0].trim();
+  const matcher = text.match(/expect\([^\n]*?\)\.((?:not\.)?\w+)/);
   const tag = matcher ? 'failure' : 'error';
-  const type = matcher ? 'expect.' + matcher[1] : (error?.stack?.split(':')[0] ?? 'Error');
+  const type = matcher ? 'expect.' + matcher[1] : (prefix?.[1] ?? 'Error');
   return { tag, type, message };
 }
 function xmlCase(test: Test, file: string) {

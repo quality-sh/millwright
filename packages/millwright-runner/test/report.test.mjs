@@ -462,6 +462,16 @@ test('unexpected passes have a terminal explanation without a fabricated excepti
   assert.match(xml.stdout,/<failure [^>]*type="FAILURE">[\s\S]*Expected to fail, but passed\.[\s\S]*<\/failure>/);
 });
 
+test('JUnit classifies a retry by the first reported error even if it ends in an unexpected pass', t => {
+  const p = project(t);
+  p.write('a.spec.ts', `import {test} from '@playwright/test';
+    test.fail('x',async({},info)=>{if(!info.retry)await new Promise(()=>{})});`);
+  const r = p.run(['--timeout=300','--retries=1','--reporter=junit']);
+  assert.equal(r.status,1);
+  assert.match(r.stdout,/<testsuites [^>]*failures="0"[^>]*errors="1"/);
+  assert.match(r.stdout,/<error message="Test timeout of 300ms exceeded\." type="Error">[\s\S]*Expected to fail, but passed\.[\s\S]*<\/error>/);
+});
+
 test('an exit during afterAll reports the worker exit code on the active test', t => {
   const p = project(t);
   p.write('a.spec.js', `import {test} from '@playwright/test';
