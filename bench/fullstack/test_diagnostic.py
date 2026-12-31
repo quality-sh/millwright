@@ -34,16 +34,40 @@ class StockDiagnostic(unittest.TestCase):
                 reporter.onTestEnd({title:'case', location:{file}}, {
                     startTime:new Date(123), duration:50, status:'failed', retry:0,
                     steps:[step], error, errors:[error]});
+                const caught = {...step, location:{file, line:3}, error:{message:'toBeHidden'}};
+                const nested = {...step, location:{file:'/tmp/helper.ts', line:2}, parent:step};
+                const cleanup = {...caught, category:'hook', title:'After Hooks'};
+                reporter.onTestEnd({title:'case', location:{file}}, {
+                    startTime:new Date(123), duration:90000, status:'timedOut', retry:0,
+                    steps:[caught, nested, cleanup], error:{message:'Test timeout of 90000ms exceeded.'}});
                 reporter.onError(error);
             '''], cwd=root, capture_output=True, text=True,
                 env=dict(os.environ, MW_RESULT=str(result), GITHUB_WORKSPACE=str(root)))
             self.assertEqual(run.returncode, 0, run.stderr)
             text = result.with_suffix('.events').read_text()
             self.assertNotIn('private', text + run.stderr + run.stdout)
-            first, last = map(json.loads, text.splitlines())
+            first, timed_out, last = map(json.loads, text.splitlines())
             self.assertEqual(first['failure'], dict(category='expect', line=40, matcher='toHaveCount',
                                                     expected=33, received=0))
+            self.assertEqual(timed_out['failure'], first['failure'])
             self.assertEqual(last, {'fatal': True})
+
+    def test_cli_rejects_contradictory_success_and_missing_measurements(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / '1-stock.json'
+            def run():
+                return subprocess.run(['python3', '-B', Path(__file__).with_name('diagnostic.py'), tmp],
+                                      capture_output=True, text=True)
+            missing = run()
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertNotIn('Traceback', missing.stderr)
+            report = dict(complete=True, passed=87, total=87, peakOverlap=1, oom_kill=0, oom=0,
+                          exit=0, memory_peak=50000)
+            path.write_text(json.dumps(report))
+            self.assertEqual(run().returncode, 0)
+            for change in ({'passed': 86}, {'oom_kill': 1}, {'oom': 1}, {'peakOverlap': 2}, {'exit': 137}):
+                path.write_text(json.dumps(report | change))
+                self.assertNotEqual(run().returncode, 0)
 
     def test_http_counts_use_request_start_not_the_next_test(self):
         from diagnostic import correlate

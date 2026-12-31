@@ -52,8 +52,14 @@ def measure_stock(events, relay_dir, exit_code, memory_peak, kills, oom):
 
 if __name__ == '__main__':
     root = Path(sys.argv[1])
-    data = json.loads((root / '1-stock.json').read_text())
     print('Stock Grafana correctness diagnostic only (one worker)')
-    print(f"Passed: {data['passed']}/{data['total']}; memory.peak: {data['memory_peak']} bytes; "
-          f"oom_kill: {data['oom_kill']}")
-    sys.exit(not data['complete'])
+    try:
+        data = json.loads((root / '1-stock.json').read_text())
+        print(f"Passed: {data['passed']}/{data['total']}; memory.peak: {data['memory_peak']} bytes; "
+              f"oom_kill: {data['oom_kill']}; exit: {data['exit']}")
+        ok = (data['complete'] is True and data['passed'] == data['total'] == len(CATALOG)
+              and data['peakOverlap'] == 1 and data['memory_peak'] > 0
+              and data['oom_kill'] == data['oom'] == data['exit'] == 0)
+    except (OSError, ValueError, KeyError, TypeError):
+        sys.exit('Missing or invalid stock diagnostic measurements')
+    sys.exit(not ok)
