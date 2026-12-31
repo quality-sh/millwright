@@ -144,9 +144,9 @@ function modulePackage(file: string) {
 }
 const compiled = new Map<string, ReturnType<typeof transform>>();
 const loadedSources = new Set<string>();
-function importLocation(file: string, name: string) {
+function importLocation(file: string, name: string, text = readFileSync(file, 'utf8')) {
   const ts: typeof import('typescript') = createRequire(import.meta.url)('typescript');
-  const source = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest);
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest);
   for (const node of source.statements) {
     if (!ts.isImportDeclaration(node) && !ts.isExportDeclaration(node)) continue;
     if (ts.isImportDeclaration(node) ? node.importClause?.isTypeOnly : node.isTypeOnly) continue;
@@ -281,7 +281,8 @@ const resolveProject: ResolveHookSync = (name, context, next) => {
   } catch (error) {
     if (path || !name.startsWith('.') || !parent?.startsWith('file:') || !missingModule(error)) throw error;
     const file = fileURLToPath(parent);
-    if (compiled.has(file) && commonPathBindings(file) && importLocation(file, name))
+    const emitted = compiled.get(file)?.source;
+    if (emitted && commonPathBindings(file) && importLocation(file, name, emitted))
       createRequire(file).resolve(name);
     throw error;
   }

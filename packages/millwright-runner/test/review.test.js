@@ -1344,7 +1344,7 @@ test('CommonJS static stylesheet imports disappear without intercepting dynamic 
         expect(typeof theme).toBe('undefined');
         expect(typeof color).toBe('undefined');
         expect("import './missing.css';").toContain('missing.css');
-        await expect(import('./missing.css')).rejects.toThrow(/Cannot find module/);
+        await expect(import('./missing.css')).rejects.toMatchObject({code:'ERR_MODULE_NOT_FOUND'});
       });`,
   });
   const r = p.run('--reporter=json');
