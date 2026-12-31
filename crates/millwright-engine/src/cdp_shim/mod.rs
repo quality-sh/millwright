@@ -30,7 +30,7 @@ mod tests {
             "HeadlessExperimental.beginFrame"
         );
         let resume = json!({"sessionId":"b","method":"Runtime.runIfWaitingForDebugger","id":2});
-        assert_eq!(scheduler.queue(resume.clone()), Some(resume));
+        assert_eq!(scheduler.queue(resume.clone()).unwrap().message, resume);
         assert!(scheduler.active());
     }
 

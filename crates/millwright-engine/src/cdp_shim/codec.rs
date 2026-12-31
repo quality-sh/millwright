@@ -4,10 +4,58 @@ use serde_json::Value;
 
 pub fn encode(v: &Value) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    write(v, &mut out)?;
+    write(v, &mut out, false)?;
     Ok(out)
 }
-fn write(v: &Value, out: &mut Vec<u8>) -> Result<()> {
+fn preserve_escapes(input: &[u8]) -> Result<Value> {
+    let mut escaped = Vec::with_capacity(input.len());
+    let mut bytes = input.iter().copied();
+    while let Some(b) = bytes.next() {
+        escaped.push(b);
+        if b == b'\\' {
+            match bytes.next() {
+                Some(b'u') => escaped.extend_from_slice(br#"\u"#),
+                Some(b'\\') => escaped.extend([b'\\'; 3]),
+                Some(other) => escaped.push(other),
+                None => bail!("unterminated JSON escape"),
+            }
+        }
+    }
+    Ok(serde_json::from_slice(&escaped)?)
+}
+fn string(text: &str, out: &mut Vec<u8>, escaped: bool) -> Result<()> {
+    if !escaped || !text.contains('\\') {
+        ciborium::into_writer(text, out)?;
+        return Ok(());
+    }
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.next() == Some('u') {
+            let mut unit = 0u16;
+            for _ in 0..4 {
+                let Some(digit) = chars.next().and_then(|c| c.to_digit(16)) else {
+                    bail!("invalid JSON unicode escape")
+                };
+                unit = (unit << 4) | digit as u16;
+            }
+            bytes.extend(unit.to_le_bytes());
+        } else {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                bytes.extend(unit.to_le_bytes());
+            }
+        }
+    }
+    ciborium::into_writer(&ciborium::value::Value::Bytes(bytes), out)?;
+    Ok(())
+}
+pub(super) fn escaped_command(input: &[u8]) -> Result<(Value, Vec<u8>)> {
+    let value = preserve_escapes(input)?;
+    let mut wire = Vec::new();
+    write(&value, &mut wire, true)?;
+    Ok((value, wire))
+}
+fn write(v: &Value, out: &mut Vec<u8>, escaped: bool) -> Result<()> {
     if v.is_object() || v.is_array() {
         out.extend([0xd8, 24, 0x5a]);
         let pos = out.len();
@@ -15,18 +63,20 @@ fn write(v: &Value, out: &mut Vec<u8>) -> Result<()> {
         if let Some(map) = v.as_object() {
             out.push(0xbf);
             for (key, item) in map {
-                ciborium::into_writer(key, &mut *out)?;
-                write(item, out)?;
+                string(key, out, escaped)?;
+                write(item, out, escaped)?;
             }
         } else if let Some(items) = v.as_array() {
             out.push(0x9f);
             for item in items {
-                write(item, out)?;
+                write(item, out, escaped)?;
             }
         }
         out.push(0xff);
         let size = u32::try_from(out.len() - pos - 4)?;
         out[pos..pos + 4].copy_from_slice(&size.to_be_bytes());
+    } else if let Some(text) = v.as_str() {
+        string(text, out, escaped)?;
     } else if let Some(n) = v
         .as_f64()
         .filter(|_| v.as_i64().and_then(|x| i32::try_from(x).ok()).is_none())

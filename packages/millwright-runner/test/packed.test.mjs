@@ -19,6 +19,26 @@ const native = { skip: !process.env.MW_CDP_SHIM && !process.env.MW_PACKED_PROXY,
 const options = { baseURL: 'http://127.0.0.1' };
 const origin = 'https://abcd.localhost';
 
+// @provenance verifies: rule_mw_shim_cbor
+test('a JavaScript string with lone surrogates cannot disconnect another client', native, async t => {
+  const supervisor = new Supervisor();
+  t.after(() => supervisor.close());
+  const {port1, port2} = new MessageChannel();
+  t.after(() => port1.close());
+  const ready = once(port1, 'message');
+  await supervisor.serve({key: 'unicode', options:{}, port:port2});
+  const [{endpoint}] = await ready;
+  const first = await chromium.connect(endpoint);
+  const second = await chromium.connect(endpoint);
+  t.after(() => Promise.all([first.close(), second.close()]));
+  const page = await first.newPage();
+  const sibling = await second.newPage();
+  const text = '😀\ud800\\ud800\0\udfff末' +
+    Array.from({length:2048}, (_, i) => String.fromCharCode(0xd800+i)).join('"\\\t');
+  assert.equal(await page.evaluate(x => x, text), text);
+  assert.equal(await sibling.evaluate(() => 42), 42);
+});
+
 test('browser diagnostics distinguish an unexpected exit from a last-client shutdown', {timeout:15000}, async t => {
   const cwd = await mkdtemp(resolve('mw-packed-'));
   t.after(() => rm(cwd, { recursive: true, force: true }));

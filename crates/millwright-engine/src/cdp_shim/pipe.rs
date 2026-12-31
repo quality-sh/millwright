@@ -1,4 +1,5 @@
-use super::codec::transcode;
+use super::codec::{escaped_command, transcode};
+use super::paint::Command as Scheduled;
 use super::{decode, encode, BrowserBeginFrameScheduler};
 use crate::process;
 use anyhow::{bail, ensure, Result};
@@ -153,6 +154,29 @@ fn command(format: Format, msg: &Value) -> Result<Vec<u8>> {
             bytes
         }
     })
+}
+fn incoming(format: Format, mut bytes: Vec<u8>) -> Result<Scheduled> {
+    let (message, wire) = match serde_json::from_slice(&bytes) {
+        Ok(value) => (value, None),
+        Err(error) => {
+            let (value, wire) = escaped_command(&bytes).map_err(|_| error)?;
+            (value, Some(wire))
+        }
+    };
+    if format == Format::Json {
+        bytes.push(0);
+        return Ok(Scheduled {
+            message,
+            wire: Some(bytes),
+        });
+    }
+    Ok(Scheduled { message, wire })
+}
+fn outgoing(format: Format, cmd: Scheduled) -> Result<Vec<u8>> {
+    match cmd.wire {
+        Some(bytes) => Ok(bytes),
+        None => command(format, &cmd.message),
+    }
 }
 async fn send(w: &mut (impl AsyncWrite + Unpin), format: Format, msg: &Value) -> Result<()> {
     w.write_all(&command(format, msg)?).await?;
@@ -325,14 +349,9 @@ async fn relay_streams(
                     to_chrome.push(bytes);
                     continue;
                 }
-                let cmd = serde_json::from_slice(&bytes)?;
+                let cmd = incoming(format, bytes)?;
                 if let Some(cmd) = if controlled { scheduler.queue(cmd) } else { Some(cmd) } {
-                    if format == Format::Json {
-                        bytes.push(0);
-                        to_chrome.push(bytes);
-                    } else {
-                        to_chrome.push(command(format, &cmd)?);
-                    }
+                    to_chrome.push(outgoing(format, cmd)?);
                 }
             }
             msg = from_chrome.next(), if !closing && (to_pw.bytes < high_water || both_saturated) => {
@@ -355,7 +374,7 @@ async fn relay_streams(
         }
         if can_send {
             while let Some(cmd) = scheduler.next() {
-                to_chrome.push(command(format, &cmd)?);
+                to_chrome.push(outgoing(format, cmd)?);
             }
         }
     }
@@ -547,6 +566,50 @@ mod relay_tests {
     async fn bidirectional_saturation() -> Result<()> {
         for format in [Format::Json, Format::Cbor] {
             time::timeout(Duration::from_secs(2), saturate(format, HIGH_WATER)).await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    // @provenance verification: examples
+    // @provenance rule: rule_mw_shim_cbor
+    async fn javascript_code_units_survive_a_queued_command_and_keep_the_pipe_open() -> Result<()> {
+        for format in [Format::Cbor, Format::Json] {
+            let (mut pw, chrome, task) = pair(format, HIGH_WATER);
+            let mut reader = BufReader::new(chrome);
+            let command = br#"{"id":1,"sessionId":"one","method":"Runtime.callFunctionOn","params":{"functionDeclaration":"focusNode(","arguments":[{"value":"a\ud800\\ud800\u005c\udfff\u0000\ud83d\ude00"}]}}"#;
+            pw.write_all(command).await?;
+            pw.write_u8(0).await?;
+            let mut next = frame(2, false);
+            next["sessionId"] = json!("one");
+            send(&mut pw, Format::Json, &next).await?;
+            let mut frames = Vec::new();
+            for _ in 0..4 {
+                let wire =
+                    time::timeout(Duration::from_secs(2), read(&mut reader, format)).await??;
+                let bytes = match format {
+                    Format::Json => wire,
+                    Format::Cbor => transcode(&wire)?.unwrap(),
+                };
+                if frames.len() < 2 {
+                    let id = serde_json::from_slice::<Value>(&bytes)?["id"].clone();
+                    send(reader.get_mut(), format, &json!({"id":id,"result":{}})).await?;
+                }
+                frames.push(String::from_utf8(bytes)?);
+            }
+            assert!(frames[0].contains("HeadlessExperimental.beginFrame"));
+            assert!(frames[1].contains("HeadlessExperimental.beginFrame"));
+            assert!(frames[2].contains(r#""id":1"#));
+            let value = match format {
+                Format::Json => r#"a\ud800\\ud800\u005c\udfff\u0000\ud83d\ude00"#,
+                Format::Cbor => {
+                    r#"\u0061\ud800\u005c\u0075\u0064\u0038\u0030\u0030\u005c\udfff\u0000\ud83d\ude00"#
+                }
+            };
+            assert!(frames[2].contains(value));
+            assert_eq!(serde_json::from_str::<Value>(&frames[3])?, next);
+            pw.shutdown().await?;
+            task.await??;
         }
         Ok(())
     }

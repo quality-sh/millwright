@@ -10,7 +10,25 @@ struct Flight {
 }
 struct Job {
     ticks: u8,
-    command: Option<Value>,
+    command: Option<Command>,
+}
+pub(super) struct Command {
+    pub message: Value,
+    pub wire: Option<Vec<u8>>,
+}
+impl From<Value> for Command {
+    fn from(message: Value) -> Self {
+        Self {
+            message,
+            wire: None,
+        }
+    }
+}
+impl std::ops::Deref for Command {
+    type Target = Value;
+    fn deref(&self) -> &Value {
+        &self.message
+    }
 }
 fn fullscreen_transition(method: &str, params: &Value) -> bool {
     let changes_display = |source: &str| {
@@ -190,7 +208,8 @@ impl BrowserBeginFrameScheduler {
         }
         None
     }
-    pub fn queue(&mut self, msg: Value) -> Option<Value> {
+    pub fn queue(&mut self, msg: impl Into<Command>) -> Option<Command> {
+        let msg = msg.into();
         let sid = msg["sessionId"].as_str().unwrap_or_default().to_owned();
         let method = msg["method"].as_str().unwrap_or_default();
         let mut ticks = match method {
@@ -256,7 +275,7 @@ impl BrowserBeginFrameScheduler {
         None
     }
     // @provenance rule: rule_mw_render_capture
-    pub fn next(&mut self) -> Option<Value> {
+    pub fn next(&mut self) -> Option<Command> {
         if self.flight.is_some() {
             return None;
         }
@@ -293,6 +312,7 @@ impl BrowserBeginFrameScheduler {
                 "sessionId": sid,
                 "params": {"noDisplayUpdates": !display}
             })
+            .into()
         });
         if message["method"] == "HeadlessExperimental.beginFrame" {
             self.flight = Some(Flight {
