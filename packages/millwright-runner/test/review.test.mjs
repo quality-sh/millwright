@@ -18,6 +18,7 @@ function project(t, files) {
     writeFileSync(path, data);
   }
   return {
+    cwd,
     read: (name) => readFileSync(resolve(cwd, name), 'utf8'),
     run(...args) {
       const p = spawnSync(process.execPath, [resolve('src/runner.ts'), ...args], {
@@ -30,6 +31,56 @@ function project(t, files) {
     },
   };
 }
+test('an erased TypeScript import preserves config discovery, list mode and global hooks', t => {
+  const p = project(t, {
+    'package.json': '{}',
+    'my.config.ts': `import * as path from 'node:path';
+      module.exports = { testDir: 'cases', globalSetup: './setup', globalTeardown: './teardown' };`,
+    'setup.ts': `export default () => {process.env.FROM_SETUP='ready'}`,
+    'teardown.ts': `import {appendFileSync} from 'node:fs'; export default () => appendFileSync('hooks','done')`,
+    'cases/a.spec.ts': `import {test,expect} from '@playwright/test';
+      test('configured', () => expect(process.env.FROM_SETUP).toBe('ready'));`,
+    'outside.spec.ts': `throw Error('wrong testDir')`,
+  });
+  const list = spawnSync(process.execPath, [resolve('src/runner.ts'), '--config=my.config.ts', '--list'],
+    {cwd:p.cwd,encoding:'utf8',timeout:20000});
+  assert.equal(list.status, 0, list.stderr);
+  assert.match(list.stdout, /configured/);
+  const run = p.run('--config=my.config.ts', '--reporter=json');
+  assert.equal(run.code, 0, JSON.stringify(run.errors));
+  assert.equal(run.results[0].status, 'passed');
+  assert.equal(p.read('hooks'), 'done');
+});
+// @provenance verification: examples
+// @provenance rule: rule_mw_error_locations
+test('invalid TypeScript points to the original source line', t => {
+  const p = project(t, { 'broken.spec.ts': `const object = {\n  wrong: 'value';\n};` });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code, 1);
+  assert.equal(r.results.length, 0);
+  assert.equal(r.errors[0].location?.line, 2);
+  assert.match(r.errors[0].snippet, /wrong: 'value';/);
+});
+test('test.use registers new factories with their automatic scopes and teardown order', t => {
+  const p = project(t, {
+    'new.spec.ts': `import {test,expect} from '@playwright/test';
+      import {appendFileSync} from 'node:fs';
+      const log = value => appendFileSync('events',value);
+      test.use({
+        autoWorker: [async ({}, use, info) => {
+          log('W'); await use(); log('w'+info.workerIndex);
+        }, {scope:'worker',auto:true}],
+        autoTest: [async ({}, use) => {log('A'); await use(); log('a')}, {auto:true}],
+        extra: async ({}, use) => {log('F'); await use(42); log('f')},
+      });
+      test.skip(({})=>false);
+      test('uses factory', ({extra})=>expect(extra).toBe(42));
+      test('only automatic', ({})=>log('B'));`,
+  });
+  const r = p.run('--reporter=json', '--workers=1');
+  assert.equal(r.code, 0, JSON.stringify(r.results));
+  assert.equal(p.read('events'), 'WAFfaABaw0');
+});
 test('server wait exports captures to setup and tests', (t) => {
   const p = project(t, {
     'playwright.config.ts': `module.exports={globalSetup:'./setup.ts', webServer:{command:'node server.cjs',timeout:2000,wait:{stdout:/ready (?<service_id>\\d+)/}}}`,
