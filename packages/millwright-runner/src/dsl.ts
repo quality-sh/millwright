@@ -192,7 +192,7 @@ export class ActiveTest {
   }
   config: Omit<Plan, 'groups'>;
   constructor(id: Identity, plan: Plan, env: NodeJS.ProcessEnv, scratch: string) {
-    this.env = { ...env };
+    this.env = env;
     this.scratch = scratch;
     Object.assign(this, id);
     this.config = plan;

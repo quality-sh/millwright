@@ -14,7 +14,7 @@ import { minimatch } from 'minimatch';
 import type { Spec, Use, Settings } from './dsl.ts';
 import { collect, source, configurePaths, affected, needsNativeCache } from './loader.ts';
 import { parameterErrors, workerProfiles } from './fixtures.ts';
-import { prerequisites, stages } from './projects.ts';
+import { environmentSources, prerequisites, stages } from './projects.ts';
 export type Case = ReturnType<typeof metadata> & {
   index: number;
   retries: number;
@@ -37,6 +37,7 @@ export type Group = {
   repeat: number;
   phase: number;
   direct: boolean;
+  envFrom: string[];
   cleanup: boolean;
   dependencies: string[];
 };
@@ -353,6 +354,7 @@ function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], 
       project: id,
       phase,
       direct: !prerequisite(project),
+      envFrom: [],
       cleanup: !!project.cleanup,
       repeat,
       dependencies: project.dependencies ?? [],
@@ -625,6 +627,7 @@ function shard(groups: Group[], projects: IdentifiedProject[], config: Config) {
   const included = projects.filter(p => active.has(p.id));
   const levels = stages(included);
   const result = groups.filter(g => selected.has(g) || (!g.direct && active.has(g.project)));
+  const sources = environmentSources(included, new Set(result.map(g => g.project)));
   const ancestors = new Map<string, string[]>();
   for (const p of included) {
     const deps = p.dependencies ?? [];
@@ -632,6 +635,7 @@ function shard(groups: Group[], projects: IdentifiedProject[], config: Config) {
   }
   for (const g of result) {
     g.phase = levels.get(g.project) ?? -1;
+    g.envFrom = sources.get(g.project)!;
     g.dependencies = ancestors.get(g.project)!;
   }
   return result;

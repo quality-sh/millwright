@@ -11,6 +11,7 @@ import { report } from './report.ts';
 import { label, catalog, testId, type Event, type Test } from './results.ts';
 import { packed, Supervisor, type Launch } from './engine.ts';
 import { proxyTelemetry, schedule, stopScheduler } from './scheduler.ts';
+import { workerEnvironment } from './projects.ts';
 import type { Request, Outcome, Attempt, Reply } from './host.ts';
 import type { Group, Plan } from './plan.ts';
 import type { Identity } from './dsl.ts';
@@ -46,8 +47,11 @@ function receive(event: Event | Error) {
 function flush() {
   pendingEvents.splice(0).forEach(deliver);
 }
+const inherited = new Map<string, NodeJS.ProcessEnv>();
+const produced = new Map<string, NodeJS.ProcessEnv>();
 type HostMessage =
-  { seq: number; result: Reply; error?: Error } | { launch: Launch } | { unowned: Error } | { event: Event };
+  | { project: string; produced: NodeJS.ProcessEnv }
+  | { seq: number; result: Reply; error?: Error } | { launch: Launch } | { unowned: Error } | { event: Event };
 class Host {
   thread: Worker;
   seq = 0;
@@ -58,6 +62,10 @@ class Host {
       argv: process.argv.slice(2), env,
     });
     this.thread.on('message', (message: HostMessage) => {
+      if ('produced' in message) {
+        produced.set(message.project, { ...produced.get(message.project), ...message.produced });
+        return;
+      }
       if ('event' in message) {
         receive(message.event);
         return;
@@ -125,13 +133,14 @@ function workerError(error: Error) {
   hostErrors++;
   receive(error);
 }
-async function executionHost({ parallelIndex, workerIndex }: Identity) {
+async function executionHost({ parallelIndex, workerIndex, project }: Identity) {
   if (!separate) return host;
   const previous = isolated.get(parallelIndex);
   if (previous?.index === workerIndex && !previous.host.exited) return previous.host;
   await previous?.host.close().catch(workerError);
   const next = new Host({
-    ...environment, TEST_WORKER_INDEX: String(workerIndex), TEST_PARALLEL_INDEX: String(parallelIndex),
+    ...workerEnvironment(environment, inherited.get(project.id)),
+    TEST_WORKER_INDEX: String(workerIndex), TEST_PARALLEL_INDEX: String(parallelIndex),
   });
   isolated.set(parallelIndex, { index: workerIndex, host: next });
   try {
@@ -172,6 +181,7 @@ async function execute(attempt: Attempt): Promise<Outcome> {
     }
     await ready;
     const target = await executionHost(attempt.id);
+    if (!separate) attempt.inherited = inherited.get(attempt.id.project.id);
     const reply = await target.call({ kind: 'attempt', attempt });
     if (reply.kind !== 'result') {
       throw Error('Expected outcome');
@@ -443,6 +453,11 @@ async function phases(plan: Plan, group: Parameters<typeof schedule>[1]) {
       return 1;
     }
     indices.clear();
+    for (const [project, jobs] of Map.groupBy(batch, g => g.project)) {
+      const vars = jobs[0].envFrom.reduce<NodeJS.ProcessEnv>((env, id) => ({ ...env, ...produced.get(id) }), {});
+      inherited.set(project, vars);
+      produced.set(project, vars);
+    }
     const groups = batch.filter(job => {
       if (!job.dependencies.some(d => failed.has(d))) return true;
       failed.add(job.project);

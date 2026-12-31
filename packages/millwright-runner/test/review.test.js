@@ -928,6 +928,46 @@ test('each repeat starts a fresh worker even on the same parallel slot', t => {
   assert.deepEqual(report.results.map(r => r.workerIndex), [0, 1]);
 });
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_produced_env
+test('only dependent projects and owning cleanup receive worker environment changes', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {globalSetup:'./start.ts', projects:[
+      {name:'left', teardown:'clean'},
+      {name:'right'},
+      {name:'child', dependencies:['left']},
+      {name:'other', dependencies:['right']},
+      {name:'grandchild', dependencies:['child']},
+      {name:'clean'},
+    ]}`,
+    'start.ts': `export default () => {process.env.START_VALUE='original'}`,
+    'case.spec.ts': `import {test as base, expect} from '@playwright/test';
+      const test = base.extend({fixture:[async ({},use,info) => {
+        await use(1);
+        if(info.project.name==='left') process.env.OWNED='after-stop';
+      },{scope:'worker'}]});
+      test('inspect',({fixture},info)=>{
+        const env = process.env;
+        const project = info.project.name;
+        if (project==='left') {
+          env.OWNED='from-worker';
+          delete env.START_VALUE;
+        } else if (project==='right') {
+          env.OTHER='right';
+        } else if (project==='other') {
+          expect([env.START_VALUE,env.OWNED,env.OTHER]).toEqual(['original',undefined,'right']);
+        } else {
+          expect([env.START_VALUE,env.OWNED,env.OTHER]).toEqual([undefined,'from-worker',undefined]);
+          if (project==='child') env.CHILD='from-child';
+          else expect(env.CHILD).toBe(project==='grandchild'?'from-child':undefined);
+        }
+      });`,
+  });
+  const r = p.run('--workers=2','--reporter=json');
+  assert.deepEqual(r.results.map(t => t.status), Array(6).fill('passed'));
+  assert.doesNotMatch(JSON.stringify(r.config), /from-worker|from-child/);
+});
+
 test('one failing cleanup cannot stop another project cleanup at max failures', t => {
   const p = project(t, {
     'playwright.config.ts': `export default {maxFailures:1,projects:[

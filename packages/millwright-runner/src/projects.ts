@@ -16,6 +16,24 @@ export function prerequisites(projects: Project[], roots: Iterable<string>) {
   return reachable(edges, [...roots].flatMap(id => [...edges.get(id)!]));
 }
 
+export function environmentSources(projects: Project[], running: Set<string>) {
+  const sources = new Map<string, string[]>();
+  for (const p of projects) {
+    const owners = projects.filter(owner => owner.teardown === p.id).map(owner => owner.id);
+    const inputs = [...(p.dependencies ?? []), ...owners];
+    sources.set(p.id, inputs.flatMap(id => running.has(id) ? [id] : sources.get(id) ?? []));
+  }
+  return sources;
+}
+
+export function workerEnvironment(base: NodeJS.ProcessEnv, changes: NodeJS.ProcessEnv = {}) {
+  const env = { ...base, ...changes };
+  for (const key of Object.keys(changes)) {
+    if (changes[key] === undefined) delete env[key];
+  }
+  return env;
+}
+
 export function stages(projects: Project[]) {
   const followers = new Map(projects.map(p => [p.id, new Set<string>()]));
   const waiting = new Map(projects.map(p => [p.id, new Set(p.dependencies)]));
