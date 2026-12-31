@@ -5,13 +5,14 @@ import { defaultTerminal, defaultMatch } from './defaults.ts';
 import { existsSync, statSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { glob, readdir, rm } from 'node:fs/promises';
+import { glob } from 'node:fs/promises';
 import { dirname, resolve, relative, basename, sep } from 'node:path';
 import { availableParallelism } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { minimatch } from 'minimatch';
-import { checkPath, errorOf, type Spec, type Suite, type Use, type Settings } from './dsl.ts';
+import { errorOf, type Spec, type Suite, type Use, type Settings } from './dsl.ts';
+import { clearDirectories, packageRoot } from './output.ts';
 import { collect, source, configurePaths, affected, needsNativeCache } from './loader.ts';
 import { parameterErrors, workerProfiles } from './fixtures.ts';
 import { environmentSources, prerequisites, stages, workerCapacity } from './projects.ts';
@@ -871,60 +872,21 @@ async function collectPlan(config: Config, root: string, projects: IdentifiedPro
   }
   return buildPlan(groups, root, config);
 }
-function packageRoot(root: string) {
-  for (let dir = root; ; dir = dirname(dir)) {
-    if (existsSync(resolve(dir, 'package.json'))) return dir;
-    if (dirname(dir) === dir) return process.cwd();
-  }
-}
 function outputDirectory(project: Config, root: string) {
   if (v.output) return resolve(v.output);
   if (project.outputDir !== undefined) return resolve(root, project.outputDir);
   return resolve(packageRoot(root), 'test-results');
 }
-function previousRun(dir: string) {
-  const path = resolve(dir, '.last-run.json');
-  checkPath(path);
-  const stat = statSync(path, { throwIfNoEntry: false });
-  if (!stat?.isFile() || stat.size > 16 * 1024 * 1024) return false;
-  try {
-    const run = JSON.parse(readFileSync(path, 'utf8'));
-    return Array.isArray(run?.failedTests) && ['passed', 'failed', 'interrupted', 'timedout'].includes(run.status);
-  } catch {
-    return false;
-  }
-}
-async function disposableOutput(dir: string, folders: string[]) {
-  if (!folders.some(folder => dir.startsWith(folder + sep))) return false;
-  if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return false;
-  if (dir.split(sep).some(name => name === '.git' || name === 'node_modules')) return false;
-  const entries = await readdir(dir, { recursive: true, withFileTypes: true });
-  const generated = previousRun(dir);
-  for (const { name, parentPath } of entries) {
-    if (name === '.git' || ((parentPath === dir || !generated) && (name === 'package.json' || /\.[cm]?[jt]sx?$/.test(name))))
-      throw Error(`The output directory contains project sources: ${dir}`);
-  }
-  return true;
-}
 async function clearOutput(config: Config, root: string, projects: IdentifiedProject[]) {
   const selected = new Set(projects.filter(selectedProject).map(p => outputDirectory(p, root)));
-  const folders = [root, process.cwd(), packageRoot(root)];
-  const protectedPaths = [...folders, import.meta.dirname];
-  const ready: string[] = [];
+  const protectedPaths = [import.meta.dirname];
   for (const project of identified(config)) {
     const testDir = resolve(root, project.testDir ?? config.testDir ?? '.');
     protectedPaths.push(testDir, resolve(root, project.snapshotDir ?? config.snapshotDir ?? testDir));
+    const output = outputDirectory({ ...config, ...project }, root);
+    if (!selected.has(output)) protectedPaths.push(output);
   }
-  for (const dir of selected) {
-    checkPath(dir);
-    if (protectedPaths.some(path => path === dir || path.startsWith(dir + sep)))
-      throw Error(`The output directory cannot contain a project or test directory: ${dir}`);
-    if (await disposableOutput(dir, folders)) ready.push(dir);
-  }
-  for (const dir of ready) {
-    checkPath(dir);
-    await rm(dir, { recursive: true, force: true });
-  }
+  await clearDirectories(root, selected, protectedPaths);
 }
 function projectPaths(project: Config, root: string) {
   return {

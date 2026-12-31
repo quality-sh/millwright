@@ -1114,6 +1114,78 @@ test('generated source artifacts are cleared when their owning test runs again',
   }
 });
 
+test('sibling and secondary project output roots start clean on a subsequent run', t => {
+  const p = project(t, {
+    'work/package.json':'{}',
+    'work/playwright.config.ts':`export default {projects:[
+      {name:'one',outputDir:'../out'},{name:'two',outputDir:'other'}
+    ]};`,
+    'work/case.spec.ts':`import {test,expect} from '@playwright/test';
+      import {existsSync,writeFileSync} from 'node:fs';
+      test('export',({},info)=>{
+        const file=info.outputPath(info.project.name==='one'?'data.txt':'bundle.js');
+        expect(existsSync(file)).toBe(false);
+        writeFileSync(file,'export default 42');
+      });`,
+  });
+  for(let i=0;i<2;i++){
+    const r = spawnSync(process.execPath,[resolve('src/runner.ts'),'--reporter=json','--workers=1'],{
+      cwd: resolve(p.cwd,'work'),encoding:'utf8',timeout:20000,
+    });
+    assert.equal(r.status,0,r.stderr+r.stdout.slice(-650));
+  }
+});
+
+test('a file named .last-run.json cannot authorize deleting an external directory', t => {
+  const p = project(t, {
+    'work/package.json':'{}',
+    'work/case.spec.ts':`import {test} from '@playwright/test';test('a',()=>{});`,
+    'out/.last-run.json':'not a run',
+    'out/data.txt':'keep',
+  });
+  const r = spawnSync(process.execPath,[resolve('src/runner.ts'),'--output=../out','--workers=1'],{
+    cwd:resolve(p.cwd,'work'),encoding:'utf8',timeout:20000,
+  });
+  assert.equal(p.read('out/data.txt'),'keep');
+  assert.equal(p.read('out/.last-run.json'),'not a run');
+  assert.equal(r.status,1);
+  assert.match(r.stderr,/unrecognized files/);
+});
+
+test('a prior run cannot authorize removing new source files in any project root', t => {
+  const p = project(t, {
+    'playwright.config.ts':`export default {projects:[
+      {name:'one',outputDir:'first'},{name:'two',outputDir:'second'}
+    ]};`,
+    'case.spec.ts':`import {test} from '@playwright/test';test('a',()=>{});`,
+  });
+  assert.equal(p.run('--reporter=json').code,0);
+  for (const root of ['second','first']) {
+    mkdirSync(resolve(p.cwd,root,'lib'),{recursive:true});
+    const file = resolve(p.cwd,root,'lib/index.ts');
+    writeFileSync(file,'export const important = true');
+    const run = p.run('--reporter=json');
+    assert.equal(run.code,1);
+    assert.match(run.errors[0].message,/output.*source/i);
+    assert.match(p.read(file),/important/);
+    rmSync(file);
+  }
+});
+
+test('a selected parent output directory cannot erase an unselected child', t => {
+  const p = project(t, {
+    'playwright.config.ts':`export default {projects:[
+      {name:'one',outputDir:'out'},{name:'two',outputDir:'out/second'}
+    ]};`,
+    'out/second/data.txt':'other',
+    'case.spec.ts':`import {test} from '@playwright/test';test('a',()=>{});`,
+  });
+  const r = p.run('--reporter=json','--project=one');
+  assert.equal(r.code,1);
+  assert.match(r.errors[0].message,/output.*project/i);
+  assert.equal(p.read('out/second/data.txt'),'other');
+});
+
 test('test imports cannot reconfigure already loaded reporters', t => {
   const p = project(t, {
     'case.spec.ts':`import {test} from '@playwright/test';

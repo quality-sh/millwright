@@ -7,6 +7,7 @@ import { checkPath, workerExit } from './dsl.ts';
 import { Worker } from 'node:worker_threads';
 import { join, relative, sep } from 'node:path';
 import { safeName, shortTitle } from './artifact-names.ts';
+import { generatedArtifacts } from './output.ts';
 import { stripVTControlCharacters } from 'node:util';
 import { loadReporters, report } from './report.ts';
 import { diagnostic, formatted, testId, type Event, type Test } from './results.ts';
@@ -521,7 +522,8 @@ async function saveLast(plan: Plan, tests: Test[], failed: boolean) {
   checkPath(last);
   await mkdir(plan.outputDir, { recursive: true });
   const failedTests = tests.filter((t) => t.outcome() === 'unexpected').map((t) => t.id);
-  await writeFile(last, JSON.stringify({ status: failed ? 'failed' : 'passed', failedTests }));
+  const millwrightArtifacts = await generatedArtifacts(plan.configDir, outputs.keys());
+  await writeFile(last, JSON.stringify({ status: failed ? 'failed' : 'passed', failedTests, millwrightArtifacts }));
 }
 function unresolved(test: Test) {
   return test.results.length > 0 && !test.ok();
