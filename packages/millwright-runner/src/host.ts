@@ -161,9 +161,7 @@ class Slot {
     }
   }
   async before(spec: Spec, fixtures: Fixtures, entered: Suite[]) {
-    await fixtures.auto('worker');
     await this.open(spec, fixtures);
-    await fixtures.auto('test');
     entered.push(...spec.suites.slice().reverse());
     let failure: HookFailure | undefined;
     for (const suite of spec.suites) {
@@ -172,6 +170,7 @@ class Slot {
       failure ??= error;
     }
     if (failure) throw failure;
+    await fixtures.prepareTest();
   }
   private async beforeHooks(suite: Suite, fixtures: Fixtures, kind: 'beforeAll' | 'beforeEach') {
     let failure: HookFailure | undefined;
@@ -180,7 +179,7 @@ class Slot {
         await fixtures.invoke(fn, kind);
       } catch (error) {
         if (error instanceof Skip || exitedWorkers.has(fixtures.info.env)) throw failure ?? error;
-        if (fixtures.info.bodyExpired || fixtures.info.status === 'interrupted') throw error;
+        if (fixtures.info.bodyExpired) throw error;
         fixtures.info.record(error);
         failure ??= new HookFailure(errorOf(error).message);
       }

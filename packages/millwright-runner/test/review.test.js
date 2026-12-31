@@ -3072,6 +3072,16 @@ test('host restart resumes without running global setup again', (t) => {
   assert.equal(p.read('log'), 'setup');
   assert.equal(r.peakOverlap, 1);
 });
+const failAfterStart = `import {test} from '@playwright/test';import fs from 'node:fs';
+  test('failure',async()=>{
+    await new Promise(resolve=>{
+      function started(){if(fs.existsSync('ready')){fs.unwatchFile('ready');resolve()}}
+      fs.watchFile('ready',{interval:10},started);
+      started();
+    });
+    throw Error('original');
+  });`;
+
 test('max failures interrupts active siblings, unwinds their fixtures and leaves queued work unstarted', t => {
   for (const native of [false, true]) {
     const p = project(t, {
@@ -3085,15 +3095,7 @@ test('max failures interrupts active siblings, unwinds their fixtures and leaves
         test.afterAll(()=>log('clean'));
         test('active',async({item})=>{fs.writeFileSync('ready','started');await new Promise(()=>{})});
         test('tail',()=>log('tail'));`,
-      'b.spec.ts': `import {test} from '@playwright/test';import fs from 'node:fs';
-        test('failure',async()=>{
-          await new Promise(resolve=>{
-            function started(){if(fs.existsSync('ready')){fs.unwatchFile('ready');resolve()}}
-            fs.watchFile('ready',{interval:10},started);
-            started();
-          });
-          throw Error('original');
-        });`,
+      'b.spec.ts': failAfterStart,
     });
     const r = p.run('--workers=2',native ? '-x' : '--max-failures=1','--timeout=3000','--reporter=json');
     assert.equal(r.code,1);
@@ -3104,6 +3106,48 @@ test('max failures interrupts active siblings, unwinds their fixtures and leaves
     assert.equal(r.stats.unexpected,1);
     assert.equal(r.stats.skipped,2);
     assert.deepEqual(r.errors.map(e=>e.message),['Testing stopped early after 1 maximum allowed failures.']);
+  }
+});
+
+test('max failures interrupts the current setup hook and lets later hooks observe the interruption', t => {
+  for (const hook of ['beforeAll','beforeEach']) {
+    const p = project(t, {
+      'a.spec.ts': `import {test} from '@playwright/test';import fs from 'node:fs';
+        const log=value=>fs.appendFileSync('events',value+';');
+        test.${hook}(()=>{fs.writeFileSync('ready','yes');return new Promise(()=>{})});
+        test.${hook}(({},info)=>log('second:'+info.status));
+        test.afterEach(({},info)=>log('each:'+info.status));
+        test.afterAll(({},info)=>log('all:'+info.status));
+        test('active',()=>log('body'));`,
+      'b.spec.ts': failAfterStart,
+    });
+    const r = p.run('--workers=2','-x','--timeout=3000','--reporter=json');
+    assert.equal(r.code,1);
+    assert.equal(p.read('events'),hook === 'beforeAll' ? 'second:interrupted;all:interrupted;'
+      : 'second:interrupted;each:interrupted;all:interrupted;');
+    assert.equal(r.stats.unexpected,1);
+    assert.equal(r.stats.skipped,1);
+  }
+});
+
+test('max failures preserves cleanup when interrupted in an automatic fixture', t => {
+  for (const [scope, suite] of [['test',false],['worker',false],['worker',true]]) {
+    const p = project(t, {
+      'a.spec.ts': `import {test as base} from '@playwright/test';import fs from 'node:fs';
+        const test=base.extend({item:[async({},use)=>{
+          fs.writeFileSync('ready','yes');
+          await new Promise(()=>{});
+          await use(1);
+        },{auto:true,scope:'${scope}'}]});
+        if (${suite}) test.beforeAll(()=>fs.appendFileSync('log','before;'));
+        test.afterEach(({},info)=>fs.appendFileSync('log','each:'+info.status+';'));
+        test.afterAll(()=>fs.appendFileSync('log','all;'));
+        test('active',()=>fs.appendFileSync('log','body;'));`,
+      'b.spec.ts': failAfterStart,
+    });
+    const r = p.run('--workers=2','-x','--timeout=3000','--reporter=json');
+    assert.equal(r.code,1);
+    assert.equal(p.read('log'),suite ? 'all;' : 'each:interrupted;all;');
   }
 });
 

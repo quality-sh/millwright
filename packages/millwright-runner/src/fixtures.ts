@@ -1028,7 +1028,14 @@ export class Fixtures {
       return tuple(value) && value[1].scope === 'worker';
     });
   }
-  async auto(scope: 'worker' | 'test' | 'suite') {
+  private prepared = false;
+  async prepareTest() {
+    if (this.prepared) return;
+    await this.auto('worker');
+    await this.auto('test');
+    this.prepared = true;
+  }
+  private async auto(scope: 'worker' | 'test' | 'suite') {
     if (scope === 'worker') await this.configureLaunch();
     else await this.configureContext();
     for (const [name, stack] of this.definitions) {
@@ -1057,13 +1064,16 @@ export class Fixtures {
     if (args) return body(args.params, this.info);
   }
   async runHook(body: Body, worker: boolean) {
-    if (!worker) return this.callHook(body);
+    if (!worker) {
+      await this.prepareTest();
+      return this.callHook(body);
+    }
     const hooks = new Fixtures(this.worker, this.info, new Map(), this.options);
     hooks.definitions = this.definitions;
     hooks.sites = this.sites;
     const budget = new TimeBudget(this.info.project.timeout);
     return this.info.independent(async () => {
-      await hooks.configureLaunch();
+      await hooks.auto('worker');
       await hooks.auto('suite');
       try {
         return await hooks.callHook(body);
