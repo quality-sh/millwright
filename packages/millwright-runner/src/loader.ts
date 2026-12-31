@@ -66,25 +66,43 @@ function candidates(name: string, dir: string) {
   }
   return matchers.get(dir)?.(name) ?? [];
 }
-export function source(base: string) {
-  const extensions = ['.js', '.jsx', '.ts', '.tsx', '.mts', '.mjs', '.cts', '.cjs'];
-  const paths = ['', ...extensions, ...extensions.map((ext) => '/index' + ext)].map((s) => base + s);
-  if (base.endsWith('.js')) {
-    paths.splice(1, 0, base.slice(0, -3) + '.ts', base.slice(0, -3) + '.tsx');
+const extensions = ['.js', '.ts', '.jsx', '.tsx', '.cjs', '.mjs', '.cts', '.mts'];
+const substitutes = new Map([
+  ['.js', ['.jsx', '.ts', '.tsx']], ['.jsx', ['.tsx']], ['.cjs', ['.cts']], ['.mjs', ['.mts']],
+]);
+function isFile(path: string) {
+  if (!files.has(path)) files.set(path, !!statSync(path, { throwIfNoEntry: false })?.isFile());
+  return files.get(path);
+}
+function sourceFile(base: string) {
+  if (isFile(base)) return base;
+  const suffix = extname(base);
+  const replacements = substitutes.get(suffix);
+  const stem = replacements ? base.slice(0, -suffix.length) : base;
+  return (replacements ?? extensions).map(ext => stem + ext).find(isFile);
+}
+function mappedMain(base: string) {
+  const manifest = resolve(base, 'package.json');
+  if (!isFile(manifest)) return;
+  try {
+    const { main } = JSON.parse(readFileSync(manifest, 'utf8'));
+    if (typeof main === 'string' && main) return sourceFile(resolve(base, main));
+  } catch {
+    return;
   }
-  return paths.find((path) => {
-    if (!files.has(path)) {
-      files.set(path, !!statSync(path, { throwIfNoEntry: false })?.isFile());
-    }
-    return files.get(path);
-  });
+}
+export function source(base: string, mapped = false) {
+  const file = sourceFile(base);
+  if (file) return file;
+  if (!statSync(base, { throwIfNoEntry: false })?.isDirectory()) return;
+  return (mapped ? mappedMain(base) : undefined) ?? sourceFile(resolve(base, 'index'));
 }
 function project(name: string, parent: string | undefined) {
   if (!parent?.startsWith('file:') || parent.includes('/node_modules/') || name.includes(':')) {
     return;
   }
   for (const base of candidates(name, dirname(fileURLToPath(parent)))) {
-    const path = source(base);
+    const path = source(base, !name.startsWith('.') && !isAbsolute(name));
     if (path) {
       track(fileURLToPath(parent), path, name);
       return path;

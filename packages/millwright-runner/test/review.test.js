@@ -1351,6 +1351,56 @@ test('CommonJS entry imports are checked after file selection and before grep', 
   assert.equal(r.errors[0].message,'Error: test file "a.spec.cjs" should not import test file "b.spec.cjs"');
 });
 
+test('extensionless and explicit imports select distinct source files in stock order', t => {
+  const p = project(t, {
+    'item.jsx':`export const value='jsx';`,
+    'item.ts':`export const value='ts';`,
+    'item.tsx':`export const value='tsx';`,
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      import {value as explicit} from './item.js';
+      import {value as bare} from './item';
+      test('order',()=>expect([explicit,bare]).toEqual(['jsx','ts']));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.equal(r.results.length,1);
+});
+
+test('explicit JavaScript extensions substitute the corresponding typed source only', t => {
+  const p = project(t, {
+    'widget.tsx':`export const value='tsx';`,
+    'data.mts':`export const value='mts';`,
+    'common.cts':`export const value='cts';`,
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      import {value as widget} from './widget.jsx';
+      import {value as data} from './data.mjs';
+      import {value as common} from './common.cjs';
+      test('types',()=>expect([widget,data,common]).toEqual(['tsx','mts','cts']));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.equal(r.results.length,1);
+});
+
+for (const type of ['module','commonjs']) {
+  test(`mapped ${type} directories prefer the package main field over index`, t => {
+    const p = project(t, {
+      'package.json':JSON.stringify({type}),
+      'tsconfig.json':'{"compilerOptions":{"paths":{"lib/*":["./modules/*"]}}}',
+      'modules/widget/package.json':JSON.stringify({type,main:'entry.js',exports:'./wrong.ts'}),
+      'modules/widget/entry.ts':'export const answer=42;',
+      'modules/widget/index.ts':'export const answer=0;',
+      'modules/widget/wrong.ts':'throw Error("wrong entry");',
+      'case.spec.ts':`import {test,expect} from '@playwright/test';
+        import {answer} from 'lib/widget';
+        test('main',()=>expect(answer).toBe(42));`,
+    });
+    const r = p.run('--reporter=json');
+    assert.equal(r.code,0,JSON.stringify(r.errors));
+    assert.equal(r.results.length,1);
+  });
+}
+
 test('a dangling workspace link preserves the native missing module error', t => {
   const p = project(t, {
     'package.json':'{}',
