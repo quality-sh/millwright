@@ -488,10 +488,10 @@ test('unrelated', ({missing})=>{});`,
 test('fixture option getters run in layer order once per registration in a shared pool', t => {
   const p = project(t, {
     'case.spec.js': `import {test as base} from '@playwright/test';
-      let calls=0;
-      const shared=[0,{get box(){++calls;return false}}];
+      let calls=0, options=0;
+      const shared=[0,{get box(){++calls;return false},get option(){++options;return true}}];
       const test=base.extend({a:0,b:shared,c:shared}).extend({
-        a:[0,{get box(){if(calls!==2) throw Error('count '+calls);return false}}],
+        a:[0,{get box(){if(calls!==2||options!==4) throw Error('count '+calls+':'+options);return false}}],
       });
       test('first',()=>{});
       test('second',()=>{});`,
@@ -499,6 +499,17 @@ test('fixture option getters run in layer order once per registration in a share
   const r = spawnSync(process.execPath, [resolve('src/runner.ts'),'--list'], {cwd:p.cwd,encoding:'utf8',timeout:20000});
   assert.equal(r.status, 0, r.stderr+r.stdout);
   assert.match(r.stdout, /first[\s\S]*second/);
+});
+
+test('a shared factory has only one parameter diagnostic across registrations', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test as base} from '@playwright/test';
+      const bad=async(args,use)=>{};
+      const test=base.extend({one:bad,two:bad});
+      test('invalid',()=>{});`,
+  });
+  const r = p.run('--reporter=json');
+  assert.deepEqual(r.errors.map(e=>e.message),['First argument must use the object destructuring pattern: args']);
 });
 
 // @provenance verification: examples
