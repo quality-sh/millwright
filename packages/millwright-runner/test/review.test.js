@@ -1384,6 +1384,53 @@ test('relative directory packages use Node main resolution only for static Commo
   assert.match(esm.errors[0].message,/Directory import/);
 });
 
+test('collection state is isolated from global setup modules', t => {
+  const p = project(t, {
+    'playwright.config.js':`export default {globalSetup:'./setup.js'};`,
+    'setup.js':`import {state} from './shared.js';
+      export default ()=>{if(state.loaded) throw Error('already loaded');};`,
+    'shared.js':'export const state={loaded:false};',
+    'case.spec.js':`import {test} from '@playwright/test';import {state} from './shared.js';
+      state.loaded=true;test('scope',()=>{});`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.equal(r.results.length,1);
+});
+
+test('relative package directories support typed mains and typed index fallbacks', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'lib/package.json':'{"name":"lib"}',
+    'lib/index.ts':'export const a=17;',
+    'other/package.json':'{"main":"./src"}',
+    'other/src.ts':'export const b=42;',
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      import {a} from './lib';import {b} from './other';
+      test('packages',()=>expect([a,b]).toEqual([17,42]));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.equal(r.results.length,1);
+});
+
+test('workspace re-exports preserve named and default imports through local helpers', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'node_modules/.keep':'',
+    'library/package.json':'{"name":"library"}',
+    'library/value.ts':'export default 17;export const answer=42;',
+    'helper.ts':`export {default,answer} from 'library/value';`,
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      import item,{answer} from './helper';
+      test('re-export',()=>expect([item,answer]).toEqual([17,42]));`,
+  });
+  symlinkSync(resolve(p.cwd,'library'),resolve(p.cwd,'node_modules/library'),'dir');
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.equal(r.results.length,1);
+});
+
 test('jsconfig cannot replace Node builtins with project files', t => {
   const p = project(t, {
     'jsconfig.json':'{"compilerOptions":{"paths":{"path":["./fake.js"]}}}',

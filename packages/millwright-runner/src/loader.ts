@@ -155,9 +155,15 @@ function modulePackage(file: string) {
 const compiled = new Map<string, ReturnType<typeof transform>>();
 const loadedSources = new Set<string>();
 const nativeSources = new Set<string>();
+const configSources = new Set<string>();
 export async function loadConfig(file: string) {
   const config = await import(pathToFileURL(file).href);
-  nativeSources.add(realpathSync(file));
+  const root = realpathSync(file);
+  nativeSources.add(root);
+  configSources.add(root);
+  for (const parent of configSources) {
+    for (const child of dependenciesOf(parent)) configSources.add(child);
+  }
   return config.default;
 }
 function typeOnly(ts: typeof import('typescript'), node: import('typescript').ImportDeclaration | import('typescript').ExportDeclaration) {
@@ -269,24 +275,32 @@ function parseSource(file: string) {
   const parsed = syntax(text);
   return { text: parsed?.esm ? stripStylesheets(file, text) : text, parsed, decorated, common: transforms.includes('imports') };
 }
-function needsRequire(file: string, name: string) {
+function bindingSource(path: string, seen: Set<string>) {
+  if (path.endsWith('.json')) return true;
+  if (seen.has(path) || path.split(sep).includes('node_modules') || !/\.[cm]?[jt]sx?$/.test(path) || !commonPathBindings(path)) return false;
+  seen.add(path);
+  const child = parseSource(path);
+  return child.common || !!child.parsed?.assignment || (!!child.parsed?.esm && requiresBindings(path, child.text, seen));
+}
+function needsRequire(file: string, name: string, seen: Set<string>) {
   if (relativeSpecifier(name) || isAbsolute(name)) {
     const base = resolve(dirname(file), name);
-    return isFile(resolve(base, 'package.json')) && !sourceFile(base);
+    const target = source(base);
+    return target ? bindingSource(target, seen) : !!isFile(resolve(base, 'package.json'));
   }
   if (name.includes(':') || name === '@playwright/test' || name === 'playwright/test') return false;
   for (const candidate of mappedPaths(file, name)) {
     const path = source(candidate, true);
-    if (path) return path.endsWith('.json') || (commonPathBindings(path) && !!syntax(readFileSync(path, 'utf8'))?.assignment);
+    if (path) return bindingSource(path, seen);
   }
   return !!linkedSubpath(file, name);
 }
-function requiresBindings(file: string, text: string) {
+function requiresBindings(file: string, text: string, seen = new Set([file])) {
   try {
     const tree = parse(text, { ecmaVersion: 'latest', sourceType: 'module' });
     for (const node of tree.body) {
       if (node.type !== 'ImportDeclaration' && node.type !== 'ExportNamedDeclaration' && node.type !== 'ExportAllDeclaration') continue;
-      if (node.source && needsRequire(file, String(node.source.value))) return true;
+      if (node.source && needsRequire(file, String(node.source.value), seen)) return true;
     }
   } catch {
     return false;
@@ -361,6 +375,17 @@ function linkedSubpath(file: string, name: string) {
     if (statSync(path, { throwIfNoEntry: false })?.isFile()) return realpathSync(path);
   }
 }
+function typedDirectory(base: string) {
+  const manifest = resolve(base, 'package.json');
+  if (!isFile(manifest)) return;
+  const { main } = JSON.parse(readFileSync(manifest, 'utf8'));
+  const entry = typeof main === 'string' && main ? resolve(base, main) : undefined;
+  const paths = entry ? [entry, resolve(entry, 'index')] : [];
+  paths.push(resolve(base, 'index'));
+  for (const path of paths) {
+    if (isFile(path + '.ts')) return path + '.ts';
+  }
+}
 function missingImport(file: string, name: string, require: boolean) {
   if (!require) {
     const emitted = compiled.get(file)?.source;
@@ -371,7 +396,7 @@ function missingImport(file: string, name: string, require: boolean) {
   }
   let linked;
   try {
-    linked = linkedSubpath(file, name);
+    linked = relativeSpecifier(name) ? typedDirectory(resolve(dirname(file), name)) : linkedSubpath(file, name);
   } catch {
     return;
   }
@@ -402,7 +427,7 @@ const resolveProject: ResolveHookSync = (name, context, next) => {
 function scopedURL(url: string, parent?: string) {
   if (!parent?.startsWith('file:') || !url.startsWith('file:') || url.includes('/node_modules/')) return url;
   const slot = new URL(parent).searchParams.get('mw_slot');
-  if (!slot) return url;
+  if (!slot || (slot === '-1' && configSources.has(fileURLToPath(url)))) return url;
   const scoped = new URL(url);
   scoped.searchParams.set('mw_slot', slot);
   return scoped.href;
@@ -560,7 +585,7 @@ function declarationColumns(file: string, specs: Spec[]) {
 export async function collect(file: string, worker: number, modules: CommonJS | null = discoveryModules) {
   const specs: Spec[] = [];
   const url = pathToFileURL(file);
-  if (modules && worker !== -1) url.searchParams.set('mw_slot', String(worker));
+  if (modules) url.searchParams.set('mw_slot', String(worker));
   const root = new Suite();
   root.location.file = file;
   await collection.run({ file, suites: [root], specs }, async () => {
