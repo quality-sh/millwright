@@ -319,6 +319,24 @@ function requiresBindings(file: string, text: string, seen = new Set([file])) {
   }
   return false;
 }
+function bindingNames(pattern: import('acorn').Pattern): string[] {
+  switch (pattern.type) {
+    case 'Identifier': return [pattern.name];
+    case 'RestElement': return bindingNames(pattern.argument);
+    case 'AssignmentPattern': return bindingNames(pattern.left);
+    case 'ArrayPattern': return pattern.elements.flatMap(item => item ? bindingNames(item) : []);
+    case 'ObjectPattern': return pattern.properties.flatMap(p => bindingNames(p.type === 'Property' ? p.value : p));
+    case 'MemberExpression': return [];
+  }
+}
+function localExports(node: import('acorn').Statement | import('acorn').ModuleDeclaration) {
+  if (node.type !== 'ExportNamedDeclaration' || node.source) return [];
+  const declaration = node.declaration;
+  if (!declaration) return node.specifiers.map(({ exported }) =>
+    exported.type === 'Identifier' ? exported.name : String(exported.value));
+  if (declaration.type === 'VariableDeclaration') return declaration.declarations.flatMap(item => bindingNames(item.id));
+  return [declaration.id.name];
+}
 function hoistImports(text: string) {
   const options = { ecmaVersion: 'latest', sourceType: 'module' } as const;
   const { body } = parse(text, options);
@@ -330,8 +348,6 @@ function hoistImports(text: string) {
       executable = true;
     } else if (!executable) {
       insert = node.end;
-    } else if (node.type === 'ExportAllDeclaration' && !node.exported) {
-      imports.push(`require(${JSON.stringify(node.source.value)})`);
     } else {
       const declaration = text.slice(node.start, node.end);
       const tokens = Array.from(tokenizer(declaration, options), token => {
@@ -342,7 +358,13 @@ function hoistImports(text: string) {
       text = text.slice(0, node.start) + ';' + declaration.slice(1).replace(/[^\r\n]/g, ' ') + text.slice(node.end);
     }
   }
-  return imports.length ? text.slice(0, insert) + ';' + imports.join(';') + ';' + text.slice(insert) : text;
+  if (imports.length) text = text.slice(0, insert) + ';' + imports.join(';') + ';' + text.slice(insert);
+  if (!body.some(node => node.type === 'ExportAllDeclaration' && !node.exported)) return text;
+  const reserved = body.flatMap(localExports).map(name => {
+    const key = JSON.stringify(name);
+    return `exports[${key}]=exports[${key}];`;
+  });
+  return prepend(text, reserved.join(''));
 }
 function compileBindings(file: string, { text, parsed }: ReturnType<typeof parseSource>) {
   text = hoistImports(text);

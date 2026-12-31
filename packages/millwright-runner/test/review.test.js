@@ -1532,6 +1532,33 @@ test('a local export shadows a late star re-export without delaying its side eff
   assert.equal(r.results.length,1);
 });
 
+test('a late star re-export accepts a quoted dependency with an apostrophe', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    "it's.json":'{}',
+    'case.spec.ts':`import {test} from '@playwright/test';
+      test('ok',()=>{});
+      export * from "./it's.json";`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.equal(r.results.length,1);
+});
+
+test('star exports keep working when a local binding has a prototype name', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'base.mts':`export const label=()=>require('node:path').basename('/case');`,
+    'helper.ts':`export * from './base.mts';export const hasOwnProperty=42;`,
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      import {hasOwnProperty,label} from './helper';
+      test(label(),()=>expect(hasOwnProperty).toBe(42));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify([r.errors,r.results]));
+  assert.equal(r.results.length,1);
+});
+
 test('compiled CommonJS entries and static helpers resolve typed paths without loading them', t => {
   const p = project(t, {
     'package.json':'{}',
