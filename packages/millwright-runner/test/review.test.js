@@ -717,6 +717,57 @@ test('strict entry points and launch server lifecycle', (t) => {
   const r = p.run('--strict-isolation', '--reporter=json', '--timeout=4000');
   assert.equal(r.code, 0, JSON.stringify(r.results));
 });
+test('project repeat counts determine the exact attempts even when the total is unchanged', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {repeatEach:2, projects:[
+      {name:'single', repeatEach:1}, {name:'double'}, {name:'triple', repeatEach:3},
+    ]}`,
+    'a.spec.ts': `import {test} from '@playwright/test';
+      test('attempt', ({}, info) => console.log([info.project.name,info.repeatEachIndex,info.project.repeatEach].join(':')));`,
+  });
+  function attempts(...args) {
+    const r = p.run('--workers=1', '--reporter=json', ...args);
+    assert.equal(r.code, 0, JSON.stringify(r.errors));
+    return r.results.map(t => t.stdout[0].text.trim());
+  }
+  assert.deepEqual(attempts(), [
+    'single:0:1', 'double:0:2', 'double:1:2', 'triple:0:3', 'triple:1:3', 'triple:2:3',
+  ]);
+  assert.deepEqual(attempts('--repeat-each=1'), ['single:0:1','double:0:2','triple:0:3']);
+});
+
+test('configured setup and teardown repeats survive the command line override for dependent tests', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {projects:[
+      {name:'setup', repeatEach:2, teardown:'clean'},
+      {name:'main', repeatEach:3, dependencies:['setup']},
+      {name:'clean', repeatEach:2},
+    ]}`,
+    'a.spec.ts': `import {test} from '@playwright/test'; test('ok',()=>{});`,
+  });
+  const report = p.run('--workers=1', '--reporter=json', '--repeat-each=1');
+  assert.equal(report.code, 0, JSON.stringify(report.errors));
+  assert.deepEqual(report.results.map(t => t.project.name), ['setup','setup','main','clean','clean']);
+  assert.deepEqual(report.config.projects.map(p => p.repeatEach), [2,1,2]);
+});
+
+test('a statically skipped parallel group never loads a worker or consumes its index', t => {
+  const p = project(t, {
+    'a.spec.ts': `import {test} from '@playwright/test';
+      import {appendFileSync} from 'node:fs';
+      appendFileSync('seen', String(process.env.TEST_WORKER_INDEX)+';');
+      test.describe.configure({mode:'parallel'});
+      test.skip('skip', () => {});
+      test('live', () => {});`,
+  });
+  const r = p.run('--workers=2', '--reporter=json');
+  assert.equal(r.code, 0, JSON.stringify(r.results));
+  assert.equal(p.read('seen'), 'undefined;0;');
+  assert.deepEqual(r.results.map(t => [t.status,t.workerIndex,t.parallelIndex]), [
+    ['skipped',-1,-1], ['passed',0,1],
+  ]);
+});
+
 test('relative selection, NodeNext, CJS reporter, setup and worker reuse', (t) => {
   const spec = `import {test} from '../helper.js';test('live',({shared})=>{if(!shared)throw Error('missing')})`;
   const p = project(t, {

@@ -178,8 +178,8 @@ const projects = new Map<string, Plan['projects'][number]>();
 const outputs = new Map<string, number>();
 const indices = new Map<number, number>();
 function identity(job: Group, i: number, parallelIndex: number, retry: number): Identity {
-  const workerIndex = indices.get(parallelIndex) ?? worker++;
-  indices.set(parallelIndex, workerIndex);
+  const workerIndex = parallelIndex < 0 ? -1 : indices.get(parallelIndex) ?? worker++;
+  if (parallelIndex >= 0) indices.set(parallelIndex, workerIndex);
   const { title, titlePath, tags, annotations, expectTimeout, line, column } = job.tests[i];
   const project = projects.get(job.project)!;
   const file = titlePath[1].replace(/(\.(spec|test))?\.[^.]+$/, '');
@@ -296,7 +296,17 @@ async function runPlan(plan: Plan) {
     return output.finish(1);
   }
   let failures = 0;
-  async function group(job: Group, slot: number, stop: () => boolean, defer: (retry: Group) => void) {
+  const group: Parameters<typeof schedule>[1] = async (job, slot, stop, defer) => {
+    if (!job.tests.every(t => t.skip)) return runGroup(job, slot, stop, defer);
+    if (halt(job, stop, plan.maxFailures, failures)) return 0;
+    for (const [index, test] of job.tests.entries()) {
+      const id = identity(job, index, -1, 0);
+      output.begin(id, test);
+      output.end(id, { status: 'skipped', expectedStatus: 'skipped', errors: [], attachments: [], peakOverlap: 0 });
+    }
+    return 0;
+  };
+  async function runGroup(job: Group, slot: number, stop: () => boolean, defer: (retry: Group) => void) {
     let count = 0;
     const blocked = new Set<number>();
     for (let start = 0; start < job.tests.length;) {
