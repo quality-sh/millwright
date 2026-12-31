@@ -31,6 +31,7 @@ export type Group = {
   isolated: boolean;
   hookBatch?: object;
   retry?: number;
+  dispatch?: Case[];
   file: string;
   key: string;
   tests: Case[];

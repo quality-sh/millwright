@@ -310,6 +310,11 @@ function segment(job: Group, i: number) {
   }
   return end;
 }
+function loadFailureOrder(job: Group, first: number) {
+  const pending = new Set(job.tests.slice(first));
+  const unreported = (job.dispatch ?? job.tests).filter(test => pending.has(test));
+  return { unreported, candidates: unreported.concat(job.tests.slice(0, first)) };
+}
 async function run() {
   const plan = await start();
   if (plan.list && !plan.errors) {
@@ -395,18 +400,21 @@ async function runPlan(plan: Plan) {
     const outcome: Outcome = {
       status: 'failed', expectedStatus: 'passed', errors: [{ message, stack: message }], attachments: [], peakOverlap: 0,
     };
-    const remaining = job.tests.filter(test => retry < retries(test, outcome));
-    const failed = !remaining.includes(job.tests[first]);
+    const { unreported, candidates } = loadFailureOrder(job, first);
+    const dispatch = candidates.filter(test => retry < retries(test, outcome));
+    const failed = !dispatch.includes(unreported[0]);
     if (failed) failures++;
-    for (let index = first; index < job.tests.length; index++) {
-      if (index > first && !job.cleanup && plan.maxFailures && failures >= plan.maxFailures) break;
-      const id = identity(job, index, -1, retry);
-      output.begin(id, job.tests[index]);
-      output.end(id, index === first ? outcome : { ...outcome, status: 'skipped', errors: [] });
+    const reporting = { ...job, tests: unreported };
+    for (const [index, test] of unreported.entries()) {
+      if (index && !job.cleanup && plan.maxFailures && failures >= plan.maxFailures) break;
+      const id = identity(reporting, index, -1, retry);
+      output.begin(id, test);
+      output.end(id, index ? { ...outcome, status: 'skipped', errors: [] } : outcome);
     }
     const count = Number(failed);
-    if (!remaining.length) return count;
-    const next = { ...job, tests: remaining, key: `${job.key}:load:${retry}`, retry: retry + 1 };
+    if (!dispatch.length) return count;
+    const tests = dispatch.toSorted((a,b) => a.index - b.index);
+    const next = { ...job, tests, dispatch, key: `${job.key}:load:${retry}`, retry: retry + 1 };
     if (!plan.deferred) return count + await group(next, slot, stop, defer);
     defer(next);
     return count;

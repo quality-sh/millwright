@@ -368,6 +368,23 @@ test('a pool mismatch retries the entire serial suite including the passed prefi
   }
 });
 
+test('repeated serial pool mismatches report failures in dispatch order and execute in declaration order', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base} from '@playwright/test';
+      base.describe.configure({mode:'serial',retries:1});
+      for(const [title,index] of [['A','-1'],['B','1'],['C','0']]){
+        const test=base.extend({foo:[process.env.TEST_WORKER_INDEX===index?'b':'a',{scope:'worker'}]});
+        test(title,({foo})=>{});
+      }`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results.map(a=>[a.title,a.status,a.workerIndex,a.retry]),[
+    ['A','passed',0,0],['B','passed',0,0],['C','failed',-1,0],
+    ['A','passed',1,1],['C','failed',-1,1],['B','skipped',-1,1],
+  ]);
+});
+
 test('worker teardown failures include the last ten test locations without failing those tests', t => {
   const p = project(t, {
     'playwright.config.ts': `export default {name:'web'};`,
