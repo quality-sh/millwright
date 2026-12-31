@@ -14,7 +14,10 @@ import { active } from './dsl.ts';
 import { registerURL } from './packed-url.ts';
 
 const shared = new WeakMap<Browser, Map<string, Promise<BrowserContext>>>();
-export const sharedContexts = new WeakSet<BrowserContext>();
+const sharedContexts = new WeakSet<BrowserContext>();
+export function isSharedContext(context: BrowserContext) {
+  return sharedContexts.has(context);
+}
 type Warmup = { ready: Promise<void>; remaining: number; control: CDPSession; close: () => Promise<void> };
 const warmups = new WeakMap<BrowserContext, Warmup>();
 async function traceProfile(context: BrowserContext, session: CDPSession, path: string) {
@@ -578,6 +581,7 @@ export async function packedContext(
       if (closing) throw Error('Closed packed context');
       return track(page);
     } catch (error) {
+      if (!dedicated) beforeClose.delete(page);
       await page.close().catch(() => {});
       throw error;
     }

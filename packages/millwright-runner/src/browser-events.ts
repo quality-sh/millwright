@@ -12,6 +12,8 @@ function diagnostic(line: string) {
   if (line.startsWith('mw-cdp-shim: relay exited:')) {
     return { event: 'relay-error', kind: failure.exec(line)?.[0] ?? 'other' };
   }
+  const site = /^\[[\d:/.+-]+:FATAL:(?:[a-zA-Z0-9_.-]+\/)*([a-zA-Z0-9_-]{1,96}\.(?:cc|cpp|c|h|rs))[:(](\d{1,7})\)?\]/.exec(line);
+  if (site) return { event: 'fatal', source: site[1], line: Number(site[2]) };
   if (/FATAL:|Check failed:/.test(line)) return { event: 'fatal' };
   if (line.includes('panicked at')) return { event: 'panic' };
 }

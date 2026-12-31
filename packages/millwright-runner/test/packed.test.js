@@ -115,7 +115,7 @@ test('browser diagnostics distinguish an unexpected exit from a last-client shut
     const child = server.process();
     const closed = once(server, 'close');
     if (key === 'crash') {
-      child.stderr.emit('data', Buffer.from('secret\n[123:FATAL:file.cc:22] secret\nReceived sig'));
+      child.stderr.emit('data', Buffer.from('secret\n[123:FATAL:content/browser/file.cc:22] secret\nReceived sig'));
       child.stderr.emit('data', Buffer.from('nal 6\nmw-cdp-shim: relay exited: secret\n'));
       child.kill('SIGKILL');
     } else port1.postMessage('close');
@@ -125,7 +125,7 @@ test('browser diagnostics distinguish an unexpected exit from a last-client shut
   assert.doesNotMatch(log, /secret/);
   const rows = log.trim().split('\n').map(JSON.parse);
   assert.ok(rows.every(r=>Number.isInteger(r.at) && r.pid > 0));
-  assert.ok(rows.some(r=>r.event==='fatal'));
+  assert.ok(rows.some(r=>r.event==='fatal' && r.source==='file.cc' && r.line===22));
   assert.ok(rows.some(r=>r.event==='chrome-signal' && r.signal===6));
   assert.ok(rows.some(r=>r.event==='relay-error'));
   assert.deepEqual(rows.filter(r=>r.event==='exit').map(r=>[r.reason,r.signal]), [
@@ -813,6 +813,23 @@ test('packed failure artifacts capture the failing page when a sibling opened la
   const markdown = await readFile(context.path,'utf8');
   assert.doesNotMatch(markdown, /private sibling content/);
   assert.match(markdown.split('# Page snapshot').at(-1), /own failure content/);
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_virtual_artifact_scoping
+test('packed pages closed before an assertion still supply their failure snapshot', native, async t => {
+  const { results } = await run(t, `
+    test('early close', async ({page}) => {
+      await page.setContent('<h1>before explicit close</h1>');
+      await page.close();
+      throw Error('later assertion');
+    });`, 1, [], { expected: 0, unexpected: 1 });
+  const failed = results[0];
+  assert.match(failed.errors[0].message, /later assertion/);
+  const context = failed.attachments.find(a => a.name === 'error-context');
+  assert.ok(context);
+  const markdown = await readFile(context.path, 'utf8');
+  assert.match(markdown.split('# Page snapshot').at(-1), /before explicit close/);
 });
 
 test('concurrent packed traces each attach a real zip, including early close', native, async (t) => {

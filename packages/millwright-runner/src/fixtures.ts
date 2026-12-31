@@ -26,7 +26,7 @@ import {
 } from './dsl.ts';
 import { pool, firefox, webkit } from './client.ts';
 import { packed } from './engine.ts';
-import { packedContext, sharedContexts } from './packed.ts';
+import { isSharedContext, packedContext } from './packed.ts';
 import { validate, beforeClose, observe, tracingOwners } from './isolation.ts';
 const env = process.env;
 const common =
@@ -110,6 +110,7 @@ export class Artifacts {
     const photos = new Map<Page, Buffer>(), pending = new Map<Page, Promise<void>>();
     const deferred: (() => Promise<void>)[] = [];
     const watched = new Map<BrowserContext, { start: Promise<void>; stop: () => Promise<void> }>();
+    const packedPages = new Set<Page>();
     const failed = () => info.status !== 'skipped' && info.status !== info.expectedStatus;
     let snapshot = '';
     let saving = false;
@@ -172,8 +173,12 @@ export class Artifacts {
       return state;
     };
     observe.set(info, async (context, page, owned) => {
-      if (sharedContexts.has(context)) {
-        if (page) beforeClose.set(page, () => capture(page));
+      if (isSharedContext(context)) {
+        if (page) {
+          packedPages.add(page);
+          this.owned.add(page);
+          beforeClose.set(page, () => capture(page));
+        }
         return;
       }
       if (page && (owned ?? !watched.has(context))) this.owned.add(page);
@@ -187,6 +192,7 @@ export class Artifacts {
       observe.delete(info);
       try {
         await Promise.allSettled([...watched.values()].map(state => state.stop()));
+        for (const page of packedPages) if (beforeClose.has(page)) void capture(page);
         await Promise.allSettled(pending.values());
         if (failed()) await Promise.allSettled(deferred.map(render => render()));
         await saveImages(info, failed(), photos, snapshot);
@@ -194,6 +200,7 @@ export class Artifacts {
         if (trace.capture && (!trace.retain || failed()) && info.status !== 'skipped') await archive(info, paths.filter(path => complete.has(path)));
       } finally {
         for (const context of watched.keys()) beforeClose.delete(context);
+        for (const page of packedPages) beforeClose.delete(page);
         for (const page of pending.keys()) beforeClose.delete(page);
         await Promise.allSettled(paths.map(path => rm(path, { force: true })));
       }
