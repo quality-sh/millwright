@@ -156,6 +156,18 @@ test('explicit',()=>{
   assert.match(error.stack,/case\.spec\.js:1:9$/);
 });
 
+test('assignment locations survive a single CommonJS stack frame', t => {
+  const p = project(t);
+  p.write('package.json','{"type":"commonjs"}');
+  p.write('case.spec.js',`Error.stackTraceLimit=1;
+const foo=1;
+foo    = 2;`);
+  const run = p.run(['--list','--reporter=json']);
+  assert.equal(run.status,1);
+  const [error] = JSON.parse(run.stdout).errors;
+  assert.deepEqual(error.location,{file:resolve(p.cwd,'case.spec.js'),line:3,column:4});
+});
+
 test('list diagnostics map assignment operators to their original source position', t => {
   const p = project(t);
   p.write('package.json','{"type":"commonjs"}');
