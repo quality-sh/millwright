@@ -94,7 +94,8 @@ class Slot {
   private ran = 0;
   private recent: string[] = [];
   private remember(info: ActiveTest, skipped: boolean, next: number) {
-    if (skipped && next >= 0 && ![...this.opened.keys()].some(s =>
+    const inherited = [...this.opened.values()].some(state => state.skipped);
+    if ((skipped || inherited) && next >= 0 && ![...this.opened.keys()].some(s =>
       s.afterAll.length && !this.specs[next].suites.includes(s))) return;
     const [project, , ...titles] = info.titlePath;
     const location = `${relative(process.cwd(),info.file)}:${info.line}:${info.column}`;

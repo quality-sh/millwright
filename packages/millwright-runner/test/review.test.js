@@ -265,6 +265,19 @@ for(let i=0;i<12;i++) test('case'+i,({late})=>{});
   assert.ok(r.errors[0].stack.includes(message));
 });
 
+test('worker history omits inherited skips that need no suite cleanup', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base} from '@playwright/test';
+const test=base.extend({late:[async({},use)=>{await use();throw Error('late failure')},{scope:'worker'}]});
+test.beforeAll(({late})=>test.skip());
+for(const title of ['first','middle','last'])test(title,()=>{});`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results.map(a=>a.status),['skipped','skipped','skipped']);
+  assert.match(r.errors[0].message,/Failed worker ran 2 tests:\ncase.spec.js:4:46 › first\ncase.spec.js:4:46 › last$/);
+});
+
 test('exhausting shared teardown time skips dependent cleanup but preserves separate budgets', t => {
   const p = project(t, {
     'case.spec.js': `import {test as base} from '@playwright/test';
