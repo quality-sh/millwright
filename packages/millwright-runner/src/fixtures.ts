@@ -507,7 +507,7 @@ export function prepareFixtures(spec: Spec) {
       const fn = tuple(value) ? value[0] : value;
       if (factory(fn)) dependencies(fn, false);
     }
-  });
+  }, fn => dependencies(fn, false));
   dependencies(spec.body, false);
 }
 export function parameterErrors(files: Map<string, Spec[]>) {
@@ -538,7 +538,8 @@ export function parameterErrors(files: Map<string, Spec[]>) {
   for (const [file, specs] of files) {
     for (const spec of specs) {
       const site = { file, line: spec.line, column: spec.column };
-      const overrides = overridesFor(spec, layers => checkLayers(layers, site));
+      const overrides = overridesFor(spec, layers => checkLayers(layers, site),
+        fn => parameters(fn, hookInfo.get(fn)?.location ?? site));
       for (const name of parameters(spec.body, site)) {
         if (builtinNames.has(name) || spec.definitions.has(name) || Object.hasOwn(overrides, name)) continue;
         report(`Test has unknown parameter "${name}".`, site);

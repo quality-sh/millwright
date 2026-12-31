@@ -25,6 +25,7 @@ export type Case = ReturnType<typeof metadata> & {
   serial: number;
 };
 export type Group = {
+  hookBatch?: object;
   retry?: number;
   file: string;
   key: string;
@@ -332,12 +333,31 @@ function parallelized(project: Project, spec: Spec) {
 function prerequisite(project: Project) {
   return project.cleanup || project.dependency;
 }
+function batchHooks(groups: Group[], parallelism: number) {
+  const batches = Map.groupBy(groups, group => group.hookBatch ?? group);
+  return [...batches.values()].flatMap(batch => {
+    const first = batch[0];
+    if (!first.hookBatch) return batch;
+    const tests = batch.flatMap(group => group.tests);
+    const size = Math.ceil(tests.length / parallelism);
+    const result: Group[] = [];
+    for (let i = 0; i < tests.length; i += size)
+      result.push({ ...first, key: `${first.key}:hooks:${tests[i].index}`, tests: tests.slice(i, i + size) });
+    return result;
+  });
+}
+function groupedSelection(groups: Group[], config: Config) {
+  const total = v.shard ? Number(v.shard.split('/')[1]) : config.shard?.total;
+  const selected = shard(total && total > 0 ? batchHooks(groups, total) : groups, config);
+  return batchHooks(selected, workers(v.workers ?? config.workers ?? 1));
+}
 function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], focused: boolean) {
   const groups: Group[] = [];
+  const hooked: Group[] = [];
   const { id } = project;
   const serials = new Map<object, Group>();
   let normal: Group | undefined;
-  function group(index: number) {
+  function group(index: number, bucket = groups) {
     const g: Group = {
       file,
       key: `${id}:${relative(project.rootDir ?? process.cwd(), file)}#${repeat}:${index}`,
@@ -348,7 +368,7 @@ function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], 
       repeat,
       dependencies: project.dependencies ?? [],
     };
-    groups.push(g);
+    bucket.push(g);
     return g;
   }
   for (const [index, spec] of specs.entries()) {
@@ -363,18 +383,21 @@ function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], 
     const suite = spec.suites.find((s) => s.settings.mode === 'serial');
     const serial = suite ? specs.findIndex((s) => s.suites.includes(suite)) : -1;
     const parallel = parallelized(project, spec);
+    const sequential = spec.suites.find(s => s.settings.mode === 'serial' || s.settings.mode === 'default');
     let target: Group;
     if (!parallel) {
       target = normal ??= group(index);
-    } else if (suite) {
-      target = serials.get(suite) ?? group(index);
-      serials.set(suite, target);
+    } else if (sequential) {
+      target = serials.get(sequential) ?? group(index);
+      serials.set(sequential, target);
     } else {
-      target = group(index);
+      const hooks = spec.suites.some(s => s.beforeAll.length || s.afterAll.length);
+      target = group(index, hooks ? hooked : groups);
     }
     target.tests.push(testCase(index, spec, data, config, serial));
   }
-  return groups;
+  const hookBatch = {};
+  return groups.concat(hooked.map(group => ({ ...group, hookBatch })));
 }
 function identified(config: Config): IdentifiedProject[] {
   const used = new Set<string>();
@@ -683,7 +706,7 @@ async function collectPlan(config: Config, root: string) {
   if (focused && (config.forbidOnly || v['forbid-only'])) {
     throw Error('Focused tests forbidden');
   }
-  const groups = shard(selectJobs(jobs, initial, focused), config);
+  const groups = groupedSelection(selectJobs(jobs, initial, focused), config);
   if (!groups.length && !v['pass-with-no-tests'] && !v['only-changed'] && !v.shard && !config.shard) {
     throw Error(
       'No tests found' +
