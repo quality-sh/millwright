@@ -1136,6 +1136,40 @@ test('sibling and secondary project output roots start clean on a subsequent run
   }
 });
 
+test('a dependency cannot claim ownership of a preexisting attempt directory', t => {
+  const p = project(t, {
+    'playwright.config.ts':`export default {projects:[
+      {name:'main',dependencies:['setup'],outputDir:'other'}, {name:'setup',outputDir:'setup-out'}
+    ]};`,
+    'case.spec.ts':`import {test} from '@playwright/test';test('x',()=>{});`,
+    'setup-out/case-x-setup/important.ts':'keep',
+  });
+  assert.equal(p.run('--reporter=json','--project=main').code,0);
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,1);
+  assert.match(r.errors[0].message,/output.*source/i);
+  assert.equal(p.read('setup-out/case-x-setup/important.ts'),'keep');
+});
+
+test('filtering projects preserves artifact ownership independently of last-run history', t => {
+  const p = project(t, {
+    'playwright.config.ts':`export default {projects:[
+      {name:'one',outputDir:'first'},{name:'two',outputDir:'second'}
+    ]};`,
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      import {existsSync,writeFileSync} from 'node:fs';
+      test('x',({},info)=>{
+        const path = info.outputPath('package.json');
+        expect(existsSync(path)).toBe(false);
+        writeFileSync(path,'{}');
+      });`,
+  });
+  for(const args of [[],['--project=one'],['--project=two'],[]]) {
+    const r = p.run('--reporter=json',...args);
+    assert.equal(r.code,0,JSON.stringify(r.errors));
+  }
+});
+
 test('a file named .last-run.json cannot authorize deleting an external directory', t => {
   const p = project(t, {
     'work/package.json':'{}',
@@ -1195,6 +1229,26 @@ test('test imports cannot reconfigure already loaded reporters', t => {
   const r = p.run('--reporter=json');
   assert.equal(r.code,0);
   assert.equal(r.results[0].status,'passed');
+});
+
+test('a crashed worker leaves its generated source artifacts identifiable for a fresh invocation', t => {
+  const p = project(t, {
+    'case.spec.ts':`import {test} from '@playwright/test';
+      import {existsSync,writeFileSync} from 'node:fs';
+      import {AsyncResource} from 'node:async_hooks';
+      const external=new AsyncResource('external');
+      test('restart',({},info)=>{
+        if (existsSync('started')) return;
+        writeFileSync('started','yes');
+        writeFileSync(info.outputPath('bundle.js'),'export default 42');
+        external.runInAsyncScope(()=>process.exit(17));
+      });`,
+  });
+  assert.equal(p.run('--reporter=json').code,1);
+  assert.equal(p.read('test-results/case-restart/bundle.js'),'export default 42');
+  const fresh=p.run('--reporter=json');
+  assert.equal(fresh.code,0,JSON.stringify(fresh.errors));
+  assert.equal(existsSync(resolve(p.cwd,'test-results/case-restart/bundle.js')),false);
 });
 
 test('a resumed host cannot erase evidence from earlier attempts', t => {

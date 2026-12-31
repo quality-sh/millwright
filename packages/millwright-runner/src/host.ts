@@ -237,12 +237,16 @@ class Slot {
     this.reported = undefined;
     return (this.previous = fixtures);
   }
+  private async createOutput(info: ActiveTest) {
+    checkPath(info.outputDir);
+    info.createdOutput = !!(await mkdir(info.outputDir, { recursive: true, mode: 0o700 }));
+    if (info.createdOutput) parentPort?.postMessage({ createdOutput: info.outputDir });
+  }
   async execute(info: ActiveTest, { test, next }: Attempt) {
     this.last = info;
     const entered: Suite[] = [];
     const spec = this.specs[test.index];
-    checkPath(info.outputDir);
-    info.createdOutput = !!(await mkdir(info.outputDir, { recursive: true, mode: 0o700 }));
+    await this.createOutput(info);
     const fixtures = await this.fixtures(info, spec);
     this.remember(info, test.skip, next);
     const save = test.skip ? undefined : await this.artifacts.begin(info, fixtures.options);
