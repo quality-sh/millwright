@@ -542,7 +542,7 @@ function selectedOutputs(config: Config, root: string) {
       missing.set(pattern.toLocaleLowerCase(), pattern);
   }
   if (missing.size || (!selected.length && v.project)) {
-    const quote = (items: string[]) => items.map(name => JSON.stringify(name)).join(', ');
+    const quote = (items: string[]) => items.map(name => `"${name}"`).join(', ');
     const message = missing.size ? `Project(s) ${quote([...missing.values()])} not found` : 'No projects matched';
     throw Error(`${message}. Available projects: ${quote(projects.map(p => p.name))}`);
   }

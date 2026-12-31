@@ -188,6 +188,15 @@ test('a missing project takes precedence over reporter construction errors', t =
   assert.doesNotMatch(r.stderr,/reporter ran/);
 });
 
+test('project diagnostics preserve original name spelling and deduplicate missing names', t => {
+  const p=project(t);
+  const name='Web\\x';
+  p.write('playwright.config.ts',`export default ${JSON.stringify({projects:[{name}]})}`);
+  const r=p.run(['--list','--project=unknown','--project=UNKNOWN']);
+  assert.equal(r.status,1);
+  assert.equal(r.stderr.split('\n')[0],`Error: Project(s) "UNKNOWN" not found. Available projects: "${name}"`);
+});
+
 test('reporter construction precedes both cleanup and test discovery', t => {
   const p = project(t);
   p.write('report.cjs',`module.exports=class {constructor(){throw Error('bad reporter')}}`);
