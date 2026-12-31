@@ -498,7 +498,6 @@ function tuple(value: unknown): value is [unknown, Flags] {
 const builtinNames = new Set(Object.keys(builtins({})));
 export function parameterErrors(files: Map<string, Spec[]>) {
   const errors: Error[] = [];
-  const checked = new Set<Definitions>();
   const signatures = new Map<Function, string[]>();
   function report(message: string, { file, line, column }: ReturnType<typeof caller>) {
     const error = Error(message);
@@ -534,10 +533,7 @@ export function parameterErrors(files: Map<string, Spec[]>) {
   for (const [file, specs] of files) {
     for (const spec of specs) {
       const site = { file, line: spec.line, column: spec.column };
-      if (!checked.has(spec.definitions)) {
-        checked.add(spec.definitions);
-        checkLayers(spec.layers, site);
-      }
+      spec.register(layers => checkLayers(layers, site));
       const overrides = overridesFor(spec, layers => checkLayers(layers, site));
       for (const name of parameters(spec.body, site)) {
         if (builtinNames.has(name) || spec.definitions.has(name) || Object.hasOwn(overrides, name)) continue;
