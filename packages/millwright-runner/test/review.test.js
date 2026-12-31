@@ -542,6 +542,20 @@ test('each test.use layer completes option selection before the next getter', t 
   assert.equal(r.code,0,JSON.stringify(r.errors));
 });
 
+test('extend reads the live fixture object at collection, after declarations', t => {
+  const p = project(t, {
+    'case.spec.ts': `import {test as base,expect} from '@playwright/test';
+      const fixtures={a:[0,{get box(){throw Error('stale')}}]};
+      const test=base.extend(fixtures);
+      delete fixtures.a;
+      test('valid',({added})=>expect(added).toBe(3));
+      fixtures.added=3;`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.deepEqual(r.results.map(t=>t.status),['passed']);
+});
+
 test('a shared factory has only one parameter diagnostic across registrations', t => {
   const p = project(t, {
     'case.spec.ts': `import {test as base} from '@playwright/test';
