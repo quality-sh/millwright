@@ -107,10 +107,11 @@ export const request = new Proxy(api, {
 class BrowserPool {
   pending = new Map<string, Promise<Browser>>();
   retiring = new Map<string, Promise<void>>();
+  profiles = new WeakMap<Browser, LaunchOptions>();
   origins?: string[];
-  async connect(key: string, options: LaunchOptions, retry = true): Promise<Browser> {
+  async connect(key: string, root: string, options: LaunchOptions, retry = true): Promise<Browser> {
     await this.retiring.get(key);
-    const data = await launch(options, key);
+    const data = await launch(options, root);
     this.origins = data.origins;
     try {
       return await connect(data, () => {
@@ -124,15 +125,20 @@ class BrowserPool {
       const transient = error instanceof Disconnected ||
         (error instanceof Error && /socket hang up|ECONNREFUSED|ECONNRESET/.test(error.message));
       if (!retry || !transient) throw error;
-      return this.connect(key, options, false);
+      return this.connect(key, root, options, false);
     }
   }
+  async shared(browser: Browser) {
+    const options = this.profiles.get(browser);
+    return options ? this.get(options, true, 'packed') : browser;
+  }
   // @provenance rule: rule_mw_pool_crash_respawn
-  async get(options: LaunchOptions = {}, retry = true): Promise<Browser> {
-    const key = JSON.stringify([info().parallelIndex % roots, options]);
+  async get(options: LaunchOptions = {}, retry = true, owner: number | 'packed' = info().parallelIndex): Promise<Browser> {
+    const root = JSON.stringify([info().parallelIndex % roots, options]);
+    const key = `${owner}:${root}`;
     let pending = this.pending.get(key);
     if (!pending) {
-      pending = active.exit(() => this.connect(key, options));
+      pending = active.exit(() => this.connect(key, root, options));
       this.pending.set(key, pending);
       const forget = () => {
         if (this.pending.get(key) === pending) {
@@ -147,8 +153,9 @@ class BrowserPool {
         this.pending.delete(key);
       }
       if (!retry) throw new Disconnected('Browser disconnected during acquisition');
-      return this.get(options, false);
+      return this.get(options, false, owner);
     }
+    this.profiles.set(browser, options);
     return browser;
   }
   async close() {

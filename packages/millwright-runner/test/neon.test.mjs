@@ -525,3 +525,29 @@ test('pooled browser lists only the calling worker’s contexts', (t) => {
   const { code, results } = run('--workers=2', '--fully-parallel', '--roots=1');
   assert.equal(code, 0, JSON.stringify(results));
 });
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_pool_crash_respawn
+test('closing a worker browser leaves a concurrent worker on the same root usable', (t) => {
+  const { run } = project(t, `
+    import {writeFileSync,existsSync} from 'node:fs';
+    base('keep', async ({browser, page}) => {
+      await page.setContent('<h1>survives</h1>');
+      writeFileSync('ready','');
+      await expect.poll(()=>existsSync('closed')).toBe(true);
+      expect(browser.isConnected()).toBe(true);
+      await expect(page.getByRole('heading')).toHaveText('survives');
+    });
+    base('release', async ({browser, page}) => {
+      await expect.poll(()=>existsSync('ready')).toBe(true);
+      expect(page.context().browser()).toBe(browser);
+      await browser.close();
+      expect(browser.isConnected()).toBe(false);
+      expect(page.isClosed()).toBe(true);
+      writeFileSync('closed','');
+    });
+  `);
+  const { code, results } = run('--workers=2', '--fully-parallel', '--roots=1');
+  assert.equal(code, 0, JSON.stringify(results));
+  assert.deepEqual(results.map(r => r.status), ['passed', 'passed']);
+});

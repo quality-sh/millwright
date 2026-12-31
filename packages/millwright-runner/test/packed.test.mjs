@@ -19,6 +19,52 @@ const native = { skip: !process.env.MW_CDP_SHIM && !process.env.MW_PACKED_PROXY,
 const options = { baseURL: 'http://127.0.0.1' };
 const origin = 'https://abcd.localhost';
 
+test('an abandoned launch cannot retire a root with a second waiter', { timeout: 15000 }, async t => {
+  const supervisor = new Supervisor();
+  t.after(() => supervisor.close());
+  const first = new MessageChannel();
+  const second = new MessageChannel();
+  t.after(() => second.port1.close());
+  const ready = once(second.port1, 'message');
+  const pending = supervisor.serve({ key: 'shared', port: first.port2, options: {} });
+  const other = supervisor.serve({ key: 'shared', port: second.port2, options: {} });
+  first.port1.close();
+  await Promise.all([pending, other]);
+  const [{ endpoint }] = await ready;
+  assert.equal(supervisor.roots.size, 1);
+  const client = await chromium.connect(endpoint);
+  t.after(() => client.close());
+  assert.equal(await (await client.newPage()).evaluate(() => 42), 42);
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_pool_flight
+test('a shared gateway survives client release until the last owner leaves', { timeout: 15000 }, async t => {
+  const supervisor = new Supervisor();
+  t.after(() => supervisor.close());
+  async function lease() {
+    const { port1, port2 } = new MessageChannel();
+    t.after(() => port1.close());
+    const ready = once(port1, 'message');
+    await supervisor.serve({ key: 'shared', port: port2, options: {} });
+    return { port: port1, endpoint: (await ready)[0].endpoint };
+  }
+  const [first, second] = await Promise.all([lease(), lease()]);
+  assert.equal(first.endpoint, second.endpoint);
+  const client = await chromium.connect(second.endpoint);
+  t.after(() => client.close());
+  const page = await client.newPage();
+  const released = once(first.port, 'message');
+  first.port.postMessage('close');
+  await released;
+  assert.equal(supervisor.roots.size, 1);
+  assert.equal(await page.evaluate(() => 6 * 7), 42);
+  const closed = once(client, 'disconnected');
+  second.port.close();
+  await closed;
+  assert.equal(supervisor.roots.size, 0);
+});
+
 test('internal packed contexts do not inherit the first slot baseURL', async () => {
   const configs = [];
   const browser = protect({
@@ -290,6 +336,26 @@ async function run(t, source, workers = 1, flags = [], { isolated = false, expec
   assert.equal(report.stats.expected, expected);
   return { ...report, cwd };
 }
+
+test('closing a packed worker closes only its own pages', native, async t => {
+  await run(t, `
+    import {writeFileSync,existsSync} from 'node:fs';
+    import {expect} from '@playwright/test';
+    test('keep', async ({browser,page}) => {
+      await page.setContent('<h1>survives</h1>');
+      writeFileSync('ready','');
+      await expect.poll(()=>existsSync('closed')).toBe(true);
+      assert.ok(browser.isConnected());
+      assert.equal(await page.textContent('h1'),'survives');
+    });
+    test('release', async ({browser,page}) => {
+      await expect.poll(()=>existsSync('ready')).toBe(true);
+      await browser.close();
+      writeFileSync('closed','');
+      assert.ok(!browser.isConnected());
+      assert.ok(page.isClosed());
+    });`, 2);
+});
 
 for (const isolated of [true, false]) {
   test(`plugin context inherits baseURL for ${isolated ? 'isolated' : 'packed'} API requests`, native, async (t) => {

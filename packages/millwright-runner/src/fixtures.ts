@@ -222,6 +222,8 @@ async function saveImages(info: ActiveTest, failed: boolean, photos: Map<Page, B
 type Provide<T> = (value: T) => Promise<void>;
 async function withContext(options: Use, browser: Browser, use: Provide<BrowserContext>, info: ActiveTest) {
   const { config, context, video } = await openContext(options, browser, info);
+  const release = () => context.close();
+  if (packed) beforeClose.set(browser, release);
   const videos: Video[] = [];
   try {
     if (options.actionTimeout !== undefined) {
@@ -240,6 +242,7 @@ async function withContext(options: Use, browser: Browser, use: Provide<BrowserC
     }
     await use(context);
   } finally {
+    if (beforeClose.get(browser) === release) beforeClose.delete(browser);
     await step('Close context', 'pw:api', () => context.close());
   }
   const keep = (retain?: boolean) => info.status !== 'skipped' && (!retain || info.status !== info.expectedStatus);
@@ -272,10 +275,10 @@ async function openContext(options: Use, browser: Browser, info: ActiveTest) {
   }
   const context = packed
     ? await packedContext(
-        browser,
+        await pool.shared(browser),
         config,
         pool.origins?.[info.parallelIndex],
-      trace.capture || video.capture || !!config.recordHar || screenshotEnabled(options),
+        trace.capture || video.capture || !!config.recordHar || screenshotEnabled(options),
       )
     : await step('Create context', 'pw:api', () => browser.newContext(config));
   return { config, context, trace, video };
