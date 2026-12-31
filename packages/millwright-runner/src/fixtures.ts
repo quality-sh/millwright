@@ -531,8 +531,8 @@ export function workerProfiles(defaults: Use = {}) {
   }
   return (spec: Spec) => {
     const layers = new Map(spec.definitions);
-    for (const [name, value] of Object.entries(overridesFor(spec))) {
-      layers.set(name, [...(layers.get(name) ?? []), value]);
+    for (const [name, values] of overridesFor(spec)) {
+      layers.set(name, [...(layers.get(name) ?? []), ...values]);
     }
     const profile = [];
     for (const name of [...layers.keys()].sort()) {
@@ -812,31 +812,29 @@ export class Fixtures {
   info: ActiveTest;
   definitions: Definitions = new Map();
   options: Use;
-  constructor(worker: Scope, info: ActiveTest, definitions: Definitions, configDefaults: Use, overrides: Use = {}) {
+  constructor(worker: Scope, info: ActiveTest, definitions: Definitions, configDefaults: Use, overrides: Definitions = new Map()) {
     this.worker = worker;
     this.info = info;
-    this.options = { ...configDefaults, ...Object.fromEntries(Object.entries(overrides).filter(([, v]) => v !== undefined)) };
+    const settings = [...overrides].map(([name, stack]) => [name, stack.at(-1)]);
+    this.options = { ...configDefaults, ...Object.fromEntries(settings.filter(([, value]) => value !== undefined)) };
     const browserOptions: Use = { ...this.options, configDir: info.config.configDir };
     for (const key of browserOnly) {
-      if (definitions.has(key) || overrides[key] !== undefined) delete browserOptions[key];
+      if (definitions.has(key) || overrides.get(key)?.at(-1) !== undefined) delete browserOptions[key];
     }
     for (const [name, value] of Object.entries(builtins(browserOptions))) {
       this.definitions.set(name, [this.configured(name, value, [], configDefaults)]);
     }
+    this.register(definitions, configDefaults);
+    this.register(overrides, {});
+  }
+  private register(definitions: Definitions, defaults: Use) {
     for (const [name, values] of definitions) {
       const stack = this.definitions.get(name) ?? [];
       for (const value of values) {
         const previous = stack.at(-1);
         this.registration(name, value, previous, !!stack.length);
-        stack.push(this.configured(name, value, stack, configDefaults));
+        stack.push(this.configured(name, value, stack, defaults));
       }
-      this.definitions.set(name, stack);
-    }
-    for (const [name, value] of Object.entries(overrides)) {
-      const stack = this.definitions.get(name) ?? [];
-      const previous = stack.at(-1);
-      this.registration(name, value, previous, !!stack.length);
-      stack.push(this.configured(name, value, stack, {}));
       this.definitions.set(name, stack);
     }
   }

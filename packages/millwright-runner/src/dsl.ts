@@ -434,16 +434,18 @@ export type Spec = {
   suites: Suite[];
   definitions: Definitions;
   register: (validate?: (layers: FixtureList) => void) => void;
-  overrides?: Use;
+  overrides?: Definitions;
 };
 export type FixtureList = Iterable<{ name: string; value: unknown; site?: ReturnType<typeof caller> }>;
-function readLayers(layers: FixtureLayer[], add: (key: string, value: unknown) => void, validate?: (layers: FixtureList) => void) {
+function readLayers(layers: FixtureLayer[], definitions: Definitions, validate?: (layers: FixtureList) => void) {
   function* registrations() {
     for (const {source, site} of layers) {
       for (const [name, definition] of Object.entries(source)) {
         const value = registeredValue(definition);
         if (site && value instanceof Object) fixtureLocations.set(value, site);
-        add(name, value);
+        const stack = definitions.get(name) ?? [];
+        stack.push(value);
+        definitions.set(name, stack);
         yield {name, value, site};
       }
       for (const def of Object.values(source)) if (tuple(def)) Reflect.get(def[1], 'option');
@@ -455,15 +457,19 @@ function readLayers(layers: FixtureLayer[], add: (key: string, value: unknown) =
 export function overridesFor(spec: Spec, validate?: (layers: FixtureList) => void, signature?: (fn: Body) => void) {
   if (spec.overrides) return spec.overrides;
   spec.register(validate);
-  const entries: [string, unknown][] = [];
+  const overrides: Definitions = new Map();
   for (const suite of spec.suites) {
-    if (suite.useLayers.length) readLayers(suite.useLayers, (name,value) => entries.push([name,value]), validate);
+    if (suite.useLayers.length) {
+      const local: Definitions = new Map();
+      readLayers(suite.useLayers, local, validate);
+      for (const [name, stack] of local) overrides.set(name, stack);
+    }
     if (signature) {
       for (const hook of suite.hooks) signature(hook);
       for (const {predicate} of suite.conditions) signature(predicate);
     }
   }
-  return spec.overrides = Object.fromEntries(entries);
+  return spec.overrides = overrides;
 }
 function metadata(details: unknown) {
   if (!details || typeof details !== 'object') {
@@ -480,11 +486,7 @@ function definitionsFor(layers: FixtureLayer[]) {
   let registered = false;
   function register(validate?: (layers: FixtureList) => void) {
     if (registered) return;
-    readLayers(layers, (name,value) => {
-      const stack = definitions.get(name) ?? [];
-      stack.push(value);
-      definitions.set(name, stack);
-    }, validate);
+    readLayers(layers, definitions, validate);
     registered = true;
   }
   return { definitions, register };

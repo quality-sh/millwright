@@ -267,6 +267,34 @@ test('a helper applying test.use once fails only the inconsistent worker group',
   ].join('\n')}]);
 });
 
+test('repeated test.use registrations distinguish worker pools even after an option reset', t => {
+  const p = project(t, {
+    'playwright.config.ts': `export default {use:{foo:'cfg'}};`,
+    'helper.ts': `import {test as base} from '@playwright/test';
+      export const test=base.extend({foo:['a',{scope:'worker',option:true}]});`,
+    'a.spec.ts': `import {test} from './helper';import {expect} from '@playwright/test';
+      test.use({foo:'x'});test.use({foo:undefined});
+      test('a',({foo})=>expect(foo).toBe('cfg'));`,
+    'b.spec.ts': `import {test} from './helper';import {expect} from '@playwright/test';
+      test.use({foo:'a'});
+      test('b',({foo})=>expect(foo).toBe('a'));`,
+  });
+  const r = p.run('--workers=1','--reporter=json');
+  assert.deepEqual(r.results.map(a=>[a.title,a.status,a.workerIndex]),[['a','passed',0],['b','passed',1]]);
+});
+
+test('a test.use factory can wrap the preceding test.use registration', t => {
+  const p = project(t, {
+    'case.spec.js': `import {test as base,expect} from '@playwright/test';
+      const test=base.extend({foo:['base',{scope:'worker',option:true}]});
+      test.use({foo:'first'});
+      test.use({foo:({foo},use)=>use(foo+' next')});
+      test('case',({foo})=>expect(foo).toBe('first next'));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.results[0].errors));
+});
+
 test('worker pool identity resolves option resets at discovery and again with project settings', t => {
   const source = `import {test as base,expect} from '@playwright/test';
     const t=base.extend({foo:['a',{scope:'worker',option:true}]});
