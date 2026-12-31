@@ -11,7 +11,7 @@ import { report } from './report.ts';
 import { label, catalog, testId, type Event, type Test } from './results.ts';
 import { packed, Supervisor, type Launch } from './engine.ts';
 import { proxyTelemetry, schedule, stopScheduler } from './scheduler.ts';
-import { workerEnvironment } from './projects.ts';
+import { projectPhases, workerEnvironment } from './projects.ts';
 import type { Request, Outcome, Attempt, Reply } from './host.ts';
 import type { Group, Plan } from './plan.ts';
 import type { Identity } from './dsl.ts';
@@ -144,7 +144,7 @@ async function executionHost({ parallelIndex, workerIndex, project }: Identity) 
   });
   isolated.set(parallelIndex, { index: workerIndex, host: next });
   try {
-    await next.call({ kind: 'prepare' });
+    await next.call({ kind: 'prepare', actualWorkers: (await ready).metadata.actualWorkers });
   } catch (error) {
     isolated.delete(parallelIndex);
     await next.close();
@@ -437,13 +437,6 @@ async function saveLast(plan: Plan, tests: Test[], failures: number) {
   await mkdir(plan.outputDir, { recursive: true });
   const failedTests = tests.filter((t) => t.outcome() === 'unexpected').map((t) => t.id);
   await writeFile(last, JSON.stringify({ status: failures ? 'failed' : 'passed', failedTests }));
-}
-function projectPhases(plan: Plan) {
-  const phases = Map.groupBy(plan.groups.filter(g => g.phase >= 0), g =>
-    g.phase * 2 + Number(plan.maxFailures > 0 && g.cleanup));
-  const batches = [...phases].sort(([a], [b]) => a - b).map(([, groups]) => groups);
-  if (!process.env.MILLWRIGHT_COORDINATOR_URL) return batches;
-  return batches.flatMap(groups => [...Map.groupBy(groups, g => g.project).values()]);
 }
 async function phases(plan: Plan, group: Parameters<typeof schedule>[1]) {
   const failed = new Set<string>();

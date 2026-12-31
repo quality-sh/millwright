@@ -123,7 +123,7 @@ function terminal(name: string, run: Run): Reporter {
     }
   };
   let total = run.tests.length;
-  const workers = Math.min(run.plan.workers, run.plan.groups.length);
+  const workers = run.plan.metadata.actualWorkers;
   let index = 0;
   const numbers = new WeakMap<Result, number>();
   return {

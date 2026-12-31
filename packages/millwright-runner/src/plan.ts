@@ -14,7 +14,7 @@ import { minimatch } from 'minimatch';
 import type { Spec, Use, Settings } from './dsl.ts';
 import { collect, source, configurePaths, affected, needsNativeCache } from './loader.ts';
 import { parameterErrors, workerProfiles } from './fixtures.ts';
-import { environmentSources, prerequisites, stages } from './projects.ts';
+import { environmentSources, prerequisites, stages, workerCapacity } from './projects.ts';
 export type Case = ReturnType<typeof metadata> & {
   index: number;
   retries: number;
@@ -42,6 +42,7 @@ export type Group = {
   dependencies: string[];
 };
 export type Plan = {
+  metadata: { actualWorkers: number };
   argv: string[];
   deferred?: boolean;
   rootDir: string;
@@ -754,7 +755,14 @@ export function reporterPlan(plan: Plan) {
   return { ...plan, projects: plan.projects.map(p => roots.has(p.id) ? { ...p, repeatEach } : p) };
 }
 function buildPlan(groups: Group[], root: string, config: Config): Plan {
+  const limits = {
+    groups,
+    workers: workers(v.workers ?? config.workers ?? 1),
+    maxFailures: v.x ? 1 : count(v['max-failures'] ?? config.maxFailures ?? 0),
+  };
   return {
+    ...limits,
+    metadata: { ...config.metadata, actualWorkers: workerCapacity(limits) },
     argv: process.argv,
     deferred: config.retryStrategy === 'deferred',
     rootDir: projectPaths(config, root).testDir,
@@ -763,11 +771,8 @@ function buildPlan(groups: Group[], root: string, config: Config): Plan {
     preserveOutput: config.preserveOutput,
     quiet: !!v.quiet,
     projects: identified(config).map((p) => projectInfo(root, config, p)),
-    groups,
     list: !!v.list,
-    workers: workers(v.workers ?? config.workers ?? 1),
     reporter: reporters(root, config),
-    maxFailures: v.x ? 1 : count(v['max-failures'] ?? config.maxFailures ?? 0),
     globalTimeout: count(v['global-timeout'] ?? config.globalTimeout ?? 0),
     failOnFlakyTests: !!(v['fail-on-flaky-tests'] || config.failOnFlakyTests),
     outputDir: resolve(root, v.output ?? config.outputDir ?? 'test-results'),

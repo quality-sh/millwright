@@ -1,3 +1,5 @@
+import type { Plan } from './plan.ts';
+
 type Project = { id: string; dependencies?: string[]; teardown?: string };
 
 function reachable(edges: Map<string, Set<string>>, roots: Iterable<string>) {
@@ -58,4 +60,24 @@ export function stages(projects: Project[]) {
     }
   }
   return levels;
+}
+
+export function projectPhases(plan: Pick<Plan, 'groups' | 'maxFailures'>) {
+  const phases = Map.groupBy(plan.groups.filter(g => g.phase >= 0), g =>
+    g.phase * 2 + Number(plan.maxFailures > 0 && g.cleanup));
+  const batches = [...phases].sort(([a], [b]) => a - b).map(([, groups]) => groups);
+  if (!process.env.MILLWRIGHT_COORDINATOR_URL) return batches;
+  return batches.flatMap(groups => [...Map.groupBy(groups, g => g.project).values()]);
+}
+
+export function workerCapacity(plan: Pick<Plan, 'groups' | 'maxFailures' | 'workers'>) {
+  let largest = 0;
+  for (const phase of projectPhases(plan)) {
+    let slots = 0;
+    for (const jobs of Map.groupBy(phase, g => g.project).values()) {
+      slots += Math.min(jobs.length, jobs[0].workerLimit ?? plan.workers);
+    }
+    largest = Math.max(largest, slots);
+  }
+  return Math.min(plan.workers, largest);
 }

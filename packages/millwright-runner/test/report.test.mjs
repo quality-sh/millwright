@@ -22,6 +22,25 @@ function project(t) {
   };
 }
 
+test('reported worker capacity reflects concurrent projects and the largest runnable phase', t => {
+  const p = project(t);
+  p.write('playwright.config.ts', `export default {workers:8,metadata:{build:'local'},projects:[
+    {name:'left',workers:1},{name:'right',workers:2},
+    {name:'after',workers:1,dependencies:['left','right']},
+  ]}`);
+  p.write('x.spec.ts', `import {test} from '@playwright/test';
+    test.describe.configure({mode:'parallel'});
+    for(let i=0;i<3;i++) test(String(i),({},info)=>{
+      console.log([info.config.workers, info.config.metadata?.actualWorkers, info.config.metadata?.build].join(':'));
+    });`);
+  const run = p.run(['--reporter=list'], { PW_TEST_REPORTER: 'json', PLAYWRIGHT_JSON_OUTPUT_NAME: 'run.json' });
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /Running 9 tests using 3 workers/);
+  const r = read(p.read('run.json'));
+  assert.equal(r.config.metadata.actualWorkers, 3);
+  assert.deepEqual(r.results.map(t => t.stdout[0].text.trim()), Array(9).fill('8:3:local'));
+});
+
 test('text summary and supplementary JSON agree on retries, skips and failures', (t) => {
   const p = project(t);
   p.write(

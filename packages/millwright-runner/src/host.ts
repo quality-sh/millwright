@@ -44,7 +44,8 @@ export type Outcome = {
   interval?: [number, number];
 };
 export type Request =
-  | { kind: 'discover' | 'close' | 'resume' | 'prepare' | 'drain' }
+  | { kind: 'discover' | 'close' | 'resume' | 'drain' }
+  | { kind: 'prepare'; actualWorkers: number }
   | { kind: 'setup'; vars: NodeJS.ProcessEnv }
   | { kind: 'attempt'; attempt: Attempt };
 export type Reply = { kind: 'plan'; plan: Plan } | { kind: 'result'; outcome: Outcome } | { kind: 'closed' }
@@ -308,6 +309,7 @@ async function handle(request: Request): Promise<Reply> {
     native = true;
     await registerTestIds();
     plan = await workerPlan();
+    plan.metadata.actualWorkers = request.actualWorkers;
     return { kind: 'closed' };
   }
   if (request.kind !== 'attempt') {
