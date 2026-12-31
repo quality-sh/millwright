@@ -455,8 +455,10 @@ function linkedProjects(config: Config) {
   return v['no-deps'] ? linked.map(p => ({ ...p, dependencies: [], teardown: undefined })) : linked;
 }
 function mergedUse(config: Config, project: Project): Use {
-  const overrides = Object.entries(project.use ?? {}).filter(([, value]) => value !== undefined);
-  return { ...config.use, ...Object.fromEntries(overrides) };
+  return {
+    ...config.use,
+    ...Object.fromEntries(Object.entries(project.use ?? {}).filter(([, value]) => value !== undefined)),
+  };
 }
 function order(config: Config) {
   const projects = linkedProjects(config);

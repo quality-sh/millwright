@@ -193,6 +193,20 @@ test('a configured non-option fails the selected worker group before hooks or bo
   assert.deepEqual(filtered.results.map(a=>a.status),['passed']);
 });
 
+test('global use getters run before project option getters', t => {
+  const p = project(t, {
+    'playwright.config.ts': `let ready=false;
+      export default {use:{get locale(){ready=true;return 'fr'}},projects:[{
+        name:'web',use:{get timezoneId(){if(!ready)throw Error('wrong order');return 'UTC'}}
+      }]};`,
+    'case.spec.js': `import {test,expect} from '@playwright/test';
+      test('valid',({locale,timezoneId})=>expect([locale,timezoneId]).toEqual(['fr','UTC']));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify(r.errors));
+  assert.deepEqual(r.results.map(a=>a.status),['passed']);
+});
+
 test('undefined project options neither register a key nor erase an inherited setting', t => {
   const p = project(t, {
     'playwright.config.ts': `export default {use:{locale:'fr'},projects:[
