@@ -171,8 +171,14 @@ function flaky(retry: number, plan: Plan) {
 function halt(job: Group, stop: () => boolean, limit: number, count: number) {
   return stopping || stop() || (!job.cleanup && limit > 0 && count >= limit);
 }
-function nextIndex(group: Group, i: number) {
-  return group.tests[i + 1]?.index ?? -1;
+function groupAttempts({tests}: Group, blocked: Set<number>) {
+  let preparedWorker: number | undefined;
+  return (id: Identity, i: number): Attempt => {
+    const selected = preparedWorker === id.workerIndex ? undefined :
+      tests.slice(i).map(t => t.index).filter(index => !blocked.has(index));
+    preparedWorker = id.workerIndex;
+    return { id, test: tests[i], next: tests[i + 1]?.index ?? -1, selected };
+  };
 }
 const projects = new Map<string, Plan['projects'][number]>();
 const outputs = new Map<string, number>();
@@ -299,6 +305,7 @@ async function runPlan(plan: Plan) {
   async function group(job: Group, slot: number, stop: () => boolean, defer: (retry: Group) => void) {
     let count = 0;
     const blocked = new Set<number>();
+    const attempt = groupAttempts(job, blocked);
     for (let start = 0; start < job.tests.length;) {
       if (blocked.has(job.tests[start].index)) {
         start++;
@@ -315,7 +322,7 @@ async function runPlan(plan: Plan) {
           const test = job.tests[i];
           const id = identity(job, i, slot, retry);
           output.begin(id, test);
-          const outcome = await attemptResult(limit !== undefined, { id, test, next: nextIndex(job, i) });
+          const outcome = await attemptResult(limit !== undefined, attempt(id, i));
           output.end(id, outcome);
           if (unexpected(outcome)) {
             limit = retries(test, outcome);
