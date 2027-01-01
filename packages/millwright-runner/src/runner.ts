@@ -231,6 +231,7 @@ async function execute(attempt: Attempt, begin: () => void, stopped: () => boole
 let worker = 0,
   attemptId = 0;
 function retries(test: Group['tests'][number], result: Outcome) {
+  if (result.noRetry) return 0;
   if (!test.rules) return test.retries;
   const matches = (re?: RegExp) =>
     !re || result.errors.some((e) => new RegExp(re).test(stripVTControlCharacters(e.message)));

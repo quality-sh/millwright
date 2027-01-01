@@ -1,6 +1,7 @@
 import { pathToFileURL } from 'node:url';
 import { registerHooks } from 'node:module';
 import { readFileSync } from 'node:fs';
+import { relative } from 'node:path';
 registerHooks({
   load(url, context, next) {
     if (!url.startsWith('file:') || !url.endsWith('.ts') || url.includes('/node_modules/')) return next(url, context);
@@ -68,6 +69,21 @@ function verdict(t: Test): string {
   }
   return { expected: 'passed', unexpected: 'failed', skipped: 'skipped', flaky: 'flaky' }[t.outcome()];
 }
+function snapshotAttachmentLabel(name: string) {
+  if (/-expected(?:\.[^./\\]+)?$/.test(name)) return 'Expected';
+  if (/-actual(?:\.[^./\\]+)?$/.test(name)) return 'Received';
+  if (/-previous(?:\.[^./\\]+)?$/.test(name)) return 'Previous';
+  if (/-diff(?:\.[^./\\]+)?$/.test(name)) return 'Diff';
+  return undefined;
+}
+function printAttachments(result: Result) {
+  for (const attachment of result.attachments) {
+    if (!attachment.path) continue;
+    const tag = snapshotAttachmentLabel(attachment.name);
+    if (!tag) continue;
+    console.log(`    ${tag}: ${relative(process.cwd(), attachment.path)}`);
+  }
+}
 function failures(groups: Map<string, Test[]>) {
   let index = 0;
   for (const kind of ['failed', 'interrupted', 'flaky']) {
@@ -80,6 +96,7 @@ function failures(groups: Map<string, Test[]>) {
         for (const message of failureDetails(t, r)) {
           console.log(message.replace(/^(?=.)/gm, '    ') + '\n');
         }
+        printAttachments(r);
       }
     }
   }
@@ -253,6 +270,7 @@ function events(reporters: Reporter[], slots: Map<number, Current>) {
         title: event.title,
         category: event.category,
         location: event.location,
+        attachments: [],
         startTime: new Date(event.time),
         duration: -1,
         steps: [],
@@ -267,6 +285,7 @@ function events(reporters: Reporter[], slots: Map<number, Current>) {
       if (step) {
         step.error = event.error && diagnostic(event.error);
         step.annotations = event.annotations;
+        step.attachments = event.attachments ?? [];
         step.duration = event.time - step.startTime.getTime();
         steps.delete(event.id);
         reporters.forEach((r) => r.onStepEnd?.(test, result, step));

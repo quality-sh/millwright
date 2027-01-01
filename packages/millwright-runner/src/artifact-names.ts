@@ -43,6 +43,11 @@ function namedSnapshot(kind: SnapshotKind, name: string | string[]) {
   return { arg: safeName(base), ext, output: safeName(short.slice(0, short.length - ext.length)) + ext };
 }
 
+export function addSuffix(filePath: string, suffix: string) {
+  const ext = extname(filePath);
+  return filePath.slice(0, filePath.length - ext.length) + suffix + ext;
+}
+
 export class SnapshotNames {
   private anonymous = 0;
   private counts = new Map<string, number>();
@@ -54,14 +59,13 @@ export class SnapshotNames {
       return {
         arg: safeName(shortTitle(numbered)),
         ext: extension,
-        actual: safeName(shortTitle(numbered, 60)) + '-actual' + extension,
+        relativeOutput: safeName(shortTitle(numbered, 60)) + extension,
       };
     }
     const { arg, ext, output } = namedSnapshot(kind, name);
     const index = this.counts.get(output) ?? 0;
     if (consume) this.counts.set(output, index + 1);
-    const suffix = index ? `-${index}-actual` : '-actual';
-    const ending = extname(output);
-    return { arg, ext, actual: output.slice(0, output.length - ending.length) + suffix + ending };
+    const relativeOutput = index ? addSuffix(output, `-${index}`) : output;
+    return { arg, ext, relativeOutput };
   }
 }

@@ -5207,7 +5207,7 @@ test('disconnected overridden browser invalidates worker dependencies', (t) => {
   const r = p.run('--reporter=json');
   assert.equal(r.code, 0, JSON.stringify(r.results));
 });
-test('negative screenshots wait for change and missing baseline fails immediately', (t) => {
+test('negative screenshots wait for change and missing baseline fails under update-snapshots=none', (t) => {
   const p = project(t, {
     'case.spec.ts': `import {test,expect} from '@playwright/test';import {PNG} from 'pngjs';import fs from 'node:fs';
     test('shots',async({},info)=>{
@@ -5217,10 +5217,10 @@ test('negative screenshots wait for change and missing baseline fails immediatel
       const target={screenshot:async()=>{if(++calls>2)image.data[0]=0;return PNG.sync.write(image)}};
       await expect(target).not.toHaveScreenshot('white.png',{timeout:1500,threshold:0});
       expect(calls).toBeGreaterThan(2);
-      await expect(expect(target).toHaveScreenshot('absent.png')).rejects.toThrow(/Missing screenshot/);
+      await expect(expect(target).toHaveScreenshot('absent.png')).rejects.toThrow(/A snapshot doesn't exist/);
     })`,
   });
-  const r = p.run('--reporter=json', '--timeout=2500');
+  const r = p.run('--reporter=json', '--timeout=2500', '--update-snapshots=none');
   assert.equal(r.code, 0, JSON.stringify(r.results));
 });
 test('popup and request callbacks keep owner and listener identity', (t) => {

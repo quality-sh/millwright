@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { relative } from 'node:path';
 import { types } from 'node:util';
 import { tokenizer, tokTypes, type Position } from 'acorn';
-import type { Identity, Status } from './dsl.ts';
+import type { Attachment, Identity, Status } from './dsl.ts';
 import type { Case, Group, Plan } from './plan.ts';
 import type { Outcome } from './host.ts';
 
@@ -140,10 +140,12 @@ export type Event =
       id: number;
       parent?: number;
       time: number;
+      attachments?: Attachment[];
     });
 export type Step = {
   location?: Location;
   annotations?: { type: string; description?: string }[];
+  attachments: Attachment[];
   title: string;
   category: string;
   startTime: Date;
