@@ -7,5 +7,6 @@
     "rewriteRelativeImportExtensions": true,
     "outDir": "dist/runner",
     "rootDir": "../millwright-runner/src"
-  }
+  },
+  "include": ["../millwright-runner/src"]
 }

@@ -1,7 +1,7 @@
 import { pathToFileURL } from 'node:url';
 import { registerHooks } from 'node:module';
 import { readFileSync } from 'node:fs';
-import { relative } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 registerHooks({
   load(url, context, next) {
     if (!url.startsWith('file:') || !url.endsWith('.ts') || url.includes('/node_modules/')) return next(url, context);
@@ -13,7 +13,6 @@ registerHooks({
     return source === text ? next(url, context) : { format: 'module-typescript', source, shortCircuit: true };
   },
 });
-import { defaultTerminal } from './defaults.ts';
 import type { Identity } from './dsl.ts';
 import type { Case, Plan } from './plan.ts';
 import type { Outcome } from './host.ts';
@@ -33,6 +32,7 @@ import {
 } from './results.ts';
 import { destination, publish, type Run } from './formats.ts';
 import { recordArtifacts, writeReport } from './output.ts';
+import { ansi, failureHeader, formatAttachments, formatDuration, githubReporter, slowTestFiles } from './reporters.ts';
 
 type Output = (chunk: Chunk, test?: Test, result?: Result) => void;
 interface Reporter {
@@ -69,26 +69,14 @@ function verdict(t: Test): string {
   }
   return { expected: 'passed', unexpected: 'failed', skipped: 'skipped', flaky: 'flaky' }[t.outcome()];
 }
-function snapshotAttachmentLabel(name: string) {
-  if (/-expected(?:\.[^./\\]+)?$/.test(name)) return 'Expected';
-  if (/-actual(?:\.[^./\\]+)?$/.test(name)) return 'Received';
-  if (/-previous(?:\.[^./\\]+)?$/.test(name)) return 'Previous';
-  if (/-diff(?:\.[^./\\]+)?$/.test(name)) return 'Diff';
-  return undefined;
-}
 function printAttachments(result: Result) {
-  for (const attachment of result.attachments) {
-    if (!attachment.path) continue;
-    const tag = snapshotAttachmentLabel(attachment.name);
-    if (!tag) continue;
-    console.log(`    ${tag}: ${relative(process.cwd(), attachment.path)}`);
-  }
+  for (const line of formatAttachments(result)) console.log(line);
 }
 function failures(groups: Map<string, Test[]>) {
   let index = 0;
   for (const kind of ['failed', 'interrupted', 'flaky']) {
     for (const t of groups.get(kind) ?? []) {
-      console.log(`\n  ${++index}) ${label(t)} ${'─'.repeat(10)}\n`);
+      console.log(`\n${failureHeader(t, ++index, t.results.at(-1))}\n`);
       for (const r of t.results) {
         if (r.retry) {
           console.log(`    Retry #${r.retry} ${'─'.repeat(10)}\n`);
@@ -101,9 +89,19 @@ function failures(groups: Map<string, Test[]>) {
     }
   }
 }
+function printSlowTests(run: Run) {
+  for (const item of slowTestFiles(run)) {
+    const project = item.project ? `[${item.project}] › ` : '';
+    console.log(`  Slow test file: ${project}${item.file} (${formatDuration(item.duration)})`);
+  }
+}
 function summary(run: Run) {
   const groups = Map.groupBy(run.tests, verdict);
   failures(groups);
+  if (run.status === 'timedout' && run.plan.globalTimeout) {
+    console.log(`  Timed out waiting ${run.plan.globalTimeout / 1000}s for the test suite to run`);
+  }
+  printSlowTests(run);
   for (const kind of ['failed', 'interrupted', 'flaky', 'skipped', 'did not run', 'passed']) {
     const tests = groups.get(kind);
     if (!tests) {
@@ -131,14 +129,12 @@ function mark(r: Result) {
   }
   return r.status === 'timedOut' ? 'T' : 'F';
 }
-function dot(t: Test, r: Result) {
-  if (r.status === 'skipped') {
-    return '°';
-  }
-  if (r.status !== r.expectedStatus && r.retry < t.retries) {
-    return '×';
-  }
-  return t.outcome() === 'flaky' ? '±' : mark(r);
+function dotSymbol(t: Test, r: Result) {
+  if (r.status === 'skipped') return ansi.yellow('°');
+  if (r.status !== r.expectedStatus && r.retry < t.retries) return ansi.gray('×');
+  if (t.outcome() === 'flaky') return ansi.yellow('±');
+  const ch = mark(r);
+  return ch === '·' ? ansi.green(ch) : ansi.red(ch);
 }
 function list(tests: Test[]) {
   console.log('Listing tests:');
@@ -146,11 +142,30 @@ function list(tests: Test[]) {
   const files = new Set(tests.map((t) => t.location.file)).size;
   console.log(`Total: ${tests.length} test${tests.length === 1 ? '' : 's'} in ${files} file${files === 1 ? '' : 's'}`);
 }
+function writeStreamChunk(stream: 'stdout' | 'stderr', chunk: Chunk, stripAnsi: boolean, lineMode: boolean) {
+  const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+  const out = stripAnsi ? stripVTControlCharacters(text) : chunk;
+  process[stream].write(out);
+  if (lineMode && !text.endsWith('\n')) process[stream].write('\n\n');
+}
+function lineTitle(t: Test, step?: Step) {
+  if (!step) return label(t);
+  const parts: string[] = [];
+  for (let cur: Step | undefined = step; cur; cur = cur.parent) {
+    if (cur.category === 'test.step') parts.unshift(cur.title.split('\n')[0]);
+  }
+  return parts.length ? `${label(t)} › ${parts.join(' › ')}` : label(t);
+}
 function terminal(name: string, run: Run): Reporter {
-  const write = (stream: 'stdout' | 'stderr') => (chunk: Chunk) => {
-    if (!run.plan.quiet) {
-      process[stream].write(chunk);
+  const stripAnsi = process.env.FORCE_COLOR === '0' || process.env.NO_COLOR !== undefined;
+  let lastOutputTest: Test | undefined;
+  const write = (stream: 'stdout' | 'stderr') => (chunk: Chunk, test?: Test) => {
+    if (run.plan.quiet) return;
+    if (name === 'line' && test && lastOutputTest !== test) {
+      process[stream].write(`${label(test)}\n`);
+      lastOutputTest = test;
     }
+    writeStreamChunk(stream, chunk, stripAnsi, name === 'line');
   };
   if (run.plan.list && !run.plan.errors)
     return {
@@ -159,10 +174,16 @@ function terminal(name: string, run: Run): Reporter {
       onError: e => console.error(formatted(e, run.plan.rootDir)),
       onEnd: () => list(run.tests),
     };
-  let total = run.tests.length;
+  const total = run.tests.length;
   const workers = run.plan.metadata.actualWorkers;
   let index = 0;
+  let dotCount = 0;
   const numbers = new WeakMap<Result, number>();
+  const writeLineStatus = (t: Test, r: Result, step?: Step) => {
+    const retryPrefix = r.retry ? ' (retries)' : '';
+    const retrySuffix = r.retry ? ` (retry #${r.retry})` : '';
+    process.stdout.write(`[${index}/${total}]${retryPrefix} ${lineTitle(t, step)}${retrySuffix}\n`);
+  };
   return {
     onBegin() {
       if (total) {
@@ -173,16 +194,19 @@ function terminal(name: string, run: Run): Reporter {
     },
     onTestBegin(t, r) {
       numbers.set(r, ++index);
-      if (name === 'line') {
-        if (r.retry) {
-          total++;
-        }
-        process.stdout.write(`[${index}/${total}] ${label(t)}${r.retry ? ` (retry #${r.retry})` : ''}\n`);
-      }
+      if (name === 'line') writeLineStatus(t, r);
+    },
+    onStepBegin(t, r, step) {
+      if (name === 'line' && step.category === 'test.step') writeLineStatus(t, r, step);
     },
     onTestEnd(t, r) {
       if (name === 'dot') {
-        process.stdout.write(dot(t, r));
+        if (dotCount === 80) {
+          process.stdout.write('\n');
+          dotCount = 0;
+        }
+        dotCount++;
+        process.stdout.write(dotSymbol(t, r));
       }
       if (name === 'list') {
         const symbol = mark(r) === '·' ? '✓' : mark(r).replace(/[FT]/, '✘');
@@ -193,6 +217,7 @@ function terminal(name: string, run: Run): Reporter {
     onStdErr: write('stderr'),
     onError(e) {
       console.error(formatted(e, run.plan.rootDir));
+      dotCount = 0;
     },
     onEnd() {
       console.log();
@@ -200,9 +225,13 @@ function terminal(name: string, run: Run): Reporter {
     },
   };
 }
+const reporterFailed = new WeakSet<Reporter>();
 function protectedReporter(reporter: Reporter): Reporter {
-  const failed = (e: unknown) => console.error('Error in reporter:', e);
-  return new Proxy(reporter, {
+  const failed = (e: unknown) => {
+    reporterFailed.add(proxy);
+    console.error('Error in reporter:', e);
+  };
+  const proxy: Reporter = new Proxy(reporter, {
     get(target, key) {
       if (key === 'onEnd' || key === 'onExit') {
         const callback = target[key];
@@ -224,6 +253,7 @@ function protectedReporter(reporter: Reporter): Reporter {
       };
     },
   });
+  return proxy;
 }
 export function loadReporters(entries: Plan['reporter']) {
   return Promise.all(entries.map(async ([name, options]) => {
@@ -236,8 +266,12 @@ function builtin(run: Run, name: string, options?: object): Reporter {
   if (['dot', 'list', 'line'].includes(name)) {
     return terminal(name, run);
   }
+  if (name === 'github') {
+    const withDot = run.plan.reporter.some(([n]) => n === 'dot');
+    return githubReporter(run, withDot);
+  }
   const file = destination(run.plan, name, options);
-  return { printsToStdio: () => name !== 'null' && !file, onEnd: () => publish(run, name, file) };
+  return { printsToStdio: () => name !== 'null' && !file, onEnd: () => publish(run, name, file, options) };
 }
 type Current = { test: Test; result: Result; steps: Map<number, Step>; bytes: number };
 function output(reporters: Reporter[], event: Extract<Event, { kind: 'output' }>, current?: Current) {
@@ -301,7 +335,7 @@ async function saveHistory(run: Run, artifacts?: RunArtifacts) {
   await writeReport(artifacts.historyFile, text, [...artifacts.outputs], artifacts.configured);
 }
 async function finishReporters(run: Run, reporters: Reporter[], artifacts?: RunArtifacts) {
-  let failed = false;
+  let failed = reporters.some(r => reporterFailed.has(r));
   async function invoke<T>(callback: () => T) {
     try {
       return await callback();
@@ -335,11 +369,21 @@ export function report(plan: Plan, loaded: (Reporter | undefined)[], started: nu
     duration: 0,
     status: 'passed',
   };
-  const capture = plan.reporter.some(([name]) => !['dot', 'list', 'line', 'null'].includes(name));
+  const capture = plan.reporter.some(([name]) => !['dot', 'list', 'line', 'null', 'github'].includes(name));
   const reporters = plan.reporter.map(([name, options], i) => loaded[i] ?? builtin(run, name, options));
-  const reportSteps = reporters.some((r, i) => plan.reporter[i][0].startsWith('/') &&
-    ('onStepBegin' in r || 'onStepEnd' in r || 'onTestEnd' in r || ('onBegin' in r && 'onEnd' in r)));
-  if (!reporters.some((r) => r.printsToStdio?.() ?? true)) reporters.unshift(terminal(defaultTerminal, run));
+  const hasStdio = reporters.some((r) => r.printsToStdio?.() ?? true);
+  const customSteps = reporters.some(
+    (r, i) =>
+      plan.reporter[i][0].startsWith('/') &&
+      ('onStepBegin' in r || 'onStepEnd' in r || 'onTestEnd' in r || ('onBegin' in r && 'onEnd' in r)),
+  );
+  if (!hasStdio) {
+    reporters.unshift(terminal(process.env.CI ? 'dot' : 'line', run));
+  }
+  const reportSteps =
+    customSteps ||
+    plan.reporter.some(([name]) => name === 'line' || name === 'list') ||
+    (!hasStdio && !process.env.CI);
   if (!plan.quiet && plan.reporter.every(([name]) => name.startsWith('/')) && !reporters.some(r => 'onStdOut' in r))
     reporters.push({ onStdOut: (chunk, test) => { if (!test) process.stdout.write(chunk); } });
   const slots = new Map<number, Current>();

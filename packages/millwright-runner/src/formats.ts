@@ -1,6 +1,7 @@
+import { existsSync } from 'node:fs';
 import { stripVTControlCharacters } from 'node:util';
 import { writeReport } from './output.ts';
-import { resolve, basename, relative } from 'node:path';
+import { dirname, resolve, basename, relative } from 'node:path';
 import { createRequire } from 'node:module';
 import type { Plan } from './plan.ts';
 import {
@@ -127,68 +128,163 @@ function json(run: Run) {
   const suites = project(run.suite.suites.flatMap((s) => s.suites), run.plan.rootDir);
   return JSON.stringify({ config, suites, errors, stats, status, peakOverlap }, null, 2);
 }
-function escape(value: string) {
-  return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;').replaceAll('>', '&gt;');
+const discouragedXML = /[\u0000-\u0008\u000b-\u000c\u000e-\u001f\u007f-\u0084\u0086-\u009f]/g;
+type JUnitConfig = {
+  stripANSI: boolean;
+  includeProject: boolean;
+  includeRetries: boolean;
+  configDir: string;
+  outputFile?: string;
+};
+function envBool(name: string, fallback: boolean) {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  return !['0', 'false', ''].includes(raw.toLowerCase());
 }
-function cdata(text: string) {
-  return `<![CDATA[${text.replaceAll(']]>', ']]]]><![CDATA[>')}]]>`;
+function junitConfig(plan: Plan, options?: object, outputFile?: string): JUnitConfig {
+  const opt = (key: string) => Boolean(options && key in options && Reflect.get(options, key));
+  return {
+    stripANSI: envBool('PLAYWRIGHT_JUNIT_STRIP_ANSI', opt('stripANSIControlSequences')),
+    includeProject: envBool('PLAYWRIGHT_JUNIT_INCLUDE_PROJECT_IN_TEST_NAME', opt('includeProjectInTestName')),
+    includeRetries: envBool('PLAYWRIGHT_JUNIT_INCLUDE_RETRIES', opt('includeRetries')),
+    configDir: plan.configDir,
+    outputFile,
+  };
 }
-function details(test: Test) {
-  return test.results.flatMap(r => failureDetails(test, r)).join('\n');
+function cleanXml(value: string, stripANSI: boolean) {
+  const text = stripANSI ? stripVTControlCharacters(value) : value;
+  return text.replace(discouragedXML, '');
 }
-function problem(test: Test) {
-  const error = test.results.find(result => result.error)?.error;
+function escapeAttr(value: string, stripANSI: boolean) {
+  return cleanXml(value, stripANSI)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;')
+    .replaceAll('>', '&gt;');
+}
+function cdata(text: string, stripANSI: boolean) {
+  return `<![CDATA[${cleanXml(text, stripANSI).replaceAll(']]>', ']]&gt;')}]]>`;
+}
+function attemptDetails(test: Test, results: Result[]) {
+  const parts: string[] = [];
+  for (const r of results) {
+    if (r.retry) parts.push(`\n    Retry #${r.retry} ${'─'.repeat(10)}\n`);
+    parts.push(...failureDetails(test, r));
+  }
+  return stripVTControlCharacters(parts.join('\n'));
+}
+function problemForResult(test: Test, result: Result | undefined) {
+  const error = result?.error;
   if (!error) {
     const { file, line, column } = test.location;
-    return { tag: 'failure', type: 'FAILURE', message: `${basename(file)}:${line}:${column} ${test.title}` };
+    return { tag: 'failure' as const, type: 'FAILURE', message: `${basename(file)}:${line}:${column} ${test.title}` };
   }
   const text = stripVTControlCharacters(error.message);
   const prefix = text.match(/^(\w+): /);
   const message = text.slice(prefix?.[0].length ?? 0).split('\n')[0].trim();
   const matcher = text.match(/expect\([^\n]*?\)\.((?:not\.)?\w+)/);
-  const tag = matcher ? 'failure' : 'error';
+  const tag: 'failure' | 'error' = matcher ? 'failure' : 'error';
   const type = matcher ? 'expect.' + matcher[1] : (prefix?.[1] ?? 'Error');
   return { tag, type, message };
 }
-function xmlCase(test: Test, file: string) {
-  const time = test.results.reduce((n, r) => n + r.duration, 0) / 1000;
-  const title = test.titlePath().slice(3).join(' › ');
-  const body = [];
-  if (test.outcome() === 'skipped') {
-    body.push('<skipped/>');
-  }
-  if (!test.ok()) {
-    const { tag, type, message } = problem(test);
-    body.push(`<${tag} message="${escape(message)}" type="${escape(type)}">${cdata(details(test))}</${tag}>`);
-  }
-  for (const stream of ['stdout', 'stderr'] as const) {
-    const data = test.results.flatMap((r) => r[stream]).join('');
-    const tag = stream === 'stdout' ? 'system-out' : 'system-err';
-    if (data) {
-      body.push(`<${tag}>${cdata(data)}</${tag}>`);
+function problem(test: Test) {
+  return problemForResult(test, test.results.find(r => r.error));
+}
+function junitProperties(test: Test, cfg: JUnitConfig) {
+  if (!test.annotations.length) return [];
+  const items = test.annotations.map(a => {
+    const type = String(a.type ?? '');
+    const desc = a.description ? String(a.description) : '';
+    return `<property name="${escapeAttr(type, cfg.stripANSI)}" value="${escapeAttr(desc, cfg.stripANSI)}"></property>`;
+  });
+  return [`<properties>\n${items.join('\n')}\n</properties>`];
+}
+function collectStdio(results: Result[], cfg: JUnitConfig) {
+  const out: string[] = [];
+  const err: string[] = [];
+  const baseDir = cfg.outputFile ? dirname(cfg.outputFile) : cfg.configDir;
+  for (const r of results) {
+    for (const chunk of r.stdout) out.push(String(chunk));
+    for (const chunk of r.stderr) err.push(String(chunk));
+    for (const att of r.attachments) {
+      if (!att.path) continue;
+      const rel = relative(baseDir, att.path);
+      if (existsSync(att.path)) out.push(`\n[[ATTACHMENT|${rel}]]\n`);
+      else err.push(`\nWarning: attachment ${rel} is missing`);
     }
   }
-  return `<testcase name="${escape(title)}" classname="${escape(file)}" time="${time}">${body.join('\n')}</testcase>`;
+  const tags: string[] = [];
+  if (out.length) tags.push(`<system-out>\n${cdata(out.join(''), cfg.stripANSI)}\n</system-out>`);
+  if (err.length) tags.push(`<system-err>\n${cdata(err.join(''), cfg.stripANSI)}\n</system-err>`);
+  return tags;
+}
+function retryElement(test: Test, r: Result, kind: 'flaky' | 'rerun', cfg: JUnitConfig) {
+  const info = problemForResult(test, r);
+  const tag = info.tag === 'error' ? `${kind}Error` : `${kind}Failure`;
+  const inner = [`<stackTrace>${cdata(attemptDetails(test, [r]), cfg.stripANSI)}</stackTrace>`, ...collectStdio([r], cfg)];
+  return `<${tag} message="${escapeAttr(info.message, cfg.stripANSI)}" type="${escapeAttr(info.type, cfg.stripANSI)}">\n${inner.join('\n')}\n</${tag}>`;
+}
+function xmlRetriesCaseBody(test: Test, body: string[], cfg: JUnitConfig) {
+  if (test.ok()) {
+    const passResult = test.results.at(-1)!;
+    body.push(...collectStdio([passResult], cfg));
+    for (const r of test.results.slice(0, -1)) {
+      if (r.status !== 'passed' && r.status !== 'skipped') body.push(retryElement(test, r, 'flaky', cfg));
+    }
+    return { body, time: passResult.duration / 1000 };
+  }
+  const first = test.results[0];
+  body.push(...collectStdio(first ? [first] : [], cfg));
+  for (const r of test.results.slice(1)) {
+    if (r.status !== 'passed' && r.status !== 'skipped') body.push(retryElement(test, r, 'rerun', cfg));
+  }
+  const { tag, type, message } = problemForResult(test, first);
+  const text = cdata(attemptDetails(test, first ? [first] : []), cfg.stripANSI);
+  body.push(`<${tag} message="${escapeAttr(message, cfg.stripANSI)}" type="${escapeAttr(type, cfg.stripANSI)}">${text}</${tag}>`);
+  return { body, time: (first?.duration ?? 0) / 1000 };
+}
+function xmlCaseBody(test: Test, cfg: JUnitConfig) {
+  const body = junitProperties(test, cfg);
+  if (test.outcome() === 'skipped') {
+    body.push('<skipped/>');
+    return { body, time: 0 };
+  }
+  if (cfg.includeRetries) return xmlRetriesCaseBody(test, body, cfg);
+  if (!test.ok()) {
+    const { tag, type, message } = problem(test);
+    body.push(`<${tag} message="${escapeAttr(message, cfg.stripANSI)}" type="${escapeAttr(type, cfg.stripANSI)}">${cdata(attemptDetails(test, test.results), cfg.stripANSI)}</${tag}>`);
+  }
+  body.push(...collectStdio(test.results, cfg));
+  return { body, time: test.results.reduce((n, r) => n + r.duration, 0) / 1000 };
+}
+function xmlCase(test: Test, file: string, cfg: JUnitConfig) {
+  const prefix = cfg.includeProject && test.projectName ? `[${test.projectName}] ` : '';
+  const title = prefix + test.titlePath().slice(3).join(' › ');
+  const { body, time } = xmlCaseBody(test, cfg);
+  return `<testcase name="${escapeAttr(title, cfg.stripANSI)}" classname="${escapeAttr(file, cfg.stripANSI)}" time="${time}">${body.join('\n')}</testcase>`;
 }
 function counts(tests: Test[]) {
   const failed = tests.filter((t) => !t.ok());
   const errors = failed.filter((t) => problem(t).tag === 'error').length;
   return `tests="${tests.length}" failures="${failed.length - errors}" skipped="${tests.filter((t) => t.outcome() === 'skipped').length}" errors="${errors}"`;
 }
-function junit(run: Run) {
+function junit(run: Run, options?: object, outputFile?: string) {
+  const cfg = junitConfig(run.plan, options, outputFile);
   const rows = [];
   for (const node of run.suite.suites.flatMap((p) => p.suites)) {
     const tests = node.allTests();
     const file = node.title;
     const time = tests.flatMap((t) => t.results).reduce((n, r) => n + r.duration, 0) / 1000;
     rows.push(
-      `<testsuite name="${escape(file)}" timestamp="${run.startTime.toISOString()}" hostname="${escape(tests[0].projectName)}" ${counts(tests)} time="${time}">`,
-      ...tests.map((t) => xmlCase(t, file)),
+      `<testsuite name="${escapeAttr(file, cfg.stripANSI)}" timestamp="${run.startTime.toISOString()}" hostname="${escapeAttr(tests[0].projectName, cfg.stripANSI)}" ${counts(tests)} time="${time}">`,
+      ...tests.map((t) => xmlCase(t, file, cfg)),
       '</testsuite>',
     );
   }
-  const xml = `<testsuites ${counts(run.tests)} time="${run.duration / 1000}">\n${rows.join('\n')}\n</testsuites>`;
-  return stripVTControlCharacters(xml).replace(/[^\t\n\r\u0020-\ud7ff\ue000-\ufffd\u{10000}-\u{10ffff}]/gu, '');
+  const id = escapeAttr(process.env.PLAYWRIGHT_JUNIT_SUITE_ID || '', cfg.stripANSI);
+  const suiteName = escapeAttr(process.env.PLAYWRIGHT_JUNIT_SUITE_NAME || '', cfg.stripANSI);
+  return `<testsuites id="${id}" name="${suiteName}" ${counts(run.tests)} time="${run.duration / 1000}">\n${rows.join('\n')}\n</testsuites>`;
 }
 export function destination(plan: Plan, name: string, options?: object) {
   const prefix = `PLAYWRIGHT_${name.toUpperCase()}_OUTPUT_`;
@@ -204,11 +300,11 @@ export function destination(plan: Plan, name: string, options?: object) {
     return resolve(process.env[prefix + 'DIR'] ?? plan.configDir, output);
   }
 }
-export async function publish(run: Run, name: string, file?: string) {
+export async function publish(run: Run, name: string, file?: string, options?: object) {
   if (name === 'null') {
     return;
   }
-  const text = name === 'json' ? json(run) : junit(run);
+  const text = name === 'json' ? json(run) : junit(run, options, file);
   if (!file) {
     console.log(text);
     return;

@@ -57,12 +57,25 @@ function supervise(child: ChildProcessWithoutNullStreams, graceful: Server['grac
   });
   return failure;
 }
+function prefixLines(name: string) {
+  let atStart = true;
+  return (chunk: string) => {
+    let out = '';
+    for (const part of chunk.split(/(\r?\n)/)) {
+      if (!part) continue;
+      const newline = part === '\n' || part === '\r\n';
+      out += newline ? part : `${atStart ? `[${name}] ` : ''}${part}`;
+      atStart = newline;
+    }
+    if (out) process.stderr.write(out);
+  };
+}
 function output(child: ChildProcessWithoutNullStreams, server: Server, vars: NodeJS.ProcessEnv) {
   const ready = Promise.withResolvers<void>(), detach: (() => void)[] = [];
   for (const stream of ['stdout', 'stderr'] as const) {
     const pipe = child[stream].setEncoding('utf8'), pattern = server.wait?.[stream];
     if (debug || (server[stream] ?? (stream === 'stderr' ? 'pipe' : 'ignore')) === 'pipe')
-      pipe.on('data', chunk => process.stderr.write(`[${server.name ?? 'WebServer'}] ${chunk}`));
+      pipe.on('data', prefixLines(server.name ?? 'WebServer'));
     if (!pattern) { pipe.resume(); continue; }
     let text = '';
     const scan = (chunk: string) => {

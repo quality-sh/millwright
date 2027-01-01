@@ -11,7 +11,7 @@
   "scripts": {
     "build": "tsc",
     "lint": "eslint src test bench --max-warnings=0",
-    "test": "node --test test/*.test.js test/*.test.mjs bench/v8cc.test.mjs"
+    "test": "node --test test/*.test.ts test/*.test.js test/*.test.mjs bench/v8cc.test.mjs"
   },
   "dependencies": {
     "@playwright/test": "1.62.1",

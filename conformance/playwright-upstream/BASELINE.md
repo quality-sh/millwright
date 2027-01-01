@@ -6,9 +6,11 @@
 
 [Run 52997224132](https://github.com/quality-sh/millwright/actions/runs/52997224132) tested `b87db3b` against the same inventory. Millwright retained all 742 passes and matched 752 of 1,659 stock passes. The ten additional cases cover fixture defaults, configuration, selectors, and fixture extensions.
 
-[Run 53123681604](https://github.com/quality-sh/millwright/actions/runs/53123681604) tested `c33faf7` across all 78 files. Millwright matched 931 of 1,659 stock passes (56.12%) and 926 of 1,240 Core E2E passes (74.68%). It retained all 793 passes from [the preceding project-selection run](https://github.com/quality-sh/millwright/actions/runs/53123661167). One additional ESM case passed in Millwright but had no recorded stock launch, so it does not count toward parity.
+[Run 53123681604](https://github.com/quality-sh/millwright/actions/runs/53123681604) tested `c33faf7` across all 78 files. Millwright matched 931 of 1,659 stock passes (56.12%) and 926 of 1,240 Core E2E passes (74.68%).
 
-The [regression gate](baseline.json) protects all 932 exercised Millwright passes by identity. A new pass cannot offset a loss. See the [method](README.md) for selection, delegated launches and scoring, and the [workflow](../../.github/workflows/playwright-upstream-conformance.yml) for the checks on later changes.
+[Run 53158412343](https://github.com/quality-sh/millwright/actions/runs/53158412343) tested `764ec98` (#33, snapshot & screenshot parity) across all 78 files. Millwright matched 993 of 1,659 stock passes (59.86%) and 988 of 1,240 Core E2E passes (79.68%), retaining all 932 prior protected passes with zero regressions.
+
+The [regression gate](baseline.json) protects all 994 exercised Millwright passes by identity. A new pass cannot offset a loss. See the [method](README.md) for selection, delegated launches and scoring, and the [workflow](../../.github/workflows/playwright-upstream-conformance.yml) for the checks on later changes.
 
 ## Sprint 3 evidence
 

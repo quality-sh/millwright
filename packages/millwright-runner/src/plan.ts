@@ -28,6 +28,7 @@ export type Case = ReturnType<typeof metadata> & {
   slowed: boolean;
   skip: boolean;
   fail: boolean;
+  parallel: boolean;
   serial: number;
 };
 export type Group = {
@@ -67,6 +68,7 @@ export type Plan = {
   outputDir: string;
   list: boolean;
   updateSnapshots: UpdateSnapshots;
+  reportSlowTests: { max: number; threshold: number } | null;
 };
 type Pattern = string | RegExp;
 type Project = Partial<Settings> & {
@@ -113,6 +115,7 @@ type Config = Project &
     globalTimeout?: number;
     failOnFlakyTests?: boolean;
     forbidOnly?: boolean;
+    reportSlowTests?: { max?: number; threshold?: number } | null;
   };
 const str = { type: 'string' } as const;
 const bool = { type: 'boolean' } as const;
@@ -395,6 +398,7 @@ function testCase(job: Job, index: number, spec: Spec, data: ReturnType<typeof m
     slowed: spec.suites.some((s) => s.slow),
     skip: spec.suites.some((s) => s.skip),
     fail: spec.suites.some((s) => s.fail),
+    parallel: config.mode === 'parallel',
   };
 }
 type IdentifiedProject = Project & { name: string; id: string; configIndex: number };
@@ -732,10 +736,10 @@ function reporters(root: string, config: Config): Plan['reporter'] {
   }
   const require = createRequire(resolve(root, 'package.json'));
   const resolved: Plan['reporter'] = entries.map(([n, o]) => {
-    if (['json', 'junit', 'dot', 'list', 'line', 'null'].includes(n)) {
+    if (['json', 'junit', 'dot', 'list', 'line', 'null', 'github'].includes(n)) {
       return [n, o];
     }
-    if (['html', 'blob', 'github'].includes(n)) {
+    if (['html', 'blob'].includes(n)) {
       throw Error(`Unsupported reporter: ${n}. Use npx playwright test`);
     }
     return [source(resolve(root, n)) ?? require.resolve(n), o];
@@ -1083,6 +1087,10 @@ export function reporterPlan(plan: Plan) {
   const roots = new Set(plan.groups.filter(g => g.direct).map(g => g.project));
   return { ...plan, projects: plan.projects.map(p => roots.has(p.id) ? { ...p, repeatEach } : p) };
 }
+function slowTestsConfig(value: Config['reportSlowTests']): Plan['reportSlowTests'] {
+  if (value === null) return null;
+  return { max: value?.max ?? 5, threshold: value?.threshold ?? 300_000 };
+}
 function retryStrategy(value: Config['retryStrategy']): Plan['retryStrategy'] {
   return value === 'isolated' || value === 'deferred' ? value : 'immediate';
 }
@@ -1111,5 +1119,6 @@ function buildPlan(groups: Group[], root: string, config: Config): Plan {
     failOnFlakyTests: !!(v['fail-on-flaky-tests'] || config.failOnFlakyTests),
     outputDir: first?.outputDir ?? outputDirectory(config, root),
     updateSnapshots: updateSnapshotsMode(config),
+    reportSlowTests: slowTestsConfig(config.reportSlowTests),
   };
 }
