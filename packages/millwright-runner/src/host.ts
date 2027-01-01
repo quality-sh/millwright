@@ -38,6 +38,7 @@ export type Outcome = {
     snippet?: string;
   }[];
   attachments: Attachment[];
+  noRetry?: boolean;
   blocked?: number[];
   peakOverlap: number;
   startTime?: Date;
@@ -330,6 +331,7 @@ class Slot {
       })),
       annotations: info.annotations,
       attachments: info.attachments,
+      noRetry: info.noRetry,
       peakOverlap,
     };
   }

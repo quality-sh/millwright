@@ -18,6 +18,7 @@ import { collect, source, affected, entryImportErrors, loadConfig, needsNativeCa
 import { configurePaths } from './source-paths.ts';
 import { parameterErrors, workerProfiles } from './fixtures.ts';
 import { environmentSources, prerequisites, stages, workerCapacity } from './projects.ts';
+import type { ScreenshotConfigOptions, SnapshotComparatorOptions, UpdateSnapshots } from './snapshots.ts';
 export type Case = ReturnType<typeof metadata> & {
   id: string;
   index: number;
@@ -65,6 +66,7 @@ export type Plan = {
   reporter: [string, object?][];
   outputDir: string;
   list: boolean;
+  updateSnapshots: UpdateSnapshots;
 };
 type Pattern = string | RegExp;
 type Project = Partial<Settings> & {
@@ -92,7 +94,8 @@ type Project = Partial<Settings> & {
   expect?: {
     timeout?: number;
     toPass?: { timeout?: number; intervals?: number[] };
-    toHaveScreenshot?: { pathTemplate?: string };
+    toMatchSnapshot?: SnapshotComparatorOptions;
+    toHaveScreenshot?: ScreenshotConfigOptions;
     toMatchAriaSnapshot?: { pathTemplate?: string };
   };
 };
@@ -100,6 +103,7 @@ type Config = Project &
   Pick<Plan, 'webServer' | 'preserveOutput'> & {
     tsconfig?: string;
     retryStrategy?: string;
+    updateSnapshots?: string;
     shard?: { current: number; total: number };
     reporter?: string | Plan['reporter'];
     projects?: Project[];
@@ -112,13 +116,19 @@ type Config = Project &
   };
 const str = { type: 'string' } as const;
 const bool = { type: 'boolean' } as const;
+const snapshotModes = new Set<string>(['all', 'changed', 'missing', 'none']);
+function normalizeArg(arg: string, i: number) {
+  if (flags[i] === '--only-changed' && !process.argv[i + 3]?.match(/^[^-]/)) return '--only-changed=HEAD';
+  if ((flags[i] === '--update-snapshots' || flags[i] === '-u') && !snapshotModes.has(process.argv[i + 3] ?? '')) {
+    return '--update-snapshots=changed';
+  }
+  return arg;
+}
 const { values: v, positionals } = parseArgs({
   args: process.argv
     .slice(2)
     .filter((arg, i) => i <= flags.length || !arg.startsWith('--'))
-    .map((arg, i) =>
-      flags[i] === '--only-changed' && !process.argv[i + 3]?.match(/^[^-]/) ? '--only-changed=HEAD' : arg,
-    ),
+    .map(normalizeArg),
   options: {
     grep: { ...str, short: 'g' },
     config: { ...str, short: 'c' },
@@ -136,7 +146,7 @@ const { values: v, positionals } = parseArgs({
     reporter: str,
     output: str,
     'strict-isolation': bool,
-    'update-snapshots': { ...bool, short: 'u' },
+    'update-snapshots': { ...str, short: 'u' },
     adaptive: bool,
     'fully-parallel': bool,
     'fast-headless': bool,
@@ -673,6 +683,7 @@ async function configure() {
     throw new ConfigurationError(`${relative(process.cwd(), file)}: Configuration file must export a single object`);
   const config = browserConfig(loaded);
   if (file) validateTimeouts(file, config);
+  validateUpdateSnapshots(file, config.updateSnapshots);
   if (v['fast-headless']) {
     process.env.MILLWRIGHT_FAST_HEADLESS = '1';
   }
@@ -1000,14 +1011,50 @@ function projectPaths(project: Config, root: string) {
     outputDir: outputDirectory(project, root),
   };
 }
-function snapshotSettings(project: Project, root: string) {
+function validateUpdateSnapshots(file: string | undefined, value: unknown) {
+  if (v['update-snapshots'] !== undefined && !snapshotModes.has(v['update-snapshots'])) {
+    throw Error(`Invalid --update-snapshots value "${v['update-snapshots']}". Must be one of "all", "changed", "missing" or "none".`);
+  }
+  if (!file || value === undefined) return;
+  if (typeof value !== 'string' || !snapshotModes.has(value)) {
+    throw new ConfigurationError(`${relative(process.cwd(), file)}: config.updateSnapshots must be one of "all", "changed", "missing" or "none"`);
+  }
+}
+function updateSnapshotsMode(config: Config): UpdateSnapshots {
+  const raw = v['update-snapshots'] ?? config.updateSnapshots ?? 'missing';
+  if (raw === 'all' || raw === 'changed' || raw === 'missing' || raw === 'none') return raw;
+  return 'missing';
+}
+function resolveStylePath(stylePath: string | string[] | undefined, root: string) {
+  if (!stylePath) return;
+  return Array.isArray(stylePath) ? stylePath.map(p => resolve(root, p)) : resolve(root, stylePath);
+}
+function stripNonConfigScreenshotOptions(opts: ScreenshotConfigOptions | undefined): ScreenshotConfigOptions {
+  if (!opts) return {};
+  const blocked = new Set(['clip', 'fullPage', 'mask', 'maskColor', 'omitBackground', 'signal']);
+  return Object.fromEntries(Object.entries(opts).filter(([k]) => !blocked.has(k)));
+}
+function mergedScreenshotOptions(config: Config, p: Project, root: string): ScreenshotConfigOptions {
+  const merged: ScreenshotConfigOptions = {
+    ...stripNonConfigScreenshotOptions(config.expect?.toHaveScreenshot),
+    ...stripNonConfigScreenshotOptions(p.expect?.toHaveScreenshot),
+  };
+  if (merged.stylePath) merged.stylePath = resolveStylePath(merged.stylePath, root);
+  return merged;
+}
+function snapshotSettings(config: Config, p: Project, project: Project, root: string) {
+  const toHaveScreenshot = mergedScreenshotOptions(config, p, root);
+  const toMatchSnapshot: SnapshotComparatorOptions = { ...config.expect?.toMatchSnapshot, ...p.expect?.toMatchSnapshot };
+  const expect = { ...config.expect, ...p.expect };
   return {
-    ignoreSnapshots: !!(project.ignoreSnapshots || v['ignore-snapshots']),
+    ignoreSnapshots: Boolean(v['ignore-snapshots'] || (p.ignoreSnapshots ?? config.ignoreSnapshots)),
     snapshotPathTemplate: project.snapshotPathTemplate,
-    screenshotTemplate: project.expect?.toHaveScreenshot?.pathTemplate,
-    ariaTemplate: project.expect?.toMatchAriaSnapshot?.pathTemplate,
+    screenshotTemplate: toHaveScreenshot.pathTemplate,
+    ariaTemplate: expect.toMatchAriaSnapshot?.pathTemplate,
     snapshotDir: resolve(root, project.snapshotDir ?? project.testDir ?? '.'),
-    toPass: project.expect?.toPass,
+    toPass: expect.toPass,
+    toMatchSnapshot,
+    toHaveScreenshot,
   };
 }
 function projectURL(p: Project, config: Config) {
@@ -1019,7 +1066,7 @@ function projectInfo(root: string, config: Config, p: IdentifiedProject) {
     name: p.name,
     id: p.id,
     baseURL: projectURL(p, config),
-    ...snapshotSettings(project, root),
+    ...snapshotSettings(config, p, project, root),
     metadata: project.metadata ?? {},
     ...projectPaths(project, root),
     retries: retryCount(project.retries ?? 0).retries,
@@ -1063,5 +1110,6 @@ function buildPlan(groups: Group[], root: string, config: Config): Plan {
     globalTimeout: count(v['global-timeout'] ?? config.globalTimeout ?? 0),
     failOnFlakyTests: !!(v['fail-on-flaky-tests'] || config.failOnFlakyTests),
     outputDir: first?.outputDir ?? outputDirectory(config, root),
+    updateSnapshots: updateSnapshotsMode(config),
   };
 }

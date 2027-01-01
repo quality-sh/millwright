@@ -183,13 +183,13 @@ export class ActiveTest {
   resolveSnapshot(kind: SnapshotKind, name?: string | string[], consume = true, extension = extensions[kind]) {
     const title = this.titlePath.slice(2).join(' ');
     const names = kind === 'aria' ? this.ariaSnapshots : this.snapshots;
-    const { arg, ext, actual } = names.resolve(kind, title, name, consume, extension);
+    const { arg, ext, relativeOutput } = names.resolve(kind, title, name, consume, extension);
     const { snapshotDir, testDir, screenshotTemplate, ariaTemplate, snapshotPathTemplate } = this.project;
     const template = {aria: ariaTemplate, screenshot: screenshotTemplate, snapshot: undefined}[kind] || snapshotPathTemplate;
     const projectName = safeName(this.project.name);
     if (!template) {
       const suffix = kind === 'aria' ? '' : [projectName, this.snapshotSuffix].filter(Boolean).map(x => '-' + x).join('');
-      return { actual, path: inside(this.snapshotDir, arg + suffix + ext) };
+      return { relativeOutput, path: inside(this.snapshotDir, arg + suffix + ext) };
     }
     const testFilePath = relative(testDir, this.entryFile),
       file = parse(testFilePath);
@@ -212,8 +212,7 @@ export class ActiveTest {
     );
     const target = resolve(this.config.configDir, path);
     checkPath(target);
-    mkdirSync(dirname(target), { recursive: true });
-    return { path: target, actual };
+    return { path: target, relativeOutput };
   }
   markSkipped(reason?: string): never {
     this.expectedStatus = 'skipped';
@@ -247,6 +246,7 @@ export class ActiveTest {
   }
   status: Status = 'passed';
   expectedStatus: Status = 'passed';
+  noRetry = false;
   errors: Error[] = [];
   attachments: Attachment[] = [];
   contextTimeouts?: { action: number; navigation: number };
@@ -388,7 +388,10 @@ export class ActiveTest {
   private copies = 0;
   addAttachment(item: Attachment) {
     const index = this.attachments.push(item) - 1, frame = stepContext.getStore();
-    if (frame) frame.attachment = index;
+    if (frame) {
+      frame.attachment = index;
+      (frame.attachments ??= []).push(item);
+    }
   }
   async attach(name: string, data: { path?: string; body?: string | Buffer; contentType?: string }) {
     return step(`Attach "${name}"`, 'attach', () => this.store(name, data), tracking() ? caller() : undefined);
@@ -412,7 +415,7 @@ export class ActiveTest {
   }
 }
 export const active = new AsyncLocalStorage<ActiveTest>();
-type Frame = { id: number; titles: string[]; parent?: Frame; error?: unknown; attachment?: number };
+type Frame = { id: number; titles: string[]; parent?: Frame; error?: unknown; attachment?: number; attachments?: Attachment[] };
 export const stepContext = new AsyncLocalStorage<Frame>();
 export function tracking(owner = active.getStore()) { return !!(owner?.traceEvents || owner?.reportSteps); }
 export const fixtureLocations = new WeakMap<unknown[], ReturnType<typeof caller>[]>();
@@ -501,7 +504,7 @@ function recordedStep(owner: ActiveTest, title: string, category: string, fn: ()
       endTime: performance.now(),
       attachment: category === 'attach' ? frame.attachment : undefined,
     });
-    if (emit) parentPort?.postMessage({ event: { ...data, kind: 'end', time: Date.now(), error, annotations } });
+    if (emit) parentPort?.postMessage({ event: { ...data, kind: 'end', time: Date.now(), error, annotations, attachments: frame.attachments ?? [] } });
   }
   return runStep(frame, fn, end);
 }
