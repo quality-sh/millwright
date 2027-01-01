@@ -12,7 +12,15 @@ import './entry.ts';
 const entry = new URL('./entry.' + import.meta.url.split('.').at(-1), import.meta.url).href;
 const core = new URL('./browser.' + import.meta.url.split('.').at(-1), import.meta.url).href;
 const playwrightTest = import.meta.resolve('@playwright/test');
-const jsxRuntime = createRequire(playwrightTest).resolve('playwright/jsx-runtime');
+function playwrightJSXRuntime() {
+  try {
+    return createRequire(playwrightTest).resolve('playwright/jsx-runtime');
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED') return;
+    throw error;
+  }
+}
+const jsxRuntime = playwrightJSXRuntime();
 import './browser.ts';
 const imports = new Map<string, Map<string, string>>();
 const files = new Map<string, boolean>();
@@ -234,7 +242,7 @@ function compileSource(file: string, text: string, transforms: ('typescript' | '
   try {
     return transpile(text, {
       transforms, disableESTransforms: true, filePath: file, preserveDynamicImport: true,
-      jsxRuntime: 'automatic', jsxImportSource: 'millwright:playwright', production: true,
+      jsxRuntime: 'automatic', jsxImportSource: jsxRuntime ? 'millwright:playwright' : 'react', production: true,
     }).code;
   } catch (error) {
     const loc = syntaxLocation(error);
@@ -291,6 +299,7 @@ function bindingSource(path: string, seen: Set<string>) {
   return child.common || !!child.parsed?.assignment || (!!child.parsed?.esm && requiresBindings(path, child.text, seen));
 }
 function needsRequire(file: string, name: string, seen: Set<string>) {
+  if (!jsxRuntime && name === 'react/jsx-runtime' && /\.[jt]sx$/.test(file)) return true;
   if (relativeSpecifier(name) || isAbsolute(name)) {
     const base = resolve(dirname(file), name);
     const target = source(base);
@@ -502,7 +511,7 @@ function projectImport(name: string, parent: string | undefined, require: boolea
   return path;
 }
 const resolveProject: ResolveHookSync = (name, context, next) => {
-  if (name === 'millwright:playwright/jsx-runtime') {
+  if (jsxRuntime && name === 'millwright:playwright/jsx-runtime') {
     return new Set(context.conditions).has('import')
       ? next('playwright/jsx-runtime', { ...context, parentURL: playwrightTest })
       : next(jsxRuntime, context);

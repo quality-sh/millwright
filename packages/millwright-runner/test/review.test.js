@@ -2152,6 +2152,26 @@ test('CommonJS loads chained workspace TypeScript subpaths through real package 
   assert.match(blocked.errors[0].message,/not defined by "exports"/);
 });
 
+test('CommonJS TSX loads the JSX runtime provided by the installed Playwright version or project', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'case.spec.tsx':`import {test,expect} from '@playwright/test';
+      const view=<span>hi</span>;
+      test('view',()=>expect(view.props.children).toBe('hi'));`,
+  });
+  const stock = spawnSync(process.execPath,[fileURLToPath(import.meta.resolve('@playwright/test/cli')),'test','--workers=1','--reporter=json'],
+    {cwd:p.cwd,encoding:'utf8',timeout:20000});
+  const oracle = read(stock.stdout);
+  const r = p.run('--workers=1','--reporter=json');
+  assert.equal(r.code,stock.status,JSON.stringify(r.errors));
+  if (stock.status === 0) {
+    assert.deepEqual(r.results.map(x=>x.title),['view']);
+  } else {
+    assert.match(oracle.errors[0].message,/Cannot find module 'react\/jsx-runtime'/);
+    assert.match(r.errors[0].message,/Cannot find module 'react\/jsx-runtime'/);
+  }
+});
+
 test('top-level TSX uses Playwright JSX values without a global React binding', t => {
   const p = project(t, {
     'package.json':'{}',
