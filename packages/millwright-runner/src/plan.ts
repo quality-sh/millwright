@@ -670,7 +670,7 @@ async function configure() {
   configurePaths(v.tsconfig);
   const { file, root } = configLocation();
   const loaded = file ? await loadConfig(file) : {};
-  const config: Config = loaded?.default ?? loaded;
+  const config = browserConfig(loaded?.default ?? loaded);
   if (file) validateTimeouts(file, config);
   if (v['fast-headless']) {
     process.env.MILLWRIGHT_FAST_HEADLESS = '1';
@@ -686,7 +686,7 @@ async function configure() {
       use: mergedUse(config, p),
     })),
   };
-  return { root, config: browserConfig(config), initialize: (signal: AbortSignal) => setup(full, root, signal) };
+  return { root, config, initialize: (signal: AbortSignal) => setup(full, root, signal) };
 }
 function configureOptions(config: Config, root: string) {
   if (config.workers !== undefined && !/^-?\d+%?$/.test(String(config.workers)))
@@ -699,26 +699,15 @@ function configureOptions(config: Config, root: string) {
   configurePaths(path);
 }
 function browserConfig(config: Config): Config {
-  if (!v.browser) {
-    return config;
-  }
+  const browser = v.browser?.toLowerCase();
+  if (!browser) return config;
   const names = ['chromium', 'firefox', 'webkit'];
-  if (v.browser === 'all') {
-    const projects = (config.projects ?? [{}]).flatMap((p) =>
-      names.map((browserName) => ({
-        ...p,
-        name: [p.name, browserName].filter(Boolean).join('-'),
-        use: { ...p.use, browserName },
-        dependencies: p.dependencies?.map((d) => `${d}-${browserName}`),
-        teardown: p.teardown ? `${p.teardown}-${browserName}` : undefined,
-      })),
-    );
-    return { ...config, projects };
-  }
-  if (!names.includes(v.browser)) {
-    throw Error('Unknown browser ' + v.browser);
-  }
-  return config;
+  if (browser !== 'all' && !names.includes(browser))
+    throw new ConfigurationError(`Unsupported browser "${v.browser}", must be one of "all", "chromium", "firefox" or "webkit"`);
+  if (config.projects)
+    throw new ConfigurationError('Cannot use --browser option when configuration file defines projects. Specify browserName in the projects instead.');
+  const projects = (browser === 'all' ? names : [browser]).map(name => ({ name, use: { browserName: name } }));
+  return { ...config, projects };
 }
 const configuredReporters = new WeakMap<Config, Plan['reporter']>();
 function reporters(root: string, config: Config): Plan['reporter'] {
@@ -744,9 +733,6 @@ function reporters(root: string, config: Config): Plan['reporter'] {
 }
 function projectUse(project: Project) {
   const use: Use = { ...project.use };
-  if (v.browser && v.browser !== 'all') {
-    use.browserName = v.browser;
-  }
   if (v.headed) {
     use.headless = false;
   }

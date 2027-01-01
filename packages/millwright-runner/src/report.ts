@@ -187,6 +187,10 @@ function protectedReporter(reporter: Reporter): Reporter {
   const failed = (e: unknown) => console.error('Error in reporter:', e);
   return new Proxy(reporter, {
     get(target, key) {
+      if (key === 'onEnd' || key === 'onExit') {
+        const callback = target[key];
+        return callback?.bind(target);
+      }
       if (typeof key !== 'string' || (!key.startsWith('on') && key !== 'printsToStdio')) {
         return Reflect.get(target, key);
       }
@@ -276,6 +280,27 @@ async function saveHistory(run: Run, artifacts?: RunArtifacts) {
   const failedTests = run.tests.filter(test => !test.ok()).map(test => test.id);
   const text = JSON.stringify({ status: run.status, failedTests });
   await writeReport(artifacts.historyFile, text, [...artifacts.outputs], artifacts.configured);
+}
+async function finishReporters(run: Run, reporters: Reporter[], artifacts?: RunArtifacts) {
+  let failed = false;
+  async function invoke<T>(callback: () => T) {
+    try {
+      return await callback();
+    } catch (error) {
+      failed = true;
+      const diagnostic = { message: String(error), stack: error instanceof Error ? error.stack : undefined };
+      for (const reporter of reporters) reporter.onError?.(diagnostic);
+    }
+  }
+  for (const reporter of reporters) {
+    const { status, startTime, duration } = run;
+    const override = await invoke(() => reporter.onEnd?.({ status, startTime, duration }));
+    if (override?.status) run.status = override.status;
+  }
+  await invoke(() => saveHistory(run, artifacts));
+  for (const reporter of reporters) await invoke(() => reporter.onExit?.());
+  if (artifacts) await recordArtifacts(run.plan.configDir, artifacts.attempts, new Set(artifacts.configured));
+  return run.status === 'passed' && !failed ? 0 : 1;
 }
 export function report(plan: Plan, loaded: (Reporter | undefined)[], started: number, artifacts?: RunArtifacts) {
   const { suite, tests } = catalog(plan);
@@ -379,21 +404,6 @@ export function report(plan: Plan, loaded: (Reporter | undefined)[], started: nu
     closeAttempts(status !== undefined);
     run.duration = performance.now() - started;
     run.status = status ?? (failures ? 'failed' : 'passed');
-    for (const r of reporters) {
-      const override = await r.onEnd?.({
-        status: run.status,
-        startTime: run.startTime,
-        duration: run.duration,
-      });
-      if (override?.status) {
-        run.status = override.status;
-      }
-    }
-    await saveHistory(run, artifacts);
-    for (const r of reporters) {
-      await r.onExit?.();
-    }
-    if (artifacts) await recordArtifacts(plan.configDir, artifacts.attempts, new Set(artifacts.configured));
-    return run.status === 'passed' ? 0 : 1;
+    return finishReporters(run, reporters, artifacts);
   }
 }

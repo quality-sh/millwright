@@ -2321,6 +2321,27 @@ test('stock and Millwright can rerun each other’s failed project repetitions a
   assert.deepEqual(stock('--last-failed').results.map(r=>r.title),['title']);
 });
 
+test('a single CLI browser uses the stock project identity for history and setup', t => {
+  const p = project(t, {
+    'playwright.config.cjs':`module.exports={name:'default',globalSetup:'./setup.cjs'};`,
+    'setup.cjs':`module.exports=({projects})=>require('node:fs').writeFileSync('names',JSON.stringify(projects.map(p=>p.name)));`,
+    'case.spec.ts':`import {test} from '@playwright/test';
+      test('pass',()=>{});test('fail',({},info)=>{throw Error(info.testId)});`,
+  });
+  const args = ['--browser=chromium','--workers=1','--reporter=json'];
+  const stock = spawnSync(process.execPath,[fileURLToPath(import.meta.resolve('@playwright/test/cli')),'test',...args],
+    {cwd:p.cwd,encoding:'utf8',timeout:20000});
+  assert.equal(stock.status,1,stock.stderr);
+  const original = JSON.parse(p.read('test-results/.last-run.json'));
+  assert.equal(original.failedTests.length,1);
+  writeFileSync(resolve(p.cwd,'names'),'');
+  const r = p.run(...args,'--last-failed');
+  assert.deepEqual(r.results.map(x=>[x.title,x.project.name]),[['fail','chromium']]);
+  assert.ok(r.results[0].error.message.includes(original.failedTests[0]));
+  assert.deepEqual(JSON.parse(p.read('names')),['chromium']);
+  assert.deepEqual(JSON.parse(p.read('test-results/.last-run.json')),original);
+});
+
 test('duplicate identities are diagnosed in every entry before focus or location filtering', t => {
   const p = project(t, Object.fromEntries(['a','b'].map(name=>[name+'.spec.ts',`import {test} from '@playwright/test';
 test.describe('suite',()=>test('same',()=>{}));
@@ -4875,7 +4896,6 @@ test('relative selection, NodeNext, CJS reporter, setup and worker reuse', (t) =
     '--global-timeout=10000',
     '--ignore-snapshots',
     '--quiet',
-    '--browser=chromium',
     '--workers=1',
     '-x',
     '--fail-on-flaky-tests',

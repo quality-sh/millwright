@@ -56,6 +56,47 @@ test('empty last-failed runs remain empty after a no-tests error', t => {
   }
 });
 
+test('CLI browsers define the projects and reject a conflicting project list', t => {
+  const p = project(t);
+  p.write('case.spec.ts',`import {test} from '@playwright/test';test('pass',()=>{});`);
+  const listed = p.run(['--browser=ALL','--list','--reporter=json']);
+  assert.equal(listed.status,0,listed.stderr);
+  assert.deepEqual(JSON.parse(listed.stdout).config.projects.map(p=>p.name),['chromium','firefox','webkit']);
+  p.write('playwright.config.cjs',`module.exports={projects:[{name:'web'}]};`);
+  const conflict = p.run(['--browser=chromium']);
+  assert.equal(conflict.status,1);
+  assert.match(conflict.stderr,/Cannot use --browser option when configuration file defines projects/);
+});
+
+test('a report write error preserves failure history and later reporter callbacks', t => {
+  const p = project(t);
+  p.write('playwright.config.cjs',`module.exports={reporter:[['json',{outputFile:'.'}],['./report.cjs']]};`);
+  p.write('report.cjs',`const log=s=>require('node:fs').appendFileSync('log',s);
+    module.exports=class {onError(e){log(e.message.includes('EISDIR')?'error;':'other;')}
+      onEnd(r){log(r.status+';')} onExit(){log('exit;')}}`);
+  p.write('case.spec.ts',`import {test} from '@playwright/test';test('bad',()=>{throw Error('intentional')});`);
+  const r = p.run([]);
+  assert.equal(r.status,1);
+  assert.equal(p.read('log'),'error;failed;exit;');
+  const history = JSON.parse(p.read('test-results/.last-run.json'));
+  assert.equal(history.status,'failed');
+  assert.equal(history.failedTests.length,1);
+});
+
+test('a history write error fails the run but still reaches reporter exit and artifact registration', t => {
+  const p = project(t);
+  p.write('report.cjs',`const log=s=>require('node:fs').appendFileSync('log',s);
+    module.exports=class {onError(e){log(e.message.includes('EISDIR')?'error;':'other;')}
+      onEnd(r){log(r.status+';')} onExit(){log('exit;')}}`);
+  p.write('case.spec.ts',`import {test} from '@playwright/test';import {writeFileSync} from 'node:fs';
+    test('pass',({},info)=>writeFileSync(info.outputPath('bundle.js'),'generated'));`);
+  const r = p.run(['--reporter=./report.cjs','--last-failed-file=.']);
+  assert.equal(r.status,1);
+  assert.equal(p.read('log'),'passed;error;exit;');
+  const next = p.run(['--reporter=json']);
+  assert.equal(next.status,0,next.stdout+next.stderr);
+});
+
 test('CLI history overrides environment history and both resolve from cwd', t => {
   const p = project(t);
   p.write('case.spec.ts',`import {test} from '@playwright/test';
