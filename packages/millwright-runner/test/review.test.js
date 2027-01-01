@@ -1772,6 +1772,50 @@ test('a required JavaScript helper in a module package has worker-local CommonJS
   assert.equal(new Set(r.results.map(x=>x.workerIndex)).size,2);
 });
 
+test('a configuration can check merged projects without exporting a default', t => {
+  const p = project(t, {
+    'package.json':'{}',
+    'playwright.config.ts':`import {defineConfig,expect} from '@playwright/test';
+      const merged=defineConfig({projects:[{name:'web',timeout:1000}]},{projects:[{name:'web',timeout:2000}]});
+      expect(merged.projects[0].timeout).toBe(2000);`,
+    'case.spec.ts':`import {test,expect} from '@playwright/test';
+      test('default',({},info)=>expect(info.project.timeout).toBe(30000));`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,0,JSON.stringify([r.errors,r.results]));
+  assert.equal(r.results.length,1);
+});
+
+for (const [ext,source,timeout] of [
+  ['ts','export const timeout=1234;',1234],
+  ['ts','export default {timeout:3456,default:{timeout:1111}};',3456],
+  ['cjs','module.exports={timeout:1111,default:{timeout:4567}};',4567],
+  ['ts','export default undefined;',undefined],
+  ['cjs','module.exports=null;',undefined],
+]) {
+  test(`stock config selection: ${source}`, t => {
+    const p = project(t, {
+      'package.json':'{}',
+      [`playwright.config.${ext}`]:source,
+      'case.spec.ts':`import {test} from '@playwright/test';test('case',()=>{});`,
+    });
+    const run = (...args)=>spawnSync(process.execPath,[...args,'--list','--reporter=json'],
+      {cwd:p.cwd,encoding:'utf8',timeout:20000});
+    const stock = run(fileURLToPath(import.meta.resolve('@playwright/test/cli')),'test');
+    const actual = run(resolve('src/runner.ts'));
+    for(const result of [stock,actual]) {
+      assert.ifError(result.error);
+      assert.equal(result.status,timeout === undefined ? 1 : 0,result.stderr);
+      if (timeout === undefined) {
+        assert.equal(result.stdout,'');
+        assert.match(result.stderr,/Configuration file must export a single object/);
+      } else {
+        assert.equal(read(result.stdout).config.projects[0].timeout,timeout);
+      }
+    }
+  });
+}
+
 test('native ESM configuration has no implicit require.resolve', t => {
   const p = project(t, {
     'playwright.config.mjs':`export default {globalSetup:require.resolve('./auth.js')};`,
