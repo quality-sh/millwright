@@ -25,6 +25,7 @@ import { pool } from './client.ts';
 import { registerTestIds } from './test-ids.ts';
 import { Artifacts, Fixtures, Scope, fixtureScope, prepareFixtures, workerProfiles } from './fixtures.ts';
 import { prepareDiscovery, finish, defaults, lastRun, reporterPlan, workerPlan, type Case, type Plan } from './plan.ts';
+import type { AriaInlineUpdate } from './aria-patch.ts';
 
 if (Error.stackTraceLimit < 15) Error.stackTraceLimit = 15;
 
@@ -52,6 +53,7 @@ export type Outcome = {
   errors: SerializedError[];
   attachments: Attachment[];
   noRetry?: boolean;
+  ariaUpdates?: AriaInlineUpdate[];
   blocked?: number[];
   peakOverlap: number;
   startTime?: Date;
@@ -341,6 +343,7 @@ class Slot {
       annotations: info.annotations,
       attachments: info.attachments,
       noRetry: info.noRetry,
+      ariaUpdates: info.ariaUpdates,
       peakOverlap,
     };
   }

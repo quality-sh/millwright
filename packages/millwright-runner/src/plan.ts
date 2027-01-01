@@ -19,6 +19,8 @@ import { configurePaths } from './source-paths.ts';
 import { parameterErrors, workerProfiles } from './fixtures.ts';
 import { environmentSources, prerequisites, stages, workerCapacity } from './projects.ts';
 import type { ScreenshotConfigOptions, SnapshotComparatorOptions, UpdateSnapshots } from './snapshots.ts';
+import type { AriaChildrenMode, AriaSnapshotConfig } from './aria.ts';
+import type { UpdateSourceMethod } from './aria-patch.ts';
 export type Case = ReturnType<typeof metadata> & {
   id: string;
   index: number;
@@ -68,6 +70,7 @@ export type Plan = {
   outputDir: string;
   list: boolean;
   updateSnapshots: UpdateSnapshots;
+  updateSourceMethod: UpdateSourceMethod;
   reportSlowTests: { max: number; threshold: number } | null;
 };
 type Pattern = string | RegExp;
@@ -98,7 +101,7 @@ type Project = Partial<Settings> & {
     toPass?: { timeout?: number; intervals?: number[] };
     toMatchSnapshot?: SnapshotComparatorOptions;
     toHaveScreenshot?: ScreenshotConfigOptions;
-    toMatchAriaSnapshot?: { pathTemplate?: string };
+    toMatchAriaSnapshot?: AriaSnapshotConfig;
   };
 };
 type Config = Project &
@@ -106,6 +109,7 @@ type Config = Project &
     tsconfig?: string;
     retryStrategy?: string;
     updateSnapshots?: string;
+    updateSourceMethod?: string;
     shard?: { current: number; total: number };
     reporter?: string | Plan['reporter'];
     projects?: Project[];
@@ -120,6 +124,7 @@ type Config = Project &
 const str = { type: 'string' } as const;
 const bool = { type: 'boolean' } as const;
 const snapshotModes = new Set<string>(['all', 'changed', 'missing', 'none']);
+const sourceMethods = new Set<string>(['patch', '3way', 'overwrite']);
 function normalizeArg(arg: string, i: number) {
   if (flags[i] === '--only-changed' && !process.argv[i + 3]?.match(/^[^-]/)) return '--only-changed=HEAD';
   if ((flags[i] === '--update-snapshots' || flags[i] === '-u') && !snapshotModes.has(process.argv[i + 3] ?? '')) {
@@ -150,6 +155,7 @@ const { values: v, positionals } = parseArgs({
     output: str,
     'strict-isolation': bool,
     'update-snapshots': { ...str, short: 'u' },
+    'update-source-method': str,
     adaptive: bool,
     'fully-parallel': bool,
     'fast-headless': bool,
@@ -688,6 +694,7 @@ async function configure() {
   const config = browserConfig(loaded);
   if (file) validateTimeouts(file, config);
   validateUpdateSnapshots(file, config.updateSnapshots);
+  validateUpdateSourceMethod(file, config.updateSourceMethod);
   if (v['fast-headless']) {
     process.env.MILLWRIGHT_FAST_HEADLESS = '1';
   }
@@ -1029,6 +1036,20 @@ function updateSnapshotsMode(config: Config): UpdateSnapshots {
   if (raw === 'all' || raw === 'changed' || raw === 'missing' || raw === 'none') return raw;
   return 'missing';
 }
+function validateUpdateSourceMethod(file: string | undefined, value: unknown) {
+  if (v['update-source-method'] !== undefined && !sourceMethods.has(v['update-source-method'])) {
+    throw Error(`Invalid --update-source-method value "${v['update-source-method']}". Must be one of "patch", "3way" or "overwrite".`);
+  }
+  if (!file || value === undefined) return;
+  if (typeof value !== 'string' || !sourceMethods.has(value)) {
+    throw new ConfigurationError(`${relative(process.cwd(), file)}: config.updateSourceMethod must be one of "patch", "3way" or "overwrite"`);
+  }
+}
+function updateSourceMethodMode(config: Config): UpdateSourceMethod {
+  const raw = v['update-source-method'] ?? config.updateSourceMethod ?? 'patch';
+  if (raw === 'patch' || raw === '3way' || raw === 'overwrite') return raw;
+  return 'patch';
+}
 function resolveStylePath(stylePath: string | string[] | undefined, root: string) {
   if (!stylePath) return;
   return Array.isArray(stylePath) ? stylePath.map(p => resolve(root, p)) : resolve(root, stylePath);
@@ -1049,12 +1070,15 @@ function mergedScreenshotOptions(config: Config, p: Project, root: string): Scre
 function snapshotSettings(config: Config, p: Project, project: Project, root: string) {
   const toHaveScreenshot = mergedScreenshotOptions(config, p, root);
   const toMatchSnapshot: SnapshotComparatorOptions = { ...config.expect?.toMatchSnapshot, ...p.expect?.toMatchSnapshot };
+  const toMatchAriaSnapshot: AriaSnapshotConfig = { ...config.expect?.toMatchAriaSnapshot, ...p.expect?.toMatchAriaSnapshot };
   const expect = { ...config.expect, ...p.expect };
+  const ariaChildren: AriaChildrenMode | undefined = toMatchAriaSnapshot.children;
   return {
     ignoreSnapshots: Boolean(v['ignore-snapshots'] || (p.ignoreSnapshots ?? config.ignoreSnapshots)),
     snapshotPathTemplate: project.snapshotPathTemplate,
     screenshotTemplate: toHaveScreenshot.pathTemplate,
-    ariaTemplate: expect.toMatchAriaSnapshot?.pathTemplate,
+    ariaTemplate: toMatchAriaSnapshot.pathTemplate,
+    ariaChildren,
     snapshotDir: resolve(root, project.snapshotDir ?? project.testDir ?? '.'),
     toPass: expect.toPass,
     toMatchSnapshot,
@@ -1119,6 +1143,7 @@ function buildPlan(groups: Group[], root: string, config: Config): Plan {
     failOnFlakyTests: !!(v['fail-on-flaky-tests'] || config.failOnFlakyTests),
     outputDir: first?.outputDir ?? outputDirectory(config, root),
     updateSnapshots: updateSnapshotsMode(config),
+    updateSourceMethod: updateSourceMethodMode(config),
     reportSlowTests: slowTestsConfig(config.reportSlowTests),
   };
 }

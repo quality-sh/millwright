@@ -1,15 +1,11 @@
 import { expect as base, mergeExpects as merge } from '@playwright/test';
-import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { performance } from 'node:perf_hooks';
-import type { Locator, Page } from 'playwright-core';
 import { active, info, step, tracking, type ActiveTest } from './dsl.ts';
 import { packedURL } from './packed-url.ts';
-import { haveScreenshot, matchSnapshot, screenshotStepName, writeAtomicSync, type Matcher } from './snapshots.ts';
+import { matchAriaSnapshot } from './aria.ts';
+import { haveScreenshot, matchSnapshot, screenshotStepName } from './snapshots.ts';
 
-function ignored(matcher: Matcher) {
-  return { pass: !matcher.isNot, message: () => '' };
-}
 async function poll(check: () => Promise<boolean>, timeout = info().expectTimeout, intervals = [60, 120, 250]) {
   const end = performance.now() + timeout;
   let i = 0;
@@ -30,91 +26,10 @@ async function poll(check: () => Promise<boolean>, timeout = info().expectTimeou
   } while (true);
   return false;
 }
-type Branch = { label: string; children: Branch[]; indent: number };
-function tree(text: string) {
-  const root: Branch = { label: '', children: [], indent: -1 };
-  const stack = [root];
-  for (const line of text.split('\n')) {
-    const indent = line.search(/\S/);
-    if (indent < 0) {
-      continue;
-    }
-    while (stack[stack.length - 1].indent >= indent) {
-      stack.pop();
-    }
-    const node = { label: line.trim().replace(/:$/, ''), children: [], indent };
-    stack[stack.length - 1].children.push(node);
-    stack.push(node);
-  }
-  return root;
-}
-function labelMatches(expected: string, actual: string) {
-  const match = expected.match(/^(.*?)\/((?:\\.|[^/])+)\/([dgimsuvy]*)(.*)$/);
-  if (!match) {
-    return actual === expected || actual.startsWith(expected + ' ') || actual.startsWith(expected + ':');
-  }
-  const [, prefix, pattern, flags, suffix] = match;
-  if (!actual.startsWith(prefix) || !actual.endsWith(suffix)) {
-    return false;
-  }
-  const value = actual.slice(prefix.length, actual.length - suffix.length).replace(/^"|"$/g, '');
-  return new RegExp(pattern, flags).test(value);
-}
-function subset(expected: Branch, actual: Branch) {
-  let index = 0;
-  for (const child of actual.children) {
-    const next = expected.children[index];
-    if (!next) {
-      break;
-    }
-    if (labelMatches(next.label, child.label) && subset(next, child)) {
-      index++;
-    }
-  }
-  return index === expected.children.length;
-}
-function ariaPattern(expected: string) {
-  const template = tree(expected);
-  if (!template.children.length) return { lastIndex: 0, test: (actual: string) => !actual.trim() };
-  function matches(node: Branch): boolean {
-    return subset(template, node) || node.children.some(matches);
-  }
-  return { lastIndex: 0, test: (actual: string) => matches(tree(actual)) };
-}
-function shouldUpdateAria(file: string | undefined, isNot: boolean) {
-  const mode = info().config.updateSnapshots;
-  return Boolean(file && !isNot && (mode === 'all' || mode === 'changed'));
-}
-async function aria(
-  this: Matcher,
-  target: Locator | Page,
-  input: string | RegExp | { name: string; timeout?: number },
-  opts: { timeout?: number } = {},
-) {
-  if (info().project.ignoreSnapshots) {
-    return ignored(this);
-  }
-  const file = typeof input === 'object' && !(input instanceof RegExp) ? info().resolveSnapshot('aria', input.name).path : undefined;
-  if (shouldUpdateAria(file, this.isNot) && file) {
-    writeAtomicSync(file, await target.ariaSnapshot());
-  }
-  const expected = file ? await readFile(file, 'utf8') : input;
-  const pattern = expected instanceof RegExp ? expected : ariaPattern(String(expected));
-  let actual = '';
-  const pass = await poll(
-    async () => {
-      actual = await target.ariaSnapshot();
-      pattern.lastIndex = 0;
-      return pattern.test(actual.trim()) !== this.isNot;
-    },
-    typeof input === 'object' && 'timeout' in input ? input.timeout : opts.timeout,
-  );
-  return { pass: pass !== this.isNot, message: () => `Expected ARIA: ${expected}\nReceived: ${actual}` };
-}
 const real = base.extend({
   toMatchSnapshot: matchSnapshot,
   toHaveScreenshot: haveScreenshot,
-  toMatchAriaSnapshot: aria,
+  toMatchAriaSnapshot: matchAriaSnapshot,
 });
 type Probe = { fn: Function; options: { timeout?: number; intervals?: number[] } };
 function probe(args: unknown[]): Probe {

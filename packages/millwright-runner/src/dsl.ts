@@ -1,4 +1,5 @@
 import type { Plan } from './plan.ts';
+import type { AriaInlineUpdate } from './aria-patch.ts';
 import { fileURLToPath } from 'node:url';
 import { getCallSites } from 'node:util';
 import { SnapshotNames, snapshotArgs, safeName, shortTitle, extensions, type SnapshotKind, type SnapshotOption } from './artifact-names.ts';
@@ -247,6 +248,7 @@ export class ActiveTest {
   status: Status = 'passed';
   expectedStatus: Status = 'passed';
   noRetry = false;
+  ariaUpdates: AriaInlineUpdate[] = [];
   errors: Error[] = [];
   attachments: Attachment[] = [];
   contextTimeouts?: { action: number; navigation: number };

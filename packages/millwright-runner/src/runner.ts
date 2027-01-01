@@ -15,6 +15,7 @@ import { projectPhases, workerEnvironment } from './projects.ts';
 import type { Request, Outcome, Attempt, Reply } from './host.ts';
 import type { Case, Group, Plan } from './plan.ts';
 import type { Identity } from './dsl.ts';
+import { applyAriaInlineUpdates, type AriaInlineUpdate } from './aria-patch.ts';
 
 const supervisor = new Supervisor();
 let hostErrors = 0;
@@ -458,6 +459,7 @@ async function runPlan(plan: Plan, output: Awaited<ReturnType<typeof report>>) {
     output.error({ message: `Testing stopped early after ${failures} maximum allowed failures.` });
   }
   const attempts = new WeakMap<Case, number>();
+  const ariaUpdates: AriaInlineUpdate[] = [];
   const retryOf = (test: Case) => attempts.get(test) ?? 0;
   const group: RunGroup = async (job, slot, stop, defer) => {
     if (!job.tests.every(t => t.skip)) return runGroup(job, slot, stop, defer);
@@ -527,6 +529,7 @@ async function runPlan(plan: Plan, output: Awaited<ReturnType<typeof report>>) {
       if ('invalid' in outcome)
         return failedLoad(job, i, outcome.invalid, id.retry, slot, stop, defer);
       attempts.set(test, id.retry + 1);
+      if (outcome.ariaUpdates) ariaUpdates.push(...outcome.ariaUpdates);
       output.end(id, outcome);
       if (unexpected(outcome)) return failedAttempt(job, i, outcome, slot, stop, defer);
     }
@@ -553,6 +556,7 @@ async function runPlan(plan: Plan, output: Awaited<ReturnType<typeof report>>) {
     return 1;
   }
   await host.close();
+  applyAriaInlineUpdates(ariaUpdates, plan.configDir, plan.outputDir, plan.updateSourceMethod);
   const tests = output.suite.allTests();
   const failed = runFailed(plan, tests, failures);
   return output.finish(Number(failed));
