@@ -283,3 +283,24 @@ test('toHaveScreenshot validates receiver/extension, strips non-config options, 
   assert.equal(full.width, 40);
   assert.equal(full.height, 30);
 });
+
+test('named locator expect keeps locator suffix and empty aria snapshot rejects non-empty content under update-snapshots=none', t => {
+  const p = project(t, {
+    'package.json': '{}',
+    'rep.js': `module.exports = class {
+      onStepEnd(_t, _r, s) { if (s.category === 'expect') console.log('STEP:' + s.title); }
+    };`,
+    'playwright.config.js': `module.exports = { reporter: [['./rep.js']] };`,
+    'a.spec.js': `
+      const { test, expect } = require('@playwright/test');
+      test('checks', async ({ page }) => {
+        await page.setContent('<h1>hello</h1><div>ok</div>');
+        await expect(page.locator('div'), 'Checking div').toHaveText('ok');
+        await expect(page.locator('body')).toMatchAriaSnapshot('');
+      });
+    `,
+  });
+  const res = p.run('--update-snapshots=none');
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.match(res.stdout, /STEP:Checking div locator\('div'\)/);
+});

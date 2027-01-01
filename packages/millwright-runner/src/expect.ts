@@ -75,6 +75,7 @@ function subset(expected: Branch, actual: Branch) {
 }
 function ariaPattern(expected: string) {
   const template = tree(expected);
+  if (!template.children.length) return { lastIndex: 0, test: (actual: string) => !actual.trim() };
   function matches(node: Branch): boolean {
     return subset(template, node) || node.children.some(matches);
   }
@@ -169,10 +170,8 @@ function matcherLabel(message: unknown) {
   return typeof label === 'string' ? label : undefined;
 }
 function matcherTitle(key: PropertyKey, subject: unknown, message: unknown, modifiers: string, args: unknown[]) {
-  const custom = matcherLabel(message);
-  if (custom) return custom;
   const suffix = key === 'toHaveScreenshot' ? `(${screenshotStepName(args)})` : '';
-  const title = `Expect "${modifiers}${String(key)}${suffix}"`;
+  const title = matcherLabel(message) ?? `Expect "${modifiers}${String(key)}${suffix}"`;
   if (subject instanceof Object && 'elementHandle' in subject && 'locator' in subject) return `${title} ${subject}`;
   return title;
 }
