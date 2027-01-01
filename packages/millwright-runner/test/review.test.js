@@ -1217,11 +1217,12 @@ test('unselected project roots do not restrict explicitly linked history paths',
   assert.equal(p.read('real/keep'),'untouched');
 });
 
-test('a custom history file in the dependency output remains owned when selected directly', t => {
+for (const dependencies of [[],['setup']]) {
+test(`custom history remains owned when switching projects with ${dependencies.length} dependencies`, t => {
   const p = project(t, {
     'work/package.json':'{}',
     'work/playwright.config.cjs':`module.exports={projects:[
-      {name:'setup',outputDir:'../out'}, {name:'main',dependencies:['setup']}
+      {name:'setup',outputDir:'../out'}, {name:'main',dependencies:${JSON.stringify(dependencies)}}
     ]};`,
     'work/case.spec.ts':`import {test} from '@playwright/test';test('case',()=>{});`,
   });
@@ -1235,6 +1236,7 @@ test('a custom history file in the dependency output remains owned when selected
   assert.equal(second.status,0,second.stdout+second.stderr);
   assert.equal(read(second.stdout).results.length,1);
 });
+}
 
 test('history from a setup timeout remains owned in an external output directory', t => {
   const p = project(t, {

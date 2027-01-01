@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { accessSync, constants, existsSync, lstatSync, readFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir, userInfo } from 'node:os';
 import { dirname, join, sep } from 'node:path';
@@ -43,12 +43,12 @@ function cacheDirectory() {
 const cache = cacheDirectory();
 const reports = new Map<string, string>();
 
-export async function writeReport(file: string, text: string, outputs: string[]) {
+export async function writeReport(file: string, text: string, outputs: string[], configured = outputs) {
   const managed = local(outputs, file);
   if (managed) checkPath(file);
   await mkdir(dirname(file), { recursive: true });
   await writeFile(file, text);
-  if (managed) reports.set(file, stamp(file));
+  if (managed || (local(configured, file) && realpathSync(file) === file)) reports.set(file, stamp(file));
 }
 
 function manifest(dir: string) {

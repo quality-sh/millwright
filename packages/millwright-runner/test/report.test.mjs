@@ -1040,6 +1040,20 @@ test('a starving teardown cannot claim a second global setup timeout', t => {
   assert.equal(JSON.parse(r.stdout).errors.length,2);
 });
 
+test('a timeout leaves unstarted tests out of failure history', t => {
+  const p = project(t);
+  p.write('case.spec.ts',`import {test} from '@playwright/test';
+    test('pass',()=>{});
+    test('hang',()=>new Promise(()=>{}));
+    test('tail',()=>{});`);
+  const r = p.run(['--workers=1','--global-timeout=1000','--reporter=json']);
+  assert.equal(r.status,1,r.stderr);
+  const report = read(r.stdout);
+  assert.deepEqual(report.results.map(r=>r.title),['pass','hang']);
+  assert.deepEqual(JSON.parse(p.read('test-results/.last-run.json')),{status:'timedout',failedTests:[]});
+  assert.equal(report.suites[0].specs[2].tests[0].status,'skipped');
+});
+
 test('global timeout cancels retries and finishes reporters exactly once', (t) => {
   const p = project(t);
   p.write(

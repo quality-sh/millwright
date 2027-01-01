@@ -270,11 +270,12 @@ function events(reporters: Reporter[], slots: Map<number, Current>) {
     }
   };
 }
-type RunArtifacts = { historyFile: string; attempts: Set<string>; outputs: Set<string> };
+type RunArtifacts = { historyFile: string; attempts: Set<string>; outputs: Set<string>; configured: string[] };
 async function saveHistory(run: Run, artifacts?: RunArtifacts) {
   if (!artifacts) return;
   const failedTests = run.tests.filter(test => !test.ok()).map(test => test.id);
-  await writeReport(artifacts.historyFile, JSON.stringify({ status: run.status, failedTests }), [...artifacts.outputs]);
+  const text = JSON.stringify({ status: run.status, failedTests });
+  await writeReport(artifacts.historyFile, text, [...artifacts.outputs], artifacts.configured);
 }
 export function report(plan: Plan, loaded: (Reporter | undefined)[], started: number, artifacts?: RunArtifacts) {
   const { suite, tests } = catalog(plan);
@@ -368,10 +369,14 @@ export function report(plan: Plan, loaded: (Reporter | undefined)[], started: nu
       return (finished ??= finish(failures, status));
     },
   };
-  async function finish(failures: number, status?: 'timedout' | 'interrupted') {
+  function closeAttempts(stopped: boolean) {
+    if (stopped) for (const test of run.tests) if (!test.results.length) test.block();
     for (const { result } of slots.values()) {
       end(result, { ...result, status: 'interrupted', duration: Date.now() - result.startTime.getTime() });
     }
+  }
+  async function finish(failures: number, status?: 'timedout' | 'interrupted') {
+    closeAttempts(status !== undefined);
     run.duration = performance.now() - started;
     run.status = status ?? (failures ? 'failed' : 'passed');
     for (const r of reporters) {
@@ -388,7 +393,7 @@ export function report(plan: Plan, loaded: (Reporter | undefined)[], started: nu
     for (const r of reporters) {
       await r.onExit?.();
     }
-    if (artifacts) await recordArtifacts(plan.configDir, artifacts.attempts, artifacts.outputs);
+    if (artifacts) await recordArtifacts(plan.configDir, artifacts.attempts, new Set(artifacts.configured));
     return run.status === 'passed' ? 0 : 1;
   }
 }
