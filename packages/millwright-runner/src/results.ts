@@ -96,27 +96,38 @@ export function installSourceLocations(files: ReadonlySet<string>) {
     return stack;
   };
 }
+function internalFrame(line: string) {
+  return (
+    line.includes('node:') ||
+    line.includes(import.meta.dirname + '/') ||
+    /\/node_modules\/(?:@playwright|playwright(?:-core)?)\//.test(line)
+  );
+}
 export function diagnostic(error: Diagnostic): Diagnostic {
+  const cause = error.cause ? diagnostic(error.cause) : undefined;
   if (!error.stack) {
-    return error;
+    return cause ? { ...error, cause } : error;
   }
   const lines = error.stack.replaceAll(/\?mw_slot=-?\d+/g, '').split('\n');
-  const frames = lines.filter(
-    (line) =>
-      !line.startsWith('    at ') ||
-      (!line.includes('node:') && !line.includes('/node_modules/') && !line.includes(import.meta.dirname + '/')),
-  );
-  const match = frames.find((line) => line.startsWith('    at '))?.match(/(file:\/\/\/.*?|\/[^()]+):(\d+):(\d+)\)?$/);
+  const frames = lines.filter((line) => !line.startsWith('    at ') || !internalFrame(line));
+  const stackFrames = frames.filter((line) => line.startsWith('    at '));
+  const preferred = stackFrames.find((line) => !line.includes('/node_modules/')) ?? stackFrames[0];
+  const match = preferred?.match(/(file:\/\/\/.*?|\/[^()]+):(\d+):(\d+)\)?$/);
   const stack = frames.join('\n');
   if (!match) {
-    return { ...error, stack };
+    return { ...error, stack, cause };
   }
   const file = match[1].startsWith('file:') ? fileURLToPath(match[1]) : match[1];
   const location = { file, line: Number(match[2]), column: Number(match[3]) };
   const source = sourceLines(file);
-  return { ...error, stack, location, snippet: source && snippet(location, source) };
+  return { ...error, stack, location, snippet: source && snippet(location, source), cause };
 }
-export function formatted(error: Diagnostic, root?: string) {
+export function formatted(error: Diagnostic, root?: string): string {
+  const body = formatSingleError(error, root);
+  if (!error.cause) return body;
+  return `${body}\n\n[cause]: ${formatted(error.cause, root)}`;
+}
+function formatSingleError(error: Diagnostic, root?: string) {
   if (!error.snippet) {
     return error.stack ?? error.message;
   }
@@ -210,6 +221,7 @@ export class Test {
   repeatEachIndex: number;
   projectName: string;
   projectId: string;
+  parallel: boolean;
   constructor(parent: Suite, g: Group, t: Case, root: string) {
     this.#blocked = g.phase < 0;
     this.parent = parent;
@@ -219,6 +231,7 @@ export class Test {
     this.projectId = g.project;
     this.projectName = t.titlePath[0];
     this.repeatEachIndex = g.repeat;
+    this.parallel = t.parallel;
     const { title, retries, timeout, tags, annotations } = t;
     Object.assign(this, { title, retries, timeout, tags, annotations });
     if (t.skip) {
@@ -275,5 +288,18 @@ export function catalog(plan: Plan) {
 export function label(test: Test) {
   const { line, column } = test.location;
   const project = test.projectName ? `[${test.projectName}] › ` : '';
-  return `${project}${test.source}:${line}:${column} › ${test.titlePath().slice(3).join(' › ')}`;
+  const path = test.titlePath().slice(3).join(' › ');
+  const extra = test.tags.filter(tag => !path.includes(tag)).join(' ');
+  return `${project}${test.source}:${line}:${column} › ${path}${extra ? ' ' + extra : ''}`;
+}
+export function failedStepPath(result: Result): string[] {
+  const path: string[] = [];
+  let list = result.steps;
+  while (list.length) {
+    const failed = list.filter(s => s.error);
+    if (failed.length !== 1 || failed[0].category !== 'test.step') break;
+    path.push(failed[0].title.split('\n')[0]);
+    list = failed[0].steps;
+  }
+  return path;
 }

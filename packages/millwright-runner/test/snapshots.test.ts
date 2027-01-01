@@ -1,6 +1,8 @@
 import test from 'node:test';
+import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import type { SpawnSyncReturns } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -9,7 +11,7 @@ import { PNG } from 'pngjs';
 const runner = resolve(import.meta.dirname, '../src/runner.ts');
 const runnerDir = resolve(import.meta.dirname, '..');
 
-function makePng(width, height, r, g, b, paintPixels = 0) {
+function makePng(width: number, height: number, r: number, g: number, b: number, paintPixels = 0): Buffer {
   const png = new PNG({ width, height });
   for (let i = 0; i < width * height; i++) {
     const black = i < paintPixels;
@@ -22,7 +24,7 @@ function makePng(width, height, r, g, b, paintPixels = 0) {
   return PNG.sync.write(png);
 }
 
-function project(t, files) {
+function project(t: TestContext, files: Record<string, string | Buffer>) {
   const cwd = mkdtempSync(join(tmpdir(), 'mw-snap-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   for (const [name, content] of Object.entries(files)) {
@@ -32,7 +34,7 @@ function project(t, files) {
   }
   return {
     cwd,
-    run(...args) {
+    run(...args: string[]): SpawnSyncReturns<string> {
       const res = spawnSync(process.execPath, [runner, ...args], {
         cwd,
         encoding: 'utf8',
@@ -91,7 +93,7 @@ test('updateSnapshots=none does not write missing snapshot or attach expected', 
   assert.equal(existsSync(join(p.cwd, 'a.spec.js-snapshots/snap.txt')), false);
   const line = res.stdout.split('\n').find(l => l.startsWith('ATTACH:'));
   assert.ok(line, res.stdout);
-  const attachments = JSON.parse(line.slice(7));
+  const attachments: Array<{ name: string }> = JSON.parse(line.slice(7));
   assert.deepEqual(attachments.map(a => a.name), ['snap-actual.txt']);
   assert.match(res.stdout, /A snapshot doesn't exist at .*snap\.txt\./);
   assert.doesNotMatch(res.stdout, /writing actual/);

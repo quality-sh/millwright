@@ -1246,7 +1246,7 @@ test('failed setup project still runs teardown under max failures', (t) => {
   );
 });
 
-test('output retention is bounded without losing the next test and line retries expand the total', (t) => {
+test('output retention is bounded without losing the next test and line retries keep the total', (t) => {
   const p = project(t);
   p.write(
     'a.spec.ts',
@@ -1257,8 +1257,8 @@ test('output retention is bounded without losing the next test and line retries 
     PLAYWRIGHT_JSON_OUTPUT_NAME: 'result.json',
   });
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /\[2\/3\].*retry #1/);
-  assert.match(r.stdout, /\[3\/3\]/);
+  assert.match(r.stdout, /\[2\/2\] \(retries\).*retry #1/);
+  assert.match(r.stdout, /\[3\/2\]/);
   const report = JSON.parse(p.read('result.json'));
   assert.deepEqual(report.suites[0].specs[0].tests[0].results[0].stdout, []);
   assert.deepEqual(report.suites[0].specs[1].tests[0].results[0].stdout, [{ text: 'next\n' }]);

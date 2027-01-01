@@ -27,16 +27,27 @@ import { Artifacts, Fixtures, Scope, fixtureScope, prepareFixtures, workerProfil
 import { prepareDiscovery, finish, defaults, lastRun, reporterPlan, workerPlan, type Case, type Plan } from './plan.ts';
 
 export type Attempt = { id: Identity; entry: string; test: Case; next: number; selected?: number[] };
+export type SerializedError = {
+  prefix?: string;
+  message: string;
+  stack?: string;
+  location?: { file: string; line: number; column: number };
+  snippet?: string;
+  cause?: SerializedError;
+};
+function serializeError(error: Error, depth = 0): SerializedError {
+  const cause = depth < 8 && error.cause instanceof Error ? serializeError(error.cause, depth + 1) : undefined;
+  return {
+    prefix: error.name ? error.name + ': ' : '',
+    message: String(error.message),
+    stack: error.stack,
+    cause,
+  };
+}
 export type Outcome = {
   status: Status;
   expectedStatus: Status;
-  errors: {
-    prefix?: string;
-    message: string;
-    stack?: string;
-    location?: { file: string; line: number; column: number };
-    snippet?: string;
-  }[];
+  errors: SerializedError[];
   attachments: Attachment[];
   noRetry?: boolean;
   blocked?: number[];
@@ -324,11 +335,7 @@ class Slot {
       bodyEnd,
       interval,
       expectedStatus: info.expectedStatus,
-      errors: info.errors.map(({ name, message, stack }) => ({
-        prefix: name ? name + ': ' : '',
-        message: String(message),
-        stack,
-      })),
+      errors: info.errors.map(serializeError),
       annotations: info.annotations,
       attachments: info.attachments,
       noRetry: info.noRetry,

@@ -7,7 +7,7 @@ import { parentPort } from 'node:worker_threads';
 import { mkdirSync, lstatSync } from 'node:fs';
 import { copyFile } from 'node:fs/promises';
 import { expect } from './expect.ts';
-import { dirname, resolve, sep, parse, relative, isAbsolute, join } from 'node:path';
+import { dirname, extname, resolve, sep, parse, relative, isAbsolute, join } from 'node:path';
 import type { BrowserContextOptions, LaunchOptions } from 'playwright-core';
 
 export type Values = Record<string, unknown>;
@@ -393,26 +393,43 @@ export class ActiveTest {
       (frame.attachments ??= []).push(item);
     }
   }
-  async attach(name: string, data: { path?: string; body?: string | Buffer; contentType?: string }) {
+  async attach(name: string, data?: { path?: string; body?: string | Buffer; contentType?: string }) {
+    if (typeof name !== 'string') throw Error('"name" should be string.');
     return step(`Attach "${name}"`, 'attach', () => this.store(name, data), tracking() ? caller() : undefined);
   }
-  private async store(name: string, data: { path?: string; body?: string | Buffer; contentType?: string }) {
-    const { body, contentType } = data;
-    if (data.path) {
-      const path = this.outputPath('attachments', `${this.copies++}-${name.replace(/\W/g, '-')}`);
-      await copyFile(data.path, path);
-      this.addAttachment({ name, path, contentType: contentType ?? 'application/octet-stream' });
-    } else if (body !== undefined) {
-      const type = typeof body === 'string' ? 'text/plain' : 'application/octet-stream';
-      this.addAttachment({
-        name,
-        body: typeof body === 'string' ? Buffer.from(body) : body,
-        contentType: contentType ?? type,
-      });
-    } else {
-      throw Error('Attachment requires path or body');
-    }
+  private async storePath(name: string, srcPath: string, contentType?: string) {
+    const slug = safeName(name).slice(0, 40);
+    const path = this.outputPath('attachments', `${slug}-${this.copies++}${extname(srcPath)}`);
+    await copyFile(srcPath, path);
+    this.addAttachment({ name, path, contentType: contentType ?? attachmentMime(srcPath) });
   }
+  private storeBody(name: string, body: string | Buffer, contentType?: string) {
+    const type = typeof body === 'string' ? 'text/plain' : 'application/octet-stream';
+    this.addAttachment({
+      name,
+      body: typeof body === 'string' ? Buffer.from(body) : body,
+      contentType: contentType ?? type,
+    });
+  }
+  private async store(name: string, data?: { path?: string; body?: string | Buffer; contentType?: string }) {
+    const hasPath = data?.path !== undefined;
+    const hasBody = data?.body !== undefined;
+    if (hasPath && hasBody) throw Error('Exactly one of "path" and "body" must be specified');
+    if (hasPath) return this.storePath(name, data!.path!, data?.contentType);
+    if (hasBody) return this.storeBody(name, data!.body!, data?.contentType);
+    this.addAttachment({ name, contentType: data?.contentType ?? 'text/plain' });
+  }
+}
+const mimeTypes: Record<string, string> = {
+  '.txt': 'text/plain', '.log': 'text/plain', '.md': 'text/markdown', '.csv': 'text/csv',
+  '.html': 'text/html', '.htm': 'text/html', '.css': 'text/css', '.js': 'text/javascript',
+  '.mjs': 'text/javascript', '.json': 'application/json', '.xml': 'application/xml',
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+  '.webp': 'image/webp', '.svg': 'image/svg+xml', '.zip': 'application/zip',
+  '.webm': 'video/webm', '.mp4': 'video/mp4', '.pdf': 'application/pdf',
+};
+function attachmentMime(filePath: string) {
+  return mimeTypes[extname(filePath).toLowerCase()] ?? 'application/octet-stream';
 }
 export const active = new AsyncLocalStorage<ActiveTest>();
 type Frame = { id: number; titles: string[]; parent?: Frame; error?: unknown; attachment?: number; attachments?: Attachment[] };
