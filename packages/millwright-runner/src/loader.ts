@@ -431,8 +431,10 @@ function attributes(url: string, input?: Record<string, string | undefined>) {
 }
 function catalogSource(file: string, required: boolean) {
   const local = localSource(file);
-  if (!local && file.endsWith('.js') && collection.getStore()?.file === file && modulePackage(file) && commonJS(file))
+  if (required && !local && file.endsWith('.js') && modulePackage(file)) {
+    nativeSources.add(file);
     return { format: 'commonjs', source: readFileSync(file, 'utf8'), shortCircuit: true };
+  }
   if (required && local?.format === 'module' && requiredSource(file, local.source)) {
     nativeSources.add(file);
     return { ...local, format: 'commonjs', source: compileBindings(file, parseSource(file)) };
@@ -573,10 +575,11 @@ export function install() {
     },
   });
 }
-function commonJS(file: string) {
+function commonJS(file: string, required: boolean) {
   if (!file.endsWith('.js')) {
     return file.endsWith('.cjs');
   }
+  if (!required && modulePackage(file)) return false;
   const text = readFileSync(file, 'utf8');
   const parsed = syntax(text);
   if (parsed?.esm) {
@@ -589,10 +592,7 @@ function commonJS(file: string) {
       return false;
     }
   }
-  if (parsed?.require) {
-    return true;
-  }
-  return !modulePackage(file);
+  return true;
 }
 function compileCommonJS(file: string) {
   const text = readFileSync(file, 'utf8');
@@ -630,7 +630,7 @@ export class CommonJS {
         }
         const path = source(resolve(dirname(file), name)) ?? local.resolve(name);
         track(file, path, name);
-        if (path.includes('/node_modules/') || !commonJS(path)) {
+        if (path.includes('/node_modules/') || !commonJS(path, true)) {
           return local(path);
         }
         return this.load(path, mod);
@@ -696,7 +696,7 @@ export async function collect(file: string, worker: number, modules: CommonJS | 
   await collection.run({ file, suites: [root], specs }, async () => {
     if (nativeEntry(file)) {
       createRequire(file)(file);
-    } else if (modules && commonJS(file)) {
+    } else if (modules && commonJS(file, false)) {
       modules.load(file);
     } else {
       await import(url.href);

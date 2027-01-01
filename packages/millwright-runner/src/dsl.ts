@@ -360,6 +360,7 @@ export class ActiveTest {
       );
     }
   }
+  // @provenance rule: rule_mw_after_each_skip
   record(e: unknown) {
     if (e instanceof HookFailure || e instanceof Interrupted) return;
     if (e instanceof Skip) {

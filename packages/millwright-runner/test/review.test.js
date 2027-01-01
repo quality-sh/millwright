@@ -1702,16 +1702,74 @@ test('a destructured require binding owns resolve calls', t => {
   assert.equal(r.results.length,1);
 });
 
-test('resolving a test file does not import it during collection', t => {
+function compareResolvedEntry(p) {
+  const args = ['--reporter=json','--workers=1'];
+  const stock = spawnSync(process.execPath,[fileURLToPath(import.meta.resolve('@playwright/test/cli')),'test',...args],
+    {cwd:p.cwd,encoding:'utf8',timeout:20000});
+  assert.ifError(stock.error);
+  assert.ok(stock.stdout,stock.stderr);
+  const expected = read(stock.stdout);
+  const actual = p.run(...args);
+  assert.equal(actual.code,stock.status,JSON.stringify(actual.errors));
+  const diagnostics = report=>report.errors.map(({message,location})=>({message,location}));
+  assert.deepEqual(diagnostics(actual),diagnostics(expected));
+  if (stock.status === 0) {
+    assert.deepEqual(actual.results.map(r=>[r.title,r.status]),[['case','passed'],['other','passed']]);
+  } else {
+    assert.match(expected.errors[0].message,/should not import test file/);
+    assert.deepEqual(actual.results,[]);
+  }
+}
+
+test('resolving a test file follows stock collection on the current Node version', t => {
   const p = project(t, {
     'package.json':'{}',
     'case.spec.ts':`import {test,expect} from '@playwright/test';
-      const file=require.resolve('./other.spec');test('case',()=>expect(file).toMatch(/other\\.spec\\.ts$/));`,
-    'other.spec.ts':`import {test} from '@playwright/test';test('other',()=>{});`,
+      global.resolving=true;
+      expect(require.resolve('./other.spec')).toBe(require('node:path').join(__dirname,'other.spec.ts'));
+      global.resolving=false;
+      test('case',()=>{});`,
+    'other.spec.ts':`import {test} from '@playwright/test';
+      if(global.resolving)throw Error('executed during resolution');test('other',()=>{});`,
   });
-  const r = p.run('--reporter=json','--workers=1');
-  assert.equal(r.code,0,JSON.stringify(r.errors));
-  assert.equal(r.results.length,2);
+  compareResolvedEntry(p);
+});
+
+test('CommonJS resolution through a helper follows stock collection', t => {
+  const p = project(t, {
+    'case.spec.cjs':`const {test,expect}=require('@playwright/test');
+      global.resolving=true;
+      expect(require('./helper.cjs')).toBe(require('node:path').join(__dirname,'other.spec.cjs'));
+      global.resolving=false;
+      test('case',()=>{});`,
+    'helper.cjs':`module.exports=require.resolve('./other.spec.cjs');`,
+    'other.spec.cjs':`if(global.resolving)throw Error('executed during resolution');
+      require('@playwright/test').test('other',()=>{});`,
+  });
+  compareResolvedEntry(p);
+});
+
+test('a JavaScript entry in a module package cannot use implicit require', t => {
+  const p = project(t, {
+    'case.spec.js':`const {test}=require('@playwright/test');test('case',()=>{});`,
+  });
+  const r = p.run('--reporter=json');
+  assert.equal(r.code,1);
+  assert.match(r.errors[0].message,/require is not defined in ES module scope/);
+  assert.deepEqual(r.results,[]);
+});
+
+test('a required JavaScript helper in a module package has worker-local CommonJS state', t => {
+  const p = project(t, {
+    'helper.js':`const path=require('node:path');let n=0;
+      module.exports=()=>[path.basename(__filename),++n];`,
+    'case.spec.cjs':`const {test,expect}=require('@playwright/test');
+      const next=require('./helper');
+      for(const title of ['a','b'])test(title,()=>expect(next()).toEqual(['helper.js',1]));`,
+  });
+  const r = p.run('--reporter=json','--fully-parallel','--workers=2');
+  assert.equal(r.code,0,JSON.stringify([r.errors,r.results]));
+  assert.equal(new Set(r.results.map(x=>x.workerIndex)).size,2);
 });
 
 test('native ESM configuration has no implicit require.resolve', t => {
@@ -2979,6 +3037,8 @@ test('an afterEach exit is reported once and prevents the following hook', t => 
   assert.deepEqual(r.results[0].errors,[{message:'worker process exited unexpectedly (code=17, signal=null)'}]);
 });
 
+// @provenance verification: examples
+// @provenance rule: rule_mw_after_each_skip
 test('after hooks retain explicit skips and report subsequent fixture errors separately', t => {
   const p = project(t, {
     'case.spec.ts': `import {test as base} from '@playwright/test';

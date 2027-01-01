@@ -1163,6 +1163,7 @@ test('rejected route fails its attempt instead of hanging the navigation', (t) =
 
 test('only-changed follows local CJS helpers, dependencies and teardown with a separate ref argument', (t) => {
   const p = project(t);
+  p.write('package.json','{"type":"commonjs"}');
   p.write(
     'playwright.config.cjs',
     `module.exports={projects:[{name:'prep',testMatch:'prep.js',teardown:'clean'},{name:'clean',testMatch:'clean.js'},{name:'main',dependencies:['prep']}]}`,
