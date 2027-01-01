@@ -60,12 +60,13 @@ test('default updateSnapshots=missing writes multiple missing snapshots in one a
       });
     `,
   });
-  const res = p.run();
+  const res = p.run('--reporter=list');
   assert.equal(res.status, 1, res.stdout + res.stderr);
   assert.equal(readFileSync(join(p.cwd, 'a.spec.js-snapshots/first.txt'), 'utf8'), 'one');
   assert.equal(readFileSync(join(p.cwd, 'a.spec.js-snapshots/second.txt'), 'utf8'), 'two');
   assert.match(res.stdout, /A snapshot doesn't exist at .*first\.txt, writing actual\./);
   assert.match(res.stdout, /A snapshot doesn't exist at .*second\.txt, writing actual\./);
+  assert.match(res.stdout, /a\.spec\.js:5:/);
   const attempts = res.stdout.split('\n').filter(l => l.startsWith('ATT#'));
   assert.equal(attempts.length, 1, attempts.join('\n'));
   assert.deepEqual(JSON.parse(attempts[0].slice(6)), [

@@ -287,7 +287,9 @@ function handleMissing(paths: ResolvedPaths, actual: string | Buffer) {
   }
   if (paths.updateSnapshots === 'missing') {
     test.noRetry = true;
-    test.record(new Error(message));
+    const error = new Error(message);
+    Error.captureStackTrace(error, matchSnapshot);
+    test.record(error);
     return { pass: true, message: () => '' };
   }
   return { pass: false, message: () => message };

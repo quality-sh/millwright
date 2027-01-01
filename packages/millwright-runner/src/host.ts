@@ -26,6 +26,8 @@ import { registerTestIds } from './test-ids.ts';
 import { Artifacts, Fixtures, Scope, fixtureScope, prepareFixtures, workerProfiles } from './fixtures.ts';
 import { prepareDiscovery, finish, defaults, lastRun, reporterPlan, workerPlan, type Case, type Plan } from './plan.ts';
 
+if (Error.stackTraceLimit < 15) Error.stackTraceLimit = 15;
+
 export type Attempt = { id: Identity; entry: string; test: Case; next: number; selected?: number[] };
 export type SerializedError = {
   prefix?: string;
