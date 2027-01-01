@@ -102,7 +102,7 @@ jobs:
           npm test
           python3 -B -m unittest discover -s test -p '*_test.py'
       - run: env -u CHROME_BIN npm run test:conformance
-      - run: node --test packages/millwright/cli.test.mjs
+      - run: node --test packages/millwright/cli.test.js
       - run: npm run stage:npm-binary
       - run: node packages/millwright/smoke.mjs
 

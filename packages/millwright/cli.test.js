@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -60,4 +60,49 @@ test('the runner receives the coordinator prefix, user cache and only pre-separa
   const result = invoke('test', '--coordinator', 'https://example.org/team/api', '--list', '--headed', '--no-asset-cache', '--', '--adaptive');
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /Total: 1 test/);
+});
+
+// @provenance verification: examples
+// @provenance rule: rule_mw_proxy_opt_in
+test('a Playwright baseURL alone never starts the asset proxy', t => {
+  const { cwd, env, invoke } = fixture(t);
+  for (const key of ['CHROME_BIN', 'MW_ASSET_CACHE', 'MW_ASSET_PROXY', 'MW_PROXY_BINARY', 'MW_NO_ASSET_CACHE', 'MW_PACK_RENDERERS']) delete env[key];
+  const calls = join(cwd, 'proxy-calls');
+  writeFileSync(join(cwd, 'mw-asset-proxy'), '#!/bin/sh\necho "$@" >> proxy-calls\nexit 1\n', { mode: 0o755 });
+  writeFileSync(join(cwd, 'playwright.config.mjs'), `export default {use:{baseURL:'https://example.test'}};`);
+  writeFileSync(join(cwd, 'network.spec.mjs'), `import {test,expect} from '@playwright/test';
+    import {createServer} from 'node:http';
+    import {createHash} from 'node:crypto';
+    import {once} from 'node:events';
+    test('websocket',async ({page,baseURL})=>{
+      expect(baseURL).toBe('https://example.test');
+      const server = createServer();
+      server.on('upgrade', (request, socket) => {
+        const accept = createHash('sha1').update(request.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+        socket.end(['HTTP/1.1 101 Switching Protocols','Upgrade: websocket','Connection: Upgrade',
+          'Sec-WebSocket-Accept: ' + accept,'',''].join('\\r\\n'));
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      try {
+        const opened = await page.evaluate(port => new Promise(resolve => {
+          const socket = new WebSocket('ws://127.0.0.1:' + port);
+          socket.onopen = () => resolve(true);
+          socket.onerror = () => resolve(false);
+        }), server.address().port);
+        expect(opened).toBe(true);
+      } finally {
+        server.close();
+      }
+    });`);
+  const ordinary = invoke('test');
+  assert.equal(ordinary.status, 0, ordinary.stderr + ordinary.stdout);
+  assert.equal(existsSync(calls), false);
+  const caching = invoke('test', '--asset-cache');
+  assert.equal(caching.status, 1, caching.stderr + caching.stdout);
+  assert.match(caching.stderr + caching.stdout, /Proxy exited/);
+  assert.equal(readFileSync(calls, 'utf8').trim(), '--asset-cache --sut-origin=https://example.test');
+  env.MW_SUT_ORIGIN = 'https://explicit.test';
+  assert.equal(invoke('test').status, 1);
+  assert.equal(readFileSync(calls, 'utf8').trim().split('\n').at(-1), '--asset-cache --sut-origin=https://explicit.test');
 });

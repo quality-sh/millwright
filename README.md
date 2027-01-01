@@ -40,8 +40,13 @@ The [full-stack runs](https://github.com/quality-sh/millwright/actions/workflows
 | `--adaptive` | Lets the Rust scheduler adjust the number of active workers. |
 | `--coordinator <url>` | Gets work from a shared coordinator. Start the service with `npx millwright coord --bind=127.0.0.1:8080`. |
 | `--no-lazy-paint` | Keeps Chromium's frame scheduling even if the environment requests experimental lazy paint. |
-| `--no-asset-cache` | Disables the asset cache. |
+| `--asset-cache` | Enables the experimental asset proxy for a single `baseURL` origin. The proxy does not support WebSocket upgrades. |
+| `--no-asset-cache` | Disables caching even when requested by the environment. Packed renderers still use the proxy for routing. |
 | `--fast-headless` | Disables image decoding in headless Chromium. |
+
+Ordinary runs use Playwright's network settings. A `baseURL` alone does not
+enable the proxy. Setting `MW_ASSET_CACHE=1`, `MW_ASSET_PROXY`, `MW_PROXY_BINARY`
+or `MW_SUT_ORIGIN` explicitly selects asset-cache mode.
 
 Millwright sends `--ui`, `--debug`, `--watch`, `--pause`, `show-report`, and `merge-reports` directly to Playwright.
 
@@ -53,7 +58,7 @@ npm run build
 npm run build:rust
 npx playwright install chromium-headless-shell
 npm run test:conformance
-node --test packages/millwright/cli.test.mjs
+node --test packages/millwright/cli.test.js
 cargo test --release
 ```
 
