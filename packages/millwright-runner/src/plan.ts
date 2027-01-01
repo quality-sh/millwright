@@ -669,7 +669,9 @@ async function configure() {
   configurePaths(v.tsconfig);
   const { file, root } = configLocation();
   const loaded = file ? await loadConfig(file) : {};
-  const config = browserConfig(loaded?.default ?? loaded);
+  if (file && (!loaded || typeof loaded !== 'object'))
+    throw new ConfigurationError(`${relative(process.cwd(), file)}: Configuration file must export a single object`);
+  const config = browserConfig(loaded);
   if (file) validateTimeouts(file, config);
   if (v['fast-headless']) {
     process.env.MILLWRIGHT_FAST_HEADLESS = '1';

@@ -174,9 +174,14 @@ const compiled = new Map<string, ReturnType<typeof transform>>();
 const loadedSources = new Set<string>();
 const nativeSources = new Set<string>();
 export async function loadConfig(file: string) {
-  const config = await import(pathToFileURL(file).href);
-  nativeSources.add(realpathSync(file));
-  return config.default;
+  const namespace = await import(pathToFileURL(file).href);
+  const path = realpathSync(file);
+  nativeSources.add(path);
+  const format = compiled.get(path)?.format;
+  const common = format ? format === 'commonjs' : commonPathBindings(path);
+  const config = common ? namespace.default : namespace;
+  if (config && typeof config === 'object' && 'default' in config) return config.default;
+  return !common && commonPathBindings(path) ? { ...config } : config;
 }
 function typeOnly(ts: typeof import('typescript'), node: import('typescript').ImportDeclaration | import('typescript').ExportDeclaration) {
   const clause = ts.isImportDeclaration(node) ? node.importClause : node;
