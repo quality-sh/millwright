@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { flags } from './flags.ts';
+import { contextDefaults } from './defaults.ts';
 import { chromium, type LaunchOptions } from 'playwright-core';
 import { createServer } from 'node:http';
 import { connect } from 'node:net';
@@ -11,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { MessagePort } from 'node:worker_threads';
 import { checkOptions } from './isolation.ts';
+import { browserLifetime } from './browser-events.ts';
 const env = process.env;
 export const packed = flags.includes('--pack-renderers') || env.MW_PACK_RENDERERS === '1';
 export function numeric(name: string, fallback: number) {
@@ -37,6 +39,7 @@ async function gateway(options: Options, forget: () => void) {
     handleSIGTERM: false,
     handleSIGHUP: false,
   });
+  const stop = browserLifetime(server);
   const upstream = new URL(server.wsEndpoint());
   const front = createServer((_, res) => res.writeHead(404).end());
   const path = '/' + (options.wsPath ?? upstream.pathname).replace(/^\/+/, '');
@@ -88,10 +91,10 @@ async function gateway(options: Options, forget: () => void) {
       throw Error('Missing gateway');
     }
     endpoint = `ws://127.0.0.1:${addr.port}${path}`;
-    return { server, endpoint };
+    return { server, endpoint, stop };
   } catch (e) {
     front.close();
-    await server.kill().catch(() => {});
+    await stop('startup-error').catch(() => {});
     throw e;
   }
 }
@@ -191,6 +194,7 @@ export async function launchProfile(options: LaunchOptions, pin: string, headers
   try {
     const context = await chromium.launchPersistentContext(join(dir, 'profile'), {
       ...launch,
+      ...contextDefaults,
       args: [...launch.args, `--disk-cache-dir=${join(dir, 'cache')}`, '--enable-automation'],
       extraHTTPHeaders: headers,
       handleSIGINT: false,
@@ -206,8 +210,9 @@ export async function launchProfile(options: LaunchOptions, pin: string, headers
     throw error;
   }
 }
+type Root = { ready: ReturnType<typeof gateway>; clients: Set<MessagePort> };
 export class Supervisor {
-  roots = new Map<string, ReturnType<typeof gateway>>();
+  roots = new Map<string, Root>();
   proxy?: Promise<ProxyInfo>;
   closed = false;
   async start() {
@@ -222,13 +227,30 @@ export class Supervisor {
     proxy.child.once('exit', () => {
       this.proxy = undefined;
       for (const root of this.roots.values()) {
-        void root.then((r) => r.server.kill()).catch(() => {});
+        void root.ready.then((r) => r.stop('proxy-exit')).catch(() => {});
       }
       this.roots.clear();
     });
     return proxy;
   }
+  // @provenance rule: rule_mw_pool_flight
+  private reserve(id: string, options: Options, port: MessagePort, proxy?: ProxyInfo) {
+    let root = this.roots.get(id);
+    const forget = () => {
+      if (this.roots.get(id) === root) this.roots.delete(id);
+    };
+    if (!root) {
+      root = { ready: gateway(prepare(options, proxy), forget), clients: new Set() };
+      this.roots.set(id, root);
+      root.ready.catch(forget);
+    }
+    root.clients.add(port);
+    return { ...root, forget };
+  }
   async serve({ key, options, port }: Launch) {
+    let abandoned = false;
+    const abandon = () => { abandoned = true; };
+    port.once('close', abandon);
     try {
       if (env.MW_ASSET_PROXY || packed) {
         this.proxy ??= this.start()
@@ -244,28 +266,27 @@ export class Supervisor {
           });
       }
       const proxy = await this.proxy;
+      if (abandoned) return;
       if (this.closed) {
         throw Error('Supervisor closed');
       }
-      const id = key ?? crypto.randomUUID();
-      let root = this.roots.get(id);
-      const forget = () => {
-        if (this.roots.get(id) === root) this.roots.delete(id);
-      };
-      if (!root) {
-        root = gateway(prepare(options, proxy), forget);
-        this.roots.set(id, root);
-        root.catch(forget);
-      }
-      const { endpoint, server } = await root;
-      const origins = packed ? proxy?.origins?.map((origin) => `${origin}#${proxy.pin ?? ''}`) : undefined;
-      port.postMessage({ endpoint, origins });
-      port.once('message', async () => {
-        forget();
-        await server.kill().catch(() => {});
+      const { clients, ready, forget } = this.reserve(key ?? crypto.randomUUID(), options, port, proxy);
+      const { endpoint, stop } = await ready;
+      port.off('close', abandon);
+      const release = async () => {
+        if (!clients.delete(port)) return;
+        if (!clients.size) {
+          forget();
+          await stop('last-client').catch(() => {});
+        }
         port.postMessage('closed');
         port.close();
-      });
+      };
+      if (abandoned) return release();
+      port.once('close', release);
+      port.once('message', release);
+      const origins = packed ? proxy?.origins?.map((origin) => `${origin}#${proxy.pin ?? ''}`) : undefined;
+      port.postMessage({ endpoint, origins });
       port.unref();
     } catch (error) {
       port.postMessage({ error });
@@ -274,7 +295,7 @@ export class Supervisor {
   }
   async close() {
     this.closed = true;
-    await Promise.allSettled([...this.roots.values()].map(async (root) => (await root).server.kill()));
+    await Promise.allSettled([...this.roots.values()].map(async (root) => (await root.ready).stop('shutdown')));
     const proxy = await this.proxy?.catch(() => undefined);
     if (!proxy) {
       return;

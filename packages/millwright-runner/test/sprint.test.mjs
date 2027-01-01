@@ -4,7 +4,6 @@ import { EventEmitter, once } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { crc32, inflateRawSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { setImmediate as tick } from 'node:timers/promises';
@@ -12,7 +11,7 @@ import { ActiveTest, active, step, stepContext } from '../src/dsl.ts';
 import { Artifacts, Scope } from '../src/fixtures.ts';
 import { observe, protect } from '../src/isolation.ts';
 import { Zip } from '../src/zip.ts';
-import { read } from './read.mjs';
+import { entries, read } from './read.mjs';
 
 function project(t, body = '', config = '{}') {
   mkdirSync('evidence', { recursive: true });
@@ -20,6 +19,7 @@ function project(t, body = '', config = '{}') {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = (name) => resolve(dir, name);
   const write = (name, text) => writeFileSync(path(name), text);
+  write('package.json', '{"type":"module"}');
   write('a.spec.ts', `import {test, expect} from '@playwright/test';\n${body || "test('a',()=>{})"}`);
   write('playwright.config.ts', `export default ${config}`);
   const args = [resolve('src/runner.ts'), '--reporter=json'];
@@ -56,26 +56,6 @@ function context(tracing = {}) {
     screenshot: async () => Buffer.from('png'),
   };
   return { ctx, page };
-}
-function entries(path) {
-  const b = readFileSync(path),
-    files = new Map();
-  let i = 0;
-  while (b.readUInt32LE(i) === 0x04034b50) {
-    const start = i + 30 + b.readUInt16LE(i + 26),
-      data = start + b.readUInt16LE(i + 28);
-    const name = b.toString('utf8', i + 30, start),
-      bytes = b.subarray(data, data + b.readUInt32LE(i + 18));
-    const body = b.readUInt16LE(i + 8) === 8 ? inflateRawSync(bytes) : bytes;
-    assert.equal(crc32(body), b.readUInt32LE(i + 14));
-    assert.ok(!files.has(name));
-    files.set(name, body);
-    i = data + bytes.length;
-  }
-  assert.equal(b.readUInt32LE(i), 0x02014b50);
-  assert.equal(b.readUInt16LE(b.length - 12), files.size);
-  assert.equal(b.readUInt32LE(b.length - 6), i);
-  return files;
 }
 // @provenance verifies: rule_mw_virtual_artifact_scoping
 test('Zip.merge deduplicates resources and rejects malformed trace archives', (t) => {
@@ -273,14 +253,140 @@ test('inactive main deadline stays cleared after independent hook', async (t) =>
   clearTimeout(info.timer);
   assert.equal(info.timer, undefined);
 });
-test('beforeAll slow survives nested fixture budgets', (t) => {
-  const p = project(t, `test.beforeAll(()=>test.slow());test('slow',({},i)=>expect(i.timeout).toBe(3000))`);
+test('beforeAll slow applies to the hook without changing the body timeout', (t) => {
+  const p = project(t, `test.beforeAll(()=>test.slow());test('slow',({},i)=>expect(i.timeout).toBe(1000))`);
   assert.equal(p.run('--timeout=1000').code, 0);
 });
+test('suite hook deadlines do not replace the timeout visible through testInfo', t => {
+  const p = project(t, `
+    test.describe.configure({timeout:600});
+    test.beforeAll(({},info)=>{
+      expect(info.timeout).toBe(600);
+      test.setTimeout(250);
+      expect(info.timeout).toBe(600);
+    });
+    test('body',({},info)=>expect(info.timeout).toBe(600));
+    test.afterAll(({},info)=>expect(info.timeout).toBe(600));`, '{timeout:200}');
+  const r = p.run();
+  assert.equal(r.code,0,JSON.stringify(r.results));
+});
+test('toPass uses the active hook deadline while testInfo exposes the test timeout', t => {
+  const p = project(t, `
+    test.describe.configure({timeout:100});
+    test.beforeAll(async({},info)=>{
+      expect(info.timeout).toBe(100);
+      let n=0;
+      await expect(()=>expect(++n).toBe(2)).toPass({intervals:[300]});
+    });
+    test('body',()=>{});`, '{timeout:1500}');
+  const r = p.run();
+  assert.equal(r.code,0,JSON.stringify(r.results));
+});
+test('toPass reserves the last 250ms of the active hook even with a longer matcher timeout', t => {
+  const p = project(t, `
+    test.describe.configure({timeout:500});
+    test.beforeAll(async()=>{
+      let n=0;
+      await expect(()=>expect(++n).toBe(2)).toPass({timeout:3000,intervals:[850]});
+    });
+    test('body',()=>{});`, '{timeout:1000}');
+  const r = p.run();
+  assert.equal(r.code,1);
+  assert.equal(r.results[0].status,'failed');
+  assert.match(r.results[0].error.message,/Received: +1/);
+});
+test('a non-enumerable toPass property does not override the built-in deadline', t => {
+  const p = project(t, `
+    const x=expect.extend(Object.defineProperty({},'toPass',{value(){throw Error('wrong matcher')}}));
+    test.beforeAll(async()=>{
+      let n=0;
+      await x(()=>expect(++n).toBe(2)).toPass({intervals:[850]});
+    });
+    test('body',()=>{});`, '{timeout:1000}');
+  const r = p.run();
+  assert.equal(r.code,1);
+  assert.equal(r.results[0].status,'failed');
+  assert.match(r.results[0].error.message,/Received: +1/);
+});
+test('custom toPass matchers receive function subjects and original options unchanged', t => {
+  const p = project(t, `
+    import {mergeExpects} from '@playwright/test';
+    const options={marker:42};
+    const x=expect.extend({toPass(fn,o){
+      return {pass:o===options && fn()===42,message:()=>'missing marker'};
+    }});
+    test('custom',async()=>{
+      await x(()=>42).toPass(options);
+      await mergeExpects(x).configure({soft:true})(()=>42).toPass(options);
+    });`);
+  const r = p.run();
+  assert.equal(r.code,0,JSON.stringify(r.results));
+});
+test('worker fixture and separately timed fixture keep their setup budgets for teardown', t => {
+  for (const flags of ["scope:'worker'",'timeout:300']) {
+    const p = project(t, `
+      const local=test.extend({item:[async({},use)=>{
+        test.setTimeout(100);
+        await use(1);
+        await new Promise(()=>{});
+      },{${flags}}]});
+      local.describe.configure({timeout:600});
+      local('case',({item})=>{});`, '{timeout:200}');
+    const r = p.run();
+    assert.equal(r.code,1);
+    const worker = flags.startsWith('scope');
+    assert.equal(r.results[0].status,worker?'passed':'timedOut');
+    const [error] = worker ? r.errors : r.results[0].errors;
+    assert.match(error.message,/Fixture "item" timeout of 100ms exceeded during teardown\./);
+  }
+});
+test('a failed suite hook keeps its error ahead of fixture cleanup failures', t => {
+  const p = project(t, `
+    const local=test.extend({
+      item:async({},use)=>{await use(1);throw Error('fixture teardown')},
+      other:async({},use)=>{await use(2);throw Error('other teardown')},
+    });
+    local.beforeAll(({item,other})=>{throw Error('hook error')});
+    local('first',()=>{});
+    local('next',()=>{});`);
+  const r = p.run('--workers=1');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results.map(a=>[a.status,a.workerIndex]),[['failed',0],['skipped',-1]]);
+  assert.deepEqual(r.results[0].errors.map(e=>e.message),['hook error','other teardown','fixture teardown']);
+});
+test('suite fixture teardown uses the hook or fixture deadline that owns it', t => {
+  const p = project(t, `
+    const local=test.extend({
+      shared:async({},use)=>{await use(1);await new Promise(()=>{})},
+      timed:[async({},use)=>{await use(1);test.setTimeout(200);await new Promise(()=>{})},{timeout:500}],
+    });
+    local.describe('shared',()=>{
+      local.beforeAll(({shared})=>test.setTimeout(300));
+      local('first',()=>{});
+    });
+    local.describe('timed',()=>{
+      local.beforeAll(({timed})=>{});
+      local('second',()=>{});
+    });`, '{timeout:150}');
+  const r = p.run('--workers=1');
+  assert.equal(r.code,1);
+  assert.deepEqual(r.results.map(a=>a.errors.map(e=>e.message)),[
+    ['"beforeAll" hook timeout of 300ms exceeded.'],
+    ['Fixture "timed" timeout of 200ms exceeded during teardown.'],
+  ]);
+});
+test('slow in afterEach triples the active teardown timeout', t => {
+  const p = project(t, `test.afterEach(()=>{test.slow();return new Promise(()=>{})});
+    test('case',()=>test.setTimeout(50));`);
+  const r = p.run('--timeout=300');
+  assert.equal(r.results[0].status,'timedOut');
+  assert.deepEqual(r.results[0].errors,[{message:'Test timeout of 900ms exceeded while running "afterEach" hook.'}]);
+});
+
 test('zero test timeout leaves teardown unlimited', async (t) => {
   const { info } = project(t);
   const scope = new Scope();
-  info.teardownEnd = 1;
+  await info.beginTeardown().run(async () => {}, () => 'unexpected timeout');
   scope.cleanup.push({ name: 'zero', dispose: () => new Promise((r) => setTimeout(r, 20)) });
   await scope.close(info);
   assert.deepEqual(info.errors, []);

@@ -192,9 +192,13 @@ impl Proxy {
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(120))
-            .build()
-            .map_err(Fault::internal)?;
+            .timeout(Duration::from_secs(120));
+        let client = if origin.scheme() == "http" {
+            client.pool_idle_timeout(Duration::from_secs(4))
+        } else {
+            client
+        };
+        let client = client.build().map_err(Fault::internal)?;
         let state = Arc::new(Shared {
             origin,
             port,
@@ -851,6 +855,90 @@ mod tests {
         candidate, fixture, forward, safe_response, Body, CacheMode, Digest, HashMap, HeaderMap,
         Method, Proxy, Request, Sha256, State, StatusCode,
     };
+    async fn read_request(socket: &mut tokio::net::TcpStream, start: &[u8], end: &[u8]) {
+        use tokio::io::AsyncReadExt;
+        let mut buf = [0; 4096];
+        let mut len = 0;
+        while !buf[..len].ends_with(end) {
+            let n = socket.read(&mut buf[len..]).await.unwrap();
+            assert_ne!(n, 0);
+            len += n;
+        }
+        assert!(buf[..len].starts_with(start));
+    }
+
+    async fn streamed_put(idle_ms: u64) -> StatusCode {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use tokio::time::{advance, pause, resume, timeout, Duration};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let proxy = Proxy::start(
+            format!("http://{host}").parse().unwrap(),
+            None,
+            CacheMode::Shared,
+        )
+        .await
+        .unwrap();
+        let origin = async {
+            let (mut idle, _) = listener.accept().await.unwrap();
+            read_request(&mut idle, b"GET / HTTP/1.1\r\n", b"\r\n\r\n").await;
+            idle.write_all(
+                b"HTTP/1.1 200 OK\r\nKeep-Alive: timeout=5\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            if idle.peek(&mut [0]).await.unwrap() != 0 {
+                read_request(&mut idle, b"PUT /save HTTP/1.1\r\n", b"\r\n\r\npayload").await;
+                return;
+            }
+            let (mut fresh, _) = listener.accept().await.unwrap();
+            read_request(&mut fresh, b"PUT /save HTTP/1.1\r\n", b"\r\n\r\npayload").await;
+            fresh
+                .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let client = async {
+            let send = |request| forward(State(proxy.state.clone()), request);
+            let get = Request::get("/")
+                .header("host", &host)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(send(get).await.unwrap().status(), StatusCode::OK);
+            pause();
+            advance(Duration::from_millis(idle_ms)).await;
+            resume();
+            let put = Request::put("/save")
+                .header("host", &host)
+                .header("content-length", 7)
+                .body(Body::from("payload"))
+                .unwrap();
+            send(put).await.map(|r| r.status()).unwrap_or_else(|e| e)
+        };
+        let exchange = async {
+            tokio::pin!(client);
+            tokio::select! {
+                biased;
+                () = origin => (),
+                status = &mut client => panic!("premature response: {status}"),
+            }
+            tokio::select! {
+                biased;
+                _ = listener.accept() => panic!("unexpected upstream replay"),
+                status = client => status,
+            }
+        };
+        timeout(Duration::from_secs(10), exchange).await.unwrap()
+    }
+    #[tokio::test]
+    async fn streamed_put_retires_idle_socket_before_five_second_close() {
+        assert_eq!(streamed_put(4500).await, StatusCode::CREATED);
+    }
+    #[tokio::test]
+    async fn streamed_put_is_not_replayed_after_origin_drops_the_response() {
+        assert_eq!(streamed_put(100).await, StatusCode::BAD_GATEWAY);
+    }
     // @provenance verification: examples
     // @provenance rule: rule_mw_webdriver_cache
     #[tokio::test]

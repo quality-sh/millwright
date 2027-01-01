@@ -1,5 +1,11 @@
 name: Playwright upstream conformance
 on:
+  pull_request:
+    paths:
+      - 'packages/millwright*/**'
+      - 'conformance/playwright-upstream/**'
+      - '.github/workflows/playwright-upstream-conformance.yml'
+      - 'package*.json'
   workflow_dispatch:
   push:
     branches: [exp/playwright-upstream-matrix]

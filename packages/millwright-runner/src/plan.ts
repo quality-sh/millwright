@@ -2,18 +2,24 @@ import { flags } from './flags.ts';
 import ignore from 'ignore';
 import type { Server } from './server.ts';
 import { defaultTerminal, defaultMatch } from './defaults.ts';
-import { existsSync, statSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, statSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { glob } from 'node:fs/promises';
-import { dirname, resolve, relative, basename } from 'node:path';
+import { dirname, resolve, relative, basename, sep } from 'node:path';
 import { availableParallelism } from 'node:os';
-import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { pathToFileURL } from 'node:url';
 import { minimatch } from 'minimatch';
-import type { Spec, Use, Settings } from './dsl.ts';
-import { collect, source, configurePaths, affected } from './loader.ts';
+import { errorOf, type Spec, type Suite, type Use, type Settings } from './dsl.ts';
+import { clearDirectories, packageRoot } from './output.ts';
+import { collect, source, affected, entryImportErrors, loadConfig, needsNativeCache } from './loader.ts';
+import { configurePaths } from './source-paths.ts';
+import { parameterErrors, workerProfiles } from './fixtures.ts';
+import { environmentSources, prerequisites, stages, workerCapacity } from './projects.ts';
 export type Case = ReturnType<typeof metadata> & {
+  id: string;
   index: number;
   retries: number;
   rules?: Exclude<Settings['retries'], number>;
@@ -24,26 +30,33 @@ export type Case = ReturnType<typeof metadata> & {
   serial: number;
 };
 export type Group = {
-  retry?: number;
+  workerKey: string;
+  workerLimit?: number;
+  isolated: boolean;
+  hookBatch?: object;
+  dispatch?: Case[];
   file: string;
   key: string;
   tests: Case[];
   project: string;
   repeat: number;
   phase: number;
+  direct: boolean;
+  envFrom: string[];
   cleanup: boolean;
   dependencies: string[];
 };
 export type Plan = {
+  metadata: { actualWorkers: number };
   argv: string[];
-  deferred?: boolean;
+  retryStrategy: 'immediate' | 'deferred' | 'isolated';
   rootDir: string;
   configDir: string;
   projects: ReturnType<typeof projectInfo>[];
   webServer?: Server | Server[];
   preserveOutput?: string;
   quiet: boolean;
-  error?: Error;
+  errors?: Error[];
   groups: Group[];
   workers: number;
   maxFailures: number;
@@ -55,6 +68,8 @@ export type Plan = {
 };
 type Pattern = string | RegExp;
 type Project = Partial<Settings> & {
+  workers?: number | string;
+  repeatEach?: number;
   dependency?: boolean;
   cleanup?: boolean;
   rootDir?: string;
@@ -74,14 +89,18 @@ type Project = Partial<Settings> & {
   testIgnore?: Pattern | Pattern[];
   dependencies?: string[];
   teardown?: string;
-  expect?: { timeout?: number; toPass?: { timeout?: number; intervals?: number[] } };
+  expect?: {
+    timeout?: number;
+    toPass?: { timeout?: number; intervals?: number[] };
+    toHaveScreenshot?: { pathTemplate?: string };
+    toMatchAriaSnapshot?: { pathTemplate?: string };
+  };
 };
 type Config = Project &
   Pick<Plan, 'webServer' | 'preserveOutput'> & {
     tsconfig?: string;
     retryStrategy?: string;
     shard?: { current: number; total: number };
-    workers?: string | number;
     reporter?: string | Plan['reporter'];
     projects?: Project[];
     globalSetup?: string | string[];
@@ -89,7 +108,6 @@ type Config = Project &
     maxFailures?: number;
     globalTimeout?: number;
     failOnFlakyTests?: boolean;
-    repeatEach?: number;
     forbidOnly?: boolean;
   };
 const str = { type: 'string' } as const;
@@ -132,6 +150,8 @@ const { values: v, positionals } = parseArgs({
     'repeat-each': str,
     'forbid-only': bool,
     'pass-with-no-tests': bool,
+    'last-failed': bool,
+    'last-failed-file': str,
     'grep-invert': { ...str, short: 'G' },
     list: bool,
     'test-list': str,
@@ -142,10 +162,23 @@ const { values: v, positionals } = parseArgs({
   allowPositionals: true,
 });
 export const defaults = new Map<string, Use>();
-const cleanups: (() => Promise<void>)[] = [];
-export async function finish() {
-  for (const cleanup of cleanups.reverse()) {
-    await cleanup();
+type Cleanup = { phase: 'global setup' | 'global teardown'; load: () => Promise<() => unknown> };
+const cleanups: Cleanup[] = [];
+export async function finish(report: (error: Error) => void, expired?: number) {
+  for (const { load, phase } of cleanups.splice(0).reverse()) {
+    try {
+      if (expired) report(Error(`Timed out waiting ${expired / 1000}s for the teardown for ${phase} to run`));
+      const run = await load();
+      const done = Promise.resolve(run());
+      if (!expired) {
+        await done;
+        continue;
+      }
+      await Promise.race([done, new Promise<void>(resolve => setImmediate(resolve))]);
+      return;
+    } catch (error) {
+      report(errorOf(error));
+    }
   }
 }
 function count(value: string | number) {
@@ -175,15 +208,17 @@ function matches(file: string, patterns?: Pattern | Pattern[]) {
     return p && minimatch(file, p, { matchBase: true });
   });
 }
-const positions = positionals.map((p) => {
-  const [, file, line] = p.match(/^(.*?):(\d+)(?::\d+)?$/) ?? ['', p];
-  return { file, line: Number(line) };
-});
+function position(p: string) {
+  const [, file, line, column] = p.match(/^(.*?):(\d+)(?::(\d*))?$/) ?? ['', p];
+  return { file, line: line ? Number(line) : null, column: column ? Number(column) : null };
+}
+const positions = positionals.map(position);
 function paths(cwd: string) {
-  return positions.map(({ file, line }) => ({
+  return positions.map(({ file, line, column }) => ({
     pattern: file,
     file: existsSync(file) ? resolve(file) : resolve(cwd, file),
     line,
+    column,
   }));
 }
 function includes(input: ReturnType<typeof paths>[number], file: string) {
@@ -214,6 +249,13 @@ function ignored(cwd: string, project: Project) {
     return skip;
   };
 }
+function directoryOrder(left: string, right: string) {
+  const a = left.split(sep), b = right.split(sep);
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    if (a[i] !== b[i]) return a[i].localeCompare(b[i]) || Buffer.compare(Buffer.from(a[i]), Buffer.from(b[i]));
+  }
+  return a.length - b.length;
+}
 async function filesFor(project: Project, cwd: string) {
   const files = new Set<string>();
   const inputs = prerequisite(project) ? [] : paths(cwd);
@@ -223,8 +265,7 @@ async function filesFor(project: Project, cwd: string) {
     !matches(file, project.testIgnore) && matches(file, project.testMatch ?? defaultMatch) && !skip(file);
   const direct = inputs.filter((p) => statSync(p.file, { throwIfNoEntry: false })?.isFile());
   if (inputs.length && direct.length === inputs.length) {
-    return direct
-      .map((p) => p.file)
+    return [...new Set(direct.map(p => p.file))].sort(directoryOrder)
       .filter((f) => {
         const path = relative(cwd, f);
         return path.startsWith('../') ? !project.testDir && accepted(basename(f)) : accepted(path);
@@ -236,7 +277,7 @@ async function filesFor(project: Project, cwd: string) {
       files.add(file);
     }
   }
-  return [...files].sort();
+  return [...files].sort(directoryOrder);
 }
 function metadata(spec: Spec, file: string, project: Project) {
   const tags = [
@@ -251,8 +292,8 @@ function metadata(spec: Spec, file: string, project: Project) {
     spec.title,
   ];
   return {
-    line: spec.line,
-    column: spec.column,
+    location: spec.location,
+    suiteFile: spec.suites[0].location.file,
     parents: spec.suites.filter((s) => s.title).map((s) => ({ title: s.title, ...s.location })),
     tags,
     titlePath,
@@ -261,41 +302,53 @@ function metadata(spec: Spec, file: string, project: Project) {
     expectTimeout: project.expect?.timeout ?? 5000,
   };
 }
-function readList(file?: string) {
-  if (!file) {
-    return;
+function listEntry(line: string) {
+  const parts = line.split(line.includes('›') ? '›' : '>').map(part => part.trim());
+  let project: string | undefined;
+  if (parts[0].startsWith('[')) {
+    if (!parts[0].endsWith(']') || parts.length === 1) throw Error(`Malformed test description: ${line}`);
+    project = parts.shift()!.slice(1, -1);
   }
-  return readFileSync(file, 'utf8')
-    .split(/\r?\n/)
-    .map((s) => s.trim())
-    .filter((s) => s && !s.startsWith('#'))
-    .map((line) => {
-      const parts = line.split(/\s+[›>]\s+/);
-      const project = parts[0].startsWith('[') ? parts.shift()?.slice(1, -1) : undefined;
-      const path = parts.shift()?.replace(/:\d+(?::\d+)?$/, '');
-      return { project, path, parts };
-    });
+  const path = position(parts.shift()!).file;
+  return { project, path, parts };
+}
+function readList(file?: string) {
+  if (!file) return;
+  try {
+    const entries = readFileSync(file, 'utf8').split(/\r?\n/)
+      .map(s => s.trim()).filter(s => s && !s.startsWith('#')).map(listEntry);
+    return Map.groupBy(entries, entry => entry.path);
+  } catch (e) {
+    throw Error(`${file}: Cannot read test list file: ${e instanceof Error ? e.message : String(e)}`);
+  }
 }
 let include: ReturnType<typeof readList>, exclude: ReturnType<typeof readList>;
-function listed(list: ReturnType<typeof readList>, [name, file, ...titles]: string[]) {
-  return list?.some(
-    ({ project, path, parts }) =>
-      (project === undefined || project === name) &&
-      (file === path || file.endsWith('/' + path)) &&
-      parts.every((part, i) => part === titles[i]),
-  );
+function listed(list: NonNullable<ReturnType<typeof readList>>, [name, file, ...titles]: string[]) {
+  return list.get(file)?.some(({ project, parts }) =>
+    (project === undefined || project === name) && parts.every((part, i) => part === titles[i]));
 }
-function selected(spec: Spec, data: ReturnType<typeof metadata>, focused: boolean, project: Project) {
-  const full = [...data.titlePath, ...data.tags].join(' ');
-  const match = (pat: string) => [full, spec.title].some((x) => new RegExp(pat).test(x));
+function grep(pattern: string, title: string) {
+  const literal = pattern.match(/^\/(.*)\/([gi]*)$/);
+  const expression = literal ? new RegExp(literal[1], literal[2]) : new RegExp(pattern, 'i');
+  return expression.test(title);
+}
+function grepTitle(spec: Spec, titlePath: string[]) {
+  const path = titlePath.slice(0, 2);
+  for (const suite of spec.suites.slice(0, -1)) {
+    if (suite.title) path.push(suite.title);
+    path.push(...suite.tags);
+  }
+  return [...path, spec.title, ...spec.suites.at(-1)!.tags].join(' ');
+}
+function selected(spec: Spec, data: ReturnType<typeof metadata>, project: Project) {
+  const full = grepTitle(spec, data.titlePath);
   return (
     (!project.grep || matches(full, project.grep)) &&
     !matches(full, project.grepInvert) &&
-    listed(include, data.titlePath) !== false &&
-    !listed(exclude, data.titlePath) &&
-    (!focused || spec.suites.some((s) => s.only)) &&
-    (!v.grep || match(v.grep)) &&
-    (!v['grep-invert'] || !match(v['grep-invert']))
+    (!include || listed(include, data.titlePath)) &&
+    (!exclude || !listed(exclude, data.titlePath)) &&
+    (!v.grep || grep(v.grep, full)) &&
+    (!v['grep-invert'] || !grep(v['grep-invert'], full))
   );
 }
 function settings(spec: Spec, p: Project) {
@@ -311,9 +364,20 @@ function retryCount(value: Settings['retries']) {
   if (!Array.isArray(value)) return { retries: count(value) };
   return { retries: Math.max(0, ...value.map((rule) => count(rule.count))), rules: value };
 }
-function testCase(index: number, spec: Spec, data: ReturnType<typeof metadata>, config: Settings, serial: number) {
+function digest(text: string) {
+  return createHash('sha1').update(text).digest('hex').slice(0, 20);
+}
+function testId(job: Job, data: ReturnType<typeof metadata>) {
+  const path = relative(job.testDir, data.suiteFile).replaceAll(sep, '/');
+  const [, file, ...titles] = data.titlePath;
+  const repeat = job.repeat ? ` (repeat:${job.repeat})` : '';
+  const name = [file.replaceAll(sep, '/'), ...titles].join('\x1e');
+  return `${digest(path)}-${digest(`[project=${job.project.id}]${name}${repeat}`)}`;
+}
+function testCase(job: Job, index: number, spec: Spec, data: ReturnType<typeof metadata>, config: Settings, serial: number) {
   return {
     ...data,
+    id: testId(job, data),
     index,
     serial,
     ...retryCount(config.retries),
@@ -323,134 +387,290 @@ function testCase(index: number, spec: Spec, data: ReturnType<typeof metadata>, 
     fail: spec.suites.some((s) => s.fail),
   };
 }
-type Job = { file: string; project: Project; phase: number; repeat: number; lines: number[] };
+type IdentifiedProject = Project & { name: string; id: string; configIndex: number };
+type Job = { file: string; testDir: string; project: IdentifiedProject; phase: number; repeat: number; locations: ReturnType<typeof paths>; matches: boolean };
+type Selection = Map<Spec, ReturnType<typeof metadata>>;
+function atLocation(spec: Spec, locations: Job['locations']) {
+  return !locations.length || locations.some(input => spec.suites.some(({location}) =>
+    (input.line === null || location.line === input.line) &&
+    (input.column === null || location.column === input.column) && includes(input, location.file)));
+}
+function matchingSpecs(job: Job, specs: Spec[]) {
+  const selection: Selection = new Map();
+  for (const spec of specs) {
+    if (!atLocation(spec, job.locations)) continue;
+    const data = metadata(spec, job.file, job.project);
+    if (selected(spec, data, job.project)) selection.set(spec, data);
+  }
+  return selection;
+}
+function focusedSpecs(specs: Selection) {
+  const narrowed = new Set<Suite>();
+  const focused: Selection = new Map();
+  for (const [spec, data] of specs) {
+    const index = spec.suites.findLastIndex(s => s.only);
+    if (index < 0) continue;
+    focused.set(spec, data);
+    for (const parent of spec.suites.slice(0, index)) narrowed.add(parent);
+  }
+  for (const spec of focused.keys()) {
+    if (narrowed.has(spec.suites.findLast(s => s.only)!)) focused.delete(spec);
+  }
+  return focused;
+}
+function selections(jobs: Job[], initial: Map<string, Spec[]>) {
+  const candidates = new Map<Job, Selection>();
+  const focus = new Map<Job, Selection>();
+  for (const job of jobs) {
+    if (!job.matches) continue;
+    const specs = matchingSpecs(job, initial.get(job.file) ?? []);
+    if (specs.size) candidates.set(job, specs);
+    const only = focusedSpecs(specs);
+    if (only.size) focus.set(job, only);
+  }
+  return focus.size && !v.list ? focus : candidates;
+}
 function parallelized(project: Project, spec: Spec) {
   return project.fullyParallel || v['fully-parallel'] || spec.suites.some((s) => s.settings.mode === 'parallel');
 }
 function prerequisite(project: Project) {
   return project.cleanup || project.dependency;
 }
-function groupsFor({ file, project, phase, repeat, lines }: Job, specs: Spec[], focused: boolean) {
-  const groups: Group[] = [];
-  const name = project.name ?? '';
-  const serials = new Map<object, Group>();
-  let normal: Group | undefined;
-  function group(index: number) {
+function batchHooks(groups: Group[], parallelism: number) {
+  const batches = Map.groupBy(groups, group => group.hookBatch ?? group);
+  return [...batches.values()].flatMap(batch => {
+    const first = batch[0];
+    if (!first.hookBatch) return batch;
+    const tests = batch.flatMap(group => group.tests);
+    const size = Math.ceil(tests.length / parallelism);
+    const result: Group[] = [];
+    for (let i = 0; i < tests.length; i += size)
+      result.push({ ...first, key: `${first.key}:hooks:${tests[i].index}`, tests: tests.slice(i, i + size) });
+    return result;
+  });
+}
+function groupedSelection(groups: Group[], projects: IdentifiedProject[], config: Config, failed?: Set<string>) {
+  const total = count(v.shard?.split('/')[1] ?? config.shard?.total ?? 0);
+  const selected = shard(total > 0 ? batchHooks(groups, total) : groups, projects, config, failed);
+  return batchHooks(selected, workers(v.workers ?? config.workers ?? 1));
+}
+function groupsFor(job: Job, specs: Spec[], selection: Selection | undefined, profile: (spec: Spec) => string) {
+  const { file, project, phase, repeat } = job;
+  const profiles = new Map<string, { groups: Group[]; hooked: Group[]; hookBatch: object }>();
+  const { id } = project;
+  const isolated = needsNativeCache(file);
+  const shared = new Map<string, Group>();
+  function group(index: number, workerKey: string, bucket: Group[]) {
     const g: Group = {
+      workerKey,
+      workerLimit: project.workers === undefined ? undefined : workers(project.workers),
+      isolated,
       file,
-      key: `${name}:${relative(project.rootDir ?? process.cwd(), file)}#${repeat}:${index}`,
+      key: `${id}:${relative(project.rootDir ?? process.cwd(), file)}#${repeat}:${index}`,
       tests: [],
-      project: name,
+      project: id,
       phase,
+      direct: !prerequisite(project),
+      envFrom: [],
       cleanup: !!project.cleanup,
       repeat,
       dependencies: project.dependencies ?? [],
     };
-    groups.push(g);
+    bucket.push(g);
     return g;
   }
-  for (const [index, spec] of specs.entries()) {
-    const data = metadata(spec, file, project);
-    if (
-      (!prerequisite(project) && !selected(spec, data, focused, project)) ||
-      (lines.length && !lines.includes(spec.line))
-    ) {
-      continue;
+  function targetFor(spec: Spec, index: number) {
+    const workerKey = `${phase}:${repeat}:${profile(spec)}`;
+    const buckets = profiles.get(workerKey) ?? { groups: [], hooked: [], hookBatch: {} };
+    profiles.set(workerKey, buckets);
+    const parallel = parallelized(project, spec);
+    const sequential = spec.suites.find(s => s.settings.mode === 'serial' || s.settings.mode === 'default');
+    if (parallel && !sequential) {
+      const hooks = spec.suites.some(s => s.beforeAll.length || s.afterAll.length);
+      if (!hooks) return group(index, workerKey, buckets.groups);
+      const target = group(index, workerKey, buckets.hooked);
+      target.hookBatch = buckets.hookBatch;
+      return target;
     }
+    const suite = sequential && parallel ? specs.findIndex(s => s.suites.includes(sequential)) : -1;
+    const key = `${workerKey}:${suite}`;
+    const target = shared.get(key) ?? group(index, workerKey, buckets.groups);
+    shared.set(key, target);
+    return target;
+  }
+  for (const [index, spec] of specs.entries()) {
+    const data = selection ? selection.get(spec) : metadata(spec, file, project);
+    if (!data) continue;
     const config = settings(spec, project);
     const suite = spec.suites.find((s) => s.settings.mode === 'serial');
     const serial = suite ? specs.findIndex((s) => s.suites.includes(suite)) : -1;
-    const parallel = parallelized(project, spec);
-    let target: Group;
-    if (!parallel) {
-      target = normal ??= group(index);
-    } else if (suite) {
-      target = serials.get(suite) ?? group(index);
-      serials.set(suite, target);
-    } else {
-      target = group(index);
-    }
-    target.tests.push(testCase(index, spec, data, config, serial));
+    const target = targetFor(spec, index);
+    target.tests.push(testCase(job, index, spec, data, config, serial));
   }
-  return groups;
+  return [...profiles.values()].flatMap(({groups, hooked}) => groups.concat(hooked));
+}
+function identified(config: Config): IdentifiedProject[] {
+  const used = new Set<string>();
+  return (config.projects ?? [{}]).map((p, configIndex) => {
+    const name = p.name ?? config.name ?? '';
+    let id = name;
+    for (let n = 1; used.has(id); n++) id = name + n;
+    used.add(id);
+    return { ...p, name, id, configIndex };
+  });
+}
+function linkedProjects(config: Config) {
+  const projects = identified(config);
+  const named = Map.groupBy(projects, p => p.name);
+  function reference(owner: string, name: string, kind: 'dependencies' | 'teardowns') {
+    const matches = named.get(name);
+    const relation = kind === 'dependencies' ? 'depends on unknown project' : 'has unknown teardown project';
+    if (!matches) throw Error(`Project '${owner}' ${relation} '${name}'`);
+    if (matches.length !== 1) throw Error(`Project ${kind} should have unique names, reading ${name}`);
+    return matches[0].id;
+  }
+  const linked = projects.map(p => ({
+    ...p,
+    dependencies: p.dependencies?.map(name => reference(p.name, name, 'dependencies')) ?? [],
+    teardown: p.teardown ? reference(p.name, p.teardown, 'teardowns') : undefined,
+  }));
+  const byId = new Map(linked.map(p => [p.id, p]));
+  const teardowns = new Set(linked.flatMap(p => p.teardown ? [p.teardown] : []));
+  for (const id of teardowns) {
+    const project = byId.get(id)!;
+    if (project.dependencies.length) throw Error(`Teardown project ${project.name} must not have dependencies`);
+  }
+  for (const project of linked) {
+    const invalid = project.dependencies.find(id => teardowns.has(id));
+    if (invalid) throw Error(`Project ${project.name} must not depend on a teardown project ${byId.get(invalid)!.name}`);
+  }
+  return v['no-deps'] ? linked.map(p => ({ ...p, dependencies: [], teardown: undefined })) : linked;
+}
+function mergedUse(config: Config, project: Project): Use {
+  return {
+    ...config.use,
+    ...Object.fromEntries(Object.entries(project.use ?? {}).filter(([, value]) => value !== undefined)),
+  };
+}
+function matchesProject(name: string, pattern: string) {
+  const query = pattern.toLocaleLowerCase();
+  const label = name.toLocaleLowerCase();
+  if (!query.includes('*')) return label === query;
+  const pieces = query.split('*').map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  return new RegExp(`^${pieces.join('.*')}$`, 'i').test(label);
+}
+function selectedProject(project: { name: string }) {
+  return !v.project || v.project.some(pattern => matchesProject(project.name, pattern));
+}
+function selectedOutputs(config: Config, root: string) {
+  const projects = identified(config);
+  const selected = projects.filter(selectedProject);
+  const missing = new Map<string, string>();
+  for (const pattern of v.project ?? []) {
+    if (!pattern.includes('*') && !selected.some(p => matchesProject(p.name, pattern)))
+      missing.set(pattern.toLocaleLowerCase(), pattern);
+  }
+  if (missing.size || (!selected.length && v.project)) {
+    const quote = (items: string[]) => items.map(name => `"${name}"`).join(', ');
+    const message = missing.size ? `Project(s) ${quote([...missing.values()])} not found` : 'No projects matched';
+    throw Error(`${message}. Available projects: ${quote(projects.map(p => p.name))}`);
+  }
+  return new Set(selected.map(p => outputDirectory({ ...config, ...p }, root)));
 }
 function order(config: Config) {
-  const projects = (config.projects ?? [{}]).map((p) =>
-    v['no-deps'] ? { ...p, dependencies: [], teardown: undefined } : p,
-  );
-  const sorted = new Map<string, Project>();
+  const projects = linkedProjects(config);
+  const sorted = new Map<string, IdentifiedProject>();
   const teardown = new Set<string>();
-  function add(name: string, stack: string[]) {
-    if (stack.includes(name)) {
-      throw Error(`Circular dependency detected between projects: ${[...stack, name].join(' -> ')}`);
-    }
-    if (sorted.has(name)) {
+  const visiting = new Set<string>();
+  function add(id: string) {
+    if (visiting.has(id)) throw Error('Circular dependency detected between projects.');
+    if (sorted.has(id)) {
       return;
     }
-    const p = projects.find((p) => (p.name ?? '') === name);
-    if (!p) {
-      throw Error('Unknown project ' + name);
-    }
+    visiting.add(id);
+    const p = projects.find(p => p.id === id)!;
     for (const dep of p.dependencies ?? []) {
-      add(dep, [...stack, name]);
+      add(dep);
     }
-    sorted.set(name, { ...config, ...p, use: { ...config.use, ...p.use } });
+    sorted.set(id, { ...config, ...p, workers: p.workers, use: mergedUse(config, p) });
     if (p.teardown) {
       teardown.add(p.teardown);
+      add(p.teardown);
     }
+    visiting.delete(id);
   }
-  const names = projects.map((p) => p.name ?? '');
-  const missing: string[] = [];
-  for (const pattern of v.project ?? names) {
-    const matched = names.filter((name) => name === pattern || minimatch(name, pattern, { nocase: true }));
-    if (!matched.length) {
-      if (!pattern.includes('*')) missing.push(pattern);
-    }
-    matched.forEach((name) => add(name, []));
-  }
-  const quote = (items: string[]) => items.map((name) => JSON.stringify(name)).join(', ');
-  if (missing.length || (!sorted.size && v.project)) {
-    const message = missing.length ? `Project(s) ${quote(missing)} not found` : 'No projects matched';
-    throw Error(`${message}. Available projects: ${quote(names)}`);
-  }
+  for (const p of projects.filter(selectedProject)) add(p.id);
   for (const name of teardown) {
+    const project = sorted.get(name)!;
     sorted.delete(name);
-    add(name, []);
+    sorted.set(name, project);
   }
   const deps = new Set([...sorted.values()].flatMap((p) => p.dependencies ?? []));
   return [...sorted.values()].map((p) => ({
     ...p,
-    dependency: deps.has(p.name ?? ''),
-    cleanup: teardown.has(p.name ?? ''),
+    dependency: deps.has(p.id),
+    cleanup: teardown.has(p.id),
   }));
 }
 async function hook(root: string, path: string) {
-  const module = await import(source(resolve(root, path)) ?? path);
-  return module.default?.default ?? module.default;
+  const file = source(resolve(root, path)) ?? createRequire(resolve(root, 'package.json')).resolve(path);
+  const module = await import(pathToFileURL(file).href);
+  const callback = module.default?.default ?? module.default;
+  if (typeof callback !== 'function') throw Error(`${relative(process.cwd(), file)}: file must export a single function.`);
+  return callback;
 }
-async function setup(config: object & Pick<Config, 'globalSetup' | 'globalTeardown'>, root: string) {
+async function setup(config: object & Pick<Config, 'globalSetup' | 'globalTeardown'>, root: string, signal: AbortSignal) {
+  process.env.PLAYWRIGHT_TEST = '1';
   if (v.list) {
     return;
   }
-  for (const path of [config.globalTeardown ?? []].flat()) {
-    cleanups.push(async () => (await hook(root, path))(config));
+  for (const path of [config.globalTeardown ?? []].flat().reverse()) {
+    cleanups.push({ phase: 'global teardown', load: async () => {
+      const callback = await hook(root, path);
+      return () => callback(config);
+    } });
   }
   for (const path of [config.globalSetup ?? []].flat()) {
-    const cleanup = await (await hook(root, path))(config);
+    if (signal.aborted) return;
+    const callback = await hook(root, path);
+    if (signal.aborted) return;
+    const cleanup = await callback(config);
+    if (signal.aborted) return;
     if (typeof cleanup === 'function') {
-      cleanups.push(() => cleanup());
+      cleanups.push({ phase: 'global setup', load: async () => () => cleanup() });
     }
   }
 }
-export let initialize: () => Promise<void>;
+export async function workerPlan() {
+  const { root, config } = await configure();
+  for (const project of order(config)) defaults.set(project.id, projectUse(project));
+  return buildPlan([], root, config);
+}
+class ConfigurationError extends Error {}
+function validateTimeouts(file: string, config: Config) {
+  const validate = (project: Project, key: string) => {
+    const timeout = project.timeout;
+    if (timeout !== undefined && (typeof timeout !== 'number' || timeout < 0))
+      throw new ConfigurationError(`${relative(process.cwd(), file)}: ${key}.timeout must be a non-negative number`);
+  };
+  validate(config, 'config');
+  config.projects?.forEach((p, index) => validate(p, `config.projects[${index}]`));
+}
+function configLocation() {
+  const path = resolve(v.config || '.');
+  if (!existsSync(path)) throw Error(`${path} does not exist`);
+  if (!statSync(path).isDirectory()) return { file: path, root: dirname(path) };
+  const file = ['ts', 'js', 'mts', 'mjs', 'cts', 'cjs']
+    .map(ext => resolve(path, `playwright.config.${ext}`)).find(file => existsSync(file));
+  return { file, root: path };
+}
 async function configure() {
   if (v.tsconfig && !existsSync(v.tsconfig)) throw Error(`--tsconfig "${v.tsconfig}" does not exist`);
   configurePaths(v.tsconfig);
-  const file =
-    v.config ?? ['ts', 'js', 'mjs', 'cjs', 'mts'].map((ext) => `playwright.config.${ext}`).find((p) => existsSync(p));
-  const loaded = file ? (await import(pathToFileURL(file).href)).default : {};
-  const config: Config = loaded?.default ?? loaded;
-  const root = file ? dirname(resolve(file)) : process.cwd();
+  const { file, root } = configLocation();
+  const loaded = file ? await loadConfig(file) : {};
+  const config = browserConfig(loaded?.default ?? loaded);
+  if (file) validateTimeouts(file, config);
   if (v['fast-headless']) {
     process.env.MILLWRIGHT_FAST_HEADLESS = '1';
   }
@@ -460,13 +680,12 @@ async function configure() {
     ...config,
     argv: process.argv,
     webServer: Array.isArray(config.webServer) ? null : config.webServer,
-    projects: (config.projects ?? [{}]).map((p) => ({
+    projects: identified(config).map((p) => ({
       ...projectInfo(root, config, p),
-      use: { ...config.use, ...p.use },
+      use: mergedUse(config, p),
     })),
   };
-  initialize = () => setup(full, root);
-  return { root, config: browserConfig(config) };
+  return { root, file, config, initialize: (signal: AbortSignal) => setup(full, root, signal) };
 }
 function configureOptions(config: Config, root: string) {
   if (config.workers !== undefined && !/^-?\d+%?$/.test(String(config.workers)))
@@ -479,35 +698,27 @@ function configureOptions(config: Config, root: string) {
   configurePaths(path);
 }
 function browserConfig(config: Config): Config {
-  if (!v.browser) {
-    return config;
-  }
+  const browser = v.browser?.toLowerCase();
+  if (!browser) return config;
   const names = ['chromium', 'firefox', 'webkit'];
-  if (v.browser === 'all') {
-    const projects = (config.projects ?? [{}]).flatMap((p) =>
-      names.map((browserName) => ({
-        ...p,
-        name: [p.name, browserName].filter(Boolean).join('-'),
-        use: { ...p.use, browserName },
-        dependencies: p.dependencies?.map((d) => `${d}-${browserName}`),
-        teardown: p.teardown ? `${p.teardown}-${browserName}` : undefined,
-      })),
-    );
-    return { ...config, projects };
-  }
-  if (!names.includes(v.browser)) {
-    throw Error('Unknown browser ' + v.browser);
-  }
-  return config;
+  if (browser !== 'all' && !names.includes(browser))
+    throw new ConfigurationError(`Unsupported browser "${v.browser}", must be one of "all", "chromium", "firefox" or "webkit"`);
+  if (config.projects)
+    throw new ConfigurationError('Cannot use --browser option when configuration file defines projects. Specify browserName in the projects instead.');
+  const projects = (browser === 'all' ? names : [browser]).map(name => ({ name, use: { browserName: name } }));
+  return { ...config, projects };
 }
+const configuredReporters = new WeakMap<Config, Plan['reporter']>();
 function reporters(root: string, config: Config): Plan['reporter'] {
+  const existing = configuredReporters.get(config);
+  if (existing) return existing;
   const value = v.reporter || config.reporter || defaultTerminal;
   const entries: Plan['reporter'] = typeof value === 'string' ? value.split(',').map((n) => [n]) : [...value];
   if (process.env.PW_TEST_REPORTER) {
     entries.push([process.env.PW_TEST_REPORTER]);
   }
   const require = createRequire(resolve(root, 'package.json'));
-  return entries.map(([n, o]) => {
+  const resolved: Plan['reporter'] = entries.map(([n, o]) => {
     if (['json', 'junit', 'dot', 'list', 'line', 'null'].includes(n)) {
       return [n, o];
     }
@@ -516,12 +727,11 @@ function reporters(root: string, config: Config): Plan['reporter'] {
     }
     return [source(resolve(root, n)) ?? require.resolve(n), o];
   });
+  configuredReporters.set(config, resolved);
+  return resolved;
 }
-function projectUse(project: Project, root: string) {
-  const use: Use = { ...project.use, configDir: root };
-  if (v.browser && v.browser !== 'all') {
-    use.browserName = v.browser;
-  }
+function projectUse(project: Project) {
+  const use: Use = { ...project.use };
   if (v.headed) {
     use.headless = false;
   }
@@ -535,40 +745,24 @@ function baseURL(config: Config) {
     config.use = { baseURL: `http://localhost:${config.webServer.port}`, ...config.use };
   }
 }
-async function jobsFor(config: Config, root: string, initial: Map<string, Spec[]>) {
+async function jobsFor(config: Config, root: string, initial: Map<string, Spec[]>, projects: IdentifiedProject[]) {
   const jobs: Job[] = [];
-  const repeats = count(v['repeat-each'] ?? config.repeatEach ?? 1);
-  for (const [phase, project] of order(config).entries()) {
+  const changed = v['only-changed'] ? changes(root, v['only-changed']) : undefined;
+  for (const [phase, project] of projects.entries()) {
     project.rootDir = projectPaths(config, root).testDir;
     const cwd = resolve(root, project.testDir ?? '.');
-    defaults.set(project.name ?? '', projectUse(project, root));
+    defaults.set(project.id, projectUse(project));
     for (const file of await filesFor(project, cwd)) {
+      if (include && !prerequisite(project) && !include.has(relative(project.rootDir, file))) continue;
       if (!initial.has(file)) {
         initial.set(file, await collect(file, -1));
       }
-      const lines = paths(cwd)
-        .filter((p) => includes(p, file) && p.line)
-        .map((p) => p.line);
-      for (let repeat = 0; repeat < (prerequisite(project) ? 1 : repeats); repeat++) {
-        jobs.push({ file, phase, project, repeat, lines });
-      }
+      const locations = paths(cwd);
+      const matches = (!locations.length || locations.some(p => includes(p, file))) && (!changed || affected(file, changed));
+      jobs.push({ file, testDir: cwd, phase, project, repeat: 0, locations, matches });
     }
   }
-  return v['only-changed'] ? changedJobs(jobs, changes(root, v['only-changed'])) : jobs;
-}
-function changedJobs(jobs: Job[], changed: Set<string>) {
-  const selected = jobs.filter((job) => affected(job.file, changed));
-  const dependencies = new Set(selected.flatMap((job) => job.project.dependencies ?? []));
-  const active = new Set(selected);
-  for (const job of jobs.toReversed()) {
-    if (active.has(job) || dependencies.has(job.project.name ?? '')) {
-      if (job.project.teardown) {
-        dependencies.add(job.project.teardown);
-      }
-      job.project.dependencies?.forEach((name) => dependencies.add(name));
-    }
-  }
-  return jobs.filter((job) => active.has(job) || dependencies.has(job.project.name ?? ''));
+  return jobs;
 }
 function changes(cwd: string, ref: string) {
   const git = (...args: string[]) =>
@@ -584,17 +778,49 @@ function changes(cwd: string, ref: string) {
       .map((path) => resolve(root, path)),
   );
 }
-function shard(groups: Group[], config: Config) {
-  const dependencies = new Set(groups.flatMap((g) => g.dependencies));
-  const roots = groups.filter((g) => !dependencies.has(g.project) && !g.cleanup);
-  const selected = new Set(partition(roots, config));
-  const required = new Set([...selected].flatMap((g) => g.dependencies));
-  for (const g of groups.toReversed()) {
-    if (required.has(g.project)) {
-      g.dependencies.forEach((d) => required.add(d));
-    }
+function shard(groups: Group[], projects: IdentifiedProject[], config: Config, failed?: Set<string>) {
+  const direct = partition(groups.filter(g => g.direct), config);
+  if (failed) for (const group of direct) group.tests = group.tests.filter(test => failed.has(test.id));
+  const selected = new Set(direct.filter(group => group.tests.length));
+  const active = new Set([...selected].map(g => g.project));
+  for (const id of prerequisites(projects, active)) active.add(id);
+  const included = projects.filter(p => active.has(p.id));
+  const levels = stages(included);
+  const result = groups.filter(g => selected.has(g) || (!g.direct && active.has(g.project)));
+  const sources = environmentSources(included, new Set(result.map(g => g.project)), levels);
+  const ancestors = new Map<string, string[]>();
+  for (const p of included) {
+    const deps = p.dependencies ?? [];
+    ancestors.set(p.id, [...new Set(deps.flatMap(id => [id, ...ancestors.get(id)!]))]);
   }
-  return groups.filter((g) => selected.has(g) || required.has(g.project) || (selected.size && g.cleanup));
+  for (const g of result) {
+    g.phase = levels.get(g.project) ?? -1;
+    g.envFrom = sources.get(g.project)!;
+    g.dependencies = ancestors.get(g.project)!;
+  }
+  return result;
+}
+let shardWeights: number[] | undefined;
+function parseWeights(value?: string) {
+  if (!value) return;
+  const weights = value.split(':').map(part => parseInt(part, 10));
+  if (weights.some(weight => Number.isNaN(weight) || weight < 0))
+    throw Error(`PWTEST_SHARD_WEIGHTS="${value}" weights must be non-negative numbers`);
+  return weights;
+}
+function shardRange(size: number, current: number, total: number, weights?: number[]) {
+  if (!weights) {
+    const boundary = (k: number) => Math.floor(size / total) * k + Math.min(size % total, k);
+    return [boundary(current - 1), boundary(current)];
+  }
+  if (weights.length !== total)
+    throw Error(`PWTEST_SHARD_WEIGHTS number of weights must match the shard total of ${total}`);
+  const sum = weights.reduce((a, b) => a + b, 0);
+  if (!sum) return [0, 0];
+  const sizes = weights.map(weight => Math.floor(weight * size / sum));
+  const remainder = size - sizes.reduce((a, b) => a + b, 0);
+  const start = sizes.slice(0, current - 1).reduce((a, b) => a + b, 0) + Math.min(remainder, current - 1);
+  return [start, start + sizes[current - 1] + Number(current <= remainder)];
 }
 function partition(groups: Group[], config: Config) {
   if (!v.shard && !config.shard) {
@@ -605,49 +831,135 @@ function partition(groups: Group[], config: Config) {
     throw Error('Invalid shard');
   }
   const size = groups.reduce((n, g) => n + g.tests.length, 0);
-  const boundary = (k: number) => Math.floor(size / n) * k + Math.min(size % n, k);
+  const [from, to] = shardRange(size, i, n, shardWeights);
   let offset = 0;
   return groups.filter((g) => {
     const start = offset;
     offset += g.tests.length;
-    return start >= boundary(i - 1) && start < boundary(i);
+    return start >= from && start < to;
   });
 }
-export async function discover(): Promise<Plan> {
-  let config: Config = {},
-    root = process.cwd();
+function failedPlan(error: unknown, root = process.cwd(), config: Config = {}): Plan {
+  return { ...buildPlan([], root, config), errors: [errorOf(error)] };
+}
+function previousFailures(file: string): Set<string> | undefined {
   try {
-    ({ config, root } = await configure());
+    if (!statSync(file).isFile()) return;
+    const ids: unknown = JSON.parse(readFileSync(file, 'utf8')).failedTests;
+    if (Array.isArray(ids) && ids.every(id => typeof id === 'string')) return new Set(ids);
+  } catch {
+    return;
+  }
+}
+export function lastRun(plan: Plan) {
+  const override = v['last-failed-file'] ?? process.env.PLAYWRIGHT_LAST_RUN_OUTPUT_FILE;
+  const file = override ? resolve(override) : resolve(plan.outputDir, '.last-run.json');
+  return { file, failed: v['last-failed'] ? previousFailures(file) : undefined };
+}
+export async function prepareDiscovery() {
+  let loaded: Awaited<ReturnType<typeof configure>>;
+  try {
+    loaded = await configure();
+  } catch (error) {
+    if (error instanceof ConfigurationError) throw error;
+    const plan = failedPlan(error);
+    return { plan, outputs: new Set<string>(), preflight: async () => {}, initialize: async () => {}, collect: async () => plan };
+  }
+  const { config, root, initialize } = loaded;
+  shardWeights = parseWeights(process.env.PWTEST_SHARD_WEIGHTS);
+  const outputs = selectedOutputs(config, root);
+  const plan = buildPlan([], root, config);
+  let projects: IdentifiedProject[];
+  async function preflight(resume: boolean) {
+    if (v['repeat-each'] !== undefined) count(v['repeat-each']);
     include = readList(v['test-list']);
     exclude = readList(v['test-list-invert']);
-    return await collectPlan(config, root);
-  } catch (error) {
-    return { ...buildPlan([], root, config), error: error instanceof Error ? error : Error(String(error)) };
+    projects = order(config);
+    if (!resume && !v.list) await clearOutput(config, root, outputs);
   }
+  return { plan, outputs, preflight, initialize, collect: (failed?: Set<string>) => collectPlan(loaded, projects, failed) };
 }
-function selectJobs(jobs: Job[], initial: Map<string, Spec[]>, focused: boolean) {
-  const create = (job: Job) => groupsFor(job, initial.get(job.file) ?? [], focused);
-  const groups = jobs.flatMap(create);
-  const prerequisites = new Set(jobs.filter((j) => prerequisite(j.project)).map((j) => j.phase));
-  if (groups.some((g) => !prerequisites.has(g.phase))) {
+function selectJobs(jobs: Job[], initial: Map<string, Spec[]>, selected: Map<Job, Selection>, required: Set<string>) {
+  const profile = workerProfiles();
+  function create(job: Job, selection?: Selection) {
+    const cli = prerequisite(job.project) ? undefined : v['repeat-each'];
+    const repeats = count(cli ?? job.project.repeatEach ?? 1);
+    const specs = initial.get(job.file) ?? [];
+    const groups = groupsFor(job, specs, selection, profile);
+    for (let repeat = 1; repeat < repeats; repeat++) {
+      groups.push(...groupsFor({ ...job, repeat }, specs, selection, profile));
+    }
     return groups;
   }
-  return jobs
-    .filter(({ file, project }) => {
-      const inputs = paths(resolve(project.rootDir ?? '.', project.testDir ?? '.'));
-      return !inputs.length || inputs.some((p) => includes(p, file));
-    })
-    .flatMap((job) => create({ ...job, project: { ...job.project, dependency: false } }));
+  return jobs.flatMap(job => {
+    if (required.has(job.project.id)) return create(job);
+    const selection = selected.get(job);
+    return selection ? create({ ...job, project: { ...job.project, dependency: false, cleanup: false } }, selection) : [];
+  });
 }
-async function collectPlan(config: Config, root: string) {
-  const initial = new Map<string, Spec[]>();
-  const jobs = await jobsFor(config, root, initial);
-  const focused = [...initial.values()].some((specs) => specs.some((s) => s.suites.some((x) => x.only)));
-  if (focused && (config.forbidOnly || v['forbid-only'])) {
-    throw Error('Focused tests forbidden');
+function declarationError(message: string, { file, line, column }: Spec['location']) {
+  const error = Error(message);
+  error.stack = `${message}\n    at ${pathToFileURL(file).href}:${line}:${column}`;
+  return error;
+}
+function focusedDeclarations(specs: Spec[], path: string, source: string, depth = 1): Error[] {
+  const suites: Error[] = [], tests: Error[] = [];
+  for (const [item, children] of Map.groupBy(specs, spec => spec.suites[depth])) {
+    const test = depth === children[0].suites.length - 1;
+    const title = test ? `${path} ${children[0].title}` : [path, item.title].filter(Boolean).join(' ');
+    if (item.only) {
+      const message = `Error: item focused with '.only' is not allowed due to the ${source}: "${title}"`;
+      (test ? tests : suites).push(declarationError(message, item.location));
+    }
+    if (!test) suites.push(...focusedDeclarations(children, title, source, depth + 1));
   }
-  const groups = shard(selectJobs(jobs, initial, focused), config);
-  if (!groups.length && !v['pass-with-no-tests'] && !v['only-changed'] && !v.shard && !config.shard) {
+  return suites.concat(tests);
+}
+function focusErrors(selected: Map<Job, Selection>, required: Set<string>, root: string, file?: string) {
+  const config = file ? `'${relative(root, file)}'` : 'the Playwright configuration file';
+  const source = v['forbid-only'] ? "'--forbid-only' CLI flag" : `'forbidOnly' option in ${config}`;
+  const errors: Error[] = [];
+  for (const [job, selection] of selected) {
+    if (required.has(job.project.id)) continue;
+    const items = focusedDeclarations([...selection.keys()], relative(root, job.file), source);
+    const repeats = count(v['repeat-each'] ?? job.project.repeatEach ?? 1);
+    for (let i = 0; i < Math.max(1, repeats); i++) errors.push(...items);
+  }
+  return errors;
+}
+function duplicateTitles(root: string, specs: Spec[]) {
+  const errors: Error[] = [];
+  const seen = new Map<string, Spec>();
+  for (const spec of specs) {
+    const title = [...spec.suites.map(s => s.title).filter(Boolean), spec.title].join(' › ');
+    const previous = seen.get(title)?.location;
+    seen.set(title, spec);
+    if (!previous) continue;
+    const first = `${relative(root, previous.file)}:${previous.line}`;
+    errors.push(declarationError(`Error: duplicate test title "${title}", first declared in ${first}`, spec.location));
+  }
+  return errors;
+}
+function allowEmpty(config: Config) {
+  return include || exclude || v['pass-with-no-tests'] || v['only-changed'] || v.shard || config.shard;
+}
+async function collectPlan({ config, root, file }: Awaited<ReturnType<typeof configure>>, projects: IdentifiedProject[], failed?: Set<string>) {
+  const initial = new Map<string, Spec[]>();
+  const jobs = await jobsFor(config, root, initial, projects);
+  const { testDir } = projectPaths(config, root);
+  const errors = [...initial.values()].flatMap(specs => duplicateTitles(testDir, specs));
+  errors.push(...entryImportErrors(testDir, initial));
+  if (!errors.length) errors.push(...parameterErrors(initial));
+  if (errors.length) return { ...buildPlan([], root, config), errors };
+  const selected = selections(jobs, initial);
+  const required = prerequisites(projects, [...selected.keys()].map(job => job.project.id));
+  if (config.forbidOnly || v['forbid-only']) {
+    const errors = focusErrors(selected, required, testDir, file);
+    if (errors.length) return { ...buildPlan([], root, config), errors };
+  }
+  const byWorker = Map.groupBy(selectJobs(jobs, initial, selected, required), group => group.workerKey);
+  const groups = groupedSelection([...byWorker.values()].flat(), projects, config, failed);
+  if (!groups.length && !allowEmpty(config)) {
     throw Error(
       'No tests found' +
         (positionals.length
@@ -657,16 +969,41 @@ async function collectPlan(config: Config, root: string) {
   }
   return buildPlan(groups, root, config);
 }
+function outputDirectory(project: Config, root: string) {
+  return v.output ? resolve(v.output) : configuredOutput(project, root);
+}
+function configuredOutput(project: Config, root: string) {
+  if (project.outputDir !== undefined) return resolve(root, project.outputDir);
+  return resolve(packageRoot(root), 'test-results');
+}
+async function clearOutput(config: Config, root: string, selected: Set<string>) {
+  const protectedPaths = [import.meta.dirname];
+  const roots = new Set(selected);
+  for (const project of identified(config)) {
+    const testDir = resolve(root, project.testDir ?? config.testDir ?? '.');
+    protectedPaths.push(testDir, resolve(root, project.snapshotDir ?? config.snapshotDir ?? testDir));
+    const output = configuredOutput({ ...config, ...project }, root);
+    if (selected.has(output) || ![...selected].some(parent => output.startsWith(parent + sep))) continue;
+    if (!selectedProject(project)) {
+      if (lstatSync(output, { throwIfNoEntry: false })) protectedPaths.push(output);
+    } else if (v.output) {
+      roots.add(output);
+    }
+  }
+  await clearDirectories(root, roots, protectedPaths);
+}
 function projectPaths(project: Config, root: string) {
   return {
     testDir: resolve(root, project.testDir ?? '.'),
-    outputDir: resolve(root, v.output ?? project.outputDir ?? 'test-results'),
+    outputDir: outputDirectory(project, root),
   };
 }
 function snapshotSettings(project: Project, root: string) {
   return {
     ignoreSnapshots: !!(project.ignoreSnapshots || v['ignore-snapshots']),
     snapshotPathTemplate: project.snapshotPathTemplate,
+    screenshotTemplate: project.expect?.toHaveScreenshot?.pathTemplate,
+    ariaTemplate: project.expect?.toMatchAriaSnapshot?.pathTemplate,
     snapshotDir: resolve(root, project.snapshotDir ?? project.testDir ?? '.'),
     toPass: project.expect?.toPass,
   };
@@ -674,41 +1011,55 @@ function snapshotSettings(project: Project, root: string) {
 function projectURL(p: Project, config: Config) {
   return p.use?.baseURL ?? config.use?.baseURL;
 }
-function projectInfo(root: string, config: Config, p: Project) {
+function projectInfo(root: string, config: Config, p: IdentifiedProject) {
   const project = { ...config, ...p };
-  const name = project.name ?? '';
   return {
-    name,
-    id: name,
+    name: p.name,
+    id: p.id,
     baseURL: projectURL(p, config),
     ...snapshotSettings(project, root),
     metadata: project.metadata ?? {},
     ...projectPaths(project, root),
     retries: retryCount(project.retries ?? 0).retries,
     timeout: count(v.timeout ?? project.timeout ?? 30000),
-    repeatEach: count(v['repeat-each'] ?? project.repeatEach ?? 1),
+    repeatEach: count(project.repeatEach ?? 1),
     dependencies: project.dependencies ?? [],
     testMatch: [project.testMatch ?? defaultMatch].flat().map(String),
     testIgnore: [project.testIgnore ?? []].flat().map(String),
   };
 }
+export function reporterPlan(plan: Plan) {
+  if (v['repeat-each'] === undefined || plan.errors) return plan;
+  const repeatEach = count(v['repeat-each']);
+  const roots = new Set(plan.groups.filter(g => g.direct).map(g => g.project));
+  return { ...plan, projects: plan.projects.map(p => roots.has(p.id) ? { ...p, repeatEach } : p) };
+}
+function retryStrategy(value: Config['retryStrategy']): Plan['retryStrategy'] {
+  return value === 'isolated' || value === 'deferred' ? value : 'immediate';
+}
 function buildPlan(groups: Group[], root: string, config: Config): Plan {
+  const projects = identified(config).map(p => projectInfo(root, config, p));
+  const first = projects.find(selectedProject);
+  const limits = {
+    groups,
+    workers: workers(v.workers ?? config.workers ?? 1),
+    maxFailures: v.x ? 1 : count(v['max-failures'] ?? config.maxFailures ?? 0),
+  };
   return {
+    ...limits,
+    metadata: { ...config.metadata, actualWorkers: workerCapacity(limits) },
     argv: process.argv,
-    deferred: config.retryStrategy === 'deferred',
+    retryStrategy: retryStrategy(config.retryStrategy),
     rootDir: projectPaths(config, root).testDir,
     configDir: root,
     webServer: config.webServer,
     preserveOutput: config.preserveOutput,
     quiet: !!v.quiet,
-    projects: (config.projects ?? [{}]).map((p) => projectInfo(root, config, p)),
-    groups,
+    projects,
     list: !!v.list,
-    workers: workers(v.workers ?? config.workers ?? 1),
     reporter: reporters(root, config),
-    maxFailures: v.x ? 1 : count(v['max-failures'] ?? config.maxFailures ?? 0),
     globalTimeout: count(v['global-timeout'] ?? config.globalTimeout ?? 0),
     failOnFlakyTests: !!(v['fail-on-flaky-tests'] || config.failOnFlakyTests),
-    outputDir: resolve(root, v.output ?? config.outputDir ?? 'test-results'),
+    outputDir: first?.outputDir ?? outputDirectory(config, root),
   };
 }

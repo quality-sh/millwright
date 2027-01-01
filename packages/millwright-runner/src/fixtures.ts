@@ -4,50 +4,66 @@ import { existsSync } from 'node:fs';
 import { Zip } from './zip.ts';
 import { createHash } from 'node:crypto';
 import playwright from './browser.ts';
-import type { Video } from 'playwright-core';
+import { testIdAttribute } from './test-ids.ts';
+import type { LaunchOptions, Video } from 'playwright-core';
 import { request, type Browser, type BrowserContext, type Page, type BrowserContextOptions } from 'playwright-core';
 import { parse } from 'acorn';
 import { resolve, relative } from 'node:path';
 import {
-  active,
   caller,
   tracking,
   step,
-  hookInfo,
+  type Hook,
   stepContext,
   fixtureLocations,
+  overridesFor,
   Deadline,
+  TimeBudget,
   errorOf,
   type ActiveTest,
   type Body,
+  type Spec,
   type Use,
   type Values,
   type Definitions,
+  type FixtureList,
+  type FixtureFlags as Flags,
+  tuple,
 } from './dsl.ts';
-import { pool, firefox, webkit } from './client.ts';
+import { pool, firefox, webkit, launchDefaults } from './client.ts';
+import { contextDefaults } from './defaults.ts';
 import { packed } from './engine.ts';
-import { packedContext } from './packed.ts';
-import { validate, beforeClose, observe, tracingOwners } from './isolation.ts';
+import { isSharedContext, packedContext } from './packed.ts';
+import { applyTimeouts, validate, beforeClose, observe, tracingOwners } from './isolation.ts';
 const env = process.env;
 const common =
   'baseURL extraHTTPHeaders httpCredentials ignoreHTTPSErrors proxy storageState userAgent clientCertificates'.split(
     ' ',
   );
-const contextKeys = common.concat(
-  'acceptDownloads bypassCSP colorScheme contrast deviceScaleFactor forcedColors geolocation hasTouch isMobile javaScriptEnabled locale offline permissions recordHar recordVideo reducedMotion screen serviceWorkers strictSelectors timezoneId viewport'.split(
-    ' ',
-  ),
+const contextFixtures = common.concat(
+  'acceptDownloads bypassCSP colorScheme deviceScaleFactor geolocation hasTouch isMobile javaScriptEnabled locale offline permissions serviceWorkers timezoneId viewport'.split(' '),
 );
+const browserOnly = 'contrast forcedColors recordHar recordVideo reducedMotion screen strictSelectors'.split(' ');
+const contextKeys = contextFixtures.concat(browserOnly);
+const fromLaunch = Symbol('launchOptions');
+const fromContext = Symbol('contextOptions');
+function contextDefault(name: string, value: unknown) {
+  if (name === 'viewport') return value === undefined ? { ...contextDefaults.viewport } : value;
+  if (name === 'colorScheme' && value === null) return null;
+  return Object.hasOwn(contextDefaults, name) ? value ?? Reflect.get(contextDefaults, name) : value;
+}
 function contextOptions(options: Use, api = false): BrowserContextOptions {
-  const merged = { ...options, ...options.contextOptions };
-  if (typeof options.baseURL === 'string') merged.baseURL = options.baseURL;
+  const keys = api ? common : contextKeys;
+  const merged = { ...options.contextOptions };
+  for (const key of keys) {
+    if (options[key] !== undefined) Reflect.set(merged, key, options[key]);
+  }
   validate(merged);
   if (typeof merged.storageState === 'string') {
     merged.storageState = resolve(options.configDir ?? '.', merged.storageState);
   }
 
-  const keys = api ? common : contextKeys;
-  return Object.fromEntries(Object.entries(merged).filter(([k]) => keys.includes(k)));
+  return api ? Object.fromEntries(Object.entries(merged).filter(([k]) => keys.includes(k))) : merged;
 }
 function recording(option: Use['trace'], retry: number) {
   const mode = typeof option === 'string' ? option : (option?.mode ?? 'off');
@@ -110,14 +126,17 @@ export class Artifacts {
     const photos = new Map<Page, Buffer>(), pending = new Map<Page, Promise<void>>();
     const deferred: (() => Promise<void>)[] = [];
     const watched = new Map<BrowserContext, { start: Promise<void>; stop: () => Promise<void> }>();
+    const packedPages = new Set<Page>();
     const failed = () => info.status !== 'skipped' && info.status !== info.expectedStatus;
     let snapshot = '';
+    let closedSnapshot = '';
     let saving = false;
     const fullPage = shot?.fullPage, mode = shot?.mode;
     const photograph = async (page: Page) => {
       if (page.isClosed()) return;
       const closing = !saving && this.owned.has(page);
-      if (failed() || closing) snapshot ||= await snapshotOf(page);
+      if (failed()) snapshot ||= await snapshotOf(page);
+      else if (closing) closedSnapshot = await snapshotOf(page);
       if (captureShot(mode, failed(), info.retry)) {
         const image = await page.screenshot({ fullPage, timeout: 5000 }).catch(() => undefined);
         if (image) photos.set(page, image);
@@ -172,24 +191,39 @@ export class Artifacts {
       return state;
     };
     observe.set(info, async (context, page, owned) => {
+      if (isSharedContext(context)) {
+        if (page) {
+          packedPages.add(page);
+          beforeClose.set(page, () => {
+            if (!fixtureScope.getStore()?.closed) this.owned.add(page);
+            return capture(page);
+          });
+        }
+        return;
+      }
       if (page && (owned ?? !watched.has(context))) this.owned.add(page);
       const { start, stop } = watch(context);
       if (page) beforeClose.set(page, this.owned.has(page) ? stop : () => capture(page));
       await start;
     });
     await Promise.allSettled([...this.contexts].map(context => watch(context).start));
+    const finishImages = async () => {
+      for (const page of packedPages) if (beforeClose.has(page)) void capture(page);
+      await Promise.allSettled(pending.values());
+      if (failed()) await Promise.allSettled(deferred.map(render => render()));
+      await saveImages(info, failed(), photos, snapshot || closedSnapshot);
+    };
     return async (cleanup: () => Promise<void>) => {
       saving = true;
       observe.delete(info);
       try {
         await Promise.allSettled([...watched.values()].map(state => state.stop()));
-        await Promise.allSettled(pending.values());
-        if (failed()) await Promise.allSettled(deferred.map(render => render()));
-        await saveImages(info, failed(), photos, snapshot);
+        await finishImages();
         if (failed()) await cleanup();
         if (trace.capture && (!trace.retain || failed()) && info.status !== 'skipped') await archive(info, paths.filter(path => complete.has(path)));
       } finally {
         for (const context of watched.keys()) beforeClose.delete(context);
+        for (const page of packedPages) beforeClose.delete(page);
         for (const page of pending.keys()) beforeClose.delete(page);
         await Promise.allSettled(paths.map(path => rm(path, { force: true })));
       }
@@ -220,16 +254,22 @@ async function saveImages(info: ActiveTest, failed: boolean, photos: Map<Page, B
   });
 }
 type Provide<T> = (value: T) => Promise<void>;
+function bindPackedRelease(browser: Browser, context: BrowserContext) {
+  const previous = beforeClose.get(browser);
+  const release = () => context.close().finally(previous);
+  beforeClose.set(browser, release);
+  return () => {
+    if (beforeClose.get(browser) !== release) return;
+    if (previous) beforeClose.set(browser, previous);
+    else beforeClose.delete(browser);
+  };
+}
 async function withContext(options: Use, browser: Browser, use: Provide<BrowserContext>, info: ActiveTest) {
   const { config, context, video } = await openContext(options, browser, info);
+  const unbind = packed && bindPackedRelease(browser, context);
   const videos: Video[] = [];
   try {
-    if (options.actionTimeout !== undefined) {
-      context.setDefaultTimeout(options.actionTimeout);
-    }
-    if (options.navigationTimeout !== undefined) {
-      context.setDefaultNavigationTimeout(options.navigationTimeout);
-    }
+    if (packed) applyTimeouts(context, info);
     if (config.recordVideo) {
       context.on('page', (page) => {
         const v = page.video();
@@ -240,6 +280,7 @@ async function withContext(options: Use, browser: Browser, use: Provide<BrowserC
     }
     await use(context);
   } finally {
+    if (unbind) unbind();
     await step('Close context', 'pw:api', () => context.close());
   }
   const keep = (retain?: boolean) => info.status !== 'skipped' && (!retain || info.status !== info.expectedStatus);
@@ -272,10 +313,10 @@ async function openContext(options: Use, browser: Browser, info: ActiveTest) {
   }
   const context = packed
     ? await packedContext(
-        browser,
+        await pool.shared(browser),
         config,
         pool.origins?.[info.parallelIndex],
-      trace.capture || video.capture || !!config.recordHar || screenshotEnabled(options),
+        trace.capture || video.capture || !!config.recordHar || screenshotEnabled(options),
       )
     : await step('Create context', 'pw:api', () => browser.newContext(config));
   return { config, context, trace, video };
@@ -296,18 +337,23 @@ async function exposeClock(page: Page) {
   await page.addInitScript(describeClock, factor);
   await page.evaluate(describeClock, factor);
 }
-async function browserFor(options: Use) {
-  const launch = { headless: options.headless, channel: options.channel, ...options.launchOptions };
-  if (options.browserName === 'firefox' || options.browserName === 'webkit') {
-    return (options.browserName === 'firefox' ? firefox : webkit).launch(launch);
-  }
-  return pool.get(launch);
+function launchSettings({ launchOptions, headless, channel }: Use): LaunchOptions {
+  const launch = { ...launchOptions };
+  if (headless !== undefined) launch.headless = headless;
+  if (channel !== undefined) launch.channel = channel;
+  return launch;
+}
+function browserFor(name: unknown, options: LaunchOptions) {
+  if (name === 'firefox') return firefox.launch(options);
+  if (name === 'webkit') return webkit.launch(options);
+  if (name === 'chromium') return pool.get(options);
+  throw Error(`Unexpected browserName "${name}", must be one of "chromium", "firefox" or "webkit"`);
 }
 function captureShot(mode: string | undefined, failed: boolean, retry: number) {
   return mode === 'on' || (failed && (mode === 'only-on-failure' || (mode === 'on-first-failure' && !retry)));
 }
 function browserAPI() {
-  const api = {
+  return {
     ...playwright,
     request: new Proxy(playwright.request, {
       get(target, key) {
@@ -315,20 +361,6 @@ function browserAPI() {
       },
     }),
   };
-  for (const key of ['chromium', 'firefox', 'webkit'] as const) {
-    api[key] = new Proxy(playwright[key], {
-      get(target, method) {
-        if (method !== 'launchPersistentContext') return Reflect.get(target, method);
-        return async (...args: Parameters<typeof target.launchPersistentContext>) => {
-          const context = await target.launchPersistentContext(...args);
-          const owner = active.getStore();
-          if (owner) await observe.get(owner)?.(context);
-          return context;
-        };
-      },
-    });
-  }
-  return api;
 }
 async function requestContext(options?: Parameters<typeof request.newContext>[0]) {
   const client = await step('Create request context', 'pw:api', () => playwright.request.newContext(options));
@@ -349,32 +381,41 @@ async function requestContext(options?: Parameters<typeof request.newContext>[0]
   });
 }
 const api = browserAPI();
+async function browserName({ defaultBrowserType }: Use, use: Provide<unknown>) {
+  await use(defaultBrowserType);
+}
+async function baseURL({}, use: Provide<string | undefined>) {
+  await use(process.env.PLAYWRIGHT_TEST_BASE_URL);
+}
 function builtins(options: Use): Values {
   const workerOption = { scope: 'worker', option: true };
   const option = { option: true };
   return {
     playwright: [api, { scope: 'worker' }],
-    browserName: ['chromium', workerOption],
+    browserName: [browserName, { ...workerOption, box: true }],
     defaultBrowserType: ['chromium', workerOption],
     launchOptions: [{}, workerOption],
     connectOptions: [undefined, workerOption],
-    headless: [undefined, workerOption],
-    channel: [undefined, workerOption],
+    reuseContext: [false, { ...workerOption, box: true }],
+    headless: [fromLaunch, workerOption],
+    channel: [fromLaunch, workerOption],
     screenshot: ['off', workerOption],
     trace: ['off', workerOption],
     video: ['off', workerOption],
-    ...Object.fromEntries(contextKeys.map((key) => [key, [undefined, option]])),
-    contextOptions: [undefined, option],
+    ...Object.fromEntries(contextFixtures.map((key) => [key, [fromContext, option]])),
+    baseURL: [baseURL, { ...option, box: true }],
+    contextOptions: [{}, option],
     actionTimeout: [0, option],
     navigationTimeout: [0, option],
     testIdAttribute: ['data-testid', option],
     browser: [
-      async ({}, use: Provide<Browser>) => {
-        const browser = await step('Launch browser', 'pw:api', () => browserFor(options));
+      async ({ browserName, launchOptions, headless, channel }: Use, use: Provide<Browser>) => {
+        const settings = launchSettings({ launchOptions, headless, channel });
+        const browser = await step('Launch browser', 'pw:api', () => browserFor(browserName, settings));
         try {
           await use(browser);
         } finally {
-          if (options.browserName === 'firefox' || options.browserName === 'webkit') {
+          if (browserName === 'firefox' || browserName === 'webkit') {
             await browser.close();
           }
         }
@@ -419,7 +460,14 @@ function expression(fn: Function) {
   const prop = expr.type === 'ObjectExpression' ? expr.properties[0] : undefined;
   return prop?.type === 'Property' ? prop.value : expr;
 }
+const signatures = new WeakMap<Function, string[]>();
 function dependencies(fn: Function, builtin: boolean) {
+  if (builtin) return parseDependencies(fn, true);
+  const names = signatures.get(fn) ?? parseDependencies(fn, false);
+  signatures.set(fn, names);
+  return names;
+}
+function parseDependencies(fn: Function, builtin: boolean) {
   const value = expression(fn);
   if (!value || (value.type !== 'FunctionExpression' && value.type !== 'ArrowFunctionExpression')) {
     return [];
@@ -448,21 +496,247 @@ function dependencies(fn: Function, builtin: boolean) {
     throw Error('Unsupported fixture key');
   });
 }
-type Factory = (args: Values, use: Provide<unknown>, info: ActiveTest) => unknown;
+type WorkerInfo = Pick<ActiveTest, 'config' | 'project' | 'workerIndex' | 'parallelIndex'>;
+type Factory = (args: Values, use: Provide<unknown>, info: ActiveTest | WorkerInfo) => unknown;
+type Provided = { value: unknown };
 function factory(value: unknown): value is Factory {
   return typeof value === 'function';
 }
-type Flags = { scope?: string; auto?: boolean; option?: boolean; timeout?: number; title?: string; box?: boolean };
-function tuple(value: unknown): value is [unknown, Flags] {
-  return Array.isArray(value) && value.length === 2 && value[1] !== null && typeof value[1] === 'object';
+const builtinDefinitions = new Map(Object.entries(builtins({})));
+function fixtureValue(definition: unknown) {
+  return tuple(definition) ? definition[0] : definition;
+}
+function workerFixture(name: string, first: unknown) {
+  const definition = builtinDefinitions.has(name) ? builtinDefinitions.get(name) : first;
+  return tuple(definition) && definition[1].scope === 'worker';
+}
+function workerRegistrations(name: string, layers: unknown[], definitions: number, defaults: Use) {
+  const [original, ...overrides] = layers;
+  if (!tuple(original) || !original[1].option) return layers.map(fixtureValue);
+  const configured = Object.hasOwn(defaults, name);
+  const reset = configured && defaults[name] !== undefined ? defaults[name] : original[0];
+  const values = configured && definitions ? [original[0], reset] : [original[0]];
+  overrides.forEach((layer, index) => {
+    const [value, flags] = tuple(layer) ? layer : [layer, undefined];
+    values.push(value === undefined ? reset : value);
+    if (configured && index + 1 < definitions && flags?.option) values.push(reset);
+  });
+  return values;
+}
+export function workerProfiles(defaults: Use = {}) {
+  const identities = new Map<unknown, number>();
+  function identity(value: unknown) {
+    if (!identities.has(value)) identities.set(value, identities.size);
+    return identities.get(value)!;
+  }
+  return (spec: Spec) => {
+    const layers = new Map(spec.definitions);
+    for (const [name, values] of overridesFor(spec)) {
+      layers.set(name, [...(layers.get(name) ?? []), ...values]);
+    }
+    const profile = [];
+    for (const name of [...layers.keys()].sort()) {
+      const stack = layers.get(name)!;
+      if (!workerFixture(name, stack[0])) continue;
+      const builtin = builtinDefinitions.has(name) ? [builtinDefinitions.get(name)] : [];
+      const count = builtin.length + (spec.definitions.get(name)?.length ?? 0);
+      const values = workerRegistrations(name, [...builtin, ...stack], count, defaults);
+      profile.push([name, values.map(identity)]);
+    }
+    return JSON.stringify(profile);
+  };
+}
+type FixtureSite = ReturnType<typeof caller>;
+type Registration = {
+  name: string;
+  site?: FixtureSite;
+  base?: Registration;
+  boxed: boolean;
+  worker: boolean;
+  auto: NonNullable<Flags['auto']>;
+  option: boolean;
+  deps: string[];
+};
+function registrationLocation({site}: Registration) {
+  return site ? `${relative(process.cwd(),site.file)}:${site.line}:${site.column}` : '<builtin>';
+}
+function registrationSettings(base: Registration | undefined, flags: Flags | undefined) {
+  const worker = flags ? flags.scope === 'worker' : !!base?.worker;
+  const auto = flags ? flags.auto ?? false : base?.auto ?? false;
+  const option = flags ? !!flags.option : !!base?.option;
+  return { worker, auto, option, boxed: !!flags?.box };
+}
+function registrationConflict(base: Registration, flags?: Flags) {
+  if (!flags) return;
+  const scope = base.worker ? 'worker' : 'test';
+  if ((flags.scope || 'test') !== scope) return `scope: '${scope}'`;
+  if ((flags.auto ?? false) !== base.auto) return `auto: '${scope}'`;
+  if (flags.option !== undefined && flags.option !== base.option) return `option: ${base.option}`;
+}
+function fixtureDependencies(fn: Function, key?: string) {
+  const context = key === 'context:0';
+  const request = key === 'request:0';
+  const names = dependencies(fn, context || request);
+  if (context || request) names.push('contextOptions', ...(context ? contextFixtures : common));
+  return names;
+}
+function builtinDependencies(name: string, def: unknown) {
+  if (name === 'browser') return ['playwright', 'browserName', 'headless', 'channel', 'launchOptions', 'connectOptions'];
+  if (name === 'request') return ['playwright'];
+  if (name === 'context') return [
+    'browser', 'video', 'acceptDownloads', 'bypassCSP', 'clientCertificates', 'colorScheme', 'deviceScaleFactor',
+    'extraHTTPHeaders', 'hasTouch', 'geolocation', 'httpCredentials', 'ignoreHTTPSErrors', 'isMobile',
+    'javaScriptEnabled', 'locale', 'offline', 'permissions', 'proxy', 'storageState', 'viewport', 'timezoneId',
+    'userAgent', 'baseURL', 'contextOptions', 'serviceWorkers',
+  ];
+  const value = fixtureValue(def);
+  if (value === fromContext) return ['contextOptions'];
+  if (value === fromLaunch) return ['launchOptions'];
+  return factory(value) ? fixtureDependencies(value, `${name}:0`) : [];
+}
+const builtinPool = new Map<string, Registration>();
+for (const [name, def] of builtinDefinitions) {
+  const option = tuple(def) && !!def[1].option;
+  const boxed = name === 'playwright' || option || (tuple(def) && !!def[1].box);
+  builtinPool.set(name, { name, option, boxed, auto: false, worker: workerFixture(name, def), deps: builtinDependencies(name, def) });
+}
+function fixtureCycles(pool: Map<string, Registration>, report: (message: string, site: FixtureSite) => void) {
+  const path: Registration[] = [];
+  const positions = new Map<Registration, number>();
+  const visited = new Set<Registration>();
+  const roots = [...pool.keys()].sort().map(name => pool.get(name)!);
+  let failed = false;
+  function cycleAt(start: number, showBoxed: boolean) {
+    const cycle = path.slice(start);
+    const visible = cycle.filter(r => !r.boxed);
+    const chain = [...(showBoxed || !visible.length ? cycle : visible), path[start]];
+    const site = cycle.find(r => r.site)?.site;
+    if (!site) return;
+    const names = chain.map(r => `"${r.name}"`).join(' -> ');
+    report(`Fixtures ${names} form a dependency cycle: ${chain.map(registrationLocation).join(' -> ')}`, site);
+    failed = true;
+  }
+  function visit(node: Registration, showBoxed: boolean) {
+    if (visited.has(node)) return;
+    const start = positions.get(node);
+    if (start !== undefined) return cycleAt(start, showBoxed);
+    positions.set(node, path.length);
+    path.push(node);
+    for (const name of node.deps) {
+      const dep = name === node.name ? node.base : pool.get(name);
+      if (!dep) continue;
+      if (node.worker && !dep.worker && node.site) {
+        report(`worker fixture "${node.name}" cannot depend on a test fixture "${name}" defined in ${registrationLocation(dep)}.`, node.site);
+        failed = true;
+      } else visit(dep, showBoxed);
+    }
+    path.pop();
+    positions.delete(node);
+    visited.add(node);
+  }
+  for (const node of roots) if (!node.boxed) visit(node, false);
+  if (!failed) for (const node of roots) if (node.boxed) visit(node, true);
+}
+function configurationError(spec: Spec, configured: string[]) {
+  for (const name of configured) {
+    const builtin = builtinPool.get(name);
+    const layers = spec.definitions.get(name);
+    if (!builtin && !layers) continue;
+    if (builtin?.option || layers?.some(layer => tuple(layer) && layer[1].option)) continue;
+    return `Fixture "${name}" cannot be overridden in the configuration "use" section. Only fixtures registered with { option: true } can be set in the config.`;
+  }
+}
+const pools = new WeakMap<Definitions, Map<string, Registration>>();
+function poolValidator(report: (message: string, site: FixtureSite) => void) {
+  const invalid = new WeakSet<Function>();
+  function parameters(fn: Function, site: ReturnType<typeof caller>) {
+    if (invalid.has(fn)) return [];
+    try {
+      return dependencies(fn, false);
+    } catch (error) {
+      report(errorOf(error).message, site);
+      invalid.add(fn);
+      return [];
+    }
+  }
+  function register(pool: Map<string, Registration>, name: string, def: unknown, site: FixtureSite, nested = false) {
+    const base = pool.get(name);
+    const [fn, flags] = tuple(def) ? def : [def] as const;
+    const settings = registrationSettings(base, flags);
+    const conflict = base && registrationConflict(base, flags);
+    if (base && conflict) {
+      report(`Fixture "${name}" has already been registered as a { ${conflict} } fixture defined in ${registrationLocation(base)}.`, site);
+      return;
+    }
+    if (flags?.scope && !['test','worker'].includes(flags.scope)) {
+      report(`Fixture "${name}" has unknown { scope: '${flags.scope}' }.`, site);
+      return;
+    }
+    if (nested && settings.worker) {
+      report(`Cannot use({ ${name} }) in a describe group, because it forces a new worker.\nMake it top-level in the test file or put in the configuration file.`, site);
+      return;
+    }
+    pool.set(name, {name, site, base, ...settings, deps: factory(fn) ? parameters(fn, site) : []});
+  }
+  function extendPool(parent: Map<string, Registration>, layers: FixtureList, fallback: FixtureSite) {
+    const pool = new Map(parent);
+    for (const {name, value, site, nested} of layers) register(pool, name, value, site ?? fallback, nested);
+    fixtureCycles(pool, report);
+    return pool;
+  }
+  return (spec: Spec, configured?: string[]) => {
+    const site = spec.location;
+    spec.register(layers => pools.set(spec.definitions, extendPool(builtinPool, layers, site)));
+    const error = configured && configurationError(spec, configured);
+    if (error) return error;
+    let pool = pools.get(spec.definitions)!;
+    overridesFor(spec, layers => { pool = extendPool(pool, layers, site); },
+      (fn, location) => parameters(fn, location ?? site));
+    for (const name of parameters(spec.body, site)) {
+      if (!pool.has(name)) report(`Test has unknown parameter "${name}".`, site);
+    }
+  };
+}
+class FixtureLoadError extends Error {}
+const validateWorker = poolValidator((message, {file, line, column}) => {
+  throw new FixtureLoadError(`${relative(process.cwd(),file)}:${line}:${column}: ${message}`);
+});
+export function prepareFixtures(spec: Spec, project: string, configured: string[]) {
+  try {
+    const error = validateWorker(spec, configured);
+    if (error) return `project#${project}:1:1: ${error}`;
+  } catch (error) {
+    if (error instanceof FixtureLoadError) return error.message;
+    throw error;
+  }
+}
+export function parameterErrors(files: Map<string, Spec[]>) {
+  const errors: Error[] = [];
+  const validate = poolValidator((message, { file, line, column }) => {
+    const error = Error(message);
+    error.stack = `${error}\n    at ${file}:${line}:${column}`;
+    errors.push(error);
+  });
+  for (const specs of files.values()) {
+    for (const spec of specs) validate(spec);
+  }
+  return errors;
+}
+function overrideFlags(inherited: Flags | undefined, flags: Flags): Flags {
+  return { ...flags, scope: flags.scope ?? inherited?.scope, option: flags.option ?? inherited?.option };
+}
+function optionValue(value: unknown, inherited: Flags | undefined, original: unknown) {
+  return value === undefined && inherited?.option && tuple(original) ? original[0] : value;
 }
 export const fixtureScope = new AsyncLocalStorage<Scope>();
+type Cleanup = { name: string; budget?: TimeBudget; site?: FixtureSite; resource?: boolean; dispose: () => Promise<void> };
 export class Scope {
   closed = false;
-  cache = new Map<string, unknown>();
-  cleanup: { name: string; timeout?: number; dispose: () => Promise<void> }[] = [];
+  cache = new Map<string, Provided | null>();
+  cleanup: Cleanup[] = [];
   disconnected() {
-    for (const [key, value] of this.cache) {
+    for (const [key, entry] of this.cache) {
+      const value = entry?.value;
       if (
         key.startsWith('browser:') &&
         value &&
@@ -476,11 +750,14 @@ export class Scope {
     }
     return false;
   }
-  async start(name: string, fn: Factory, args: Values, info: ActiveTest, flags: Flags) {
-    const ready = Promise.withResolvers<unknown>();
+  async start(name: string, fn: Factory, args: Values, info: ActiveTest, flags: Flags, budget?: TimeBudget, site?: FixtureSite) {
+    this.cache.set(name, { value: null });
+    const ready = Promise.withResolvers<Provided>();
     const release = Promise.withResolvers<void>();
     let called = false;
     const setupStep = stepContext.getStore();
+    const { config, project, workerIndex, parallelIndex } = info;
+    const owner = flags.scope === 'worker' ? { config, project, workerIndex, parallelIndex } : info;
     const done = fixtureScope.run(this, () =>
       Promise.resolve().then(() =>
         fn(
@@ -490,15 +767,18 @@ export class Scope {
               throw Error('Cannot provide fixture value for the second time');
             }
             called = true;
-            ready.resolve(value);
+            ready.resolve({ value });
             await release.promise;
           },
-          info,
+          owner,
         ),
       ),
     );
     done.then(() => ready.reject(Error(`use() was not called in fixture "${name.split(':')[0]}"`)), ready.reject);
-    const value = await ready.promise;
+    const provided = await ready.promise.catch(error => {
+      if (!this.closed) this.cache.set(name, null);
+      throw error;
+    });
     const dispose = async () => {
       if (setupStep && !flags.box) Object.assign(setupStep, stepContext.getStore());
       release.resolve();
@@ -511,44 +791,55 @@ export class Scope {
     const title = flags.title ?? name.split(':')[0];
     this.cleanup.push({
       name: title,
-      timeout: flags.timeout,
-      dispose: () => step(`Fixture "${title}"`, 'fixture', dispose),
+      budget,
+      site,
+      resource: name === 'context:0' || name === 'request:0',
+      dispose: flags.box ? dispose : () => step(`Fixture "${title}"`, 'fixture', dispose, site),
     });
-    this.cache.set(name, value);
-    return value;
+    this.cache.set(name, provided);
+    return provided;
   }
-  async close(info: ActiveTest, worker = false) {
+  private async dispose(entry: Cleanup, info: ActiveTest, shared: TimeBudget, hook: boolean) {
+    const budget = entry.budget ?? (entry.resource && shared.exhausted ? new TimeBudget(info.timeout) : shared);
+    if (budget.exhausted) return;
+    const previous = info.teardown;
+    info.teardown = budget;
+    try {
+      await budget.run(entry.dispose, ms => {
+        if (entry.budget) return `Fixture "${entry.name}" timeout of ${ms}ms exceeded during teardown.`;
+        if (hook) return info.timeoutMessage(ms);
+        return `Tearing down "${entry.name}" exceeded the test timeout of ${ms}ms.`;
+      }, entry.budget ? entry.site : info.hook?.location);
+    } finally {
+      info.teardown = previous;
+    }
+  }
+  async close(info: ActiveTest, hookBudget?: TimeBudget) {
     this.closed = true;
-    const until = Date.now() + info.teardownBudget();
-    for (const { dispose, name, timeout: limit } of this.cleanup.splice(0).reverse()) {
-      const timeout = Promise.withResolvers<never>();
-      const message =
-        worker || limit !== undefined
-          ? `Fixture "${name}" timeout of ${limit ?? info.timeout}ms exceeded during teardown.`
-          : `Tearing down "${name}" exceeded the test timeout of ${info.timeout}ms.`;
-      const ms = limit ?? (info.timeout && Math.max(1, until - Date.now()));
-      const timer = ms ? setTimeout(() => timeout.reject(new Deadline(message)), ms) : undefined;
+    const shared = hookBudget ?? info.teardown ?? new TimeBudget(info.timeout);
+    let failure: Error | undefined;
+    for (const entry of this.cleanup.splice(0).reverse()) {
       try {
-        await Promise.race([dispose(), timeout.promise]);
+        await this.dispose(entry, info, shared, !!hookBudget);
       } catch (error) {
+        failure ??= errorOf(error);
         info.record(errorOf(error));
-      } finally {
-        clearTimeout(timer);
       }
     }
     this.cleanup = [];
     this.cache.clear();
+    return failure;
   }
 }
 export class Fixtures {
-  sites = new Map<string, ReturnType<typeof fixtureLocations.get>>();
+  sites = new Map<string, FixtureSite>();
   site(name: string) {
     const site = this.sites.get(name);
     return site ? `${relative(this.info.config.rootDir, site.file)}:${site.line}:${site.column}` : '<builtin>';
   }
-  problem(message: string, name?: string) {
+  problem(message: string | Error, name?: string) {
     const { file, line, column } = (name && this.sites.get(name)) || this.info;
-    const error = Error(message);
+    const error = typeof message === 'string' ? Error(message) : message;
     error.stack = `${error}\n    at ${file}:${line}:${column}`;
     return error;
   }
@@ -557,34 +848,38 @@ export class Fixtures {
   info: ActiveTest;
   definitions: Definitions = new Map();
   options: Use;
-  constructor(worker: Scope, info: ActiveTest, definitions: Definitions, configDefaults: Use, overrides: Use = {}) {
+  constructor(worker: Scope, info: ActiveTest, definitions: Definitions, configDefaults: Use, overrides: Definitions = new Map()) {
     this.worker = worker;
     this.info = info;
-    this.options = { ...configDefaults, ...overrides };
-    for (const [name, value] of Object.entries(builtins(this.options))) {
-      this.definitions.set(name, [this.configured(name, value, undefined, configDefaults)]);
+    const settings = [...overrides].map(([name, stack]) => [name, stack.at(-1)]);
+    this.options = { ...configDefaults, ...Object.fromEntries(settings.filter(([, value]) => value !== undefined)) };
+    const browserOptions: Use = { ...this.options, configDir: info.config.configDir };
+    for (const key of browserOnly) {
+      if (definitions.has(key) || overrides.get(key)?.at(-1) !== undefined) delete browserOptions[key];
     }
+    for (const [name, value] of Object.entries(builtins(browserOptions))) {
+      this.definitions.set(name, [this.configured(name, value, [], configDefaults)]);
+    }
+    this.register(definitions, configDefaults);
+    this.register(overrides, {});
+  }
+  private register(definitions: Definitions, defaults: Use) {
     for (const [name, values] of definitions) {
       const stack = this.definitions.get(name) ?? [];
-      for (const value of values) {
+      const locations = fixtureLocations.get(values);
+      for (const [index, value] of values.entries()) {
         const previous = stack.at(-1);
-        this.registration(name, value, previous, !!stack.length);
-        stack.push(this.configured(name, value, previous, configDefaults));
+        this.registration(name, value, previous, stack.length, locations?.[index]);
+        stack.push(this.configured(name, value, stack, defaults));
       }
       this.definitions.set(name, stack);
     }
-    for (const [name, value] of Object.entries(overrides)) {
-      const stack = this.definitions.get(name);
-      if (stack && value !== undefined) {
-        const last = stack.at(-1);
-        stack.push(tuple(last) ? [value, last[1]] : value);
-      }
-    }
   }
-  configured(name: string, definition: unknown, previous: unknown, defaults: Use) {
+  configured(name: string, definition: unknown, stack: unknown[], defaults: Use) {
+    const previous = stack.at(-1);
     const inherited = tuple(previous) ? previous[1] : undefined;
     const [value, flags] = tuple(definition)
-      ? [definition[0], { ...inherited, ...definition[1] }]
+      ? [definition[0], overrideFlags(inherited, definition[1])]
       : [definition, inherited];
     if (!flags) return value;
     const configured = Object.hasOwn(defaults, name) ? defaults[name] : undefined;
@@ -592,26 +887,20 @@ export class Fixtures {
     if (declared && configured !== undefined && !(inherited?.option && factory(value))) {
       return [configured, flags];
     }
-    return [value, flags];
+    return [optionValue(value, inherited, stack[0]), flags];
   }
-  workerProfile() {
-    const profile = new Map<string, unknown[]>();
-    for (const [name, stack] of this.definitions) {
-      const last = stack.at(-1);
-      if (tuple(last) && last[1].scope === 'worker') {
-        profile.set(name, name === 'browser' ? stack.slice(1) : stack);
-      }
-    }
-    return { project: this.info.project.name, options: profile };
-  }
-  registration(name: string, value: unknown, previous: unknown, defined: boolean) {
+  registration(name: string, value: unknown, previous: unknown, index: number, site?: FixtureSite) {
     const scope = tuple(previous) ? (previous[1].scope ?? 'test') : 'test';
-    if (defined && tuple(value) && value[1].scope && value[1].scope !== scope)
+    const original = this.site(name);
+    if (site) {
+      this.sites.set(name, site);
+      this.sites.set(`${name}:${index}`, site);
+    }
+    if (index && tuple(value) && value[1].scope !== undefined && value[1].scope !== scope)
       throw this.problem(
-        `Fixture "${name}" has already been registered as a { scope: '${scope}' } fixture defined in ${this.site(name)}.`,
+        `Fixture "${name}" has already been registered as a { scope: '${scope}' } fixture defined in ${original}.`,
         name,
       );
-    if (value instanceof Object) this.sites.set(name, fixtureLocations.get(value));
   }
   layer(name: string, chain: string[]) {
     const defs = this.definitions.get(name);
@@ -639,7 +928,15 @@ export class Fixtures {
     }
     return { key, def };
   }
-  async resolve(name: string, chain: string[], workerOnly: boolean): Promise<unknown> {
+  async fallback(name: string, chain: string[], launch: boolean): Promise<Provided | null> {
+    const source = await this.resolve(launch ? 'launchOptions' : 'contextOptions', chain, launch);
+    if (!source) return null;
+    const options = source.value;
+    const value: unknown = options && typeof options === 'object' ? Reflect.get(options, name) : undefined;
+    if (launch) return { value: name === 'headless' ? value ?? true : value };
+    return { value: contextDefault(name, value) };
+  }
+  async resolve(name: string, chain: string[], workerOnly: boolean): Promise<Provided | null> {
     const { key, def } = this.layer(name, chain);
     const [value, flags] = tuple(def) ? def : [def, {}];
     const worker = flags.scope === 'worker';
@@ -650,76 +947,151 @@ export class Fixtures {
         caller,
       );
     }
-    if (!factory(value)) return value;
     const scope = worker ? this.worker : this.local;
-    if (scope.cache.has(key)) {
-      return scope.cache.get(key);
+    const cached = scope.cache.get(key);
+    if (cached !== undefined) return cached;
+    if (value === fromContext || value === fromLaunch) {
+      const fallback = await this.fallback(name, [...chain, key], value === fromLaunch);
+      scope.cache.set(key, fallback);
+      return fallback;
     }
+    if (!factory(value)) return { value };
     const args = await this.args(value, [...chain, key], worker);
-    return this.setup(scope, key, value, args, flags);
+    if (!args) {
+      scope.cache.set(key, null);
+      return null;
+    }
+    return this.setup(scope, key, value, args.params, flags);
   }
   async setup(scope: Scope, key: string, value: Factory, args: Values, flags: Flags) {
     const name = key.split(':')[0],
       title = flags.title ?? name;
-    const run = () => scope.start(key, value, args, this.info, flags);
-    const start = () => (flags.box ? run() : step(`Fixture "${title}"`, 'fixture', run, this.sites.get(name)));
+    const timeout = flags.timeout ?? (scope === this.worker ? this.info.project.timeout : undefined);
+    const budget = timeout === undefined ? undefined : new TimeBudget(timeout);
+    const site = this.sites.get(key);
+    const run = () => scope.start(key, value, args, this.info, flags, budget, site);
+    const start = () => (flags.box ? run() : step(`Fixture "${title}"`, 'fixture', run, site));
     const previous = this.info.fixture;
     this.info.fixture = title;
     try {
-      if (flags.timeout === undefined) return await start();
-      return await this.info.independent(start, flags.timeout);
+      if (!budget) return await Promise.race([start(), this.info.setupDeadline]);
+      return await this.info.independent(start, budget);
     } catch (e) {
-      if (e instanceof Deadline)
-        throw this.problem(`Fixture "${title}" timeout of ${flags.timeout}ms exceeded during setup.`, name);
+      if (budget && e instanceof Deadline) {
+        e.message = `Fixture "${title}" timeout of ${e.limit}ms exceeded during setup.`;
+        throw this.problem(e, key);
+      }
       throw e;
     } finally {
       this.info.fixture = previous;
     }
   }
   async args(fn: Function, chain: string[], worker: boolean) {
-    const args: Values = {};
-    const key = chain.at(-1);
-    const names = dependencies(fn, key === 'context:0' || key === 'request:0');
-    if (key === 'context:0' || key === 'request:0') {
-      names.push('contextOptions', ...(key === 'context:0' ? contextKeys : common));
-    }
+    const params: Values = {};
+    const names = fixtureDependencies(fn, chain.at(-1));
+    let blocked = false;
     for (const name of names) {
-      args[name] = await this.resolve(name, chain, worker);
+      const fixture = await this.resolve(name, chain, worker);
+      if (!fixture) blocked = true;
+      else Object.defineProperty(params, name, { value: fixture.value, writable: true, enumerable: true, configurable: true });
     }
-    return args;
+    return blocked ? null : { params };
   }
-  async auto() {
-    for (const worker of [true, false]) {
-      for (const [name, stack] of this.definitions) {
-        const value = stack.at(-1);
-        if (tuple(value) && value[1].auto && (value[1].scope === 'worker') === worker) {
-          await this.resolve(name, [], false);
-        }
-      }
+  async configureLaunch() {
+    if (launchDefaults.has(this.info)) return;
+    const args = await this.args(launchSettings, [], true);
+    if (args) launchDefaults.set(this.info, launchSettings(args.params));
+  }
+  async configureContext() {
+    const action = (await this.resolve('actionTimeout', [], false))?.value;
+    const navigation = (await this.resolve('navigationTimeout', [], false))?.value;
+    const attribute = (await this.resolve('testIdAttribute', [], false))?.value;
+    const previousAttribute = testIdAttribute();
+    if (typeof attribute === 'string') playwright.selectors.setTestIdAttribute(attribute);
+    const previous = this.info.contextTimeouts;
+    this.local.cleanup.push({
+      name: 'context configuration',
+      budget: new TimeBudget(0),
+      dispose: async () => {
+        if (previousAttribute !== undefined) playwright.selectors.setTestIdAttribute(previousAttribute);
+        this.info.contextTimeouts = previous;
+      },
+    });
+    this.info.contextTimeouts = {
+      action: typeof action === 'number' ? action : 0,
+      navigation: typeof navigation === 'number' ? navigation : 0,
+    };
+  }
+  workerOnly(predicate: Body) {
+    return dependencies(predicate, false).every(name => {
+      const value = this.definitions.get(name)?.at(-1);
+      return tuple(value) && value[1].scope === 'worker';
+    });
+  }
+  private prepared = false;
+  async prepareTest() {
+    if (this.prepared) return;
+    await this.auto('worker');
+    await this.auto('test');
+    this.prepared = true;
+  }
+  private async auto(scope: 'worker' | 'test' | 'suite') {
+    if (scope === 'worker') await this.configureLaunch();
+    else await this.configureContext();
+    for (const [name, stack] of this.definitions) {
+      const value = stack.at(-1);
+      if (!tuple(value) || !value[1].auto) continue;
+      const flags = value[1];
+      if (scope === 'suite' && flags.auto !== 'all-hooks-included') continue;
+      if ((flags.scope ?? 'test') === (scope === 'suite' ? 'test' : scope)) await this.resolve(name, [], false);
     }
   }
-  async invoke(body: Body, kind: string) {
-    const hook = hookInfo.get(body);
-    const worker = kind.endsWith('All');
-    const run = () => step(hook?.title ?? kind, 'hook', () => this.runHook(body, worker), hook?.location);
-    this.info.hook = kind;
+  async invoke(hook: Hook, kind: NonNullable<ActiveTest['hook']>['kind'], inherited?: Values[]) {
+    const { title, location, modifier } = hook;
+    this.info.hook = { kind, location, modifier: modifier?.type };
     try {
-      return await (worker ? this.info.independent(run, this.info.timeout) : run());
+      return await step(title, 'hook', () => {
+        const run = () => this.runHook(hook, kind.endsWith('All'), inherited);
+        if (kind === 'afterEach' && this.info.teardown)
+          return this.info.teardown.run(run, ms => this.info.timeoutMessage(ms), location);
+        return kind === 'beforeEach' ? this.info.beforeEach(run) : run();
+      }, location);
     } finally {
       this.info.hook = undefined;
     }
   }
-  async runHook(body: Body, worker: boolean) {
+  private async callHook({ body, modifier }: Hook, params: Values) {
+    if (!modifier) return body(params, this.info);
+    const owner = this.info.hook;
+    if (await Reflect.apply(body, undefined, [params]) && this.info.hook === owner && !this.local.closed)
+      modifier.apply();
+  }
+  private async runHook(hook: Hook, worker: boolean, inherited?: Values[]) {
     if (!worker) {
-      return void (await body(await this.args(body, [], false), this.info));
+      await this.prepareTest();
+      const args = await this.args(hook.body, [], false);
+      if (args) return this.callHook(hook, args.params);
+      return;
     }
     const hooks = new Fixtures(this.worker, this.info, new Map(), this.options);
     hooks.definitions = this.definitions;
     hooks.sites = this.sites;
-    try {
-      await body(await hooks.args(body, [], false), this.info);
-    } finally {
-      await hooks.local.close(this.info);
-    }
+    const budget = new TimeBudget(this.info.project.timeout);
+    const existing = new Set(this.info.annotations);
+    return this.info.independent(async () => {
+      await hooks.auto('worker');
+      await hooks.auto('suite');
+      const args = await hooks.args(hook.body, [], false);
+      if (!args) return;
+      try {
+        return await hooks.callHook(hook, args.params);
+      } catch (error) {
+        if (!budget.exhausted) throw error;
+        this.info.record(error);
+      }
+    }, budget, () => {
+      inherited?.push(...this.info.annotations.filter(a => !existing.has(a)));
+      return hooks.local.close(this.info, budget);
+    });
   }
 }

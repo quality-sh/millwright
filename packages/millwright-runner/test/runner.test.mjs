@@ -92,6 +92,8 @@ test('CJS config discovers TypeScript specs importing dashboard JSON without att
   write('dashboard.json', '{"title":"Dashboard links"}');
   write('dashboards-suite/links.spec.ts', `import {test, Page, Locator} from '@playwright/test';
     import dashboard from '../dashboard.json';
+    import {createRequire} from 'node:module';
+    const require = createRequire(import.meta.url);
     const cells: (Page | Locator)[] = require('../cells.json');
     test(dashboard.title, () => test.expect(cells).toHaveLength(0));`);
   write('cells.json', '[]');
@@ -107,6 +109,8 @@ for (const [name, files, body] of [
   ['typed modules and shebang', {
     'page.mts': `#!/usr/bin/env node
 import {Page} from '@playwright/test';
+import {createRequire} from 'node:module';
+const require = createRequire(import.meta.url);
 export const label = (p?: Page) => require('node:path').basename('/case');`,
     'title.cts': `import {Page} from '@playwright/test'; export const title = (p?: Page) => 'title';`,
   }, `import {label} from './page.mts'; import {title} from './title.cts'; test(label()+title(), () => {});`],
@@ -242,7 +246,7 @@ test('only selected tests receive option, auto and hook fixtures', (t) => {
  test('excluded',()=>{throw Error('wrong selection')});
  test('selected',async({},info)=>{await info.attach('txt',{body:'ok'})});
  `,
-    ['--grep=^selected$'],
+    ['--grep=case\\.spec\\.ts selected$'],
   );
   assert.equal(code, 0, JSON.stringify(results));
   assert.equal(results.length, 1);
@@ -351,6 +355,7 @@ test('worker fixtures reuse slots and teardown timeout cannot stall exit', (t) =
   const { results } = run(
     t,
     `import {test as base,expect} from '@playwright/test';let setups=0;const test=base.extend({shared:[async({},use)=>use(++setups),{scope:'worker'}],hung:async({},use)=>{await use(1);await new Promise(()=>{})}});test.describe.configure({mode:'parallel'});for(let i=0;i<4;i++)test('case '+i,({shared})=>expect(shared).toBe(1));test('hang',({hung})=>test.setTimeout(100))`,
+    ['--timeout=100'],
   );
   assert.deepEqual(
     results.map((r) => r.status),
@@ -438,9 +443,14 @@ test('a skipped step continues the test', (t) => {
 test('strict browser and launch options, changing profiles in one slot', (t) => {
   const { results } = run(
     t,
-    `import {test} from '@playwright/test';test('safe',async({browser})=>{await browser.newContext()});test.describe('unsafe',()=>{test.use({launchOptions:{args:['--ignore-certificate-errors']}});test('args',async({browser})=>{})});test('context',async({browser})=>{await browser.newContext({ignoreHTTPSErrors:true})})`,
+    `import {test} from '@playwright/test';
+    const unsafe=test.extend({launchOptions:[{args:['--ignore-certificate-errors']},{scope:'worker',option:true}]});
+    test('safe',async({browser})=>{await browser.newContext()});
+    unsafe('args',async({browser})=>{});
+    test('context',async({browser})=>{await browser.newContext({ignoreHTTPSErrors:true})})`,
     ['--strict-isolation'],
   );
+  assert.equal(results.length, 3);
   assert.equal(results[0].status, 'passed');
   for (const r of results.slice(1)) {
     assert.match(r.errors[0]?.message ?? '', /Strict isolation/);

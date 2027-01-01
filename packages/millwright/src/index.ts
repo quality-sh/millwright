@@ -9,7 +9,7 @@ import { createRequire } from 'node:module';
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const help = `millwright [test] [Playwright arguments]
   --pack-renderers --strict-isolation --worker-isolation=process
-  --fast-headless --adaptive --coordinator URL --no-lazy-paint --no-asset-cache
+  --fast-headless --adaptive --coordinator URL --no-lazy-paint --asset-cache --no-asset-cache
 millwright coord [options]
 millwright daemon [options]`;
 
@@ -48,6 +48,7 @@ function options(args: string[], env: NodeJS.ProcessEnv) {
     const arg = args[i];
     if (/^--(roots|renderer-limit)(=|$)/.test(arg)) throw Error(`Unsupported option ${arg}`);
     if (arg === '--no-lazy-paint') env.MW_NO_LAZY_PAINT = '1';
+    else if (arg === '--asset-cache') env.MW_ASSET_CACHE = '1';
     else if (arg === '--no-asset-cache') env.MW_NO_ASSET_CACHE = '1';
     else if (/^--coordinator(=|$)/.test(arg)) env.MILLWRIGHT_COORDINATOR_URL = coordinator(arg === '--coordinator' ? args[++i] : arg.slice(14));
     else if (/^--worker-isolation(=|$)/.test(arg)) {
@@ -87,6 +88,7 @@ function binaries(env: NodeJS.ProcessEnv) {
     return path;
   };
 }
+// @provenance rule: rule_mw_proxy_opt_in
 function configureProxy(env: NodeJS.ProcessEnv, find: ReturnType<typeof binaries>, packed: boolean) {
   const override = env.MW_PROXY_BINARY ?? env.MW_ASSET_PROXY;
   delete env.MW_ASSET_PROXY;
@@ -96,7 +98,7 @@ function configureProxy(env: NodeJS.ProcessEnv, find: ReturnType<typeof binaries
     const binary = find('mw-asset-proxy', env.MW_PACKED_PROXY ?? override);
     if (binary) env.MW_PACKED_PROXY = binary;
     else delete env.MW_PACKED_PROXY;
-  } else if (!env.MW_NO_ASSET_CACHE) {
+  } else if (!env.MW_NO_ASSET_CACHE && (env.MW_ASSET_CACHE === '1' || override || env.MW_SUT_ORIGIN)) {
     const proxy = find('mw-asset-proxy', override);
     if (proxy) env.MW_PROXY_BINARY = proxy;
   }

@@ -1,4 +1,12 @@
-# Playwright upstream baseline — Sprint 3
+# Playwright upstream runner results
+
+## Recovery baseline
+
+[Run 52958339012](https://github.com/quality-sh/millwright/actions/runs/52958339012) tested `de6d25e` with Playwright 1.62.1 and Chromium 151.0.7922.34. All 78 eligible files completed across 20 shards. Of 1,693 cases, stock passed 1,660. Millwright matched 742 of those passes (44.70%). The Core E2E subset matched 737 of 1,241 stock passes (59.39%).
+
+[Run 52997224132](https://github.com/quality-sh/millwright/actions/runs/52997224132) tested `b87db3b` against the same inventory. Millwright retained all 742 passes and matched 752 of 1,659 stock passes. The ten additional cases cover fixture defaults, configuration, selectors, and fixture extensions.
+
+The [regression gate](baseline.json) protects each of those 752 identities. A new pass cannot offset a loss. See the [method](README.md) for selection, delegated launches and scoring, and the [workflow](../../.github/workflows/playwright-upstream-conformance.yml) for the checks on later changes.
 
 ## Sprint 3 evidence
 

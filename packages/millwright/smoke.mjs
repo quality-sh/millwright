@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import assert from 'node:assert/strict';
 const cwd = mkdtempSync(join(tmpdir(), 'mw-pack-'));
 const env = { ...process.env };
+delete env.CHROME_BIN;
 for (const key of Object.keys(env)) {
   if (/^(MW_|MILLWRIGHT_|NODE_PATH)/.test(key)) delete env[key];
 }

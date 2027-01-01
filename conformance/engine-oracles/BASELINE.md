@@ -1,6 +1,24 @@
 # Engine upstream oracles
 
+## Cache regression checks
+
+The [cache baseline](cache-baseline.json) uses [run 52699991048](https://github.com/quality-sh/millwright/actions/runs/52699991048). The scorer checks the 475 case IDs, 118 passes, 38 positive behavior observations and 13 asset controls. It checks each response against the origin trace, including cache hits and deliberate disconnects. It rejects new setup failures, all harness aborts, transport errors and repeated origin requests. The 81 existing setup failures remain gaps.
+
+In [run 52968372799](https://github.com/quality-sh/millwright/actions/runs/52968372799), a setup PUT returned 502. The next request returned 409. The case already failed during setup, so the totals hid the empty origin trace. A separate HTTP/1.1 regression reproduces a 502 when a streamed PUT reuses a connection as the origin closes it. For plain HTTP the proxy retires idle connections after four seconds, before the test server's five-second keep-alive expires. This can require a fresh connection after an idle period. It cannot prevent an earlier disconnect. If the origin closes after reading the PUT, the proxy returns 502 without replay. The archived trace does not establish why that connection failed.
+
+[Run 52970609452](https://github.com/quality-sh/millwright/actions/runs/52970609452) stalled on the four interim-response cases. They use the pinned Undici 8.12.3 dispatcher. In a direct 102 then 200 probe, Node 22.22.0 (Undici 6.23.0) recorded 102 but never delivered the final response before the deadline. Node 26.15.1 (Undici 8.14.1) delivered both. The cache shard uses Node 26.15.1. With that runtime the four prior aborts became assertion failures: the proxy did not forward the interim responses. One is required and three are optional.
+
+If the cache client starts no request for 150 seconds or the suite takes ten minutes, the job fails and saves `cache-progress.json`. It lists cases without origin evidence and the last client activity recorded for each. The upstream ten-second test request deadline still applies.
+
 ## Lazy Paint
+
+Chromium schedules frames by default. The [engine comparison](page.sh) explicitly sets `MW_LAZY_PAINT=1` to exercise the experimental scheduler with CBOR. Use native scheduling for shared browsers. A dialog inside an animation callback can block manual frame requests for another page until the dialog closes.
+
+In Chromium 151.0.7922.34, issuing another frame after 500 ms while the first was still running caused `Got overlapping IssueExternalBeginFrame` and GPU process exit 133. The [two-page regressions](../../packages/millwright-runner/test/packed.test.js) check two different cases. With lazy paint, a slow callback finishes without a GPU restart. With native scheduling, a sibling click completes before a dialog closes.
+
+### Historical measurements
+
+[Run 52965738186](https://github.com/quality-sh/millwright/actions/runs/52965738186) tested `8d8667b` after removal of the 500 ms watchdog, before the change to native scheduling by default. Of 2,716 cases, both arms passed the same 2,687, skipped 22 and failed seven. This run did not exercise the cross-page dialog regression.
 
 [Run 52699991048](https://github.com/quality-sh/millwright/actions/runs/52699991048) tested `69144dca5389e7d1cd992e6fd6edac9b5a3b41d9`: **2,687/2,687 stock passes matched (100.00%)**. The downloaded artifacts contain exactly the same passing IDs for stock, the shim and the prior stock baseline (run 52692501323). Both arms skipped 22 and failed seven of 2,716 paired cases, including the shared OOPIF reconnect failure. All 13 cache controls matched; the 18 required cache misses remain.
 

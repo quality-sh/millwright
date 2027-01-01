@@ -70,6 +70,22 @@ jobs:
       - run: npm run typecheck --prefix packages/millwright-effect
       - run: packages/millwright-runner/node_modules/.bin/eslint packages/millwright{,-runner,-effect} --max-warnings=0
       - run: python3 scripts/check-zero-patch.py
+      - run: python3 -B -m unittest discover -s bench/fullstack
+      - name: Verify Selenium collection and session evidence
+        if: matrix.node-version == '22'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/mw-pytest"
+          "$RUNNER_TEMP/mw-pytest/bin/pip" install pytest==8.3.5
+          "$RUNNER_TEMP/mw-pytest/bin/python" -B bench/fullstack/selenium_test.py
+      - name: Verify relay transport with nginx
+        if: matrix.node-version == '22'
+        run: |
+          if ! command -v nginx >/dev/null; then
+            sudo apt-get update -qq
+            (cd "$RUNNER_TEMP" && apt-get download nginx && dpkg-deb -x nginx_*.deb nginx-bin)
+            export PATH="$RUNNER_TEMP/nginx-bin/usr/sbin:$PATH"
+          fi
+          python3 -B bench/fullstack/relay_test.py
       - name: Install Chromium headless shell
         run: |
           npx playwright install --with-deps chromium-headless-shell
@@ -86,7 +102,7 @@ jobs:
           npm test
           python3 -B -m unittest discover -s test -p '*_test.py'
       - run: env -u CHROME_BIN npm run test:conformance
-      - run: node --test packages/millwright/cli.test.mjs
+      - run: node --test packages/millwright/cli.test.js
       - run: npm run stage:npm-binary
       - run: node packages/millwright/smoke.mjs
 
@@ -107,6 +123,9 @@ jobs:
       - run: npm install --no-save @playwright/test@${{ matrix.playwright }} playwright-core@${{ matrix.playwright }}
       - run: npx playwright install --with-deps chromium-headless-shell
       - run: npm run build
+      - name: Check stock test IDs, failure history and JSX runtime resolution
+        working-directory: packages/millwright-runner
+        run: node --test --test-name-pattern='stock and Millwright can rerun|a single CLI browser|CommonJS TSX loads' test/review.test.js
       - run: npm run build:rust
       - run: env -u CHROME_BIN npm run test:conformance
       - name: Verify packed V8 cache and isolation with matrix Playwright
@@ -115,5 +134,5 @@ jobs:
           export MW_CDP_SHIM="$PWD/target/release/mw-cdp-shim"
           export MW_PACKED_PROXY="$PWD/target/release/mw-asset-proxy"
           cd packages/millwright-runner
-          env -u CHROME_BIN node --test bench/v8cc.test.mjs test/packed.test.mjs
+          env -u CHROME_BIN node --test bench/v8cc.test.mjs test/packed.test.js
       - run: node conformance/grid.mjs

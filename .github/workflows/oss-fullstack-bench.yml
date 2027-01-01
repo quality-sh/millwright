@@ -1,11 +1,18 @@
 name: Full-stack OSS two-VM proof
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Check application resets, diagnose stock Grafana, or run the full matrix
+        type: choice
+        default: matrix
+        options: [matrix, stock-diagnostic, reset-check]
 concurrency: { group: mw-bench-named-tunnel, cancel-in-progress: false }
 permissions:
   contents: read
   actions: read
 env:
+  MW_RESET_CHECK: ${{ inputs.mode == 'reset-check' && '1' || '0' }}
   GRAFANA_IMAGE: grafana/grafana:12.4.0@sha256:b0ae311af06228bcfd4a620504b653db80f5b91e94dc3dc2a5b7dab202bcde20
   GRAFANA_SHA: d1729c53a7f44e2e58947eb44eb896c2fb1c30b3
   CART_SHA: e51bdda746d6440dd6092f321c0d219a9bf380a7
@@ -16,7 +23,7 @@ env:
 jobs:
   app-host:
     runs-on: ubuntu-24.04
-    timeout-minutes: 165
+    timeout-minutes: 210
     steps:
       - uses: actions/checkout@v4
         with:
@@ -30,6 +37,8 @@ jobs:
           done
           test -s /tmp/key/bench.pub
       - run: bash bench/fullstack/app.sh
+        env:
+          MW_STOCK_DIAGNOSTIC: ${{ inputs.mode == 'stock-diagnostic' && '1' || '0' }}
       - env:
           TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
           CF_BENCH_AUTH: ${{ secrets.CF_BENCH_AUTH }}
@@ -44,7 +53,12 @@ jobs:
         with:
           name: sut-${{ github.run_attempt }}
           path: /tmp/tunnel-handoff
-      - env:
+      - if: inputs.mode == 'matrix'
+        uses: ./.github/actions/fullstack-matrix
+      - if: inputs.mode == 'reset-check'
+        uses: ./.github/actions/fullstack-reset-check
+      - if: inputs.mode == 'stock-diagnostic'
+        env:
           GH_TOKEN: ${{ github.token }}
         run: |
           for n in {1..600}; do
@@ -60,10 +74,16 @@ jobs:
             kill -TERM "$pid" || true
             timeout 35 tail --pid="$pid" -f /dev/null || kill -KILL "$pid" || true
           fi
-          docker rm -f grafana maria
+          rm -f "$RUNNER_TEMP/mw-password"
+          sudo systemctl stop nginx || true
+          sudo systemctl stop mw-cart.service || true
+          rm -rf -- "$RUNNER_TEMP/mw-shop"
+          docker rm -fv grafana maria || true
   bench-runner:
     runs-on: ubuntu-24.04
-    timeout-minutes: 145
+    timeout-minutes: 200
+    env:
+      MW_STOCK_DIAGNOSTIC: ${{ inputs.mode == 'stock-diagnostic' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -81,6 +101,9 @@ jobs:
           name: key-${{ github.run_attempt }}
           path: /tmp/public
       - run: bash bench/fullstack/setup.sh
+        if: inputs.mode != 'reset-check'
+      - if: inputs.mode == 'reset-check'
+        run: mkdir -p /tmp/mw-results
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -89,9 +112,18 @@ jobs:
             sleep 5
           done
           exit 1
-      - env:
+      - if: inputs.mode == 'matrix'
+        uses: ./.github/actions/fullstack-matrix
+        env:
           CF_BENCH_AUTH: ${{ secrets.CF_BENCH_AUTH }}
-        run: bash bench/fullstack/run.sh
+      - if: inputs.mode == 'reset-check'
+        uses: ./.github/actions/fullstack-reset-check
+        env:
+          CF_BENCH_AUTH: ${{ secrets.CF_BENCH_AUTH }}
+      - if: inputs.mode == 'stock-diagnostic'
+        env:
+          CF_BENCH_AUTH: ${{ secrets.CF_BENCH_AUTH }}
+        run: bash bench/fullstack/run.sh 1-stock
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -100,6 +132,17 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: fullstack-${{ github.run_attempt }}
+          name: ${{ inputs.mode == 'matrix' && 'fullstack' || inputs.mode }}-${{ github.run_attempt }}
           path: /tmp/mw-results
           if-no-files-found: error
+      - name: Enforce strict full-stack results
+        if: always() && inputs.mode == 'matrix'
+        shell: bash
+        run: python3 -B bench/fullstack/score.py /tmp/mw-results | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Check application generations only
+        if: always() && inputs.mode == 'reset-check'
+        run: python3 -B bench/fullstack/fresh.py check-reset
+      - name: Check stock correctness only
+        if: always() && inputs.mode == 'stock-diagnostic'
+        shell: bash
+        run: python3 -B bench/fullstack/diagnostic.py /tmp/mw-results | tee -a "$GITHUB_STEP_SUMMARY"

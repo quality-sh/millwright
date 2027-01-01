@@ -1,6 +1,7 @@
 mod pipe;
 pub use pipe::run;
 mod codec;
+mod events;
 mod paint;
 use codec::{decode, encode};
 use paint::BrowserBeginFrameScheduler;
@@ -30,7 +31,7 @@ mod tests {
             "HeadlessExperimental.beginFrame"
         );
         let resume = json!({"sessionId":"b","method":"Runtime.runIfWaitingForDebugger","id":2});
-        assert_eq!(scheduler.queue(resume.clone()), Some(resume));
+        assert_eq!(scheduler.queue(resume.clone()).unwrap().message, resume);
         assert!(scheduler.active());
     }
 
@@ -272,12 +273,38 @@ mod regression {
         q.event(&json!({"id":frame["id"]}));
         assert_eq!(q.next().unwrap()["id"], 1);
     }
+    // @provenance verification: examples
+    // @provenance rule: rule_mw_render_callbacks
+    #[tokio::test(start_paused = true)]
+    async fn slow_animation_keeps_the_browser_frame_slot_until_ack() {
+        let mut q = Scheduler::default();
+        q.event(&json!({"method":"Target.attachedToTarget","params":{"sessionId":"a","targetInfo":{"type":"page"}}}));
+        q.tick();
+        let frame = q.next().unwrap();
+        q.queue(cmd("b", "HeadlessExperimental.beginFrame", 2));
+        advance(Duration::from_secs(10)).await;
+        q.tick();
+        assert!(q.next().is_none());
+        q.complete(frame["id"].as_i64().unwrap());
+        assert_eq!(q.next().unwrap()["id"], 2);
+        advance(Duration::from_secs(10)).await;
+        q.tick();
+        assert!(q.next().is_none());
+        q.complete(2);
+        assert_eq!(q.next().unwrap()["sessionId"], "a");
+    }
     #[tokio::test(start_paused = true)]
     async fn watchdog_and_busy_reply_do_not_release_capture() {
         let mut q = Scheduler::default();
         q.queue(cmd("a", "Page.captureScreenshot", 3));
         let first = q.next().unwrap();
         advance(Duration::from_millis(501)).await;
+        q.tick();
+        assert!(q.next().is_none());
+        q.event(
+            &json!({"id":first["id"],"error":{"code":-32000,"message":"Another frame is pending"}}),
+        );
+        assert!(q.next().is_none());
         q.tick();
         let retry = q.next().unwrap();
         assert_eq!(retry["method"], "HeadlessExperimental.beginFrame");
@@ -295,18 +322,72 @@ mod regression {
     #[tokio::test(start_paused = true)]
     async fn stalled_target_yields() {
         let mut q = Scheduler::default();
-        for sid in ["a", "a", "b"] {
-            q.queue(cmd(sid, "Page.captureScreenshot", 1));
-        }
+        q.queue(cmd("a", "Page.captureScreenshot", 1));
         let first = q.next().unwrap();
         advance(Duration::from_secs(2)).await;
         q.tick();
+        assert_eq!(q.queue(cmd("b", "Runtime.evaluate", 2)).unwrap()["id"], 2);
+        q.queue(cmd("b", "Page.captureScreenshot", 3));
+        assert!(q.next().is_none());
+        q.detach("a");
         let next = q.next().unwrap();
         assert_eq!(next["sessionId"], "b");
         q.complete(first["id"].as_i64().unwrap());
         assert!(q.next().is_none());
-        q.detach("b");
-        assert!(q.next().is_some());
+        q.complete(next["id"].as_i64().unwrap());
+        assert_eq!(q.next().unwrap()["id"], 3);
+    }
+    #[test]
+    fn busy_frame_holds_siblings_until_its_target_is_ready() {
+        for method in ["Page.captureScreenshot", "HeadlessExperimental.beginFrame"] {
+            let mut q = Scheduler::default();
+            q.queue(cmd("a", method, 1));
+            q.queue(cmd("b", "Page.captureScreenshot", 2));
+            let first = q.next().unwrap();
+            q.reply(first["id"].as_i64().unwrap(), true);
+            assert!(q.next().is_none());
+            q.tick();
+            let probe = q.next().unwrap();
+            assert_eq!(probe["sessionId"], "a");
+            assert!(probe["id"].as_i64().unwrap() <= -1000000);
+            q.complete(probe["id"].as_i64().unwrap());
+            if method == "Page.captureScreenshot" {
+                assert_eq!(q.next().unwrap()["id"], 1);
+            }
+            assert_eq!(q.next().unwrap()["sessionId"], "b");
+        }
+    }
+    #[test]
+    fn detach_waits_for_its_frame_but_close_can_interrupt_a_barrier() {
+        let mut q = Scheduler::default();
+        q.queue(cmd("page", "HeadlessExperimental.beginFrame", 1));
+        q.next().unwrap();
+        let detach =
+            json!({"method":"Target.detachFromTarget","params":{"sessionId":"page"},"id":2});
+        assert!(q.queue(detach.clone()).is_none());
+        q.queue(cmd("b", "Page.captureScreenshot", 3));
+        assert!(q.next().is_none());
+        q.complete(1);
+        assert_eq!(q.next().unwrap().message, detach);
+        q.next().unwrap();
+        assert_eq!(q.queue(cmd("b", "Page.close", 4)).unwrap()["id"], 4);
+    }
+    #[test]
+    fn detaching_a_parent_releases_descendant_work() {
+        let mut q = Scheduler::default();
+        for (parent, child) in [("a", "child"), ("child", "leaf")] {
+            q.event(
+                &json!({"method":"Target.attachedToTarget","sessionId":parent,
+                "params":{"sessionId":child,"targetInfo":{"type":"iframe"}}}),
+            );
+        }
+        q.queue(cmd("leaf", "DOM.getBoxModel", 1));
+        let first = q.next().unwrap();
+        q.queue(cmd("b", "Page.captureScreenshot", 2));
+        q.detach("a");
+        assert_eq!(q.next().unwrap()["sessionId"], "b");
+        q.complete(first["id"].as_i64().unwrap());
+        assert!(q.next().is_none());
     }
     #[tokio::test(start_paused = true)]
     async fn finite_animation() {

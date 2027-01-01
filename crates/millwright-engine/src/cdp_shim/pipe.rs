@@ -1,4 +1,6 @@
-use super::codec::transcode;
+use super::codec::{escaped_command, scheduler_view, transcode};
+use super::events::{Events, ExitCause};
+use super::paint::Command as Scheduled;
 use super::{decode, encode, BrowserBeginFrameScheduler};
 use crate::process;
 use anyhow::{bail, ensure, Result};
@@ -91,6 +93,7 @@ fn spawn(format: Format, controlled: bool) -> Result<(Child, UnixStream)> {
     parent.set_nonblocking(true)?;
     let fd = child.as_raw_fd();
     let mut cmd = Command::new(process::chrome());
+    cmd.env_remove("MW_BROWSER_EVENTS");
     cmd.args(flags(env::args().skip(1), format, controlled))
         .kill_on_drop(true);
     process::isolate(&mut cmd);
@@ -154,6 +157,32 @@ fn command(format: Format, msg: &Value) -> Result<Vec<u8>> {
         }
     })
 }
+fn incoming(format: Format, mut bytes: Vec<u8>) -> Result<Scheduled> {
+    let (message, wire) = match serde_json::from_slice(&bytes) {
+        Ok(value) => (value, None),
+        Err(error) => {
+            let view = scheduler_view(&bytes).map_err(|_| error)?;
+            let wire = (format == Format::Cbor)
+                .then(|| escaped_command(&bytes))
+                .transpose()?;
+            (view, wire)
+        }
+    };
+    if format == Format::Json {
+        bytes.push(0);
+        return Ok(Scheduled {
+            message,
+            wire: Some(bytes),
+        });
+    }
+    Ok(Scheduled { message, wire })
+}
+fn outgoing(format: Format, cmd: Scheduled) -> Result<Vec<u8>> {
+    match cmd.wire {
+        Some(bytes) => Ok(bytes),
+        None => command(format, &cmd.message),
+    }
+}
 async fn send(w: &mut (impl AsyncWrite + Unpin), format: Format, msg: &Value) -> Result<()> {
     w.write_all(&command(format, msg)?).await?;
     Ok(())
@@ -163,17 +192,17 @@ async fn connect(format: Format, controlled: bool) -> Result<(Child, UnixStream)
     match probe(stream, format).await {
         Ok(stream) => Ok((child, stream)),
         Err(e) => {
-            stop(&mut child).await;
+            let _ = stop(&mut child).await;
             Err(e)
         }
     }
 }
-async fn stop(child: &mut Child) {
+async fn stop(child: &mut Child) -> std::io::Result<std::process::ExitStatus> {
     if let Some(pid) = child.id() {
         process::kill_group(pid);
-        let _ = child.kill().await;
+        let _ = child.start_kill();
     }
-    let _ = child.wait().await;
+    child.wait().await
 }
 async fn probe(stream: UnixStream, format: Format) -> Result<UnixStream> {
     let mut io = BufReader::new(stream);
@@ -219,9 +248,10 @@ pub async fn run() -> Result<()> {
             "cannot enable nonblocking I/O"
         );
     }
-    let input = pipe::Receiver::from_owned_fd_unchecked(unsafe { OwnedFd::from_raw_fd(3) })?;
-    let out = pipe::Sender::from_owned_fd_unchecked(unsafe { OwnedFd::from_raw_fd(4) })?;
-    let controlled = env::var_os("MW_NO_LAZY_PAINT").is_none()
+    let mut input = pipe::Receiver::from_owned_fd_unchecked(unsafe { OwnedFd::from_raw_fd(3) })?;
+    let mut out = pipe::Sender::from_owned_fd_unchecked(unsafe { OwnedFd::from_raw_fd(4) })?;
+    let controlled = env::var("MW_LAZY_PAINT").as_deref() == Ok("1")
+        && env::var_os("MW_NO_LAZY_PAINT").is_none()
         && frame_control(&env::args().skip(1).collect::<Vec<_>>());
     let (mut child, io) = match connect(format, controlled).await {
         Err(e) if format == Format::Cbor && env::var_os("MW_REQUIRE_CBOR").is_none() => {
@@ -241,15 +271,29 @@ pub async fn run() -> Result<()> {
         child.id().unwrap()
     );
     let pid = child.id().unwrap();
-    let result = tokio::select! {
-        status = child.wait() => status.map(|_| ()).map_err(Into::into),
-        result = relay_streams(io, input, out, format, factor, controlled, HIGH_WATER) => result,
+    let events = Events::start(pid);
+    let (result, status, cause) = tokio::select! {
+        status = child.wait() => (Ok(()), status, ExitCause::ChildExit),
+        result = relay_streams(io, &mut input, &mut out, format, factor, controlled, HIGH_WATER) =>
+            match result {
+                Ok(Closed::Chrome) => match time::timeout(Duration::from_secs(2), child.wait()).await {
+                    Ok(status) => (Ok(()), status, ExitCause::ChromeEof),
+                    Err(_) => (Ok(()), stop(&mut child).await, ExitCause::ChromeExitTimeout),
+                },
+                Ok(Closed::Playwright) => (Ok(()), stop(&mut child).await, ExitCause::PlaywrightEof),
+                Err(error) => (Err(error), stop(&mut child).await, ExitCause::RelayError),
+            },
     };
+    if matches!(cause, ExitCause::ChildExit | ExitCause::ChromeEof) {
+        process::kill_group(pid);
+    }
     if let Err(e) = &result {
         eprintln!("mw-cdp-shim: relay exited: {e:#}");
     }
-    process::kill_group(pid);
-    stop(&mut child).await;
+    let status = status?;
+    if let Some(events) = events {
+        events.exit(status, cause);
+    }
     result
 }
 const HIGH_WATER: usize = 128 * 1024 * 1024;
@@ -282,6 +326,12 @@ impl Outbox {
         Ok(())
     }
 }
+#[derive(Debug, Clone, Copy)]
+enum Closed {
+    Chrome,
+    Playwright,
+}
+
 async fn relay_streams(
     io: UnixStream,
     input: impl AsyncRead + Unpin,
@@ -290,7 +340,7 @@ async fn relay_streams(
     factor: Option<f64>,
     controlled: bool,
     high_water: usize,
-) -> Result<()> {
+) -> Result<Closed> {
     let (r, mut w) = io.into_split();
     let mut to_chrome = Outbox::default();
     let mut to_pw = Outbox::default();
@@ -300,11 +350,14 @@ async fn relay_streams(
     let mut scheduler = BrowserBeginFrameScheduler::default();
     let mut clock = time::interval(Duration::from_millis(16));
     clock.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-    let mut closing = false;
+    let mut closing = None;
     let mut chrome_write_closed = false;
-    while !closing || to_pw.bytes != 0 {
+    loop {
+        if let Some(side) = closing.filter(|_| to_pw.bytes == 0) {
+            return Ok(side);
+        }
         let both_saturated = to_chrome.bytes >= high_water && to_pw.bytes >= high_water;
-        let can_send = !closing && !chrome_write_closed;
+        let can_send = closing.is_none() && !chrome_write_closed;
         tokio::select! {
             result = to_chrome.write_some(&mut w), if can_send && to_chrome.bytes != 0 => {
                 match result {
@@ -319,25 +372,20 @@ async fn relay_streams(
             result = to_pw.write_some(&mut out), if to_pw.bytes != 0 => { result?; continue; }
             _ = clock.tick(), if can_send && controlled && scheduler.active() => scheduler.tick(),
             cmd = from_pw.next(), if can_send && (to_chrome.bytes < high_water || both_saturated) => {
-                let Some(mut bytes) = cmd.transpose()? else { closing = true; continue };
+                let Some(mut bytes) = cmd.transpose()? else { closing = Some(Closed::Playwright); continue };
                 if format == Format::Json && (!controlled || memchr::memmem::find(&bytes,b"sessionId").is_none()) {
                     bytes.push(0);
                     to_chrome.push(bytes);
                     continue;
                 }
-                let cmd = serde_json::from_slice(&bytes)?;
+                let cmd = incoming(format, bytes)?;
                 if let Some(cmd) = if controlled { scheduler.queue(cmd) } else { Some(cmd) } {
-                    if format == Format::Json {
-                        bytes.push(0);
-                        to_chrome.push(bytes);
-                    } else {
-                        to_chrome.push(command(format, &cmd)?);
-                    }
+                    to_chrome.push(outgoing(format, cmd)?);
                 }
             }
-            msg = from_chrome.next(), if !closing && (to_pw.bytes < high_water || both_saturated) => {
+            msg = from_chrome.next(), if closing.is_none() && (to_pw.bytes < high_water || both_saturated) => {
                 let Some(mut bytes) = msg.transpose()? else {
-                    closing = true;
+                    closing = Some(Closed::Chrome);
                     continue;
                 };
                 if format == Format::Cbor {
@@ -355,11 +403,10 @@ async fn relay_streams(
         }
         if can_send {
             while let Some(cmd) = scheduler.next() {
-                to_chrome.push(command(format, &cmd)?);
+                to_chrome.push(outgoing(format, cmd)?);
             }
         }
     }
-    Ok(())
 }
 fn forward_reply(
     scheduler: &mut BrowserBeginFrameScheduler,
@@ -369,14 +416,16 @@ fn forward_reply(
     factor: Option<f64>,
 ) -> Result<bool> {
     if let Some(id) = reply_id(bytes) {
-        scheduler.reply(
-            id,
-            id <= -1000000 && memchr::memmem::find(bytes, b"Another frame is pending").is_some(),
-        );
+        let busy = scheduler.waiting_for(id)
+            && memchr::memmem::find(bytes, b"Another frame is pending").is_some()
+            && serde_json::from_slice::<Value>(bytes)
+                .is_ok_and(|m| m["error"]["message"] == "Another frame is pending");
+        scheduler.reply(id, busy);
         return Ok(id > -1000000);
     }
     if needs_inspection(bytes) {
-        let Ok(event) = serde_json::from_slice::<Value>(bytes) else {
+        let Ok(event) = serde_json::from_slice::<Value>(bytes).or_else(|_| scheduler_view(bytes))
+        else {
             return Ok(true);
         };
         if let Some(id) = event["id"].as_i64() {
@@ -476,10 +525,52 @@ fn large_replies_and_unrelated_events_skip_json_materialization() {
 mod relay_tests {
     use super::*;
 
+    // @provenance verification: examples
+    // @provenance rule: rule_mw_shim_cbor
+    #[test]
+    fn unpaired_title_does_not_skip_attached_target_setup() -> Result<()> {
+        let mut scheduler = BrowserBeginFrameScheduler::default();
+        let mut out = Outbox::default();
+        let event = br#"{"method":"Target.attachedToTarget","params":{"sessionId":"p\u0061ge","targetInfo":{"type":"page","title":"\ud800"}}}"#;
+        assert!(forward_reply(
+            &mut scheduler,
+            event,
+            Some(&mut out),
+            Format::Cbor,
+            None,
+        )?);
+        assert_eq!(out.queued.len(), 1);
+        let setup = decode(&out.queued[0])?;
+        assert_eq!(setup["method"], "Animation.enable");
+        assert_eq!(setup["sessionId"], "page");
+        Ok(())
+    }
+
+    // @provenance verification: examples
+    // @provenance rule: rule_mw_shim_cbor
+    #[test]
+    fn unpaired_argument_does_not_change_frame_barriers() -> Result<()> {
+        let bytes = br#"{"id":1,"sessionId":"one","meth\u006fd":"Runtime.callFunctionOn","params":{"functionDeclaration":"foc\u0075sNode(","arguments":[{"value":"\udfff"}]}}"#;
+        for format in [Format::Json, Format::Cbor] {
+            let mut scheduler = BrowserBeginFrameScheduler::default();
+            assert!(scheduler.queue(incoming(format, bytes.to_vec())?).is_none());
+            assert_eq!(
+                scheduler.next().unwrap()["method"],
+                "HeadlessExperimental.beginFrame"
+            );
+            assert!(incoming(format, br#"{"title":"\ud800\u0zz0"}"#.to_vec()).is_err());
+        }
+        Ok(())
+    }
+
     fn pair(
         format: Format,
         high_water: usize,
-    ) -> (UnixStream, UnixStream, tokio::task::JoinHandle<Result<()>>) {
+    ) -> (
+        UnixStream,
+        UnixStream,
+        tokio::task::JoinHandle<Result<Closed>>,
+    ) {
         let (pw, shim) = UnixStream::pair().unwrap();
         let (chrome, io) = UnixStream::pair().unwrap();
         let (input, out) = shim.into_split();
@@ -538,7 +629,8 @@ mod relay_tests {
             } => { result?; }
         }
         pw.shutdown().await?;
-        task.await?
+        assert!(matches!(task.await??, Closed::Playwright));
+        Ok(())
     }
 
     #[tokio::test]
@@ -547,6 +639,50 @@ mod relay_tests {
     async fn bidirectional_saturation() -> Result<()> {
         for format in [Format::Json, Format::Cbor] {
             time::timeout(Duration::from_secs(2), saturate(format, HIGH_WATER)).await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    // @provenance verification: examples
+    // @provenance rule: rule_mw_shim_cbor
+    async fn javascript_code_units_survive_a_queued_command_and_keep_the_pipe_open() -> Result<()> {
+        for format in [Format::Cbor, Format::Json] {
+            let (mut pw, chrome, task) = pair(format, HIGH_WATER);
+            let mut reader = BufReader::new(chrome);
+            let command = br#"{"id":1,"sessionId":"one","method":"Runtime.callFunctionOn","params":{"functionDeclaration":"focusNode(","arguments":[{"value":"a\ud800\\ud800\u005c\udfff\u0000\ud83d\ude00"}]}}"#;
+            pw.write_all(command).await?;
+            pw.write_u8(0).await?;
+            let mut next = frame(2, false);
+            next["sessionId"] = json!("one");
+            send(&mut pw, Format::Json, &next).await?;
+            let mut frames = Vec::new();
+            for _ in 0..4 {
+                let wire =
+                    time::timeout(Duration::from_secs(2), read(&mut reader, format)).await??;
+                let bytes = match format {
+                    Format::Json => wire,
+                    Format::Cbor => transcode(&wire)?.unwrap(),
+                };
+                if frames.len() < 2 {
+                    let id = serde_json::from_slice::<Value>(&bytes)?["id"].clone();
+                    send(reader.get_mut(), format, &json!({"id":id,"result":{}})).await?;
+                }
+                frames.push(String::from_utf8(bytes)?);
+            }
+            assert!(frames[0].contains("HeadlessExperimental.beginFrame"));
+            assert!(frames[1].contains("HeadlessExperimental.beginFrame"));
+            assert!(frames[2].contains(r#""id":1"#));
+            let value = match format {
+                Format::Json => r#"a\ud800\\ud800\u005c\udfff\u0000\ud83d\ude00"#,
+                Format::Cbor => {
+                    r#"\u0061\ud800\u005c\u0075\u0064\u0038\u0030\u0030\u005c\udfff\u0000\ud83d\ude00"#
+                }
+            };
+            assert!(frames[2].contains(value));
+            assert_eq!(serde_json::from_str::<Value>(&frames[3])?, next);
+            pw.shutdown().await?;
+            task.await??;
         }
         Ok(())
     }
@@ -567,7 +703,8 @@ mod relay_tests {
             })?;
             verify(&mut pw, Format::Json, true, 200).await?;
             chrome.shutdown().await?;
-            task.await?
+            assert!(matches!(task.await??, Closed::Chrome));
+            Ok(())
         })
         .await?
     }

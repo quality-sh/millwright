@@ -24,7 +24,16 @@ def pytest_runtest_setup(item):
     driver = item.funcargs.get('driver')
     if driver:
         version = driver.capabilities.get('browserVersion')
-        emit(browser=version, fatal=version != os.environ['CFT'])
+        stock = os.environ['ARM'] == 'chromedriver'
+        expected = os.environ['CFT'] if stock else 'millwright-webdriver'
+        binary = Path(os.environ['SE_CHROMEDRIVER']) if stock else Path(os.environ['MW_BIN']) / expected
+        actual = driver.capabilities.get('chrome', {}).get('chromedriverVersion', '').partition(' ')[0] if stock else expected
+        try:
+            matched = binary.samefile(f'/proc/{driver.service.process.pid}/exe')
+        except OSError:
+            matched = False
+        emit(browser=version, driver=actual, slot=os.environ['SLOT'],
+             fatal=not matched or actual != expected or version != os.environ['CFT'])
 
 
 def pytest_runtest_logreport(report):
@@ -39,5 +48,5 @@ def pytest_runtest_logreport(report):
     elif not body or any(r.skipped for r in reports.values()):
         status = 'skipped'
     emit(attemptKey=os.environ['SLOT'], title=report.nodeid, status=status, retry=0,
-         start=start * 1000, duration=(report.stop-start) * 1000,
+         start=start * 1000, end=report.stop * 1000, duration=(report.stop-start) * 1000,
          bodyStart=body.start * 1000 if body else None, bodyEnd=body.stop * 1000 if body else None)

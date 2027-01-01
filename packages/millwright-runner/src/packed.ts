@@ -1,5 +1,6 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { EventEmitter } from 'node:events';
+import { isDeepStrictEqual } from 'node:util';
 import {
   type Browser,
   type BrowserContext,
@@ -9,17 +10,24 @@ import {
   type CDPSession,
 } from 'playwright-core';
 import { limit, launchProfile } from './engine.ts';
+import { contextDefaults } from './defaults.ts';
+import { pool } from './client.ts';
 import { beforeClose, protect } from './isolation.ts';
 import { active } from './dsl.ts';
+import { registerURL } from './packed-url.ts';
 
 const shared = new WeakMap<Browser, Map<string, Promise<BrowserContext>>>();
-type Warmup = { ready: Promise<void>; remaining: number; control: CDPSession; close: () => Promise<void> };
+const sharedContexts = new WeakSet<BrowserContext>();
+export function isSharedContext(context: BrowserContext) {
+  return sharedContexts.has(context);
+}
+type Warmup = { remaining: number; control: CDPSession; close: () => Promise<void> };
 const warmups = new WeakMap<BrowserContext, Warmup>();
 async function traceProfile(context: BrowserContext, session: CDPSession, path: string) {
   const command = await session.send('Browser.getBrowserCommandLine');
   const args = command.arguments;
   const events: object[] = [];
-  let host = '';
+  const hosts = new Set<string>();
   session.on('Tracing.dataCollected', ({ value }) => {
     for (const event of value) {
       const name = Reflect.get(event, 'name');
@@ -27,32 +35,47 @@ async function traceProfile(context: BrowserContext, session: CDPSession, path: 
       if (name !== 'v8.compile' || !args || typeof args !== 'object') continue;
       const data: unknown = Reflect.get(args, 'data');
       if (data && typeof data === 'object' && String(Reflect.get(data, 'url')).includes('assets.localhost'))
-        events.push({ name, host, ...data });
+        events.push({ ...data, name, host: hosts.size === 1 ? [...hosts][0] : null });
     }
   });
   const anchors = context.pages().length;
   const version = context.browser()?.version();
-  return async (site: string, navigate: () => ReturnType<Page['goto']>) => {
-    host = new URL(site).host;
+  let pending = Promise.resolve();
+  let users = 0;
+  async function start() {
     await session.send('Tracing.start', {
       categories: 'v8,disabled-by-default-v8.compile,devtools.timeline',
     });
+  }
+  async function stop() {
+    const done = new Promise<void>((resolve) => session.once('Tracing.tracingComplete', () => resolve()));
+    await session.send('Tracing.end');
+    await done;
+    hosts.clear();
+    await writeFile(
+      path,
+      JSON.stringify({
+        version,
+        anchors,
+        events,
+        cbor: args.includes('--remote-debugging-pipe=cbor'),
+        lazyPaint: args.includes('--enable-begin-frame-control'),
+      }),
+    );
+  }
+  return async (site: string, navigate: () => ReturnType<Page['goto']>) => {
+    if (users === 0) pending = pending.then(start);
+    users++;
     try {
+      await pending;
+      hosts.add(new URL(site).host);
       return await navigate();
     } finally {
-      const done = new Promise<void>((resolve) => session.once('Tracing.tracingComplete', () => resolve()));
-      await session.send('Tracing.end');
-      await done;
-      await writeFile(
-        path,
-        JSON.stringify({
-          version,
-          anchors,
-          events,
-          cbor: args.includes('--remote-debugging-pipe=cbor'),
-          lazyPaint: args.includes('--enable-begin-frame-control'),
-        }),
-      );
+      users--;
+      if (!users && hosts.size) {
+        pending = stop();
+        await pending;
+      }
     }
   };
 }
@@ -68,36 +91,26 @@ export async function navigate(
   opts?: Parameters<Page['goto']>[1],
 ) {
   if (!pool || !url.startsWith(site + '/')) return page.goto(url, opts);
-  const previous = pool.ready;
-  const gate = Promise.withResolvers<void>();
   const stage = pool.remaining;
-  if (stage) {
-    pool.remaining--;
-    pool.ready = gate.promise;
+  if (stage) pool.remaining--;
+  const trace = traces.get(pool);
+  const load = () => page.goto(url, opts);
+  const response = await (trace ? trace(site, load) : load());
+  if (stage && waitsForLoad(opts) && response?.headers()['content-type']?.match(/^text\/html(?:;|$)/i)) {
+    await page.waitForLoadState('load', { timeout: opts?.timeout });
   }
-  await previous;
-  try {
-    const trace = traces.get(pool);
-    const load = () => page.goto(url, opts);
-    const response = await (trace ? trace(site, load) : load());
-    if (stage && waitsForLoad(opts) && response?.headers()['content-type']?.match(/^text\/html(?:;|$)/i)) {
-      await page.waitForLoadState('load', { timeout: opts?.timeout });
-    }
-    return response;
-  } finally {
-    gate.resolve();
-  }
+  return response;
 }
 async function profile(browser: Browser, options: BrowserContextOptions, pin: string) {
-  const use = active.getStore()?.project.use;
-  const launch = { headless: use?.headless, channel: use?.channel, ...use?.launchOptions };
+  const launch = pool.profiles.get(browser) ?? pool.custom.get(browser);
+  if (!launch) throw Error('Packed profiles require a known Chromium launch');
   const { context, close } = await active.exit(() => launchProfile(launch, pin, options.extraHTTPHeaders));
   try {
     const anchors = context.pages();
     await Promise.all(Array.from({ length: limit - anchors.length }, () => context.newPage()));
     const control = await context.newCDPSession(context.pages()[0]);
     const wrapped = protect(context);
-    const pool = { ready: Promise.resolve(), remaining: 3, control, close };
+    const pool = { remaining: 3, control, close };
     if (process.env.MW_V8_TRACE)
       traces.set(pool, await traceProfile(context, control, process.env.MW_V8_TRACE));
     warmups.set(wrapped, pool);
@@ -116,11 +129,17 @@ async function profile(browser: Browser, options: BrowserContextOptions, pin: st
 async function acquire(browser: Browser, options: BrowserContextOptions, pin: string) {
   const cache = shared.get(browser) ?? new Map<string, Promise<BrowserContext>>();
   shared.set(browser, cache);
-  const key = JSON.stringify(options);
-  const compatible = Object.keys(options).every((k) => k === 'extraHTTPHeaders');
+  const compatible = Object.entries(options).every(([key, value]) =>
+    key === 'extraHTTPHeaders' || (Object.hasOwn(contextDefaults, key) && isDeepStrictEqual(value, Reflect.get(contextDefaults, key))),
+  );
+  const key = JSON.stringify(compatible ? ['profile', options.extraHTTPHeaders] : options);
   const existing = cache.get(key);
   if (existing) return existing;
-  const pending = compatible ? profile(browser, options, pin) : active.exit(() => browser.newContext(options));
+  const opened = compatible ? profile(browser, options, pin) : active.exit(() => browser.newContext(options));
+  const pending = opened.then(context => {
+    sharedContexts.add(context);
+    return context;
+  });
   cache.set(key, pending);
   const forget = () => {
     if (cache.get(key) === pending) cache.delete(key);
@@ -306,9 +325,10 @@ function pageFor(
   base = sut,
 ) {
   const bind = eventHandlers(scoped, ready, context);
+  const visible = (url: string) => address(url, site, sut);
   const handles = {
     context: () => context,
-    url: () => address(page.url(), site, sut),
+    url: () => visible(page.url()),
     routeFromHAR(har: string, opts?: Parameters<Page['routeFromHAR']>[1]) {
       if (!dedicated && opts?.update) throw Error('Unsupported packed page operation: routeFromHAR');
       return page.routeFromHAR(har, dedicated ? opts : { ...opts, update: false });
@@ -316,7 +336,7 @@ function pageFor(
     goto: (path: string, opts?: Parameters<Page['goto']>[1]) =>
       scoped(navigate(page, site, pool, address(new URL(path, base).href, sut, site), opts)),
   };
-  return new Proxy(page, {
+  const facade = new Proxy(page, {
     get(target, key) {
       if (!dedicated && (key === 'request' || key === 'clock'))
         throw Error(`Unsupported packed page operation: ${key}`);
@@ -338,6 +358,8 @@ function pageFor(
       };
     },
   });
+  registerURL(facade, { page, base, visible });
+  return facade;
 }
 function fresh(origin: string) {
   const url = new URL(origin);
@@ -551,7 +573,7 @@ export async function packedContext(
     }
     try {
       await Promise.all([...pages.keys()].map((page) => page.close()));
-      await reset(context, site);
+      await active.exit(() => reset(context, site));
     } catch (error) {
       evict.get(context)?.();
       await (warmups.get(context)?.close() ?? context.close()).catch(() => {});
@@ -569,6 +591,7 @@ export async function packedContext(
       if (closing) throw Error('Closed packed context');
       return track(page);
     } catch (error) {
+      if (!dedicated) beforeClose.delete(page);
       await page.close().catch(() => {});
       throw error;
     }

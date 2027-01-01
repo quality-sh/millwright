@@ -9,6 +9,10 @@ function redact(text) {
 function diagnostic(error) {
   return error && { message: redact(error.message), stack: redact(error.stack) };
 }
+function summary(error) {
+  const line = redact(error?.message)?.split('\n', 1)[0];
+  return line?.length > 240 ? `${line.slice(0, 80)}…${line.slice(-159)}` : line;
+}
 
 module.exports = class extends Reporter {
   onBegin(config, suite) {
@@ -20,11 +24,15 @@ module.exports = class extends Reporter {
     super.onError(diagnostic(error));
   }
   onTestEnd(test, result) {
+    const after = result.steps?.find(step => step.category === 'hook' && step.title === 'After Hooks');
+    const end = after && +after.startTime + after.duration;
     const details = result.status === 'passed' || result.status === 'skipped' ? undefined : {
-      error: redact((result.error ?? result.errors?.[0])?.message)?.split('\n', 1)[0]?.slice(0, 240),
+      error: summary(result.error ?? result.errors?.[0]),
+      secondary: result.errors?.slice(1, 4).map(summary),
       errors: result.errors?.length || Number(!!result.error),
     };
     super.onTestEnd({ id: test.id, outputDir: test.outputDir, repeatEachIndex: test.repeatEachIndex,
-                      title: identity(test) }, { ...result, errors: result.errors?.map(diagnostic) }, details);
+                      title: identity(test) }, { ...result, errors: result.errors?.map(diagnostic) },
+                    { ...details, end });
   }
 };

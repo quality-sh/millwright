@@ -90,6 +90,8 @@ type Claim = { action: 'done' | 'wait' | 'stop' } | { action: 'run'; group_key: 
 type Acknowledgment = { accepted: boolean; stop: boolean };
 class Queue {
   groups: Map<string, Group>;
+  isolatedRetries: Group[] = [];
+  running = new Map<string, number>();
   url = env.MILLWRIGHT_COORDINATOR_URL?.replace(/\/+$/, '');
   leases = new Set<number>();
   timer?: NodeJS.Timeout;
@@ -125,15 +127,24 @@ class Queue {
     }));
     await this.post('register', { groups, max_failures });
   }
-  async claim() {
-    if (!this.url) {
-      const group = this.groups.values().next().value;
-      if (group) {
-        this.groups.delete(group.key);
-        return { group, id: 0 };
-      }
-      return null;
+  localClaim(active: number) {
+    if (!active && !this.groups.size && this.isolatedRetries.length) {
+      const retry = this.isolatedRetries.shift()!;
+      this.groups.set(retry.key, retry);
     }
+    for (const group of this.groups.values()) {
+      const count = this.running.get(group.project) ?? 0;
+      if (group.workerLimit !== undefined && count >= group.workerLimit) continue;
+      this.groups.delete(group.key);
+      this.running.set(group.project, count + 1);
+      return { group, id: 0 };
+    }
+    return null;
+  }
+  release(group: Group) {
+    if (!this.url) this.running.set(group.project, this.running.get(group.project)! - 1);
+  }
+  async remoteClaim() {
     while (!this.stopped) {
       const claim = await this.post<Claim>('claim', {
         runner_id: this.runner,
@@ -234,10 +245,12 @@ export function proxyTelemetry(server: () => Promise<string | undefined>) {
     return sample;
   };
 }
+export type Enqueue = (group: Group, kind?: 'retry' | 'remaining') => void;
 export async function schedule(
   plan: Plan,
-  run: (group: Group, slot: number, stop: () => boolean, defer: (retry: Group) => void) => Promise<number>,
+  run: (group: Group, slot: number, stop: () => boolean, defer: Enqueue) => Promise<number>,
   telemetry?: () => Promise<object>,
+  retrySlot?: (job: Group, workers: number) => number,
 ) {
   const queue = new Queue(plan.groups);
   await queue.register(plan.maxFailures);
@@ -255,16 +268,21 @@ export async function schedule(
   function blocked(slot: number) {
     return adaptive && gate && (slot >= gate.target || active + claiming >= gate.target);
   }
-  async function loop(slot: number) {
+  function dispatchSlot(slot: number) {
+    if (active || queue.groups.size || !queue.isolatedRetries.length) return slot;
+    return retrySlot?.(queue.isolatedRetries[0], adaptive && gate ? gate.target : plan.workers) ?? 0;
+  }
+  async function loop(index: number) {
     while (!stopping && !queue.stopped && !drained) {
-      if (blocked(slot)) {
+      if (blocked(index)) {
         await change.promise;
         continue;
       }
+      const slot = dispatchSlot(index);
       let lease;
       claiming++;
       try {
-        lease = await queue.claim();
+        lease = queue.url ? await queue.remoteClaim() : queue.localClaim(active);
       } finally {
         claiming--;
       }
@@ -279,32 +297,35 @@ export async function schedule(
       }
       const { group, id } = lease;
       active++;
-      const count = await queue
-        .execute(group, id, async () => {
+      try {
+        const count = await queue.execute(group, id, async () => {
           const start = performance.now();
           await gate?.send('dispatch', { slot, job: group.key });
           try {
             const pending = [group];
-            const defer = (retry: Group) => {
-              if (queue.url) pending.push(retry);
+            const defer: Enqueue = (retry, kind) => {
+              if (kind === 'remaining') pending.unshift(retry);
+              else if (queue.url) pending.push(retry);
+              else if (plan.retryStrategy === 'isolated') queue.isolatedRetries.push(retry);
               else {
                 queue.groups.set(retry.key, retry);
                 wake();
               }
             };
             let failed = 0;
-            for (const job of pending)
-              failed += await run(job, slot, () => stopping || (!!queue.url && queue.stopped), defer);
+            while (pending.length)
+              failed += await run(pending.shift()!, slot, () => stopping || (!!queue.url && queue.stopped), defer);
             return failed;
           } finally {
             await gate?.send('complete', { slot, duration_ms: performance.now() - start });
           }
-        })
-        .finally(() => {
-          active--;
-          if (queue.url || queue.groups.size || !active) wake();
         });
-      failures += count;
+        failures += count;
+      } finally {
+        active--;
+        queue.release(group);
+        wake();
+      }
       if (plan.maxFailures && failures >= plan.maxFailures) {
         queue.stopped = true;
         wake();

@@ -1,17 +1,20 @@
 import { readFileSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { createHash } from 'node:crypto';
+import { relative } from 'node:path';
+import { types } from 'node:util';
+import { tokenizer, tokTypes, type Position } from 'acorn';
 import type { Identity, Status } from './dsl.ts';
 import type { Case, Group, Plan } from './plan.ts';
 import type { Outcome } from './host.ts';
 
 export type Diagnostic = Outcome['errors'][number];
 const sources = new Map<string, string[]>();
-function snippet({ file, line, column }: Location) {
+function sourceLines(file: string) {
   try {
     let lines = sources.get(file);
     if (!lines) {
-      if (statSync(file).size > 256 * 1024) {
+      const stat = statSync(file);
+      if (!stat.isFile() || stat.size > 256 * 1024) {
         return;
       }
       if (sources.size >= 8) {
@@ -20,22 +23,78 @@ function snippet({ file, line, column }: Location) {
       lines = readFileSync(file, 'utf8').split('\n');
       sources.set(file, lines);
     }
-    column = Math.min(300, column);
-    const start = Math.max(0, line - 3);
-    const width = String(Math.min(lines.length, line + 2)).length;
-    const frame = lines.slice(start, line + 2).map((text, i) => {
-      text = text.slice(0, 300);
-      const n = start + i + 1;
-      const prefix = `${String(n).padStart(width)} | `;
-      if (n !== line) {
-        return `  ${prefix}${text}`;
-      }
-      return `> ${prefix}${text}\n  ${' '.repeat(width)} | ${' '.repeat(Math.max(0, column - 1))}^`;
-    });
-    return frame.join('\n');
+    return lines;
   } catch {
     return;
   }
+}
+function snippet({ line, column }: Location, lines: string[]) {
+  column = Math.min(300, column);
+  const start = Math.max(0, line - 3);
+  const width = String(Math.min(lines.length, line + 2)).length;
+  const frame = lines.slice(start, line + 2).map((text, i) => {
+    text = text.slice(0, 300);
+    const n = start + i + 1;
+    const prefix = `${String(n).padStart(width)} |${text ? ' ' : ''}`;
+    if (n !== line) {
+      return `  ${prefix}${text}`;
+    }
+    return `> ${prefix}${text}\n  ${' '.repeat(width)} | ${' '.repeat(Math.max(0, column - 1))}^`;
+  });
+  return frame.join('\n');
+}
+function assignmentSite(location: Location, lines: string[]) {
+  const { file, line, column } = location;
+  if (!lines[line - 1]?.slice(column - 1, column + 3).includes('=')) return location;
+  let previous: Position | undefined;
+  const offset = lines.slice(0, line - 1).reduce((n, text) => n + text.length + 1, column - 1);
+  try {
+    const tokens = tokenizer(lines.join('\n'), {
+      ecmaVersion: 'latest', locations: true,
+      onComment: (_block, _text, _start, _end, start) => { previous = start; },
+    });
+    for (const token of tokens) {
+      if (token.start > offset) break;
+      if (token.start === offset && previous && (token.type === tokTypes.eq || token.type === tokTypes.assign))
+        return { file, line: previous.line, column: previous.column + 1 };
+      previous = token.loc!.end;
+    }
+  } catch {
+    return location;
+  }
+  return location;
+}
+function mappedStack(stack: string, files: ReadonlySet<string>, frame?: NodeJS.CallSite) {
+  const name = frame?.getFileName();
+  const line = frame?.getLineNumber();
+  const column = frame?.getColumnNumber();
+  if (!name || !line || !column) return stack;
+  const file = name.startsWith('file:///') ? fileURLToPath(name) : name;
+  if (!files.has(file)) return stack;
+  const source = sourceLines(file);
+  if (!source) return stack;
+  const site = { file, line, column };
+  const location = assignmentSite(site, source);
+  if (site === location) return stack;
+  const rendered = String(frame);
+  const mapped = rendered.replace(/:\d+:\d+(?=\)?$)/, `:${location.line}:${location.column}`);
+  return stack.replace(`\n    at ${rendered}`, () => `\n    at ${mapped}`);
+}
+export function installSourceLocations(files: ReadonlySet<string>) {
+  const descriptor = Object.getOwnPropertyDescriptor(Error, 'prepareStackTrace');
+  if (!descriptor?.writable || typeof descriptor.value !== 'function') return;
+  const prepare = Error.prepareStackTrace;
+  const assignmentErrors = new Set([TypeError.prototype, ReferenceError.prototype]);
+  Error.prepareStackTrace = (error, frames) => {
+    const stack = prepare(error, frames);
+    try {
+      if (typeof stack === 'string' && !types.isProxy(error) && assignmentErrors.has(Object.getPrototypeOf(error)))
+        return mappedStack(stack, files, frames[0]);
+    } catch {
+      return stack;
+    }
+    return stack;
+  };
 }
 export function diagnostic(error: Diagnostic): Diagnostic {
   if (!error.stack) {
@@ -54,14 +113,23 @@ export function diagnostic(error: Diagnostic): Diagnostic {
   }
   const file = match[1].startsWith('file:') ? fileURLToPath(match[1]) : match[1];
   const location = { file, line: Number(match[2]), column: Number(match[3]) };
-  return { ...error, stack, location, snippet: snippet(location) };
+  const source = sourceLines(file);
+  return { ...error, stack, location, snippet: source && snippet(location, source) };
 }
-export function formatted(error: Diagnostic) {
+export function formatted(error: Diagnostic, root?: string) {
   if (!error.snippet) {
     return error.stack ?? error.message;
   }
   const [head, ...frames] = (error.stack ?? error.message).split('\n    at ');
-  return [head, error.snippet, frames.map((f) => '    at ' + f).join('\n')].join('\n\n');
+  const site = root && error.location ? [`   at ${relative(root, error.location.file)}:${error.location.line}`] : [];
+  return [head, ...site, error.snippet, frames.map((f) => '    at ' + f).join('\n')].join('\n\n');
+}
+export function failureDetails(test: Test, result: Result) {
+  const messages = result.errors.map(error => formatted(error));
+  if (result.status === 'passed' && test.expectedStatus === 'failed')
+    messages.unshift('Expected to fail, but passed.');
+  if (result.status === 'interrupted') messages.unshift('Test was interrupted.');
+  return messages;
 }
 export type Chunk = string | Buffer;
 export type Event =
@@ -116,8 +184,8 @@ export class Suite {
   allTests(): Test[] {
     return this.entries.flatMap((e) => (e instanceof Suite ? e.allTests() : [e]));
   }
-  child(title: string, type: string, location?: Location) {
-    const key = JSON.stringify([title, location?.line, location?.column]);
+  child(title: string, type: string, location?: Location, identity = title) {
+    const key = JSON.stringify([identity, location?.file, location?.line, location?.column]);
     let child = this.#children.get(key);
     if (!child) {
       child = new Suite(title, type, this, location);
@@ -129,31 +197,30 @@ export class Suite {
   }
 }
 export interface Test extends Pick<Case, 'title' | 'retries' | 'timeout' | 'tags' | 'annotations'> {}
-export function testId(g: Group, t: Case) {
-  return createHash('sha1')
-    .update(JSON.stringify([t.titlePath, g.repeat, t.index]))
-    .digest('hex');
-}
 export class Test {
+  #blocked: boolean;
   id: string;
   parent: Suite;
   location: Location;
+  source: string;
   results: Result[] = [];
   expectedStatus: Status = 'passed';
   repeatEachIndex: number;
   projectName: string;
-  constructor(parent: Suite, g: Group, t: Case) {
+  projectId: string;
+  constructor(parent: Suite, g: Group, t: Case, root: string) {
+    this.#blocked = g.phase < 0;
     this.parent = parent;
-    this.location = { file: g.file, line: t.line, column: t.column };
-    this.id = testId(g, t);
-    this.projectName = g.project;
+    this.location = { ...t.location };
+    this.source = relative(root, t.location.file);
+    this.id = t.id;
+    this.projectId = g.project;
+    this.projectName = t.titlePath[0];
     this.repeatEachIndex = g.repeat;
     const { title, retries, timeout, tags, annotations } = t;
     Object.assign(this, { title, retries, timeout, tags, annotations });
     if (t.skip) {
       this.expectedStatus = 'skipped';
-    } else if (t.fail) {
-      this.expectedStatus = 'failed';
     }
     parent.tests.push(this);
     parent.entries.push(this);
@@ -161,15 +228,20 @@ export class Test {
   titlePath() {
     return [...this.parent.titlePath(), this.title];
   }
+  block() {
+    this.#blocked = true;
+  }
   outcome() {
-    if (!this.results.length || this.results.at(-1)?.status === 'interrupted') {
+    if (this.#blocked && !this.results.length) return 'skipped';
+    if (!this.results.length) {
       return 'unexpected';
     }
     const attempts = this.results.filter((r) => r.status !== 'skipped' && r.status !== 'interrupted');
     if (!attempts.length) {
       return 'skipped';
     }
-    const passed = attempts.filter((r) => r.status === r.expectedStatus).length;
+    if (this.expectedStatus === 'skipped' && this.results.some(r => r.status === 'skipped')) return 'flaky';
+    const passed = attempts.filter((r) => r.status === this.expectedStatus).length;
     if (!passed) {
       return 'unexpected';
     }
@@ -182,15 +254,18 @@ export class Test {
 export function catalog(plan: Plan) {
   const suite = new Suite();
   const tests = new Map<Case, Test>();
-  for (const g of plan.groups) {
-    const project = suite.child(g.project, 'project');
-    const file = project.child(g.tests[0].titlePath[1], 'file', { file: g.file, line: 0, column: 0 });
-    for (const t of g.tests) {
+  const files = Map.groupBy(plan.groups, g => JSON.stringify([g.project, g.file, g.repeat]));
+  for (const groups of files.values()) {
+    const first = groups[0];
+    const project = suite.child(first.tests[0].titlePath[0], 'project', undefined, first.project);
+    const file = project.child(first.tests[0].titlePath[1], 'file', { file: first.tests[0].suiteFile, line: 0, column: 0 });
+    const cases = groups.flatMap(g => g.tests.map(t => ({g, t})));
+    for (const {g, t} of cases.sort((a,b) => a.t.index - b.t.index)) {
       const parent = t.parents.reduce(
-        (s, p) => s.child(p.title, 'describe', { file: g.file, line: p.line, column: p.column }),
+        (s, p) => s.child(p.title, 'describe', { file: p.file, line: p.line, column: p.column }),
         file,
       );
-      tests.set(t, new Test(parent, g, t));
+      tests.set(t, new Test(parent, g, t, plan.rootDir));
     }
   }
   return { suite, tests };
@@ -198,5 +273,5 @@ export function catalog(plan: Plan) {
 export function label(test: Test) {
   const { line, column } = test.location;
   const project = test.projectName ? `[${test.projectName}] › ` : '';
-  return `${project}${test.titlePath()[2]}:${line}:${column} › ${test.titlePath().slice(3).join(' › ')}`;
+  return `${project}${test.source}:${line}:${column} › ${test.titlePath().slice(3).join(' › ')}`;
 }

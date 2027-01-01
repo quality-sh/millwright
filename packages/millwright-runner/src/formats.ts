@@ -1,10 +1,10 @@
 import { stripVTControlCharacters } from 'node:util';
-import { mkdir, writeFile } from 'node:fs/promises';
-import { resolve, dirname } from 'node:path';
+import { writeReport } from './output.ts';
+import { resolve, basename, relative } from 'node:path';
 import { createRequire } from 'node:module';
 import type { Plan } from './plan.ts';
 import {
-  label,
+  failureDetails,
   formatted,
   type Suite,
   type Test,
@@ -40,9 +40,7 @@ function steps(items: Step[]): object[] {
 }
 function result(r: Result) {
   const nested = steps(r.steps);
-  const error = r.error
-    ? { ...r.error, message: r.error.stack?.split('\n    at ')[0] ?? r.error.message }
-    : undefined;
+  const { error } = r;
   const errors = r.errors.map((e) => ({ message: formatted(e), location: e.location }));
   return {
     attemptId: r.attemptId,
@@ -72,17 +70,17 @@ function testRow(t: Test) {
     timeout: t.timeout,
     annotations: t.annotations,
     expectedStatus: t.expectedStatus,
-    projectId: t.projectName,
+    projectId: t.projectId,
     projectName: t.projectName,
     results: t.results.map(result),
     status: t.outcome(),
   };
 }
-function project(nodes: Suite[]): object[] {
+function project(nodes: Suite[], root: string): object[] {
   return Array.from(Map.groupBy(nodes, (s) => JSON.stringify([s.title, s.location])).values(), (group) => {
     const { title, location } = group[0];
-    const file = group[0].titlePath()[2];
-    const suites = project(group.flatMap((s) => s.suites));
+    const file = relative(root, location!.file);
+    const suites = project(group.flatMap((s) => s.suites), root);
     const cases = Map.groupBy(
       group.flatMap((s) => s.tests),
       (t) => JSON.stringify([t.title, t.location]),
@@ -91,7 +89,7 @@ function project(nodes: Suite[]): object[] {
       const { title, id, tags, location } = tests[0];
       return {
         ...location,
-        file,
+        file: tests[0].source,
         title,
         id,
         tags: tags.map((tag) => tag.replace(/^@/, '')),
@@ -102,21 +100,31 @@ function project(nodes: Suite[]): object[] {
     return { ...location, title, file, specs, suites: suites.length ? suites : undefined };
   });
 }
+function overlap(results: Result[]) {
+  let peak = results.reduce((n, r) => Math.max(n, r.peakOverlap), 0);
+  const events = results.flatMap(({interval}) => interval ? [[interval[0], 1], [interval[1], -1]] : []);
+  let active = 0;
+  for (const [, delta] of events.sort(([a,x], [b,y]) => a - b || x - y)) {
+    active += delta;
+    peak = Math.max(peak, active);
+  }
+  return peak;
+}
 function json(run: Run) {
   const { startTime, duration, status, results, errors } = run;
   const stats = { startTime, duration, expected: 0, unexpected: 0, skipped: 0, flaky: 0 };
   for (const test of run.tests) {
     stats[test.outcome()]++;
   }
-  const peakOverlap = results.reduce((n, r) => Math.max(n, r.peakOverlap), 0);
+  const peakOverlap = overlap(results);
   const config = {
     ...run.plan,
     groups: undefined,
     webServer: undefined,
-    error: undefined,
+    errors: undefined,
     version: createRequire(import.meta.url)('playwright-core/package.json').version,
   };
-  const suites = project(run.suite.suites.flatMap((s) => s.suites));
+  const suites = project(run.suite.suites.flatMap((s) => s.suites), run.plan.rootDir);
   return JSON.stringify({ config, suites, errors, stats, status, peakOverlap }, null, 2);
 }
 function escape(value: string) {
@@ -126,14 +134,20 @@ function cdata(text: string) {
   return `<![CDATA[${text.replaceAll(']]>', ']]]]><![CDATA[>')}]]>`;
 }
 function details(test: Test) {
-  return test.results.flatMap((r) => r.errors.map(formatted)).join('\n');
+  return test.results.flatMap(r => failureDetails(test, r)).join('\n');
 }
 function problem(test: Test) {
-  const error = test.results.at(-1)?.error;
-  const message = stripVTControlCharacters(error?.message ?? label(test));
-  const matcher = message.match(/expect\([^\n]*?\)\.(?:not\.)?(\w+)/);
+  const error = test.results.find(result => result.error)?.error;
+  if (!error) {
+    const { file, line, column } = test.location;
+    return { tag: 'failure', type: 'FAILURE', message: `${basename(file)}:${line}:${column} ${test.title}` };
+  }
+  const text = stripVTControlCharacters(error.message);
+  const prefix = text.match(/^(\w+): /);
+  const message = text.slice(prefix?.[0].length ?? 0).split('\n')[0].trim();
+  const matcher = text.match(/expect\([^\n]*?\)\.((?:not\.)?\w+)/);
   const tag = matcher ? 'failure' : 'error';
-  const type = matcher ? 'expect.' + matcher[1] : (error?.stack?.split(':')[0] ?? 'Error');
+  const type = matcher ? 'expect.' + matcher[1] : (prefix?.[1] ?? 'Error');
   return { tag, type, message };
 }
 function xmlCase(test: Test, file: string) {
@@ -199,6 +213,5 @@ export async function publish(run: Run, name: string, file?: string) {
     console.log(text);
     return;
   }
-  await mkdir(dirname(file), { recursive: true });
-  await writeFile(file, text);
+  await writeReport(file, text, run.plan.projects.map(p => p.outputDir));
 }

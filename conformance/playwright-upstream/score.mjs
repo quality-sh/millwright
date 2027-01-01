@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import manifest from './manifest.json' with { type: 'json' };
+import baseline from './baseline.json' with { type: 'json' };
 
 export function decode(events, side, incomplete = 'crashed') {
   const suites = events.filter(([type]) => type === 'suite');
@@ -14,6 +16,7 @@ export function decode(events, side, incomplete = 'crashed') {
   for (const [type,id,status] of events) {
     if (type === 'start') {
       assert(!active && Object.hasOwn(cases,id));
+      assert.equal(cases[id],'notRun',`duplicate attempt: ${id}`);
       active = id;
       launches = [];
       cases[id] = incomplete;
@@ -146,6 +149,14 @@ function report(dir,link) {
   [...gaps].sort(([a,x],[b,y]) => y-x || a.localeCompare(b,'en')).forEach(([key,n],i) => console.log(`${i+1}. ${key}: ${n}`));
   console.log('\n## Outer runner incidents\n\n' + (incidents.map(i => `- ${i}`).join('\n') || 'None.'));
   table('By file (stem before .spec.ts)',byFile);
+  if (link || shards > 1) {
+    const inventory = createHash('sha256').update(Object.keys(total[1]).sort().join('\n')).digest('hex');
+    assert.equal(inventory,baseline.inventory,'Unexpected pinned Playwright inventory');
+    const lost = baseline.passes.filter(id => total[1][id] !== 'passed');
+    for (const id of lost) console.log(`- ${id}: ${total[1][id]}`);
+    assert.equal(incidents.length,0,'Incomplete upstream runner execution');
+    assert.equal(lost.length,0,`Lost ${lost.length} passes from run ${baseline.run}: ${lost.join(', ')}`);
+  }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename)

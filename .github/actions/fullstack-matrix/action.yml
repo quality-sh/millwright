@@ -1,0 +1,39 @@
+name: Full-stack matrix
+description: Synchronize the two hosts at each application reset
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/fullstack-cell
+      with: { cell: 16-stock }
+    - uses: ./.github/actions/fullstack-cell
+      with: { cell: 16-isolated }
+    - uses: ./.github/actions/fullstack-cell
+      with: { cell: 16-packed }
+    - uses: ./.github/actions/fullstack-cell
+      with: { cell: 16-chromedriver }
+    - uses: ./.github/actions/fullstack-cell
+      with: { cell: 16-rust }
+    - uses: ./.github/actions/fullstack-cell
+      with: { cell: 32-stock }
+    - uses: ./.github/actions/fullstack-cell
+      with: { cell: 32-isolated }
+    - uses: ./.github/actions/fullstack-cell
+      with: { cell: 32-packed }
+    - uses: ./.github/actions/fullstack-cell
+      with: { cell: 32-chromedriver }
+    - uses: ./.github/actions/fullstack-cell
+      with: { cell: 32-rust }
+    - uses: ./.github/actions/fullstack-cell
+      with: { cell: 64-stock }
+    - uses: ./.github/actions/fullstack-cell
+      with: { cell: 64-isolated }
+    - uses: ./.github/actions/fullstack-cell
+      with: { cell: 64-packed }
+    - uses: ./.github/actions/fullstack-cell
+      with: { cell: 64-chromedriver }
+    - uses: ./.github/actions/fullstack-cell
+      with: { cell: 64-rust }
+    - uses: ./.github/actions/fullstack-cell
+      with: { cell: 128-chromedriver }
+    - uses: ./.github/actions/fullstack-cell
+      with: { cell: 128-rust }

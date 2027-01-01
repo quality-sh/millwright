@@ -20,6 +20,7 @@ import {
   catalog,
   label,
   diagnostic,
+  failureDetails,
   formatted,
   type Test,
   type Suite,
@@ -30,6 +31,7 @@ import {
   type Event,
 } from './results.ts';
 import { destination, publish, type Run } from './formats.ts';
+import { recordArtifacts, writeReport } from './output.ts';
 
 type Output = (chunk: Chunk, test?: Test, result?: Result) => void;
 interface Reporter {
@@ -49,7 +51,7 @@ interface Reporter {
 }
 function duration(ms: number) {
   if (ms < 1000) {
-    return `${ms}ms`;
+    return `${Math.round(ms)}ms`;
   }
   return `${(ms / 1000).toFixed(1)}s`;
 }
@@ -75,8 +77,8 @@ function failures(groups: Map<string, Test[]>) {
         if (r.retry) {
           console.log(`    Retry #${r.retry} ${'─'.repeat(10)}\n`);
         }
-        for (const error of r.errors) {
-          console.log(`    ${formatted(error)}\n`);
+        for (const message of failureDetails(t, r)) {
+          console.log(message.replace(/^(?=.)/gm, '    ') + '\n');
         }
       }
     }
@@ -97,6 +99,11 @@ function summary(run: Run) {
       }
     }
   }
+  const count = run.errors.length;
+  if (count && ['passed', 'failed', 'interrupted', 'flaky'].some(kind => groups.has(kind))) {
+    const subject = count === 1 ? '1 error was' : `${count} errors were`;
+    console.log(`  ${subject} not a part of any test, see above for details`);
+  }
 }
 function mark(r: Result) {
   if (r.status === 'skipped') {
@@ -116,14 +123,27 @@ function dot(t: Test, r: Result) {
   }
   return t.outcome() === 'flaky' ? '±' : mark(r);
 }
+function list(tests: Test[]) {
+  console.log('Listing tests:');
+  for (const test of tests) console.log(`  ${label(test)}`);
+  const files = new Set(tests.map((t) => t.location.file)).size;
+  console.log(`Total: ${tests.length} test${tests.length === 1 ? '' : 's'} in ${files} file${files === 1 ? '' : 's'}`);
+}
 function terminal(name: string, run: Run): Reporter {
   const write = (stream: 'stdout' | 'stderr') => (chunk: Chunk) => {
     if (!run.plan.quiet) {
       process[stream].write(chunk);
     }
   };
+  if (run.plan.list && !run.plan.errors)
+    return {
+      onStdOut: write('stdout'),
+      onStdErr: write('stderr'),
+      onError: e => console.error(formatted(e, run.plan.rootDir)),
+      onEnd: () => list(run.tests),
+    };
   let total = run.tests.length;
-  const workers = Math.min(run.plan.workers, run.plan.groups.length);
+  const workers = run.plan.metadata.actualWorkers;
   let index = 0;
   const numbers = new WeakMap<Result, number>();
   return {
@@ -155,7 +175,7 @@ function terminal(name: string, run: Run): Reporter {
     onStdOut: write('stdout'),
     onStdErr: write('stderr'),
     onError(e) {
-      console.error(formatted(e));
+      console.error(formatted(e, run.plan.rootDir));
     },
     onEnd() {
       console.log();
@@ -167,6 +187,10 @@ function protectedReporter(reporter: Reporter): Reporter {
   const failed = (e: unknown) => console.error('Error in reporter:', e);
   return new Proxy(reporter, {
     get(target, key) {
+      if (key === 'onEnd' || key === 'onExit') {
+        const callback = target[key];
+        return callback?.bind(target);
+      }
       if (typeof key !== 'string' || (!key.startsWith('on') && key !== 'printsToStdio')) {
         return Reflect.get(target, key);
       }
@@ -184,16 +208,19 @@ function protectedReporter(reporter: Reporter): Reporter {
     },
   });
 }
-async function create(run: Run, name: string, options?: object): Promise<Reporter> {
+export function loadReporters(entries: Plan['reporter']) {
+  return Promise.all(entries.map(async ([name, options]) => {
+    if (!name.startsWith('/')) return;
+    const module = await import(pathToFileURL(name).href);
+    return protectedReporter(new (module.default?.default ?? module.default)(options ?? {}));
+  }));
+}
+function builtin(run: Run, name: string, options?: object): Reporter {
   if (['dot', 'list', 'line'].includes(name)) {
     return terminal(name, run);
   }
-  if (name.startsWith('/')) {
-    const module = await import(pathToFileURL(name).href);
-    return protectedReporter(new (module.default?.default ?? module.default)(options ?? {}));
-  }
   const file = destination(run.plan, name, options);
-  return { printsToStdio: () => !file, onEnd: () => publish(run, name, file) };
+  return { printsToStdio: () => name !== 'null' && !file, onEnd: () => publish(run, name, file) };
 }
 type Current = { test: Test; result: Result; steps: Map<number, Step>; bytes: number };
 function output(reporters: Reporter[], event: Extract<Event, { kind: 'output' }>, current?: Current) {
@@ -247,26 +274,55 @@ function events(reporters: Reporter[], slots: Map<number, Current>) {
     }
   };
 }
-export async function report(plan: Plan) {
+type RunArtifacts = { historyFile: string; attempts: Set<string>; outputs: Set<string>; configured: string[] };
+async function saveHistory(run: Run, artifacts?: RunArtifacts) {
+  if (!artifacts) return;
+  const failedTests = run.tests.filter(test => !test.ok()).map(test => test.id);
+  const text = JSON.stringify({ status: run.status, failedTests });
+  await writeReport(artifacts.historyFile, text, [...artifacts.outputs], artifacts.configured);
+}
+async function finishReporters(run: Run, reporters: Reporter[], artifacts?: RunArtifacts) {
+  let failed = false;
+  async function invoke<T>(callback: () => T) {
+    try {
+      return await callback();
+    } catch (error) {
+      failed = true;
+      const diagnostic = { message: String(error), stack: error instanceof Error ? error.stack : undefined };
+      run.errors.push(diagnostic);
+      for (const reporter of reporters) reporter.onError?.(diagnostic);
+    }
+  }
+  for (const reporter of reporters) {
+    const { status, startTime, duration } = run;
+    const override = await invoke(() => reporter.onEnd?.({ status, startTime, duration }));
+    if (override?.status) run.status = override.status;
+  }
+  await invoke(() => saveHistory(run, artifacts));
+  for (const reporter of reporters) await invoke(() => reporter.onExit?.());
+  if (artifacts) await recordArtifacts(run.plan.configDir, artifacts.attempts, new Set(artifacts.configured));
+  return run.status === 'passed' && !failed ? 0 : 1;
+}
+export function report(plan: Plan, loaded: (Reporter | undefined)[], started: number, artifacts?: RunArtifacts) {
   const { suite, tests } = catalog(plan);
+  if (plan.list) for (const test of tests.values()) test.block();
   const run: Run = {
     plan,
     suite,
     tests: suite.allTests(),
     results: [],
     errors: [],
-    startTime: new Date(),
+    startTime: new Date(performance.timeOrigin + started),
     duration: 0,
     status: 'passed',
   };
   const capture = plan.reporter.some(([name]) => !['dot', 'list', 'line', 'null'].includes(name));
-  const reporters = await Promise.all(plan.reporter.map(([name, options]) => create(run, name, options)));
+  const reporters = plan.reporter.map(([name, options], i) => loaded[i] ?? builtin(run, name, options));
   const reportSteps = reporters.some((r, i) => plan.reporter[i][0].startsWith('/') &&
     ('onStepBegin' in r || 'onStepEnd' in r || 'onTestEnd' in r || ('onBegin' in r && 'onEnd' in r)));
   if (!reporters.some((r) => r.printsToStdio?.() ?? true)) reporters.unshift(terminal(defaultTerminal, run));
   if (!plan.quiet && plan.reporter.every(([name]) => name.startsWith('/')) && !reporters.some(r => 'onStdOut' in r))
     reporters.push({ onStdOut: (chunk, test) => { if (!test) process.stdout.write(chunk); } });
-  reporters.forEach((r) => r.onBegin?.(plan, suite));
   const slots = new Map<number, Current>();
   function end(id: Identity, outcome: Outcome) {
     const current = slots.get(id.attemptId);
@@ -274,7 +330,10 @@ export async function report(plan: Plan) {
       return;
     }
     const { test, result, steps } = current;
-    const errors = outcome.errors.map(e => diagnostic({ ...e, message: e.stack?.split(/\r?\n\s+at\s+/, 1)[0] || e.message }));
+    const errors = outcome.errors.map(({ prefix = '', ...error }) => {
+      const message = prefix + error.message;
+      return diagnostic({ ...error, message, stack: error.stack || message });
+    });
     for (const step of [...steps.values()].reverse()) {
       if (outcome.status === 'timedOut') step.error = errors[0];
       step.duration = Date.now() - step.startTime.getTime();
@@ -283,8 +342,12 @@ export async function report(plan: Plan) {
     steps.clear();
 
     Object.assign(result, outcome, { errors, error: errors[0] });
-    test.expectedStatus = result.expectedStatus;
-    test.annotations = result.annotations;
+    if (id.workerIndex === -1) {
+      result.expectedStatus = test.expectedStatus;
+    } else {
+      test.expectedStatus = result.expectedStatus;
+      test.annotations = result.annotations;
+    }
     run.results.push(result);
     slots.delete(id.attemptId);
     reporters.forEach((r) => r.onTestEnd?.(test, result));
@@ -292,6 +355,11 @@ export async function report(plan: Plan) {
   let finished: Promise<number> | undefined;
   return {
     suite,
+    tests,
+    start() {
+      const config = { ...plan, projects: [...plan.projects] };
+      reporters.forEach((r) => r.onBegin?.(config, suite));
+    },
     reportTitles: plan.reporter.some(([name]) => name === 'json'),
     reportSteps,
     event: events(reporters, slots),
@@ -323,32 +391,20 @@ export async function report(plan: Plan) {
       reporters.forEach((r) => r.onTestBegin?.(test, result));
     },
     end,
-    finish(failures: number, interrupted = false) {
-      return (finished ??= finish(failures, interrupted));
+    finish(failures: number, status?: 'timedout' | 'interrupted') {
+      return (finished ??= finish(failures, status));
     },
   };
-  async function finish(failures: number, interrupted: boolean) {
+  function closeAttempts(stopped: boolean) {
+    if (stopped) for (const test of run.tests) if (!test.results.length) test.block();
     for (const { result } of slots.values()) {
       end(result, { ...result, status: 'interrupted', duration: Date.now() - result.startTime.getTime() });
     }
-    run.duration = Date.now() - run.startTime.getTime();
-    run.status = failures ? 'failed' : 'passed';
-    if (interrupted) {
-      run.status = 'interrupted';
-    }
-    for (const r of reporters) {
-      const override = await r.onEnd?.({
-        status: run.status,
-        startTime: run.startTime,
-        duration: run.duration,
-      });
-      if (override?.status) {
-        run.status = override.status;
-      }
-    }
-    for (const r of reporters) {
-      await r.onExit?.();
-    }
-    return run.status === 'passed' ? 0 : 1;
+  }
+  async function finish(failures: number, status?: 'timedout' | 'interrupted') {
+    closeAttempts(status !== undefined);
+    run.duration = performance.now() - started;
+    run.status = status ?? (failures ? 'failed' : 'passed');
+    return finishReporters(run, reporters, artifacts);
   }
 }

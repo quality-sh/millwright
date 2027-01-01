@@ -1,11 +1,13 @@
 import type { Plan } from './plan.ts';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { getCallSites } from 'node:util';
+import { SnapshotNames, snapshotArgs, safeName, shortTitle, extensions, type SnapshotKind, type SnapshotOption } from './artifact-names.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { parentPort } from 'node:worker_threads';
 import { mkdirSync, lstatSync } from 'node:fs';
 import { copyFile } from 'node:fs/promises';
 import { expect } from './expect.ts';
-import { dirname, resolve, sep, parse, relative, join } from 'node:path';
+import { dirname, resolve, sep, parse, relative, isAbsolute, join } from 'node:path';
 import type { BrowserContextOptions, LaunchOptions } from 'playwright-core';
 
 export type Values = Record<string, unknown>;
@@ -52,9 +54,91 @@ export type Identity = {
 };
 class StepSkip extends Error {}
 export class Skip extends Error {}
-export class Deadline extends Error {}
+export class HookFailure extends Error {}
+class Interrupted extends Error {}
+export class Deadline extends Error {
+  readonly limit: number;
+  constructor(message: string, limit: number) {
+    super(message);
+    this.limit = limit;
+  }
+}
+export class TimeBudget {
+  private elapsed = 0;
+  private expired = false;
+  private rearm?: () => void;
+  private pending?: PromiseWithResolvers<never>;
+  private timer?: NodeJS.Timeout;
+  private start?: number;
+  private limit: number;
+  constructor(timeout: number) {
+    this.limit = timeout;
+  }
+  get exhausted() {
+    return this.expired || (this.limit > 0 && this.elapsed >= this.limit);
+  }
+  get duration() {
+    return this.elapsed + (this.start === undefined ? 0 : performance.now() - this.start);
+  }
+  get remaining() {
+    return this.limit ? Math.max(1, Math.ceil(this.limit - this.duration)) : 0;
+  }
+  interrupt(error: unknown) {
+    if (!this.pending) return false;
+    this.pending.reject(error);
+    return true;
+  }
+  get deadline() {
+    return this.pending?.promise;
+  }
+  slow() {
+    this.setTimeout(this.limit * 3);
+  }
+  setTimeout(ms: number) {
+    this.limit = ms;
+    this.rearm?.();
+  }
+  pause() {
+    if (this.start === undefined) return;
+    clearTimeout(this.timer);
+    this.elapsed += performance.now() - this.start;
+    this.start = undefined;
+  }
+  resume() {
+    if (this.start !== undefined || !this.rearm) return;
+    this.start = performance.now();
+    this.rearm();
+  }
+  async run<T>(task: () => Promise<T>, describe: (ms: number) => string, site?: ReturnType<typeof caller>) {
+    const timeout = Promise.withResolvers<never>();
+    this.pending = timeout;
+    this.rearm = () => {
+      clearTimeout(this.timer);
+      if (!this.limit || this.start === undefined) return;
+      this.timer = setTimeout(() => {
+        this.expired = true;
+        const error = new Deadline(describe(this.limit), this.limit);
+        if (site) error.stack = `${error}\n    at ${site.file}:${site.line}:${site.column}`;
+        timeout.reject(error);
+      }, this.remaining);
+    };
+    this.resume();
+    try {
+      return await Promise.race([task(), timeout.promise]);
+    } finally {
+      this.pause();
+      this.rearm = undefined;
+      this.pending = undefined;
+    }
+  }
+}
 export function errorOf(e: unknown) {
   return e instanceof Error ? e : new Error(String(e));
+}
+export function workerExit(code: number | string) {
+  const error = Error(`worker process exited unexpectedly (code=${code}, signal=null)`);
+  error.stack = error.toString();
+  return error;
 }
 export function inside(root: string, ...parts: string[]) {
   const path = resolve(root, ...parts);
@@ -74,6 +158,7 @@ export function checkPath(path: string) {
 }
 export interface ActiveTest extends Identity {}
 export class ActiveTest {
+  private readonly entryFile: string;
   createdOutput = false;
   env: NodeJS.ProcessEnv;
   scratch: string;
@@ -87,19 +172,27 @@ export class ActiveTest {
   }
   snapshotSuffix: string = process.platform;
   get snapshotDir() {
-    return resolve(this.project.snapshotDir, relative(this.project.testDir, this.file) + '-snapshots');
+    return resolve(this.project.snapshotDir, relative(this.project.testDir, this.entryFile) + '-snapshots');
   }
-  snapshotPath(...parts: string[]) {
-    const { snapshotPathTemplate: template, snapshotDir, testDir, name } = this.project;
+  private snapshots = new SnapshotNames();
+  private ariaSnapshots = new SnapshotNames();
+  snapshotPath(...args: (string | SnapshotOption)[]) {
+    const { kind, name } = snapshotArgs(args);
+    return this.resolveSnapshot(kind, name, false).path;
+  }
+  resolveSnapshot(kind: SnapshotKind, name?: string | string[], consume = true, extension = extensions[kind]) {
+    const title = this.titlePath.slice(2).join(' ');
+    const names = kind === 'aria' ? this.ariaSnapshots : this.snapshots;
+    const { arg, ext, actual } = names.resolve(kind, title, name, consume, extension);
+    const { snapshotDir, testDir, screenshotTemplate, ariaTemplate, snapshotPathTemplate } = this.project;
+    const template = {aria: ariaTemplate, screenshot: screenshotTemplate, snapshot: undefined}[kind] || snapshotPathTemplate;
+    const projectName = safeName(this.project.name);
     if (!template) {
-      return inside(this.snapshotDir, ...parts);
+      const suffix = kind === 'aria' ? '' : [projectName, this.snapshotSuffix].filter(Boolean).map(x => '-' + x).join('');
+      return { actual, path: inside(this.snapshotDir, arg + suffix + ext) };
     }
-    if (parts.some((p) => typeof p !== 'string' || p.split(/[\\/]/).includes('..'))) {
-      throw Error('Invalid snapshot path');
-    }
-    const testFilePath = relative(testDir, this.file),
-      file = parse(testFilePath),
-      arg = parse(join(...parts));
+    const testFilePath = relative(testDir, this.entryFile),
+      file = parse(testFilePath);
     const tokens: Record<string, string> = {
       snapshotDir,
       testDir,
@@ -107,15 +200,12 @@ export class ActiveTest {
       testFileDir: file.dir,
       testFileName: file.base,
       testFileBaseName: file.name,
-      arg: join(arg.dir, arg.name),
-      ext: arg.ext,
-      projectName: name.replace(/[^\w-]+/g, '-'),
+      arg,
+      ext,
+      projectName,
       platform: process.platform,
       snapshotSuffix: this.snapshotSuffix,
-      testName: this.titlePath
-        .slice(2)
-        .join('-')
-        .replace(/[^\w-]+/g, '-'),
+      testName: safeName(shortTitle(title)),
     };
     const path = template.replace(/\{([^a-zA-Z]?)(\w+)\}/g, (_, prefix: string, key: string) =>
       tokens[key] ? prefix + tokens[key] : '',
@@ -123,29 +213,35 @@ export class ActiveTest {
     const target = resolve(this.config.configDir, path);
     checkPath(target);
     mkdirSync(dirname(target), { recursive: true });
-    return target;
+    return { path: target, actual };
+  }
+  markSkipped(reason?: string): never {
+    this.expectedStatus = 'skipped';
+    throw new Skip(reason);
   }
   skip(condition = true, reason?: string) {
     if (condition) {
       this.annotations.push({ type: 'skip', description: reason, location: caller() });
-      throw new Skip(reason);
+      this.markSkipped(reason);
     }
   }
   fixme(condition = true, reason?: string) {
     if (condition) {
       this.annotations.push({ type: 'fixme', description: reason, location: caller() });
-      throw new Skip(reason);
+      this.markSkipped(reason);
     }
   }
   slowed = false;
   slow(condition = true) {
     if (condition && !this.slowed) {
       this.slowed = true;
-      this.setTimeout(this.timeout * 3);
+      const budget = this.separate ?? this.teardown;
+      if (budget) budget.slow();
+      else this.setTimeout(this.timeout * 3);
     }
   }
   fail(condition = true) {
-    if (condition) {
+    if (condition && this.expectedStatus !== 'skipped') {
       this.expectedStatus = 'failed';
     }
   }
@@ -153,45 +249,90 @@ export class ActiveTest {
   expectedStatus: Status = 'passed';
   errors: Error[] = [];
   attachments: Attachment[] = [];
+  contextTimeouts?: { action: number; navigation: number };
   timeout = 0;
   started = Date.now();
   timer?: NodeJS.Timeout;
   fixture?: string;
-  hook?: string;
-  budgetStart = this.started;
-  timeoutMessage() {
-    if (this.hook?.endsWith('All')) return `"${this.hook}" hook timeout of ${this.timeout}ms exceeded.`;
-    const reason = this.fixture ? ` while setting up "${this.fixture}"` : '';
-    const hook = this.hook ? ` while running "${this.hook}" hook` : '';
-    return `Test timeout of ${this.timeout}ms exceeded${reason || hook}.`;
+  hook?: { kind: 'beforeAll' | 'afterAll' | 'beforeEach' | 'afterEach'; location: ReturnType<typeof caller>; modifier?: Modifier };
+  budgetStart = performance.now();
+  testDuration = 0;
+  finishBody() {
+    this.clearTimer();
+    this.testDuration = performance.now() - this.budgetStart;
   }
-  teardownEnd?: number;
-  teardownBudget() {
-    return this.teardownEnd ? Math.max(1, this.teardownEnd - Date.now()) : this.timeout || 30000;
+  timeoutMessage(timeout = this.timeout) {
+    if (this.hook?.modifier) return `"${this.hook.modifier}" modifier timeout of ${timeout}ms exceeded.`;
+    if (this.hook?.kind.endsWith('All')) return `"${this.hook.kind}" hook timeout of ${timeout}ms exceeded.`;
+    const reason = this.fixture ? ` while setting up "${this.fixture}"` : '';
+    const hook = this.hook ? ` while running "${this.hook.kind}" hook` : '';
+    return `Test timeout of ${timeout}ms exceeded${hook || reason}.`;
+  }
+  teardown?: TimeBudget;
+  beginTeardown() {
+    const limit = this.project.timeout;
+    return this.teardown = new TimeBudget(limit && this.timeout ? Math.max(limit, this.timeout) : 0);
   }
   deadline = Promise.withResolvers<never>();
-  separate?: PromiseWithResolvers<never>;
-  async independent<T>(fn: () => Promise<T>, timeout: number) {
-    const previous = this.timeout,
-      start = Date.now(),
-      origin = this.budgetStart;
-    const outer = this.separate, running = !!this.timer, slowed = this.slowed;
-    this.budgetStart = start;
-    this.separate = Promise.withResolvers<never>();
-    this.setTimeout(timeout);
+  private separate?: TimeBudget;
+  private beforeInterrupt?: PromiseWithResolvers<never>;
+  get setupDeadline() {
+    return (this.separate ?? this.teardown)?.deadline ?? (this.beforeInterrupt ?? this.deadline).promise;
+  }
+  bodyExpired = false;
+  async beforeEach<T>(run: () => Promise<T>) {
+    this.beforeInterrupt = Promise.withResolvers<never>();
     try {
-      return await Promise.race([fn(), this.separate.promise]);
+      return await Promise.race([run(), this.deadline.promise, this.beforeInterrupt.promise]);
+    } finally {
+      this.beforeInterrupt = undefined;
+    }
+  }
+  interrupt(error: unknown) {
+    if (!(this.separate ?? this.teardown)?.interrupt(error)) (this.beforeInterrupt ?? this.deadline).reject(error);
+  }
+  stop() {
+    if (this.status === 'passed') this.status = 'interrupted';
+    this.interrupt(new Interrupted('Test was interrupted.'));
+  }
+  get remaining() {
+    const budget = this.separate ?? this.teardown;
+    if (budget) return budget.remaining;
+    return this.timeout ? Math.max(1, Math.ceil(this.timeout + this.budgetStart - performance.now())) : 0;
+  }
+  private async finishHook<T>(task: Promise<T>, cleanup: () => Promise<Error | undefined>) {
+    const [outcome] = await Promise.allSettled([task]);
+    this.separate = undefined;
+    if (outcome.status === 'rejected') this.record(outcome.reason);
+    const failure = await cleanup();
+    if (outcome.status === 'rejected') {
+      if (outcome.reason instanceof Skip && !failure) throw outcome.reason;
+      throw new HookFailure(errorOf(outcome.reason).message);
+    }
+    if (failure) throw new HookFailure(failure.message);
+    return outcome.value;
+  }
+  async independent<T>(fn: () => Promise<T>, timeout: number | TimeBudget, cleanup?: () => Promise<Error | undefined>) {
+    const start = performance.now(), running = !!this.timer;
+    const outer = this.separate;
+    const paused = outer ?? this.teardown;
+    this.clearTimer();
+    paused?.pause();
+    this.separate = typeof timeout === 'number' ? new TimeBudget(timeout) : timeout;
+    try {
+      const task = this.separate.run(fn, ms => this.timeoutMessage(ms), this.hook?.location);
+      return await (cleanup ? this.finishHook(task, cleanup) : task);
     } finally {
       this.separate = outer;
-      this.budgetStart = origin + Date.now() - start;
-      this.clearTimer();
-      this.timeout = this.slowed && !slowed ? previous * 3 : previous;
+      paused?.resume();
+      if (!paused) this.budgetStart += performance.now() - start;
       if (running) this.setTimeout(this.timeout);
     }
   }
   config: Omit<Plan, 'groups'>;
-  constructor(id: Identity, plan: Plan, env: NodeJS.ProcessEnv, scratch: string) {
-    this.env = { ...env };
+  constructor(id: Identity, plan: Plan, env: NodeJS.ProcessEnv, scratch: string, entry = id.file) {
+    this.entryFile = entry;
+    this.env = env;
     this.scratch = scratch;
     Object.assign(this, id);
     this.config = plan;
@@ -201,29 +342,48 @@ export class ActiveTest {
     this.timer = undefined;
   }
   setTimeout(ms: number) {
+    const budget = this.separate ?? this.teardown;
+    if (budget) return budget.setTimeout(ms);
     this.clearTimer();
     this.timeout = ms;
     if (ms > 0) {
       this.timer = setTimeout(
-        () => { this.timer = undefined; (this.separate ?? this.deadline).reject(new Deadline(this.timeoutMessage())); },
-        ms + this.budgetStart - Date.now(),
+        () => {
+          this.timer = undefined;
+          this.bodyExpired = true;
+          const error = new Deadline(this.timeoutMessage(), this.timeout);
+          const site = this.hook?.location;
+          if (site) error.stack = `${error}\n    at ${site.file}:${site.line}:${site.column}`;
+          (this.beforeInterrupt ?? this.deadline).reject(error);
+        },
+        this.remaining,
       );
     }
   }
+  // @provenance rule: rule_mw_after_each_skip
   record(e: unknown) {
-    if (e instanceof Skip && !this.errors.length) {
-      this.status = 'skipped';
+    if (e instanceof HookFailure || e instanceof Interrupted) return;
+    if (e instanceof Skip) {
+      if (this.status === 'passed') this.status = 'skipped';
       this.expectedStatus = 'skipped';
       return;
     }
     for (let frame = stepContext.getStore(); frame; frame = frame.parent) frame.error ??= e;
     this.errors.push(errorOf(e));
-    if (this.status !== 'timedOut') {
+    if (this.status === 'passed' || this.status === 'skipped') {
       this.status = e instanceof Deadline ? 'timedOut' : 'failed';
     }
   }
   outputPath(...parts: string[]) {
-    return parts.join('') ? inside(this.outputDir, ...parts) : this.outputDir;
+    const joined = join(...parts);
+    const path = resolve(this.outputDir, joined);
+    if (path === this.outputDir) {
+      checkPath(path);
+      return path;
+    }
+    if (!path.startsWith(this.outputDir + sep))
+      throw Error(`The outputPath is not allowed outside of the parent directory. Please fix the defined path.\n\n\toutputPath: ${joined}`);
+    return inside(this.outputDir, joined);
   }
   private copies = 0;
   addAttachment(item: Attachment) {
@@ -255,22 +415,46 @@ export const active = new AsyncLocalStorage<ActiveTest>();
 type Frame = { id: number; titles: string[]; parent?: Frame; error?: unknown; attachment?: number };
 export const stepContext = new AsyncLocalStorage<Frame>();
 export function tracking(owner = active.getStore()) { return !!(owner?.traceEvents || owner?.reportSteps); }
-export const fixtureLocations = new WeakMap<object, ReturnType<typeof caller>>();
-function extend(definitions: Definitions, extra: Values) {
-  const site = collection.getStore() && caller();
-  const entries = Object.entries(extra);
-  for (const [, value] of entries) {
-    if (site && value instanceof Object) fixtureLocations.set(value, site);
+export const fixtureLocations = new WeakMap<unknown[], ReturnType<typeof caller>[]>();
+export type FixtureFlags = { scope?: string; auto?: boolean | 'all-hooks-included'; option?: boolean; timeout?: number; title?: string; box?: boolean };
+export function tuple(value: unknown): value is [unknown, FixtureFlags] {
+  if (!Array.isArray(value) || value.length !== 2) return false;
+  const settings = value[1];
+  return settings !== null && typeof settings === 'object';
+}
+function registeredValue(value: unknown) {
+  if (!tuple(value)) return value;
+  const flags: FixtureFlags = {};
+  for (const key of ['auto', 'scope', 'option', 'timeout', 'title', 'box'] as const) {
+    const setting = value[1][key];
+    if (setting !== undefined) Reflect.set(flags, key, setting);
   }
-  return define(layers(definitions, new Map(entries.map(([k, v]) => [k, [v]]))));
+  return [value[0], flags];
+}
+type FixtureLayer = { source: Values; site?: ReturnType<typeof caller>; nested?: boolean };
+const fixtureLayers = new WeakMap<object, FixtureLayer[]>();
+function extend(layers: FixtureLayer[], extra: Values) {
+  if (fixtureLayers.has(extra))
+    throw Error('test.extend() accepts fixtures object, not a test object.\nDid you mean to call mergeTests()?');
+  return define([...layers, {source: extra, site: collection.getStore() && caller()}]);
 }
 function stepLocation(category: string) {
   return tracking() && ['test.step', 'expect'].includes(category) ? caller() : undefined;
 }
-export const hookInfo = new WeakMap<Body, { title: string; location: ReturnType<typeof caller> }>();
+export type Hook = {
+  body: Body;
+  title: string;
+  location: ReturnType<typeof caller>;
+  modifier?: { type: Modifier; apply: () => void };
+};
 export function caller() {
-  const file = active.getStore()?.file ?? catalog().file;
-  return { file, ...location(file) };
+  for (const site of getCallSites()) {
+    const name = site.scriptName;
+    const file = name.startsWith('file:///') ? fileURLToPath(name) : name;
+    if (isAbsolute(file) && !file.startsWith(import.meta.dirname + sep))
+      return { file, line: site.lineNumber, column: site.columnNumber };
+  }
+  return { file: active.getStore()?.file ?? catalog().file, line: 1, column: 1 };
 }
 let sequence = 0;
 export function step<T>(title: string, category: string, fn: () => T, at?: ReturnType<typeof caller>): T;
@@ -350,31 +534,72 @@ export function info() {
   return value;
 }
 export class Suite {
-  location = { line: 0, column: 0 };
-  conditions: { predicate: Body; apply: () => void }[] = [];
+  location = { file: '', line: 0, column: 0 };
+  conditions: Hook[] = [];
   title = '';
   tags: string[] = [];
   annotations: Values[] = [];
   settings: Partial<Settings> = {};
-  use: Use = {};
+  useLayers: FixtureLayer[] = [];
   only = false;
   skip = false;
   fail = false;
   slow = false;
-  beforeAll: Body[] = [];
-  afterAll: Body[] = [];
-  beforeEach: Body[] = [];
-  afterEach: Body[] = [];
+  hooks: Hook[] = [];
+  beforeAll: Hook[] = [];
+  afterAll: Hook[] = [];
+  beforeEach: Hook[] = [];
+  afterEach: Hook[] = [];
 }
 export type Definitions = Map<string, unknown[]>;
 export type Spec = {
   title: string;
-  line: number;
-  column: number;
+  location: ReturnType<typeof caller>;
   body: Body;
   suites: Suite[];
   definitions: Definitions;
+  register: (validate?: (layers: FixtureList) => void) => void;
+  overrides?: Definitions;
 };
+export type FixtureList = Iterable<{ name: string; value: unknown; site?: ReturnType<typeof caller>; nested?: boolean }>;
+function readLayers(layers: FixtureLayer[], definitions: Definitions, validate?: (layers: FixtureList) => void) {
+  function* registrations() {
+    for (const {source, site, nested} of layers) {
+      for (const [name, definition] of Object.entries(source)) {
+        const value = registeredValue(definition);
+        const stack = definitions.get(name) ?? [];
+        if (site) {
+          const locations = fixtureLocations.get(stack) ?? [];
+          locations[stack.length] = site;
+          fixtureLocations.set(stack, locations);
+        }
+        stack.push(value);
+        definitions.set(name, stack);
+        yield {name, value, site, nested};
+      }
+      for (const def of Object.values(source)) if (tuple(def)) Reflect.get(def[1], 'option');
+    }
+  }
+  if (validate) validate(registrations());
+  else for (const layer of registrations()) void layer;
+}
+export function overridesFor(spec: Spec, validate?: (layers: FixtureList) => void, signature?: (fn: Body, site?: ReturnType<typeof caller>) => void) {
+  if (spec.overrides) return spec.overrides;
+  spec.register(validate);
+  const overrides: Definitions = new Map();
+  for (const suite of spec.suites) {
+    if (suite.useLayers.length) {
+      const local: Definitions = new Map();
+      readLayers(suite.useLayers, local, validate);
+      for (const [name, stack] of local) overrides.set(name, stack);
+    }
+    if (signature) {
+      for (const hook of suite.hooks) signature(hook.body, hook.location);
+      for (const hook of suite.conditions) signature(hook.body, hook.location);
+    }
+  }
+  return spec.overrides = overrides;
+}
 function metadata(details: unknown) {
   if (!details || typeof details !== 'object') {
     return { tags: [], annotations: [] };
@@ -385,19 +610,15 @@ function metadata(details: unknown) {
     annotations: [annotation].flat().filter((x): x is Values => !!x && typeof x === 'object'),
   };
 }
-function layers(base: Definitions, extra: Definitions) {
-  const map = new Map(base);
-  for (const [key, defs] of extra) {
-    map.set(key, [...(map.get(key) ?? []), ...defs]);
+function definitionsFor(layers: FixtureLayer[]) {
+  const definitions: Definitions = new Map();
+  let registered = false;
+  function register(validate?: (layers: FixtureList) => void) {
+    if (registered) return;
+    readLayers(layers, definitions, validate);
+    registered = true;
   }
-  return map;
-}
-function location(file = catalog().file) {
-  const match = new Error().stack
-    ?.split('\n')
-    .find((l) => l.includes(file) || l.includes(pathToFileURL(file).href))
-    ?.match(/:(\d+):(\d+)\)?$/);
-  return { line: Number(match?.[1] ?? 1), column: Number(match?.[2] ?? 1) };
+  return { definitions, register };
 }
 export const collection = new AsyncLocalStorage<{ file: string; suites: Suite[]; specs: Spec[] }>();
 function catalog() {
@@ -412,11 +633,12 @@ function suite() {
 }
 function annotated(flags: Partial<Suite>, details: unknown, type?: string) {
   const data = metadata(details);
-  for (const a of data.annotations) a.location ??= caller();
+  const location = caller();
+  data.annotations = data.annotations.map(a => ({ ...a, location }));
   if (flags.skip) type ??= 'skip';
   if (flags.fail) type ??= 'fail';
-  if (type) data.annotations.push({ type, location: caller() });
-  return data;
+  if (type) data.annotations.push({ type, location });
+  return { ...data, location };
 }
 function describeAs(flags: Partial<Suite>, type?: string) {
   return (name: string | (() => void), details?: Values | (() => void), callback?: () => void) => {
@@ -425,7 +647,6 @@ function describeAs(flags: Partial<Suite>, type?: string) {
     suites.push(
       Object.assign(new Suite(), flags, {
         settings: { ...flags.settings },
-        location: location(),
         ...annotated(flags, details, type),
         title: typeof name === 'string' ? name : '',
       }),
@@ -463,11 +684,25 @@ function hook(kind: 'beforeEach' | 'afterEach' | 'beforeAll' | 'afterAll') {
     if (!body) {
       throw Error('Missing hook');
     }
-    hookInfo.set(body, { title: typeof name === 'string' ? name : `${kind} hook`, location: caller() });
-    suite()[kind].push(body);
+    const entry = { body, title: typeof name === 'string' ? name : `${kind} hook`, location: caller() };
+    suite()[kind].push(entry);
+    suite().hooks.push(entry);
   };
 }
-function define(definitions: Definitions) {
+type Modifier = 'skip' | 'fixme' | 'slow' | 'fail';
+function validateRuntimeModifier(type: Modifier, condition: unknown, reason: unknown) {
+  if (typeof condition === 'function')
+    throw Error(`test.${type}() with a function can only be called inside describe block`);
+  if (typeof reason === 'function') throw Error([
+    'It looks like you are calling test.skip() inside the test and pass a callback.',
+    'Pass a condition instead and optional description instead:',
+    `test('my test', async ({ page, isMobile }) => {`,
+    `  test.skip(isMobile, 'This test is not applicable on mobile');`,
+    '});',
+  ].join('\n'));
+}
+function define(layers: FixtureLayer[]) {
+  const { definitions, register } = definitionsFor(layers);
   function declare(flags: Partial<Suite>, type?: string) {
     return (title: string, details: Values | Body, callback?: Body) => {
       if (!collection.getStore()) throw Error('Playwright Test did not expect test() to be called here');
@@ -476,28 +711,34 @@ function define(definitions: Definitions) {
         throw Error('Missing test body');
       }
       const state = catalog();
+      const entry = Object.assign(new Suite(), flags, annotated(flags, details, type));
       state.specs.push({
         title,
-        ...location(),
+        location: entry.location,
         body,
         definitions,
-        suites: [...state.suites, Object.assign(new Suite(), flags, annotated(flags, details, type))],
+        register,
+        suites: [...state.suites, entry],
       });
     };
   }
-  function modifier(kind: 'skip' | 'fail' | 'slow', type: string = kind) {
+  function modifier(kind: 'skip' | 'fail' | 'slow', type: Modifier = kind) {
     function apply(condition?: boolean | string | Body, reason?: string | Body | Values, callback?: Body): void {
+      const current = active.getStore();
+      if (current) validateRuntimeModifier(type, condition, reason);
       const annotation = { type, description: typeof reason === 'string' ? reason : undefined, location: caller() };
       const run = () => {
         info().annotations.push(annotation);
-        if (kind === 'skip') throw new Skip(annotation.description);
+        if (kind === 'skip') info().markSkipped(annotation.description);
         info()[kind]();
       };
       if (typeof condition === 'function') {
-        suite().conditions.push({ predicate: condition, apply: run });
+        suite().conditions.push({
+          body: condition, title: `${type} modifier`, location: annotation.location, modifier: { type, apply: run },
+        });
         return;
       }
-      if (typeof condition === 'string' && !active.getStore()) {
+      if (typeof condition === 'string' && !current) {
         const details = typeof reason === 'string' ? {} : (reason ?? {});
         declare({ [kind]: true }, type)(condition, details, callback ?? (() => {}));
         return;
@@ -505,7 +746,6 @@ function define(definitions: Definitions) {
       if (arguments.length && !condition) {
         return;
       }
-      const current = active.getStore();
       if (!current) {
         suite()[kind] = true;
         suite().annotations.push(annotation);
@@ -515,7 +755,7 @@ function define(definitions: Definitions) {
     }
     return apply;
   }
-  return Object.assign(declare({}), {
+  const type = Object.assign(declare({}), {
     definitions,
     abort(reason: string) {
       const error = Error(`Test aborted: ${reason}`);
@@ -540,13 +780,22 @@ function define(definitions: Definitions) {
       }
     },
     use(options: Use) {
-      Object.assign(suite().use, options);
+      if (!collection.getStore()) throw Error([
+        'Playwright Test did not expect test.use() to be called here.',
+        'Most common reasons include:',
+        '- You are calling test.use() in a configuration file.',
+        '- You are calling test.use() in a file that is imported by the configuration file.',
+        '- You have two different versions of @playwright/test. This usually happens',
+        '  when one of the dependencies in your package.json depends on @playwright/test.',
+        '- You are calling test.use() from an async test.describe() block. Only sync ones are supported.',
+      ].join('\n'));
+      suite().useLayers.push({source:options,site:caller(),nested:catalog().suites.length > 1});
     },
     beforeEach: hook('beforeEach'),
     afterEach: hook('afterEach'),
     beforeAll: hook('beforeAll'),
     afterAll: hook('afterAll'),
-    extend: (extra: Values) => extend(definitions, extra),
+    extend: (extra: Values) => extend(layers, extra),
     step: Object.assign(
       async <T>(
         title: string,
@@ -600,8 +849,19 @@ function define(definitions: Definitions) {
       },
     ),
   });
+  fixtureLayers.set(type, layers);
+  return type;
 }
-export const test = define(new Map());
-export function mergeTests(...tests: { definitions: Definitions }[]) {
-  return define(tests.reduce<Definitions>((defs, t) => layers(defs, t.definitions), new Map()));
+export const test = define([]);
+export function mergeTests(...tests: object[]) {
+  const merged: FixtureLayer[] = [];
+  const seen = new Set<Values>();
+  for (const test of tests) {
+    const layers = fixtureLayers.get(test);
+    if (!layers)
+      throw Error('mergeTests() accepts "test" functions as parameters.\nDid you mean to call test.extend() with fixtures instead?');
+    merged.push(...layers.filter(layer => !seen.has(layer.source)));
+    for (const layer of layers) seen.add(layer.source);
+  }
+  return define(merged);
 }

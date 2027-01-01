@@ -2,6 +2,19 @@
 
 Millwright is a drop-in Playwright test runner that scales unmodified Playwright suites from small runners to large multi-core hosts and multi-runner fleets while keeping each test isolated. This glossary separates upstream Playwright and Chromium concepts from Millwright-specific concepts.
 
+## Playwright compatibility
+
+**Playwright defines behavior. Millwright optimizes execution.**
+
+The installed version of stock Playwright sets the expected behavior for each test.
+Millwright can change how it schedules work and shares browser processes. It must
+keep the same test selection, identities, isolation, fixture and hook behavior,
+timeouts, retries, results and diagnostics. For example, `--last-failed` must
+select the same tests when a user switches runners in either direction.
+
+Restore one-to-one compatibility before adding further optimizations. A faster
+run or a higher pass count cannot compensate for a regression in another test.
+
 ## Upstream Playwright and Chromium Terms
 
 **Playwright Worker**:

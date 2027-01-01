@@ -1,0 +1,9 @@
+name: Check the full-stack reset
+description: Exercise the first reset boundary without running tests or measuring throughput
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/fullstack-cell
+      with: { cell: 16-stock }
+    - uses: ./.github/actions/fullstack-cell
+      with: { cell: 16-isolated }

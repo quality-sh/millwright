@@ -4,28 +4,21 @@ import { readFile, writeFile, rename, rm } from 'node:fs/promises';
 import { readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
-import type { Page, Locator } from 'playwright-core';
+import { dirname, join } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { errors, type Page, type Locator } from 'playwright-core';
 import { PNG } from 'pngjs';
 import pixelmatch from 'pixelmatch';
 import { active, info, step, tracking, type ActiveTest } from './dsl.ts';
+import { packedURL } from './packed-url.ts';
 const update = flags.includes('--update-snapshots') || flags.includes('-u');
 
 type Matcher = { isNot: boolean };
 function ignored(matcher: Matcher) {
   return { pass: !matcher.isNot, message: () => '' };
 }
-const counters = new WeakMap<ActiveTest, number>();
-function autoName(ext: string) {
-  const test = info();
-  const n = (counters.get(test) ?? 0) + 1;
-  counters.set(test, n);
-  return `${test.titlePath
-    .slice(2)
-    .join('-')
-    .replace(/[^\w-]/g, '-')}-${n}.${ext}`;
-}
 async function atomic(path: string, data: string | Buffer) {
-  const tmp = path + '.' + randomUUID();
+  const tmp = join(dirname(path), randomUUID());
   try {
     await writeFile(tmp, data, { mode: 0o600 });
     await rename(tmp, path);
@@ -33,13 +26,36 @@ async function atomic(path: string, data: string | Buffer) {
     await rm(tmp, { force: true });
   }
 }
-function snapshot(this: Matcher, value: string | Buffer, name = autoName(typeof value === 'string' ? 'txt' : 'bin')) {
+function snapshotExtension(value: string | Buffer) {
+  if (typeof value === 'string') return '.txt';
+  if (value.subarray(0, 8).toString('hex') === '89504e470d0a1a0a') return '.png';
+  if (value.subarray(0, 3).toString('hex') === 'ffd8ff') return '.jpg';
+  if (value.toString('ascii', 0, 4) === 'RIFF' && value.toString('ascii', 8, 12) === 'WEBP') return '.webp';
+  return '.dat';
+}
+type SnapshotName = string | string[];
+function negatedComparison(matched: boolean, kind: 'Snapshot' | 'Screenshot') {
+  return {
+    pass: matched,
+    message: () => `${kind} comparison failed:\n\n  Expected result should be different from the actual one.`,
+  };
+}
+function readBaseline(path: string) {
+  try {
+    return readFileSync(path);
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return;
+    throw error;
+  }
+}
+function snapshot(this: Matcher, value: string | Buffer, input?: SnapshotName | { name?: SnapshotName }) {
   if (info().project.ignoreSnapshots) {
     return ignored(this);
   }
-  const path = info().snapshotPath(name);
+  const name = typeof input === 'object' && !Array.isArray(input) ? input.name : input;
+  const { path, actual } = info().resolveSnapshot('snapshot', name, true, snapshotExtension(value));
   if (update && !this.isNot) {
-    const tmp = path + '.' + randomUUID();
+    const tmp = join(dirname(path), randomUUID());
     try {
       writeFileSync(tmp, value, { mode: 0o600 });
       renameSync(tmp, path);
@@ -47,25 +63,24 @@ function snapshot(this: Matcher, value: string | Buffer, name = autoName(typeof 
       rmSync(tmp, { force: true });
     }
   }
-  let pass = false;
-  try {
-    pass = readFileSync(path).equals(Buffer.from(value));
-  } catch {
-    pass = false;
-  }
+  const expected = readBaseline(path);
+  if (!expected && this.isNot)
+    return { pass: true, message: () => `A snapshot doesn't exist at ${path}, matchers using ".not" won't write them automatically.` };
+  const pass = expected?.equals(Buffer.from(value)) ?? false;
+  if (this.isNot) return negatedComparison(pass, 'Snapshot');
   if (!pass) {
-    writeFileSync(info().outputPath('actual', name), value);
+    writeFileSync(info().outputPath(actual), value);
   }
   return { pass, message: () => `Snapshot ${path} ${pass ? 'matched' : 'did not match'}` };
 }
 type Shot = NonNullable<Parameters<Page['screenshot']>[0]> & {
-  name?: string;
+  name?: string | string[];
   maxDiffPixels?: number;
   maxDiffPixelRatio?: number;
   threshold?: number;
 };
 async function poll(check: () => Promise<boolean>, timeout = info().expectTimeout, intervals = [60, 120, 250]) {
-  const end = Date.now() + timeout;
+  const end = performance.now() + timeout;
   let i = 0;
   do {
     try {
@@ -73,14 +88,14 @@ async function poll(check: () => Promise<boolean>, timeout = info().expectTimeou
         return true;
       }
     } catch (error) {
-      if (Date.now() >= end) {
+      if (performance.now() >= end) {
         throw error;
       }
     }
-    if (Date.now() >= end) {
+    if (performance.now() >= end) {
       break;
     }
-    await delay(Math.min(end - Date.now(), intervals[Math.min(i++, intervals.length - 1)] ?? 100));
+    await delay(Math.ceil(Math.min(end - performance.now(), intervals[Math.min(i++, intervals.length - 1)] ?? 100)));
   } while (true);
   return false;
 }
@@ -95,23 +110,23 @@ function compare(a: PNG, b: PNG, options: Shot) {
     pixels <= Math.min(options.maxDiffPixels ?? (ratio === undefined ? 0 : Infinity), (ratio ?? 1) * width * height)
   );
 }
-function shotOptions(input: string | Shot, opts: Shot) {
-  return typeof input === 'string' ? { ...opts, name: input } : input;
+function shotOptions(input: string | string[] | Shot, opts: Shot) {
+  return typeof input === 'string' || Array.isArray(input) ? { ...opts, name: input } : input;
 }
 function announce(expected: unknown, path: string) {
   if (!expected) {
     console.log(`A snapshot doesn't exist at ${path}, writing actual`);
   }
 }
-async function screenshot(this: Matcher, target: Page | Locator, input: string | Shot = {}, opts: Shot = {}) {
+async function screenshot(this: Matcher, target: Page | Locator, input: string | string[] | Shot = {}, opts: Shot = {}) {
   if (info().project.ignoreSnapshots) {
     return ignored(this);
   }
   const negative = this.isNot;
   const write = update && !negative;
   const options = shotOptions(input, opts);
-  const { name = autoName('png'), maxDiffPixels, maxDiffPixelRatio, threshold, ...capture } = options;
-  const path = info().snapshotPath(name);
+  const { name, maxDiffPixels, maxDiffPixelRatio, threshold, ...capture } = options;
+  const { path, actual } = info().resolveSnapshot('screenshot', name);
   const expected = await readFile(path).then(
     (data) => PNG.sync.read(data),
     () => undefined,
@@ -122,29 +137,35 @@ async function screenshot(this: Matcher, target: Page | Locator, input: string |
   let last: PNG | undefined;
   let bytes = Buffer.alloc(0);
   const timeout = options.timeout ?? info().expectTimeout;
-  const end = Date.now() + timeout;
+  const end = performance.now() + timeout;
   const pass = await poll(async () => {
+    const remaining = Math.ceil(end - performance.now());
+    if (last && remaining <= 0) return false;
     bytes = Buffer.from(
       await target.screenshot({
         animations: 'disabled',
         ...capture,
         type: 'png',
-        timeout: Math.max(1, end - Date.now()),
+        timeout: Math.max(1, remaining),
       }),
     );
     const image = PNG.sync.read(bytes);
     const stable = !!last && compare(last, image, options);
     last = image;
     return stable && (write || (!!expected && compare(expected, image, options) !== negative));
-  }, timeout);
+  }, timeout).catch(error => {
+    if (negative && last && error instanceof errors.TimeoutError && performance.now() >= end) return false;
+    throw error;
+  });
+  if (negative) return negatedComparison(!pass, 'Screenshot');
   if (pass && write) {
     announce(expected, path);
     await atomic(path, bytes);
   }
   if (!pass) {
-    await atomic(info().outputPath('actual', name), bytes);
+    await atomic(info().outputPath(actual), bytes);
   }
-  return { pass: pass !== negative, message: () => `Unexpected screenshot comparison: ${path}` };
+  return { pass, message: () => `Unexpected screenshot comparison: ${path}` };
 }
 type Branch = { label: string; children: Branch[]; indent: number };
 function tree(text: string) {
@@ -205,7 +226,7 @@ async function aria(
   if (info().project.ignoreSnapshots) {
     return ignored(this);
   }
-  const file = typeof input === 'object' && !(input instanceof RegExp) ? info().snapshotPath(input.name) : undefined;
+  const file = typeof input === 'object' && !(input instanceof RegExp) ? info().resolveSnapshot('aria', input.name).path : undefined;
   if (file && update && !this.isNot) {
     await atomic(file, await target.ariaSnapshot());
   }
@@ -242,6 +263,17 @@ function ok({ fn, options }: Probe, negated: boolean) {
     }
   };
 }
+function toPassOptions(options: Probe['options']) {
+  const test = info();
+  const remaining = test.remaining;
+  const configured = test.project.toPass;
+  const limit = options.timeout ?? configured?.timeout ?? 0;
+  const intervals = options.intervals ?? configured?.intervals;
+  if (!remaining) return { timeout: limit, intervals };
+  const available = remaining - 250;
+  if (available <= 0) throw Error(`Test timeout of ${test.timeout}ms exceeded`);
+  return { timeout: limit ? Math.min(limit, available) : available, intervals };
+}
 function method(
   receiver: object,
   key: PropertyKey,
@@ -250,10 +282,8 @@ function method(
   negated: boolean,
 ): unknown {
   if (key === 'toPass' && typeof subject === 'function') {
-    return (options: object = {}) =>
-      Reflect.apply(Reflect.get(receiver, key), receiver, [
-        { timeout: Math.max(1, info().timeout - info().duration), ...info().project.toPass, ...options },
-      ]);
+    return async (options: Probe['options'] = {}) =>
+      Reflect.apply(Reflect.get(receiver, key), receiver, [toPassOptions(options)]);
   }
   if (key === 'toBeOK' && check) {
     return ok(check, negated);
@@ -267,25 +297,31 @@ function method(
   }
   return Reflect.get(receiver, key);
 }
-function matcherTitle(key: PropertyKey, subject: unknown, message: unknown, modifiers: string) {
+function matcherLabel(message: unknown) {
   const label = typeof message === 'object' && message && 'message' in message ? message.message : message;
-  const title = typeof label === 'string' ? label : `Expect "${modifiers}${String(key)}"`;
+  return typeof label === 'string' ? label : undefined;
+}
+function matcherTitle(key: PropertyKey, subject: unknown, message: unknown, modifiers: string) {
+  const title = matcherLabel(message) ?? `Expect "${modifiers}${String(key)}"`;
   if (subject instanceof Object && 'elementHandle' in subject && 'locator' in subject) return `${title} ${subject}`;
   return title;
 }
 function matchers(
   target: object,
   subject: unknown,
+  customToPass: boolean,
   owner?: ActiveTest,
   check?: Probe,
   negated = false,
   message?: unknown,
+  timeout?: number,
 ): object {
   return new Proxy(target, {
     get(receiver, key) {
-      const value = method(receiver, key, subject, check, negated);
+      const url = key === 'toHaveURL' ? packedURL(subject, negated, matcherLabel(message), timeout) : undefined;
+      const value = key === 'toPass' && customToPass ? Reflect.get(receiver, key) : url ?? method(receiver, key, subject, check, negated);
       if (typeof value === 'object' && value) {
-        return matchers(value, subject, owner, check, negated || key === 'not', message);
+        return matchers(value, subject, customToPass, owner, check, negated || key === 'not', message, timeout);
       }
       if (typeof value !== 'function') {
         return value;
@@ -331,10 +367,12 @@ function wrapped<T extends Function>(target: T, soft = false, timeout?: number):
     return matchers(
       Reflect.apply(receiver, configured, args),
       args[0],
+      Object.hasOwn(configured, 'toPass'),
       owner,
       polling ? probe(args) : undefined,
       false,
       args[1],
+      ms,
     );
   }
   return new Proxy(target, {

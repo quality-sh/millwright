@@ -1,8 +1,10 @@
 import { flags } from './flags.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { BrowserContextOptions, Browser, Page, BrowserContext } from 'playwright-core';
-import { active, step, caller, tracking } from './dsl.ts';
+import { active, step, caller, tracking, workerExit, type ActiveTest } from './dsl.ts';
+import { testIdAttribute, testIdSelector } from './test-ids.ts';
 export const loadingEnv = new AsyncLocalStorage<NodeJS.ProcessEnv>();
+export const exitedWorkers = new WeakSet<NodeJS.ProcessEnv>();
 export function isolateEnv() {
   const exit = process.exit;
   process.exit = (code): never => {
@@ -10,8 +12,9 @@ export function isolateEnv() {
     if (!owner) {
       return exit(code);
     }
-    const error = Error(`Worker exited unexpectedly (${code ?? 0})`);
-    owner.deadline.reject(error);
+    const error = workerExit(code ?? 0);
+    exitedWorkers.add(owner.env);
+    owner.interrupt(error);
     throw error;
   };
   const base = process.env;
@@ -79,17 +82,23 @@ function eventArgs(method: string, event: unknown, args: unknown[]) {
     const source = args[0];
     if (source && typeof source === 'object') {
       args[0] = Object.fromEntries(
-        Object.entries(source).map(([k, v]) => [k, k === 'page' || k === 'context' ? wrap(v) : v]),
+        Object.entries(source).map(([k, v]) => [k, wrap(v)]),
       );
     }
   } else if (pageEvent(event) && !method.startsWith('expose') && args[0] instanceof Object) {
     const page = args[0], current = active.getStore();
     args[0] = wrap(page);
     if (current && pageObject(page)) void observe.get(current)?.(wrap(page.context()), wrap(page), false).catch(e => current.record(e));
-  }
+  } else if (method !== 'exposeFunction') return args.map(objectResult);
   return args;
 }
 const owners = new WeakMap<object, number>();
+export function applyTimeouts(context: BrowserContext, owner: ActiveTest) {
+  const limits = owner.contextTimeouts;
+  if (!limits) return;
+  context.setDefaultTimeout(limits.action);
+  context.setDefaultNavigationTimeout(limits.navigation);
+}
 export const observe = new WeakMap<object, (context: BrowserContext, page?: Page, owned?: boolean) => Promise<void>>();
 function contextObject(value: object): value is BrowserContext {
   return 'pages' in value && 'tracing' in value;
@@ -102,15 +111,20 @@ async function created(method: string, value: unknown, owned: boolean) {
   const current = active.getStore();
   const result = wrap(value);
   if (current && method === 'newContext' && contextObject(value)) {
+    applyTimeouts(value, current);
     owners.set(value, current.workerIndex);
     await observe.get(current)?.(wrap(value));
   }
   if (current && (method === 'newPage' || method === 'waitForEvent') && pageObject(value)) {
+    if (owned) applyTimeouts(value.context(), current);
     owners.set(value.context(), current.workerIndex);
     await observe.get(current)?.(wrap(value.context()), wrap(value), owned);
   }
   return result;
 }
+const collections = new Set([
+  'frames', 'childFrames', 'all', 'requests', 'consoleMessages', 'elementHandles', '$$', 'getProperties',
+]);
 function output(method: string, event: unknown, result: unknown, target: object): unknown {
   if ((method === 'browser' || method === 'context') && result instanceof Object) {
     return wrap(result);
@@ -122,11 +136,19 @@ function output(method: string, event: unknown, result: unknown, target: object)
     const owner = active.getStore()?.workerIndex;
     return result.filter((v) => method === 'pages' || owners.get(v) === owner).map(wrap);
   }
-  return objectResult(result);
+  const convert = collections.has(method) ? collectionResult : objectResult;
+  return result instanceof Promise ? result.then(convert) : convert(result);
 }
+function collectionResult(result: unknown) {
+  if (result instanceof Map) return new Map([...result].map(([key, value]) => [key, objectResult(value)]));
+  return Array.isArray(result) ? result.map(objectResult) : objectResult(result);
+}
+const handleMethods = ['getByTestId', 'frame', 'request', 'asElement', 'element', 'page'];
 function objectResult(result: unknown) {
-  if (result instanceof Object && 'elementHandle' in result && 'locator' in result) return wrap(result);
-  return result instanceof Object ? (facades.get(result) ?? result) : result;
+  if (!result || typeof result !== 'object') return result;
+  const existing = facades.get(result);
+  if (existing) return existing;
+  return handleMethods.some(key => typeof Reflect.get(result, key) === 'function') ? wrap(result) : result;
 }
 export const beforeClose = new WeakMap<object, () => Promise<void>>();
 export const tracingOwners = new WeakSet<object>();
@@ -211,6 +233,12 @@ function wrap(target: object): object {
           contextDefaults(obj, args);
         }
         const invoke = () => {
+          if (key === 'getByTestId' && 'locator' in obj && typeof obj.locator === 'function') {
+            const attribute = testIdAttribute();
+            const id = args[0];
+            if (attribute && attribute !== 'data-testid' && (typeof id === 'string' || id instanceof RegExp))
+              return wrap(obj.locator(testIdSelector(attribute, id)));
+          }
           if (key === 'close' && beforeClose.has(proxy)) {
             return beforeClose.get(proxy)!().finally(() => Reflect.apply(value, obj, args));
           }

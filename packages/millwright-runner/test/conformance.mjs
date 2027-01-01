@@ -21,16 +21,24 @@ function artifactWitness(results) {
     names(fail) === 'error-context,screenshot,trace'
   );
 }
+function afterEachSkipWitness({ results, errors, suites }) {
+  const [result] = results;
+  return errors.length === 0 && results.length === 1 &&
+    suites[0].specs[0].tests[0].expectedStatus === 'skipped' &&
+    result.status === 'skipped' && result.errors.length === 0 &&
+    result.annotations.some(a => a.type === 'skip' && a.description === 'body completed before afterEach');
+}
 function checkAdditional(name, run) {
   if (!run.stdout) {
     return false;
   }
-  const { results } = read(run.stdout);
+  const report = read(run.stdout);
+  const { results } = report;
   if (name === 'artifacts-isolation') {
     return run.status === 1 && artifactWitness(results);
   }
   if (name === 'defect4-aftereach-skip') {
-    return run.status === 1 && results[0].status === 'failed';
+    return run.status === 0 && afterEachSkipWitness(report);
   }
   return run.status === 0 && results.length > 0 && results.every((r) => r.status === 'passed');
 }
@@ -70,7 +78,7 @@ if (process.argv.includes('--additional')) {
     'work-steal-skewed',
   ]) {
     const args = ['--reporter=json'];
-    if (name === 'realworld-ts-pom') args.push('--grep', '^(process.chdir|context-only)');
+    if (name === 'realworld-ts-pom') args.push('--grep', ' (process\\.chdir|context-only)');
     if (name === 'fast-headless') {
       args.push('--fast-headless');
     }
