@@ -418,7 +418,7 @@ function focusedSpecs(specs: Selection) {
   }
   return focused;
 }
-function selections(jobs: Job[], initial: Map<string, Spec[]>, forbidOnly: boolean) {
+function selections(jobs: Job[], initial: Map<string, Spec[]>) {
   const candidates = new Map<Job, Selection>();
   const focus = new Map<Job, Selection>();
   for (const job of jobs) {
@@ -428,7 +428,6 @@ function selections(jobs: Job[], initial: Map<string, Spec[]>, forbidOnly: boole
     const only = focusedSpecs(specs);
     if (only.size) focus.set(job, only);
   }
-  if (focus.size && forbidOnly) throw Error('Focused tests forbidden');
   return focus.size && !v.list ? focus : candidates;
 }
 function parallelized(project: Project, spec: Spec) {
@@ -686,7 +685,7 @@ async function configure() {
       use: mergedUse(config, p),
     })),
   };
-  return { root, config, initialize: (signal: AbortSignal) => setup(full, root, signal) };
+  return { root, file, config, initialize: (signal: AbortSignal) => setup(full, root, signal) };
 }
 function configureOptions(config: Config, root: string) {
   if (config.workers !== undefined && !/^-?\d+%?$/.test(String(config.workers)))
@@ -763,7 +762,7 @@ async function jobsFor(config: Config, root: string, initial: Map<string, Spec[]
       jobs.push({ file, testDir: cwd, phase, project, repeat: 0, locations, matches });
     }
   }
-  return { jobs, projects };
+  return jobs;
 }
 function changes(cwd: string, ref: string) {
   const git = (...args: string[]) =>
@@ -878,9 +877,9 @@ export async function prepareDiscovery() {
     projects = order(config);
     if (!resume && !v.list) await clearOutput(config, root, outputs);
   }
-  return { plan, outputs, preflight, initialize, collect: (failed?: Set<string>) => collectPlan(config, root, projects, failed) };
+  return { plan, outputs, preflight, initialize, collect: (failed?: Set<string>) => collectPlan(loaded, projects, failed) };
 }
-function selectJobs({ jobs, projects }: Awaited<ReturnType<typeof jobsFor>>, initial: Map<string, Spec[]>, forbidOnly: boolean) {
+function selectJobs(jobs: Job[], initial: Map<string, Spec[]>, selected: Map<Job, Selection>, required: Set<string>) {
   const profile = workerProfiles();
   function create(job: Job, selection?: Selection) {
     const cli = prerequisite(job.project) ? undefined : v['repeat-each'];
@@ -892,12 +891,41 @@ function selectJobs({ jobs, projects }: Awaited<ReturnType<typeof jobsFor>>, ini
     }
     return groups;
   }
-  const direct = new Map<Job, Group[]>();
-  for (const [job, selection] of selections(jobs, initial, forbidOnly)) {
-    direct.set(job, create({ ...job, project: { ...job.project, dependency: false, cleanup: false } }, selection));
+  return jobs.flatMap(job => {
+    if (required.has(job.project.id)) return create(job);
+    const selection = selected.get(job);
+    return selection ? create({ ...job, project: { ...job.project, dependency: false, cleanup: false } }, selection) : [];
+  });
+}
+function declarationError(message: string, { file, line, column }: Spec['location']) {
+  const error = Error(message);
+  error.stack = `${message}\n    at ${pathToFileURL(file).href}:${line}:${column}`;
+  return error;
+}
+function focusedDeclarations(specs: Spec[], path: string, source: string, depth = 1): Error[] {
+  const suites: Error[] = [], tests: Error[] = [];
+  for (const [item, children] of Map.groupBy(specs, spec => spec.suites[depth])) {
+    const test = depth === children[0].suites.length - 1;
+    const title = test ? `${path} ${children[0].title}` : [path, item.title].filter(Boolean).join(' ');
+    if (item.only) {
+      const message = `Error: item focused with '.only' is not allowed due to the ${source}: "${title}"`;
+      (test ? tests : suites).push(declarationError(message, item.location));
+    }
+    if (!test) suites.push(...focusedDeclarations(children, title, source, depth + 1));
   }
-  const required = prerequisites(projects, [...direct.values()].flatMap(groups => groups.map(g => g.project)));
-  return jobs.flatMap(job => required.has(job.project.id) ? create(job) : direct.get(job) ?? []);
+  return suites.concat(tests);
+}
+function focusErrors(selected: Map<Job, Selection>, required: Set<string>, root: string, file?: string) {
+  const config = file ? `'${relative(root, file)}'` : 'the Playwright configuration file';
+  const source = v['forbid-only'] ? "'--forbid-only' CLI flag" : `'forbidOnly' option in ${config}`;
+  const errors: Error[] = [];
+  for (const [job, selection] of selected) {
+    if (required.has(job.project.id)) continue;
+    const items = focusedDeclarations([...selection.keys()], relative(root, job.file), source);
+    const repeats = count(v['repeat-each'] ?? job.project.repeatEach ?? 1);
+    for (let i = 0; i < Math.max(1, repeats); i++) errors.push(...items);
+  }
+  return errors;
 }
 function duplicateTitles(root: string, specs: Spec[]) {
   const errors: Error[] = [];
@@ -908,14 +936,14 @@ function duplicateTitles(root: string, specs: Spec[]) {
     seen.set(title, spec);
     if (!previous) continue;
     const first = `${relative(root, previous.file)}:${previous.line}`;
-    const error = Error(`Error: duplicate test title "${title}", first declared in ${first}`);
-    const { file, line, column } = spec.location;
-    error.stack = `${error.message}\n    at ${pathToFileURL(file).href}:${line}:${column}`;
-    errors.push(error);
+    errors.push(declarationError(`Error: duplicate test title "${title}", first declared in ${first}`, spec.location));
   }
   return errors;
 }
-async function collectPlan(config: Config, root: string, projects: IdentifiedProject[], failed?: Set<string>) {
+function allowEmpty(config: Config) {
+  return include || exclude || v['pass-with-no-tests'] || v['only-changed'] || v.shard || config.shard;
+}
+async function collectPlan({ config, root, file }: Awaited<ReturnType<typeof configure>>, projects: IdentifiedProject[], failed?: Set<string>) {
   const initial = new Map<string, Spec[]>();
   const jobs = await jobsFor(config, root, initial, projects);
   const { testDir } = projectPaths(config, root);
@@ -923,9 +951,15 @@ async function collectPlan(config: Config, root: string, projects: IdentifiedPro
   errors.push(...entryImportErrors(testDir, initial));
   if (!errors.length) errors.push(...parameterErrors(initial));
   if (errors.length) return { ...buildPlan([], root, config), errors };
-  const byWorker = Map.groupBy(selectJobs(jobs, initial, !!(config.forbidOnly || v['forbid-only'])), group => group.workerKey);
-  const groups = groupedSelection([...byWorker.values()].flat(), jobs.projects, config, failed);
-  if (!groups.length && !include && !exclude && !v['pass-with-no-tests'] && !v['only-changed'] && !v.shard && !config.shard) {
+  const selected = selections(jobs, initial);
+  const required = prerequisites(projects, [...selected.keys()].map(job => job.project.id));
+  if (config.forbidOnly || v['forbid-only']) {
+    const errors = focusErrors(selected, required, testDir, file);
+    if (errors.length) return { ...buildPlan([], root, config), errors };
+  }
+  const byWorker = Map.groupBy(selectJobs(jobs, initial, selected, required), group => group.workerKey);
+  const groups = groupedSelection([...byWorker.values()].flat(), projects, config, failed);
+  if (!groups.length && !allowEmpty(config)) {
     throw Error(
       'No tests found' +
         (positionals.length

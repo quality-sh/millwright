@@ -289,6 +289,7 @@ async function finishReporters(run: Run, reporters: Reporter[], artifacts?: RunA
     } catch (error) {
       failed = true;
       const diagnostic = { message: String(error), stack: error instanceof Error ? error.stack : undefined };
+      run.errors.push(diagnostic);
       for (const reporter of reporters) reporter.onError?.(diagnostic);
     }
   }

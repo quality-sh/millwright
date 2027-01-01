@@ -83,6 +83,17 @@ test('a report write error preserves failure history and later reporter callback
   assert.equal(history.failedTests.length,1);
 });
 
+test('a later JSON reporter includes an earlier report write error', t => {
+  const p = project(t);
+  p.write('playwright.config.cjs',`module.exports={reporter:[['junit',{outputFile:'.'}],['json']]};`);
+  p.write('case.spec.ts',`import {test} from '@playwright/test';test('ok',()=>{});`);
+  const r = p.run([]);
+  assert.equal(r.status,1);
+  const report = read(r.stdout);
+  assert.equal(report.stats.expected,1);
+  assert.deepEqual(report.errors.map(e=>e.message.split(':')[1].trim()),['EISDIR']);
+});
+
 test('a history write error fails the run but still reaches reporter exit and artifact registration', t => {
   const p = project(t);
   p.write('report.cjs',`const log=s=>require('node:fs').appendFileSync('log',s);
@@ -885,7 +896,9 @@ test('setup failures precede focus validation and list mode bypasses setup', (t)
   assert.doesNotMatch(r.stdout, /collecting/);
   p.write('setup.js', `export default ()=>{}`);
   const focused = p.run([]);
-  assert.match(focused.stderr, /Focused tests forbidden/);
+  assert.match(focused.stderr, /Error: item focused with '\.only' is not allowed due to the 'forbidOnly' option in 'playwright\.config\.cjs': "a\.spec\.js focus"/);
+  assert.match(focused.stderr, /at a\.spec\.js:1/);
+  assert.match(focused.stderr, /test\.only\('focus'/);
   assert.match(focused.stdout, /collecting/);
   p.write('playwright.config.cjs', `module.exports={}`);
   assert.match(p.run(['--list']).stdout, /collecting/);

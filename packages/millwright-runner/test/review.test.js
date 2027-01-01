@@ -2636,6 +2636,30 @@ test('outside',()=>{});`,
   assert.deepEqual(selected('case.spec.ts:6','case.spec.ts:4','another.spec.ts'),['first','two','outside']);
 });
 
+test('forbidden focus identifies each suite and test with the selected config or CLI flag', t => {
+  const p = project(t, {
+    'config.cjs':`module.exports={testDir:'spec',forbidOnly:true,projects:[{name:'abc'}]};`,
+    'spec/case.spec.ts':`import {test} from '@playwright/test';
+test.only('a',()=>{});
+test.describe.only('group',()=>{
+  test('b',()=>{});
+  test.only('c',()=>{});
+});`,
+  });
+  const run = (...args) => p.run('--config=config.cjs','--reporter=json',...args);
+  const messages = source => ['group','group c','a'].map(title =>
+    `Error: item focused with '.only' is not allowed due to the ${source}: "case.spec.ts ${title}"`);
+  const config = run();
+  assert.equal(config.code,1);
+  assert.deepEqual(config.errors.map(e=>e.message),messages("'forbidOnly' option in '../config.cjs'"));
+  assert.deepEqual(config.errors.map(e=>e.location.line),[3,5,2]);
+  assert.deepEqual(config.results,[]);
+  const cli = run('--forbid-only','--list','--repeat-each=2');
+  assert.equal(cli.code,1);
+  const expected = messages("'--forbid-only' CLI flag");
+  assert.deepEqual(cli.errors.map(e=>e.message),[...expected,...expected]);
+});
+
 test('nested focus narrows only the containing suite after grep and line selection', t => {
   const p = project(t, {
     'case.spec.ts': `import {test} from '@playwright/test';
