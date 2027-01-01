@@ -225,10 +225,11 @@ test('toHaveScreenshot handles AbortSignal, stylePath, corrupt expected PNG, and
       });
     `,
   });
-  const res = p.run('--update-snapshots=missing');
+  const res = p.run('--reporter=list', '--update-snapshots=missing');
   assert.equal(res.status, 1);
   assert.match(res.stdout, /Error: The assertion was aborted: already aborted/);
   assert.match(res.stdout, /Could not decode expected image as PNG\./);
+  assert.match(res.stdout, /a\.spec\.js:14:/);
   const styled = PNG.sync.read(readFileSync(join(p.cwd, 'a.spec.js-snapshots/styled.png')));
   assert.equal(styled.data[0], 0);
   assert.equal(styled.data[1], 255);

@@ -792,7 +792,7 @@ module.exports = class {
   const result = JSON.parse(r.stdout).suites[0].specs[0].tests[0].results[0];
   assert.deepEqual(result.stderr, [{ text: 'err\n' }]);
   assert.match(p.read('events'), /\+logout\nerr\n-log.*end/);
-  assert.match(p.read('j.xml'), /<system-out>.*out/);
+  assert.match(p.read('j.xml'), /<system-out>[\s\S]*out/);
 });
 
 test('test list narrows projects and resolves a TSX helper from a JS specifier', (t) => {
