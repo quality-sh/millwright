@@ -64,6 +64,9 @@ export type TestInfoError = {
   cause?: TestInfoError;
 };
 export function toTestInfoError(e: unknown, depth = 0): TestInfoError {
+  if (e instanceof Deadline) {
+    return { message: e.message, stack: e.stack };
+  }
   if (e instanceof Error) {
     const prefix = e.name && !/^(?:\w+Error|Error): /.test(e.message) ? `${e.name}: ` : '';
     const cause = depth < 8 && e.cause !== undefined ? toTestInfoError(e.cause, depth + 1) : undefined;
@@ -275,6 +278,7 @@ export class ActiveTest {
   status: Status = 'passed';
   expectedStatus: Status = 'passed';
   noRetry = false;
+  timedOut = false;
   ariaUpdates: AriaInlineUpdate[] = [];
   errors: TestInfoError[] = [];
   attachments: Attachment[] = [];
@@ -418,6 +422,7 @@ export class ActiveTest {
       return;
     }
     for (let frame = stepContext.getStore(); frame; frame = frame.parent) frame.error ??= e;
+    if (e instanceof Deadline) this.timedOut = true;
     flattenErrors(e, this.errors);
     if (this.status === 'passed' || this.status === 'skipped') {
       this.status = e instanceof Deadline ? 'timedOut' : 'failed';

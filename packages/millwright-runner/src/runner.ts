@@ -22,10 +22,10 @@ let hostErrors = 0;
 let reporter: Awaited<ReturnType<typeof report>> | undefined;
 type PendingItem = Event | { kind: 'unowned'; error: Diagnostic; workerInfo?: WorkerErrorInfo };
 const pendingEvents: PendingItem[] = [];
-function formatThrownDiagnostic(error: Error): Diagnostic {
-  const hasPrefix = /^(?:\w+Error|Error): /.test(error.message);
+function formatThrownDiagnostic(error: Error, raw = false): Diagnostic {
+  const hasPrefix = raw || /^(?:\w+Error|Error): /.test(error.message);
   const message = hasPrefix ? error.message : `${error.name || 'Error'}: ${error.message}`;
-  const isNoTests = error.message.startsWith('No tests found');
+  const isNoTests = message.replace(/^Error: /, '').startsWith('No tests found');
   return { message, stack: isNoTests ? undefined : error.stack };
 }
 function deliver(item: PendingItem) {
@@ -431,6 +431,12 @@ async function preflight(plan: Plan): Promise<Plan> {
     return { ...plan, errors: [error instanceof Error ? error : Error(String(error))] };
   }
 }
+function discoverErrors(phase: StartupPhase, error: unknown): Error[] {
+  const err = error instanceof Error ? error : Error(String(error));
+  const hasPrefix = /^(?:\w+Error|Error): /.test(err.message);
+  const tagged = hasPrefix ? err : Object.assign(Error(`${err.name || 'Error'}: ${err.message}`), { stack: err.stack });
+  return phase === 'load tests' && !err.message.startsWith('No tests found') ? [tagged, Error('Error: No tests found')] : [tagged];
+}
 async function discover(plan: Plan, createReport: (plan: Plan) => ReturnType<typeof report>): Promise<Plan> {
   if (plan.errors) return plan;
   let phase: StartupPhase = 'web server';
@@ -445,15 +451,12 @@ async function discover(plan: Plan, createReport: (plan: Plan) => ReturnType<typ
     phase = 'load tests';
     return stopping ? plan : await start();
   } catch (error) {
-    const err = error instanceof Error ? error : Error(String(error));
-    const list =
-      phase === 'load tests' && !err.message.startsWith('No tests found') ? [err, Error('No tests found')] : [err];
-    return { ...plan, errors: list };
+    return { ...plan, errors: discoverErrors(phase, error) };
   }
 }
 async function runPlan(plan: Plan, output: Awaited<ReturnType<typeof report>>) {
   if (plan.errors) {
-    for (const error of plan.errors) output.error(formatThrownDiagnostic(error));
+    for (const error of plan.errors) output.error(formatThrownDiagnostic(error, true));
     await host.close().catch(workerError);
     return output.finish(1);
   }

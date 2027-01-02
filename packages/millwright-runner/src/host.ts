@@ -3,7 +3,6 @@ import {
   active,
   step,
   checkPath,
-  Deadline,
   HookFailure,
   ActiveTest,
   errorOf,
@@ -305,7 +304,7 @@ class Slot {
         await spec.body(args.params, info);
         await new Promise<void>((r) => setImmediate(r));
       } catch (error) {
-        if (!info.errors.some(e => e instanceof Deadline)) throw error;
+        if (!info.timedOut) throw error;
         info.record(error);
       }
     };

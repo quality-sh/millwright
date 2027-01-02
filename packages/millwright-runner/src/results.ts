@@ -142,7 +142,10 @@ function formatSingleError(error: Diagnostic, root?: string) {
     return error.stack ?? text;
   }
   const [head, ...frames] = (error.stack ?? text).split('\n    at ');
-  const site = root && error.location ? [`   at ${relative(root, error.location.file)}:${error.location.line}`] : [];
+  const site =
+    root && error.location && !error.snippet.startsWith('   at ')
+      ? [`   at ${relative(root, error.location.file)}:${error.location.line}`]
+      : [];
   return [head, ...site, error.snippet, frames.map((f) => '    at ' + f).join('\n')].join('\n\n');
 }
 export function failureDetails(test: Test, result: Result) {
