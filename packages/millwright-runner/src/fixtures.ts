@@ -15,6 +15,7 @@ import {
   step,
   type Hook,
   stepContext,
+  suppressSteps,
   fixtureLocations,
   overridesFor,
   Deadline,
@@ -244,14 +245,12 @@ async function saveImages(info: ActiveTest, failed: boolean, photos: Map<Page, B
   if (!failed || (!snapshot && !info.traceEvents)) return;
   const path = info.outputPath('error-context.md');
   const location = `${relative(info.config.rootDir, info.file)}:${info.line}:${info.column}`;
-  await step('Attach "error-context"', 'attach', async () => {
-    await writeFile(
-      path,
-      `# Test info\n\n- Name: ${info.titlePath.slice(2).join(' › ')}\n- Location: ${location}\n\n# Errors\n\n${info.errors.map((e) => e.stack ?? e.message).join('\n')}\n` +
-      (snapshot ? `\n# Page snapshot\n\n${snapshot}\n` : ''),
-    );
-    info.addAttachment({ name: 'error-context', path, contentType: 'text/markdown' });
-  });
+  await writeFile(
+    path,
+    `# Test info\n\n- Name: ${info.titlePath.slice(2).join(' › ')}\n- Location: ${location}\n\n# Errors\n\n${info.errors.map((e) => e.stack ?? e.message).join('\n')}\n` +
+    (snapshot ? `\n# Page snapshot\n\n${snapshot}\n` : ''),
+  );
+  info.addAttachment({ name: 'error-context', path, contentType: 'text/markdown' });
 }
 type Provide<T> = (value: T) => Promise<void>;
 function bindPackedRelease(browser: Browser, context: BrowserContext) {
@@ -755,32 +754,36 @@ export class Scope {
     const ready = Promise.withResolvers<Provided>();
     const release = Promise.withResolvers<void>();
     let called = false;
-    const setupStep = stepContext.getStore();
+    const setupStep = flags.box === 'self' ? { ...(stepContext.getStore() ?? { id: 0, titles: [] }) } : stepContext.getStore();
     const { config, project, workerIndex, parallelIndex } = info;
     const owner = flags.scope === 'worker' ? { config, project, workerIndex, parallelIndex } : info;
-    const done = fixtureScope.run(this, () =>
-      Promise.resolve().then(() =>
-        fn(
-          args,
-          async (value) => {
-            if (called) {
-              throw Error('Cannot provide fixture value for the second time');
-            }
-            called = true;
-            ready.resolve({ value });
-            await release.promise;
-          },
-          owner,
+    const runFixture = () =>
+      fixtureScope.run(this, () =>
+        Promise.resolve().then(() =>
+          fn(
+            args,
+            async (value) => {
+              if (called) {
+                throw Error('Cannot provide fixture value for the second time');
+              }
+              called = true;
+              ready.resolve({ value });
+              await release.promise;
+            },
+            owner,
+          ),
         ),
-      ),
-    );
+      );
+    const runInStepContext = () =>
+      flags.box === 'self' && setupStep ? stepContext.run(setupStep, runFixture) : runFixture();
+    const done = flags.box === true ? suppressSteps.run(true, runInStepContext) : runInStepContext();
     done.then(() => ready.reject(Error(`use() was not called in fixture "${name.split(':')[0]}"`)), ready.reject);
     const provided = await ready.promise.catch(error => {
       if (!this.closed) this.cache.set(name, null);
       throw error;
     });
     const dispose = async () => {
-      if (setupStep && !flags.box) Object.assign(setupStep, stepContext.getStore());
+      if (setupStep && flags.box !== true) Object.assign(setupStep, stepContext.getStore());
       release.resolve();
       await done;
     };

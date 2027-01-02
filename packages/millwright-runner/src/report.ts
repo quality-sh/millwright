@@ -419,8 +419,13 @@ export function report(plan: Plan, loaded: (Reporter | undefined)[], started: nu
     customSteps ||
     plan.reporter.some(([name]) => name === 'line' || name === 'list') ||
     (!hasStdio && !process.env.CI);
-  if (!plan.quiet && plan.reporter.every(([name]) => name.startsWith('/')) && !reporters.some(r => 'onStdOut' in r))
+  if (
+    !plan.quiet &&
+    plan.reporter.every(([name]) => name.startsWith('/')) &&
+    !reporters.some(r => (r.printsToStdio?.() ?? true) && 'onStdOut' in r)
+  ) {
     reporters.push({ onStdOut: (chunk, test) => { if (!test) process.stdout.write(chunk); } });
+  }
   const slots = new Map<number, Current>();
   function end(id: Identity, outcome: Outcome) {
     const current = slots.get(id.attemptId);
@@ -433,7 +438,6 @@ export function report(plan: Plan, loaded: (Reporter | undefined)[], started: nu
       return diagnostic({ ...error, message, stack: error.stack || message });
     });
     for (const step of [...steps.values()].reverse()) {
-      if (outcome.status === 'timedOut') step.error = errors[0];
       step.duration = Date.now() - step.startTime.getTime();
       reporters.forEach((r) => r.onStepEnd?.(test, result, step));
     }
