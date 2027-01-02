@@ -297,7 +297,7 @@ function phaseDispatcher(strategy: Plan['retryStrategy'], groups: Group[], run: 
     return count;
   }
   for (const job of groups) {
-    if (!job.tests.every(t => t.skip)) adjust(job, 1);
+    if (strategy === 'isolated' || !job.tests.every(t => t.skip)) adjust(job, 1);
   }
   return async (job, slot, stop, defer) => {
     if (job.tests.every(t => t.skip)) return run(job, slot, stop, defer);

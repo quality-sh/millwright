@@ -387,12 +387,12 @@ function metadata(spec: Spec, file: string, project: Project) {
   const suiteFile = sourceMappedFile(spec.suites[0].location.file);
   const mapped = suiteFile !== spec.suites[0].location.file;
   const location = mapped ? { file: suiteFile, line: 1, column: 1 } : spec.location;
-  const tags = [
-    ...projectTags(project),
+  const ownTags = [
     ...spec.suites.flatMap((s) => s.title.match(/(?<!\S)@\S+/g) ?? []),
     ...(spec.title.match(/(?<!\S)@\S+/g) ?? []),
     ...spec.suites.flatMap((s) => s.tags),
   ];
+  const tags = [...projectTags(project), ...ownTags];
   const titlePath = [
     project.name ?? '',
     relative(project.rootDir ?? process.cwd(), mapped ? suiteFile : file),
@@ -404,6 +404,7 @@ function metadata(spec: Spec, file: string, project: Project) {
     suiteFile,
     parents: spec.suites.filter((s) => s.title).map((s) => ({ title: s.title, ...s.location })),
     tags,
+    ownTags,
     titlePath,
     title: spec.title,
     annotations: spec.suites.flatMap((s) => s.annotations),

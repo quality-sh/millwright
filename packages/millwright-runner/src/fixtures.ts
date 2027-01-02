@@ -245,12 +245,14 @@ async function saveImages(info: ActiveTest, failed: boolean, photos: Map<Page, B
   if (!failed || (!snapshot && !info.traceEvents)) return;
   const path = info.outputPath('error-context.md');
   const location = `${relative(info.config.rootDir, info.file)}:${info.line}:${info.column}`;
-  await writeFile(
-    path,
-    `# Test info\n\n- Name: ${info.titlePath.slice(2).join(' › ')}\n- Location: ${location}\n\n# Errors\n\n${info.errors.map((e) => e.stack ?? e.message).join('\n')}\n` +
-    (snapshot ? `\n# Page snapshot\n\n${snapshot}\n` : ''),
-  );
-  info.addAttachment({ name: 'error-context', path, contentType: 'text/markdown' });
+  await step('Attach "error-context"', 'attach', async () => {
+    await writeFile(
+      path,
+      `# Test info\n\n- Name: ${info.titlePath.slice(2).join(' › ')}\n- Location: ${location}\n\n# Errors\n\n${info.errors.map((e) => e.stack ?? e.message).join('\n')}\n` +
+      (snapshot ? `\n# Page snapshot\n\n${snapshot}\n` : ''),
+    );
+    info.addAttachment({ name: 'error-context', path, contentType: 'text/markdown' });
+  });
 }
 type Provide<T> = (value: T) => Promise<void>;
 function bindPackedRelease(browser: Browser, context: BrowserContext) {

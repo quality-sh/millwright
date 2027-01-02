@@ -566,6 +566,10 @@ export function step(
   if (!owner || suppressSteps.getStore() || (!tracking(owner) && category !== 'test.step')) return fn();
   return recordedStep(owner, title, category, fn, at, boxedStack);
 }
+function shouldEmitStep(owner: ActiveTest, category: string): boolean {
+  if (category === 'attach') return false;
+  return !!(owner.reportSteps || (category === 'test.step' && owner.reportTitles));
+}
 function recordedStep(
   owner: ActiveTest,
   title: string,
@@ -578,7 +582,7 @@ function recordedStep(
   const { attemptId, traceEvents } = owner;
   const outer = stepContext.getStore();
   const titles = [...(outer?.titles ?? []), title];
-  const emit = owner.reportSteps || (category === 'test.step' && owner.reportTitles);
+  const emit = shouldEmitStep(owner, category);
   const location = at ?? stepLocation(category);
   const data = { id, attemptId, title, category, parent: outer?.id, location };
   const callId = `step@${id}`;
