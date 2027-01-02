@@ -12,7 +12,9 @@
 
 [Run 53210084954](https://github.com/quality-sh/millwright/actions/runs/53210084954) tested `853bbec` (#34, core reporter parity) across all 78 files. Millwright matched 1,047 of 1,660 stock passes (63.07%) and 1,042 of 1,241 Core E2E passes (83.96%), retaining all 994 prior protected passes with zero regressions.
 
-The [regression gate](baseline.json) protects all 1,047 exercised Millwright passes by identity. A new pass cannot offset a loss. See the [method](README.md) for selection, delegated launches and scoring, and the [workflow](../../.github/workflows/playwright-upstream-conformance.yml) for the checks on later changes.
+[Run 53214602552](https://github.com/quality-sh/millwright/actions/runs/53214602552) tested `24ad1b8` (#35, ARIA snapshot file & inline update parity) across all 78 files. Millwright matched 1,075 of 1,659 stock passes (64.80%) and 1,070 of 1,240 Core E2E passes (86.29%), retaining all 1,047 prior protected passes with zero regressions.
+
+The [regression gate](baseline.json) protects all 1,076 exercised Millwright passes by identity. A new pass cannot offset a loss. See the [method](README.md) for selection, delegated launches and scoring, and the [workflow](../../.github/workflows/playwright-upstream-conformance.yml) for the checks on later changes.
 
 ## Sprint 3 evidence
 

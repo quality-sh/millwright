@@ -3,11 +3,12 @@ import {
   active,
   step,
   checkPath,
-  Deadline,
   HookFailure,
   ActiveTest,
   errorOf,
   Skip,
+  toTestInfoError,
+  type TestInfoError,
   type Suite,
   overridesFor,
   type Spec,
@@ -32,19 +33,19 @@ if (Error.stackTraceLimit < 15) Error.stackTraceLimit = 15;
 export type Attempt = { id: Identity; entry: string; test: Case; next: number; selected?: number[] };
 export type SerializedError = {
   prefix?: string;
-  message: string;
+  message?: string;
+  value?: string;
   stack?: string;
   location?: { file: string; line: number; column: number };
   snippet?: string;
   cause?: SerializedError;
 };
-function serializeError(error: Error, depth = 0): SerializedError {
-  const cause = depth < 8 && error.cause instanceof Error ? serializeError(error.cause, depth + 1) : undefined;
+function serializeError(error: TestInfoError): SerializedError {
   return {
-    prefix: error.name ? error.name + ': ' : '',
-    message: String(error.message),
+    message: error.message,
+    value: error.value,
     stack: error.stack,
-    cause,
+    cause: error.cause ? serializeError(error.cause) : undefined,
   };
 }
 export type Outcome = {
@@ -114,14 +115,16 @@ class Slot {
     this.recent.push([...(project ? [`[${project}]`] : []), location, ...titles].join(' › '));
     if (this.recent.length > 10) this.recent.shift();
   }
-  private teardownError(error: Error) {
+  private teardownError(error: TestInfoError): TestInfoError {
     if (!this.ran) return error;
     const count = this.ran === 1 ? '1 test' : `${this.ran} tests`;
     const last = this.ran > this.recent.length ? `, last ${this.recent.length} tests were` : '';
     const detail = `\n\nFailed worker ran ${count}${last}:\n${this.recent.join('\n')}`;
-    const diagnostic = Error(error.message + detail);
-    diagnostic.stack = error.stack?.replace(error.message, () => diagnostic.message);
-    return diagnostic;
+    const msg = error.message ?? error.value ?? '';
+    const nextMsg = msg + detail;
+    const rawMsg = msg.replace(/^(?:\w+Error|Error): /, '');
+    const stack = error.stack?.replace(rawMsg, () => rawMsg + detail);
+    return { ...error, message: nextMsg, stack };
   }
   async close() {
     const fixtures = this.previous;
@@ -134,9 +137,14 @@ class Slot {
         info.clearTimer();
         if (this.reported !== undefined) {
           const errors = info.errors.slice(this.reported);
+          const workerInfo = {
+            workerIndex: info.workerIndex,
+            parallelIndex: info.parallelIndex,
+            projectId: info.project.id,
+          };
           errors.forEach((error, index) => {
             const unowned = index === errors.length - 1 ? this.teardownError(error) : error;
-            parentPort?.postMessage({ unowned });
+            parentPort?.postMessage({ unowned: serializeError(unowned), workerInfo });
           });
         }
       });
@@ -296,7 +304,7 @@ class Slot {
         await spec.body(args.params, info);
         await new Promise<void>((r) => setImmediate(r));
       } catch (error) {
-        if (!info.errors.some(e => e instanceof Deadline)) throw error;
+        if (!info.timedOut) throw error;
         info.record(error);
       }
     };
@@ -405,7 +413,7 @@ async function handle(request: Request, seq: number): Promise<Reply> {
     slots.clear();
     if (request.kind === 'drain') return { kind: 'closed' };
     await pool.close();
-    await finish(unowned => parentPort?.postMessage({ unowned }), request.expired);
+    await finish(unowned => parentPort?.postMessage({ unowned: { message: unowned.message, stack: unowned.stack } }), request.expired);
     return { kind: 'closed' };
   }
   if (request.kind === 'attempt') return attempt(request.attempt, seq);
@@ -499,7 +507,7 @@ for (const stream of ['stdout', 'stderr'] as const) {
 function contain(e: unknown) {
   const owner = active.getStore();
   if (!owner) {
-    parentPort?.postMessage({ unowned: errorOf(e) });
+    parentPort?.postMessage({ unowned: serializeError(toTestInfoError(e)) });
     return;
   }
   owner.interrupt(e);

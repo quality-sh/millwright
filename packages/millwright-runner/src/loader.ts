@@ -491,8 +491,19 @@ function typedDirectory(base: string) {
     return;
   }
 }
+function resolveBareCjs(file: string, name: string) {
+  if (relativeSpecifier(name) || isAbsolute(name) || name.includes(':')) return;
+  try {
+    const resolved = createRequire(file).resolve(name);
+    if (resolved.endsWith('.js') || resolved.endsWith('.cjs')) return resolved;
+  } catch {
+    return;
+  }
+}
 function missingImport(file: string, name: string, require: boolean) {
   if (!require) {
+    const bare = resolveBareCjs(file, name);
+    if (bare) return bare;
     const emitted = compiled.get(file)?.source;
     if (!relativeSpecifier(name) || !emitted || !commonPathBindings(file) || !importLocation(file, name, emitted)) return;
     const path = createRequire(file).resolve(name);

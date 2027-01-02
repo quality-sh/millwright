@@ -13,13 +13,14 @@ registerHooks({
     return source === text ? next(url, context) : { format: 'module-typescript', source, shortCircuit: true };
   },
 });
-import type { Identity } from './dsl.ts';
+import type { Attachment, Identity } from './dsl.ts';
 import type { Case, Plan } from './plan.ts';
 import type { Outcome } from './host.ts';
 import {
   catalog,
   label,
   diagnostic,
+  onErrorDiagnostic,
   failureDetails,
   formatted,
   type Test,
@@ -33,7 +34,10 @@ import {
 import { destination, publish, type Run } from './formats.ts';
 import { recordArtifacts, writeReport } from './output.ts';
 import { ansi, failureHeader, formatAttachments, formatDuration, githubReporter, slowTestFiles } from './reporters.ts';
+import { listReporter, type ListReporterOptions } from './list-reporter.ts';
 
+export type WorkerErrorInfo = { workerIndex: number; parallelIndex: number; projectId: string };
+type ReporterWorkerInfo = { workerIndex: number; parallelIndex: number; project: Plan['projects'][number]; config: Plan };
 type Output = (chunk: Chunk, test?: Test, result?: Result) => void;
 interface Reporter {
   printsToStdio?: () => boolean;
@@ -44,7 +48,7 @@ interface Reporter {
   onStdErr?: Output;
   onStepBegin?: (test: Test, result: Result, step: Step) => void;
   onStepEnd?: (test: Test, result: Result, step: Step) => void;
-  onError?: (error: Diagnostic) => void;
+  onError?: (error: Diagnostic, workerInfo?: ReporterWorkerInfo) => void;
   onEnd?: (
     result: Pick<Run, 'status' | 'duration' | 'startTime'>,
   ) => Promise<void | { status: string }> | void | { status: string };
@@ -72,10 +76,11 @@ function verdict(t: Test): string {
 function printAttachments(result: Result) {
   for (const line of formatAttachments(result)) console.log(line);
 }
-function failures(groups: Map<string, Test[]>) {
-  let index = 0;
+function failures(groups: Map<string, Test[]>, skipped?: ReadonlySet<Test>, startIndex = 0) {
+  let index = startIndex;
   for (const kind of ['failed', 'interrupted', 'flaky']) {
     for (const t of groups.get(kind) ?? []) {
+      if (skipped?.has(t)) continue;
       console.log(`\n${failureHeader(t, ++index, t.results.at(-1))}\n`);
       for (const r of t.results) {
         if (r.retry) {
@@ -90,14 +95,18 @@ function failures(groups: Map<string, Test[]>) {
   }
 }
 function printSlowTests(run: Run) {
-  for (const item of slowTestFiles(run)) {
+  const slow = slowTestFiles(run);
+  for (const item of slow) {
     const project = item.project ? `[${item.project}] › ` : '';
     console.log(`  Slow test file: ${project}${item.file} (${formatDuration(item.duration)})`);
   }
+  if (slow.length) {
+    console.log('  Consider running tests from slow files in parallel. See https://playwright.dev/docs/test-parallel');
+  }
 }
-function summary(run: Run) {
+function summary(run: Run, skippedFailures?: ReadonlySet<Test>, inlineFailures = 0) {
   const groups = Map.groupBy(run.tests, verdict);
-  failures(groups);
+  failures(groups, skippedFailures, inlineFailures);
   if (run.status === 'timedout' && run.plan.globalTimeout) {
     console.log(`  Timed out waiting ${run.plan.globalTimeout / 1000}s for the test suite to run`);
   }
@@ -262,7 +271,17 @@ export function loadReporters(entries: Plan['reporter']) {
     return protectedReporter(new (module.default?.default ?? module.default)(options ?? {}));
   }));
 }
+function parseListOptions(options?: object): ListReporterOptions | undefined {
+  if (!options) return undefined;
+  const printSteps = 'printSteps' in options && typeof options.printSteps === 'boolean' ? options.printSteps : undefined;
+  const printFailuresInline =
+    'printFailuresInline' in options && typeof options.printFailuresInline === 'boolean' ? options.printFailuresInline : undefined;
+  return { printSteps, printFailuresInline };
+}
 function builtin(run: Run, name: string, options?: object): Reporter {
+  if (name === 'list' && (!run.plan.list || run.plan.errors)) {
+    return listReporter(run, summary, parseListOptions(options));
+  }
   if (['dot', 'list', 'line'].includes(name)) {
     return terminal(name, run);
   }
@@ -284,6 +303,45 @@ function output(reporters: Reporter[], event: Extract<Event, { kind: 'output' }>
     r[method]?.(chunk, current?.test, current?.result);
   }
 }
+function handleStepEvent(
+  reporters: Reporter[],
+  current: Current,
+  event: Extract<Event, { kind: 'begin' | 'end' }>,
+) {
+  const { test, result, steps } = current;
+  if (event.kind === 'begin') {
+    const parent = steps.get(event.parent ?? -1);
+    const step: Step = {
+      title: event.title,
+      category: event.category,
+      location: event.location,
+      attachments: [],
+      startTime: new Date(event.time),
+      duration: -1,
+      steps: [],
+      parent,
+      titlePath: () => [...(parent?.titlePath() ?? []), event.title],
+    };
+    steps.set(event.id, step);
+    (parent ?? result).steps.push(step);
+    reporters.forEach((r) => r.onStepBegin?.(test, result, step));
+    return;
+  }
+  const step = steps.get(event.id);
+  if (!step) return;
+  step.error = event.error && diagnostic(event.error);
+  step.annotations = event.annotations;
+  step.attachments = (event.attachmentIndices ?? [])
+    .map(i => result.attachments[i])
+    .filter((a): a is Attachment => a !== undefined);
+  step.duration = event.time - step.startTime.getTime();
+  steps.delete(event.id);
+  reporters.forEach((r) => r.onStepEnd?.(test, result, step));
+}
+function normalizeAttachment(item: Attachment): Attachment {
+  if (!item.body || Buffer.isBuffer(item.body)) return item;
+  return { ...item, body: Buffer.from(item.body.buffer, item.body.byteOffset, item.body.byteLength) };
+}
 function events(reporters: Reporter[], slots: Map<number, Current>) {
   return (event: Event) => {
     const current = slots.get(event.attemptId ?? -1);
@@ -297,34 +355,11 @@ function events(reporters: Reporter[], slots: Map<number, Current>) {
     if (!current) {
       return;
     }
-    const { test, result, steps } = current;
-    if (event.kind === 'begin') {
-      const parent = steps.get(event.parent ?? -1);
-      const step: Step = {
-        title: event.title,
-        category: event.category,
-        location: event.location,
-        attachments: [],
-        startTime: new Date(event.time),
-        duration: -1,
-        steps: [],
-        parent,
-        titlePath: () => [...(parent?.titlePath() ?? []), event.title],
-      };
-      steps.set(event.id, step);
-      (parent ?? result).steps.push(step);
-      reporters.forEach((r) => r.onStepBegin?.(test, result, step));
-    } else {
-      const step = steps.get(event.id);
-      if (step) {
-        step.error = event.error && diagnostic(event.error);
-        step.annotations = event.annotations;
-        step.attachments = event.attachments ?? [];
-        step.duration = event.time - step.startTime.getTime();
-        steps.delete(event.id);
-        reporters.forEach((r) => r.onStepEnd?.(test, result, step));
-      }
+    if (event.kind === 'attachment') {
+      current.result.attachments[event.index] = normalizeAttachment(event.attachment);
+      return;
     }
+    handleStepEvent(reporters, current, event);
   };
 }
 type RunArtifacts = { historyFile: string; attempts: Set<string>; outputs: Set<string>; configured: string[] };
@@ -394,7 +429,7 @@ export function report(plan: Plan, loaded: (Reporter | undefined)[], started: nu
     }
     const { test, result, steps } = current;
     const errors = outcome.errors.map(({ prefix = '', ...error }) => {
-      const message = prefix + error.message;
+      const message = error.message !== undefined ? prefix + error.message : undefined;
       return diagnostic({ ...error, message, stack: error.stack || message });
     });
     for (const step of [...steps.values()].reverse()) {
@@ -404,7 +439,11 @@ export function report(plan: Plan, loaded: (Reporter | undefined)[], started: nu
     }
     steps.clear();
 
-    Object.assign(result, outcome, { errors, error: errors[0] });
+    const attachments = result.attachments;
+    for (let i = attachments.length; i < outcome.attachments.length; i++) {
+      attachments.push(normalizeAttachment(outcome.attachments[i]));
+    }
+    Object.assign(result, outcome, { errors, error: errors[0], attachments });
     if (id.workerIndex === -1) {
       result.expectedStatus = test.expectedStatus;
     } else {
@@ -426,10 +465,15 @@ export function report(plan: Plan, loaded: (Reporter | undefined)[], started: nu
     reportTitles: plan.reporter.some(([name]) => name === 'json'),
     reportSteps,
     event: events(reporters, slots),
-    error(raw: Diagnostic) {
-      const error = diagnostic(raw);
+    error(raw: Diagnostic, workerRef?: WorkerErrorInfo) {
+      const error = onErrorDiagnostic(raw, plan.rootDir);
       run.errors.push(error);
-      reporters.forEach((r) => r.onError?.(error));
+      const project = workerRef ? plan.projects.find(p => p.id === workerRef.projectId) : undefined;
+      const workerInfo =
+        workerRef && project
+          ? { workerIndex: workerRef.workerIndex, parallelIndex: workerRef.parallelIndex, project, config: plan }
+          : undefined;
+      reporters.forEach((r) => r.onError?.(error, workerInfo));
     },
     begin(id: Identity, item: Case) {
       const test = tests.get(item);

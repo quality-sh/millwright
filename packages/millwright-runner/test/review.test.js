@@ -1332,7 +1332,7 @@ test('collection locates a JavaScript parse failure without rewriting user synta
   assert.match(parse.errors[0].message,/error\.spec\.js:.*\(3:18\)/);
   assert.deepEqual(parse.errors[0].location,{file:resolve(p.cwd,'error.spec.js'),line:3,column:18});
   const thrown=p.run('--reporter=json','throw.spec.js');
-  assert.equal(thrown.errors[0].message,'user exception');
+  assert.equal(thrown.errors[0].message,'SyntaxError: user exception');
 });
 
 test('a failed TypeScript transform retains the actual static import sites in order', t => {
@@ -3815,7 +3815,7 @@ test('unrelated', ({missing})=>{});`,
     const r = p.run('--reporter=json');
     assert.equal(r.code, 1);
     assert.deepEqual(r.results, []);
-    assert.deepEqual(r.errors.map(e=>e.message), [`bad ${key}`]);
+    assert.deepEqual(r.errors.map(e=>e.message), [`Error: bad ${key}`, 'Error: No tests found']);
     assert.deepEqual(r.errors[0].location, {file:resolve(p.cwd,'x.spec.ts'),line:3,column:line.indexOf('new Error')+1});
   }
 });

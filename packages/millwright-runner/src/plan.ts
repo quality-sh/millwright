@@ -298,6 +298,28 @@ async function filesFor(project: Project, cwd: string) {
   }
   return [...files].sort(directoryOrder);
 }
+const sourceMappedFiles = new Map<string, string>();
+function decodeInlineSourceMap(file: string): string | undefined {
+  if (!/\.(?:js|cjs|mjs)$/.test(file)) return undefined;
+  try {
+    const content = readFileSync(file, 'utf8');
+    const match = content.match(/\/\/# sourceMappingURL=data:application\/json(?:;charset=[^;]+)?;base64,([A-Za-z0-9+/=]+)/);
+    if (!match) return undefined;
+    const parsed: unknown = JSON.parse(Buffer.from(match[1], 'base64').toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || !('sources' in parsed) || !Array.isArray(parsed.sources)) return undefined;
+    const first: unknown = parsed.sources[0];
+    return typeof first === 'string' && first ? resolve(dirname(file), first) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+function sourceMappedFile(file: string): string {
+  const cached = sourceMappedFiles.get(file);
+  if (cached) return cached;
+  const mapped = decodeInlineSourceMap(file) ?? file;
+  sourceMappedFiles.set(file, mapped);
+  return mapped;
+}
 function metadata(spec: Spec, file: string, project: Project) {
   const tags = [
     ...spec.suites.flatMap((s) => s.title.match(/(?<!\S)@\S+/g) ?? []),
@@ -312,7 +334,7 @@ function metadata(spec: Spec, file: string, project: Project) {
   ];
   return {
     location: spec.location,
-    suiteFile: spec.suites[0].location.file,
+    suiteFile: sourceMappedFile(spec.suites[0].location.file),
     parents: spec.suites.filter((s) => s.title).map((s) => ({ title: s.title, ...s.location })),
     tags,
     titlePath,

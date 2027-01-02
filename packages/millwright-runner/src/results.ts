@@ -31,8 +31,9 @@ function sourceLines(file: string) {
 function snippet({ line, column }: Location, lines: string[]) {
   column = Math.min(300, column);
   const start = Math.max(0, line - 3);
-  const width = String(Math.min(lines.length, line + 2)).length;
-  const frame = lines.slice(start, line + 2).map((text, i) => {
+  const end = Math.min(lines.length, line + 3);
+  const width = String(end).length;
+  const frame = lines.slice(start, end).map((text, i) => {
     text = text.slice(0, 300);
     const n = start + i + 1;
     const prefix = `${String(n).padStart(width)} |${text ? ' ' : ''}`;
@@ -122,17 +123,29 @@ export function diagnostic(error: Diagnostic): Diagnostic {
   const source = sourceLines(file);
   return { ...error, stack, location, snippet: source && snippet(location, source), cause };
 }
+export function onErrorDiagnostic(raw: Diagnostic, rootDir: string): Diagnostic {
+  const error = diagnostic(raw);
+  if (error.snippet && error.location) {
+    const file = relative(rootDir, error.location.file);
+    return { ...error, snippet: `   at ${file}:${error.location.line}\n\n${error.snippet}` };
+  }
+  return error;
+}
 export function formatted(error: Diagnostic, root?: string): string {
   const body = formatSingleError(error, root);
   if (!error.cause) return body;
   return `${body}\n\n[cause]: ${formatted(error.cause, root)}`;
 }
 function formatSingleError(error: Diagnostic, root?: string) {
+  const text = error.message ?? error.value ?? '';
   if (!error.snippet) {
-    return error.stack ?? error.message;
+    return error.stack ?? text;
   }
-  const [head, ...frames] = (error.stack ?? error.message).split('\n    at ');
-  const site = root && error.location ? [`   at ${relative(root, error.location.file)}:${error.location.line}`] : [];
+  const [head, ...frames] = (error.stack ?? text).split('\n    at ');
+  const site =
+    root && error.location && !error.snippet.startsWith('   at ')
+      ? [`   at ${relative(root, error.location.file)}:${error.location.line}`]
+      : [];
   return [head, ...site, error.snippet, frames.map((f) => '    at ' + f).join('\n')].join('\n\n');
 }
 export function failureDetails(test: Test, result: Result) {
@@ -145,13 +158,14 @@ export function failureDetails(test: Test, result: Result) {
 export type Chunk = string | Buffer;
 export type Event =
   | { kind: 'output'; stream: 'stdout' | 'stderr'; chunk: string | Uint8Array; attemptId?: number }
+  | { kind: 'attachment'; attemptId: number; index: number; attachment: Attachment }
   | (Pick<Step, 'title' | 'category' | 'error' | 'location' | 'annotations'> & {
       kind: 'begin' | 'end';
       attemptId: number;
       id: number;
       parent?: number;
       time: number;
-      attachments?: Attachment[];
+      attachmentIndices?: number[];
     });
 export type Step = {
   location?: Location;
