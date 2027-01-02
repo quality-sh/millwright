@@ -180,7 +180,7 @@ function problemForResult(test: Test, result: Result | undefined) {
     const { file, line, column } = test.location;
     return { tag: 'failure' as const, type: 'FAILURE', message: `${basename(file)}:${line}:${column} ${test.title}` };
   }
-  const text = stripVTControlCharacters(error.message);
+  const text = stripVTControlCharacters(error.message ?? error.value ?? '');
   const prefix = text.match(/^(\w+): /);
   const message = text.slice(prefix?.[0].length ?? 0).split('\n')[0].trim();
   const matcher = text.match(/expect\([^\n]*?\)\.((?:not\.)?\w+)/);

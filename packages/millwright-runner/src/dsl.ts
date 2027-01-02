@@ -1,7 +1,7 @@
 import type { Plan } from './plan.ts';
 import type { AriaInlineUpdate } from './aria-patch.ts';
 import { fileURLToPath } from 'node:url';
-import { getCallSites } from 'node:util';
+import { getCallSites, inspect } from 'node:util';
 import { SnapshotNames, snapshotArgs, safeName, shortTitle, extensions, type SnapshotKind, type SnapshotOption } from './artifact-names.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { parentPort } from 'node:worker_threads';
@@ -57,6 +57,33 @@ class StepSkip extends Error {}
 export class Skip extends Error {}
 export class HookFailure extends Error {}
 class Interrupted extends Error {}
+export type TestInfoError = {
+  message?: string;
+  stack?: string;
+  value?: string;
+  cause?: TestInfoError;
+};
+export function toTestInfoError(e: unknown, depth = 0): TestInfoError {
+  if (e instanceof Error) {
+    const prefix = e.name && !/^(?:\w+Error|Error): /.test(e.message) ? `${e.name}: ` : '';
+    const cause = depth < 8 && e.cause !== undefined ? toTestInfoError(e.cause, depth + 1) : undefined;
+    return cause ? { message: prefix + e.message, stack: e.stack, cause } : { message: prefix + e.message, stack: e.stack };
+  }
+  return { value: inspect(e) };
+}
+function flattenErrors(e: unknown, out: TestInfoError[], seen = new Set<unknown>()) {
+  if (e && typeof e === 'object') {
+    if (seen.has(e)) return;
+    seen.add(e);
+  }
+  out.push(toTestInfoError(e));
+  if (e && typeof e === 'object' && 'errors' in e) {
+    const nested: unknown = Reflect.get(e, 'errors');
+    if (Array.isArray(nested)) {
+      for (const sub of nested) flattenErrors(sub, out, seen);
+    }
+  }
+}
 export class Deadline extends Error {
   readonly limit: number;
   constructor(message: string, limit: number) {
@@ -249,7 +276,7 @@ export class ActiveTest {
   expectedStatus: Status = 'passed';
   noRetry = false;
   ariaUpdates: AriaInlineUpdate[] = [];
-  errors: Error[] = [];
+  errors: TestInfoError[] = [];
   attachments: Attachment[] = [];
   contextTimeouts?: { action: number; navigation: number };
   timeout = 0;
@@ -338,6 +365,26 @@ export class ActiveTest {
     this.scratch = scratch;
     Object.assign(this, id);
     this.config = plan;
+    const basePush = Array.prototype.push;
+    Object.defineProperty(this.attachments, 'push', {
+      enumerable: false,
+      configurable: true,
+      writable: true,
+      value: (...items: Attachment[]) => {
+        const len = basePush.apply(this.attachments, items);
+        const frame = stepContext.getStore();
+        for (let i = 0; i < items.length; i++) {
+          const idx = len - items.length + i;
+          const item = items[i];
+          if (frame) {
+            frame.attachment = idx;
+            (frame.attachments ??= []).push(idx);
+          }
+          parentPort?.postMessage({ event: { kind: 'attachment', attemptId: this.attemptId, index: idx, attachment: item } });
+        }
+        return len;
+      },
+    });
   }
   clearTimer() {
     clearTimeout(this.timer);
@@ -371,7 +418,7 @@ export class ActiveTest {
       return;
     }
     for (let frame = stepContext.getStore(); frame; frame = frame.parent) frame.error ??= e;
-    this.errors.push(errorOf(e));
+    flattenErrors(e, this.errors);
     if (this.status === 'passed' || this.status === 'skipped') {
       this.status = e instanceof Deadline ? 'timedOut' : 'failed';
     }
@@ -389,15 +436,15 @@ export class ActiveTest {
   }
   private copies = 0;
   addAttachment(item: Attachment) {
-    const index = this.attachments.push(item) - 1, frame = stepContext.getStore();
-    if (frame) {
-      frame.attachment = index;
-      (frame.attachments ??= []).push(item);
-    }
+    this.attachments.push(item);
   }
   async attach(name: string, data?: { path?: string; body?: string | Buffer; contentType?: string }) {
     if (typeof name !== 'string') throw Error('"name" should be string.');
-    return step(`Attach "${name}"`, 'attach', () => this.store(name, data), tracking() ? caller() : undefined);
+    return step(`Attach "${name}"`, 'test.attach', () => this.store(name, data), tracking() ? caller() : undefined);
+  }
+  async attachDirect(name: string, data?: { path?: string; body?: string | Buffer; contentType?: string }) {
+    if (typeof name !== 'string') throw Error('"name" should be string.');
+    await this.store(name, data);
   }
   private async storePath(name: string, srcPath: string, contentType?: string) {
     const slug = safeName(name).slice(0, 40);
@@ -434,7 +481,7 @@ function attachmentMime(filePath: string) {
   return mimeTypes[extname(filePath).toLowerCase()] ?? 'application/octet-stream';
 }
 export const active = new AsyncLocalStorage<ActiveTest>();
-type Frame = { id: number; titles: string[]; parent?: Frame; error?: unknown; attachment?: number; attachments?: Attachment[] };
+type Frame = { id: number; titles: string[]; parent?: Frame; error?: unknown; attachment?: number; attachments?: number[] };
 export const stepContext = new AsyncLocalStorage<Frame>();
 export function tracking(owner = active.getStore()) { return !!(owner?.traceEvents || owner?.reportSteps); }
 export const fixtureLocations = new WeakMap<unknown[], ReturnType<typeof caller>[]>();
@@ -521,9 +568,9 @@ function recordedStep(owner: ActiveTest, title: string, category: string, fn: ()
       error,
       annotations,
       endTime: performance.now(),
-      attachment: category === 'attach' ? frame.attachment : undefined,
+      attachment: category === 'test.attach' ? frame.attachment : undefined,
     });
-    if (emit) parentPort?.postMessage({ event: { ...data, kind: 'end', time: Date.now(), error, annotations, attachments: frame.attachments ?? [] } });
+    if (emit) parentPort?.postMessage({ event: { ...data, kind: 'end', time: Date.now(), error, annotations, attachmentIndices: frame.attachments ?? [] } });
   }
   return runStep(frame, fn, end);
 }
@@ -837,7 +884,7 @@ function define(layers: FixtureLayer[]) {
                     throw new StepSkip(reason);
                   }
                 },
-                attach: info().attach.bind(info()),
+                attach: info().attachDirect.bind(info()),
               });
               if (!options?.timeout) return work;
               const limit = Promise.withResolvers<never>();
@@ -858,7 +905,7 @@ function define(layers: FixtureLayer[]) {
             return;
           }
           if (box && e instanceof Error) {
-            e.stack = [`${e.name}: ${e.message}`, ...box.split('\n').slice(2)].join('\n');
+            e.stack = [`${e.name}: ${e.message}`, ...boxedStackFrames(box)].join('\n');
           }
           throw e;
         }
@@ -873,6 +920,14 @@ function define(layers: FixtureLayer[]) {
   });
   fixtureLayers.set(type, layers);
   return type;
+}
+function boxedStackFrames(rawStack: string): string[] {
+  const frames = rawStack.split('\n').slice(2);
+  const userIdx = frames.findIndex(line => !line.includes(import.meta.dirname + sep) && !line.includes('node:'));
+  if (userIdx < 0) return frames;
+  const afterHelper = frames.slice(userIdx + 1);
+  const hasCaller = afterHelper.some(line => !line.includes(import.meta.dirname + sep) && !line.includes('node:'));
+  return hasCaller ? afterHelper : frames.slice(userIdx);
 }
 export const test = define([]);
 export function mergeTests(...tests: object[]) {

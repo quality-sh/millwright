@@ -7,8 +7,8 @@ import { Worker } from 'node:worker_threads';
 import { join, relative, sep } from 'node:path';
 import { safeName, shortTitle } from './artifact-names.ts';
 import { stripVTControlCharacters } from 'node:util';
-import { loadReporters, report } from './report.ts';
-import { diagnostic, formatted, type Event, type Test } from './results.ts';
+import { loadReporters, report, type WorkerErrorInfo } from './report.ts';
+import { diagnostic, formatted, type Diagnostic, type Event, type Test } from './results.ts';
 import { packed, Supervisor, type Launch } from './engine.ts';
 import { proxyTelemetry, schedule, stopScheduler, type Enqueue } from './scheduler.ts';
 import { projectPhases, workerEnvironment } from './projects.ts';
@@ -20,26 +20,32 @@ import { applyAriaInlineUpdates, type AriaInlineUpdate } from './aria-patch.ts';
 const supervisor = new Supervisor();
 let hostErrors = 0;
 let reporter: Awaited<ReturnType<typeof report>> | undefined;
-const pendingEvents: (Event | Error)[] = [];
-function deliver(event: Event | Error) {
+type PendingItem = Event | { kind: 'unowned'; error: Diagnostic; workerInfo?: WorkerErrorInfo };
+const pendingEvents: PendingItem[] = [];
+function formatThrownDiagnostic(error: Error): Diagnostic {
+  const hasPrefix = /^(?:\w+Error|Error): /.test(error.message);
+  const message = hasPrefix ? error.message : `${error.name || 'Error'}: ${error.message}`;
+  const isNoTests = error.message.startsWith('No tests found');
+  return { message, stack: isNoTests ? undefined : error.stack };
+}
+function deliver(item: PendingItem) {
   try {
-    if (event instanceof Error) {
-      const error = { message: event.message, stack: event.stack };
+    if (item.kind === 'unowned') {
       if (reporter) {
-        reporter.error(error);
+        reporter.error(item.error, item.workerInfo);
       } else {
-        console.error(formatted(diagnostic(error)));
+        console.error(formatted(diagnostic(item.error)));
       }
     } else if (reporter) {
-      reporter.event(event);
-    } else if (event.kind === 'output') {
-      process[event.stream].write(event.chunk);
+      reporter.event(item);
+    } else if (item.kind === 'output') {
+      process[item.stream].write(item.chunk);
     }
   } catch (e) {
     console.error(e);
   }
 }
-function receive(event: Event | Error) {
+function receive(event: PendingItem) {
   if (reporter) {
     deliver(event);
   } else {
@@ -56,7 +62,10 @@ type HostMessage =
   | { started: number }
   | { ownedOutput: string }
   | { project: string; produced: NodeJS.ProcessEnv }
-  | { seq: number; result: Reply; error?: Error } | { launch: Launch } | { unowned: Error } | { event: Event };
+  | { seq: number; result: Reply; error?: Error }
+  | { launch: Launch }
+  | { unowned: Diagnostic; workerInfo?: WorkerErrorInfo }
+  | { event: Event };
 class Host {
   thread: Worker;
   seq = 0;
@@ -89,7 +98,7 @@ class Host {
       }
       if ('unowned' in message) {
         hostErrors++;
-        receive(message.unowned);
+        receive({ kind: 'unowned', error: message.unowned, workerInfo: message.workerInfo });
         return;
       }
       const { seq, result, error } = message;
@@ -109,7 +118,7 @@ class Host {
     this.exited = true;
     if (!this.pending.size && !stopping) {
       hostErrors++;
-      receive(e);
+      receive({ kind: 'unowned', error: formatThrownDiagnostic(e) });
     }
     for (const p of this.pending.values()) {
       p.reject(e);
@@ -153,7 +162,7 @@ const isolated = new Map<number, { index: number; host: Host }>();
 let separate = false;
 function workerError(error: Error) {
   hostErrors++;
-  receive(error);
+  receive({ kind: 'unowned', error: formatThrownDiagnostic(error) });
 }
 async function executionHost({ parallelIndex, workerIndex, project }: Identity) {
   if (!separate) return host;
@@ -235,7 +244,7 @@ function retries(test: Group['tests'][number], result: Outcome) {
   if (result.noRetry) return 0;
   if (!test.rules) return test.retries;
   const matches = (re?: RegExp) =>
-    !re || result.errors.some((e) => new RegExp(re).test(stripVTControlCharacters(e.message)));
+    !re || result.errors.some((e) => new RegExp(re).test(stripVTControlCharacters(e.message ?? e.value ?? '')));
   return Math.max(0, ...test.rules.filter((r) => matches(r.condition)).map((r) => r.count));
 }
 function unexpected(result: Outcome) {
@@ -424,9 +433,9 @@ async function preflight(plan: Plan): Promise<Plan> {
 }
 async function discover(plan: Plan, createReport: (plan: Plan) => ReturnType<typeof report>): Promise<Plan> {
   if (plan.errors) return plan;
+  let phase: StartupPhase = 'web server';
   try {
     const vars = {};
-    let phase: StartupPhase = 'web server';
     if (!plan.list) {
       if (plan.globalTimeout) setTimeout(() => void expire(plan, createReport, phase), plan.globalTimeout).unref();
       for (const server of [plan.webServer ?? []].flat()) await service(server, plan, vars);
@@ -436,15 +445,15 @@ async function discover(plan: Plan, createReport: (plan: Plan) => ReturnType<typ
     phase = 'load tests';
     return stopping ? plan : await start();
   } catch (error) {
-    return { ...plan, errors: [error instanceof Error ? error : Error(String(error))] };
+    const err = error instanceof Error ? error : Error(String(error));
+    const list =
+      phase === 'load tests' && !err.message.startsWith('No tests found') ? [err, Error('No tests found')] : [err];
+    return { ...plan, errors: list };
   }
 }
 async function runPlan(plan: Plan, output: Awaited<ReturnType<typeof report>>) {
   if (plan.errors) {
-    for (const error of plan.errors) output.error({
-      message: error.message,
-      stack: error.message.startsWith('No tests found') ? String(error) : error.stack,
-    });
+    for (const error of plan.errors) output.error(formatThrownDiagnostic(error));
     await host.close().catch(workerError);
     return output.finish(1);
   }
