@@ -29,8 +29,18 @@ import { prepareDiscovery, finish, defaults, lastRun, reporterPlan, workerPlan, 
 import type { AriaInlineUpdate } from './aria-patch.ts';
 
 if (Error.stackTraceLimit < 15) Error.stackTraceLimit = 15;
+if (process.env.DEBUG_COLORS === undefined && process.env.FORCE_COLOR !== '0' && process.env.NO_COLOR === undefined) {
+  process.env.DEBUG_COLORS = '1';
+}
 
-export type Attempt = { id: Identity; entry: string; test: Case; next: number; selected?: number[] };
+export type Attempt = {
+  id: Identity;
+  entry: string;
+  test: Case;
+  next: number;
+  selected?: number[];
+  serialSpecs?: { index: number; titlePath: string[] }[];
+};
 export type SerializedError = {
   prefix?: string;
   message?: string;
@@ -54,6 +64,7 @@ export type Outcome = {
   errors: SerializedError[];
   attachments: Attachment[];
   noRetry?: boolean;
+  mustRestart?: boolean;
   ariaUpdates?: AriaInlineUpdate[];
   blocked?: number[];
   peakOverlap: number;
@@ -68,6 +79,7 @@ type CatalogRequest = { kind: 'configure' } | { kind: 'preflight' } | { kind: 'd
 export type Request =
   | CatalogRequest
   | { kind: 'close'; expired?: number }
+  | { kind: 'closeSlot'; parallelIndex: number }
   | { kind: 'drain' }
   | { kind: 'interrupt'; through: number }
   | { kind: 'prepare'; actualWorkers: number }
@@ -75,7 +87,7 @@ export type Request =
 export type Reply = { kind: 'plan'; plan: Plan; vars: NodeJS.ProcessEnv } | { kind: 'result'; outcome: Outcome } | { kind: 'closed' }
   | { kind: 'configured'; plan: Plan; outputs: Set<string>; history: ReturnType<typeof lastRun> }
   | { kind: 'cancelled' }
-  | { kind: 'invalid'; message: string };
+  | { kind: 'invalid'; message: string; missingTest?: boolean };
 const bodies = new Set<ActiveTest>();
 const running = new Set<ActiveTest>();
 let cancelledThrough = 0;
@@ -304,7 +316,7 @@ class Slot {
         await spec.body(args.params, info);
         await new Promise<void>((r) => setImmediate(r));
       } catch (error) {
-        if (!info.timedOut) throw error;
+        if (!info.timedOut && !info.interrupted) throw error;
         info.record(error);
       }
     };
@@ -334,7 +346,7 @@ class Slot {
     }
     info.clearTimer();
     await save?.(() => step('Worker Cleanup', 'hook', () => this.close())).catch(e => info.record(e));
-    if (info.status !== 'skipped' && info.status !== info.expectedStatus) {
+    if (shouldDisposeSlot(info)) {
       await this.dispose();
       slots.delete(info.parallelIndex);
     }
@@ -351,6 +363,7 @@ class Slot {
       annotations: info.annotations,
       attachments: info.attachments,
       noRetry: info.noRetry,
+      mustRestart: info.mustRestart,
       ariaUpdates: info.ariaUpdates,
       peakOverlap,
     };
@@ -370,7 +383,7 @@ const slots = new Map<number, Slot>();
 function outputOwner() {
   const owner = active.getStore(),
     scope = fixtureScope.getStore();
-  if (owner && scope?.closed && slots.get(owner.parallelIndex)?.scope === scope) {
+  if (owner && scope?.closed) {
     return;
   }
   return owner?.attemptId;
@@ -394,8 +407,15 @@ async function loadCatalog(request: CatalogRequest): Promise<Reply> {
 }
 async function handle(request: Request, seq: number): Promise<Reply> {
   if (request.kind === 'interrupt') {
+    setup.abort();
     cancelledThrough = request.through;
     for (const info of running) if (info.attemptId <= cancelledThrough) info.stop();
+    return { kind: 'closed' };
+  }
+  if (request.kind === 'closeSlot') {
+    const slot = slots.get(request.parallelIndex);
+    await slot?.dispose();
+    slots.delete(request.parallelIndex);
     return { kind: 'closed' };
   }
   if (request.kind === 'prepare') {
@@ -433,13 +453,25 @@ async function loadGroup({id, entry}: Attempt) {
   }
   return slot;
 }
-async function attempt(task: Attempt, seq: number): Promise<Reply> {
-  const { id } = task;
-  const slot = await loadGroup(task);
-  if (id.attemptId <= cancelledThrough) return { kind: 'cancelled' };
+function shouldDisposeSlot(info: ActiveTest) {
+  return info.mustRestart || (info.status !== 'skipped' && info.status !== info.expectedStatus);
+}
+function specMatchesPath(spec: Spec | undefined, casePath: string[]): boolean {
+  if (!spec) return false;
+  const specPath = [...spec.suites.map(s => s.title).filter(Boolean), spec.title];
+  return specPath.length === casePath.length && specPath.every((part, i) => part === casePath[i]);
+}
+function validateAttempt(slot: Slot, task: Attempt): Extract<Reply, { kind: 'invalid' }> | undefined {
+  const missingMsg = 'Error: Test not found in the worker process. Make sure test title does not change.';
+  if (task.serialSpecs?.some(item => !specMatchesPath(slot.specs[item.index], item.titlePath.slice(2)))) {
+    return { kind: 'invalid', message: missingMsg };
+  }
   if (task.selected) {
     const message = prepareGroup(slot, task.selected);
     if (message) return { kind: 'invalid', message: `Error: ${message}` };
+  }
+  if (!specMatchesPath(slot.specs[task.test.index], task.test.titlePath.slice(2))) {
+    return { kind: 'invalid', missingTest: task.test.serial < 0, message: missingMsg };
   }
   if (!slot.compatible(task.test.index)) {
     slot.opened.clear();
@@ -450,8 +482,23 @@ async function attempt(task: Attempt, seq: number): Promise<Reply> {
       '  - One test file imports from another test file.',
     ].join('\n') };
   }
+  return undefined;
+}
+async function attempt(task: Attempt, seq: number): Promise<Reply> {
+  const { id } = task;
+  const slot = await loadGroup(task);
+  if (id.attemptId <= cancelledThrough) return { kind: 'cancelled' };
+  const invalid = validateAttempt(slot, task);
+  if (invalid) return invalid;
+  const project = slot.config.projects.find(p => p.id === id.project.id);
+  if (!project) {
+    return {
+      kind: 'invalid',
+      message: `Error: Project "${id.project.name}" not found in the worker process. Make sure project name does not change.`,
+    };
+  }
   parentPort?.postMessage({started:seq});
-  id.project = slot.config.projects.find(p => p.id === id.project.id)!;
+  id.project = project;
   const info = new ActiveTest(id, slot.config, slot.env, await slot.workspace(id), task.entry);
   const outcome = await active.run(info, () => slot.execute(info, task)).finally(() => running.delete(info));
   slot.reported = info.errors.length;
@@ -472,7 +519,9 @@ function prepareGroup(slot: Slot, selected: number[]) {
   const configured = Object.keys(defaults.get(slot.project) ?? {});
   return loadingEnv.run(slot.env, () => {
     for (const index of selected) {
-      const message = prepareFixtures(slot.specs[index], slot.project, configured);
+      const spec = slot.specs[index];
+      if (!spec) continue;
+      const message = prepareFixtures(spec, slot.project, configured);
       if (message) return message;
     }
   });
@@ -510,6 +559,7 @@ function contain(e: unknown) {
     parentPort?.postMessage({ unowned: serializeError(toTestInfoError(e)) });
     return;
   }
+  owner.mustRestart = true;
   owner.interrupt(e);
 }
 process.on('unhandledRejection', contain);

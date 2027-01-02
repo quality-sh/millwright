@@ -226,6 +226,7 @@ export class Suite {
 export interface Test extends Pick<Case, 'title' | 'retries' | 'timeout' | 'tags' | 'annotations'> {}
 export class Test {
   #blocked: boolean;
+  #ownTags: string[];
   id: string;
   parent: Suite;
   location: Location;
@@ -238,6 +239,7 @@ export class Test {
   parallel: boolean;
   constructor(parent: Suite, g: Group, t: Case, root: string) {
     this.#blocked = g.phase < 0;
+    this.#ownTags = t.ownTags;
     this.parent = parent;
     this.location = { ...t.location };
     this.source = relative(root, t.location.file);
@@ -256,6 +258,9 @@ export class Test {
   }
   titlePath() {
     return [...this.parent.titlePath(), this.title];
+  }
+  displayTags() {
+    return this.#ownTags;
   }
   block() {
     this.#blocked = true;
@@ -303,7 +308,7 @@ export function label(test: Test) {
   const { line, column } = test.location;
   const project = test.projectName ? `[${test.projectName}] › ` : '';
   const path = test.titlePath().slice(3).join(' › ');
-  const extra = test.tags.filter(tag => !path.includes(tag)).join(' ');
+  const extra = test.displayTags().filter(tag => !path.includes(tag)).join(' ');
   return `${project}${test.source}:${line}:${column} › ${path}${extra ? ' ' + extra : ''}`;
 }
 export function failedStepPath(result: Result): string[] {

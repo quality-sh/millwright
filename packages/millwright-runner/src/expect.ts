@@ -31,13 +31,18 @@ const real = base.extend({
   toHaveScreenshot: haveScreenshot,
   toMatchAriaSnapshot: matchAriaSnapshot,
 });
-type Probe = { fn: Function; options: { timeout?: number; intervals?: number[] } };
+type PollState = { lastValue?: unknown; hasValue: boolean; lastError?: unknown };
+type Probe = { fn: Function; options: { timeout?: number; intervals?: number[] }; state: PollState };
 function probe(args: unknown[]): Probe {
   const [fn, opts] = args;
   if (typeof fn !== 'function') {
-    throw Error('Expected poll callback');
+    throw Error('`expect.poll()` accepts only function as a first argument');
   }
-  return { fn, options: opts && typeof opts === 'object' ? Object.fromEntries(Object.entries(opts)) : {} };
+  return {
+    fn,
+    options: opts && typeof opts === 'object' ? Object.fromEntries(Object.entries(opts)) : {},
+    state: { hasValue: false },
+  };
 }
 function ok({ fn, options }: Probe, negated: boolean) {
   return async () => {
@@ -63,10 +68,24 @@ function method(
   subject: unknown,
   check: Probe | undefined,
   negated: boolean,
+  configured: Function,
+  message: unknown,
 ): unknown {
   if (key === 'toPass' && typeof subject === 'function') {
-    return async (options: Probe['options'] = {}) =>
-      Reflect.apply(Reflect.get(receiver, key), receiver, [toPassOptions(options)]);
+    return async (options: Probe['options'] = {}) => {
+      const origin = active.getStore();
+      const guarded = async () => {
+        if (origin?.bodyEnded) {
+          if (negated) throw Error('Test ended');
+          return;
+        }
+        return Reflect.apply(subject, undefined, []);
+      };
+      const baseArgs = message !== undefined ? [guarded, message] : [guarded];
+      const baseTarget = Reflect.apply(configured, undefined, baseArgs);
+      const target = negated ? Reflect.get(baseTarget, 'not') : baseTarget;
+      return Reflect.apply(Reflect.get(target, 'toPass'), target, [toPassOptions(options)]);
+    };
   }
   if (key === 'toBeOK' && check) {
     return ok(check, negated);
@@ -90,10 +109,43 @@ function matcherTitle(key: PropertyKey, subject: unknown, message: unknown, modi
   if (subject instanceof Object && 'elementHandle' in subject && 'locator' in subject) return `${title} ${subject}`;
   return title;
 }
+function recordPollMismatch(check: Probe, key: PropertyKey, negated: boolean, args: unknown[], test: ActiveTest) {
+  if (check.state.hasValue) {
+    try {
+      const baseExpect = Reflect.apply(real, undefined, [check.state.lastValue]);
+      const target = negated ? Reflect.get(baseExpect, 'not') : baseExpect;
+      const matcher = Reflect.get(target, key);
+      if (typeof matcher === 'function') Reflect.apply(matcher, target, args);
+    } catch (err) {
+      test.record(err);
+    }
+    return;
+  }
+  if (check.state.lastError !== undefined) test.record(check.state.lastError);
+}
+function runWithPollFallback(
+  result: unknown,
+  check: Probe | undefined,
+  key: PropertyKey,
+  negated: boolean,
+  args: unknown[],
+) {
+  const test = check ? active.getStore() : undefined;
+  if (!check || !test || !(result instanceof Promise)) return result;
+  let settled = false;
+  const done = result.finally(() => {
+    settled = true;
+  });
+  void test.deadline.promise.catch(() => {
+    if (!settled) recordPollMismatch(check, key, negated, args, test);
+  });
+  return done;
+}
 function matchers(
   target: object,
   subject: unknown,
   customToPass: boolean,
+  configured: Function,
   owner?: ActiveTest,
   check?: Probe,
   negated = false,
@@ -103,16 +155,22 @@ function matchers(
   return new Proxy(target, {
     get(receiver, key) {
       const url = key === 'toHaveURL' ? packedURL(subject, negated, matcherLabel(message), timeout) : undefined;
-      const value = key === 'toPass' && customToPass ? Reflect.get(receiver, key) : url ?? method(receiver, key, subject, check, negated);
+      const value =
+        key === 'toPass' && customToPass
+          ? Reflect.get(receiver, key)
+          : url ?? method(receiver, key, subject, check, negated, configured, message);
       if (typeof value === 'object' && value) {
-        return matchers(value, subject, customToPass, owner, check, negated || key === 'not', message, timeout);
+        return matchers(value, subject, customToPass, configured, owner, check, negated || key === 'not', message, timeout);
       }
       if (typeof value !== 'function') {
         return value;
       }
       return (...args: unknown[]) => {
         try {
-          if (!owner && !tracking()) return Reflect.apply(value, receiver, args);
+          if (!owner && !tracking()) {
+            const raw: unknown = Reflect.apply(value, receiver, args);
+            return runWithPollFallback(raw, check, key, negated, args);
+          }
           const title = matcherTitle(
             key,
             subject,
@@ -121,7 +179,8 @@ function matchers(
             args,
           );
           const result: unknown = step(title, 'expect', () => Reflect.apply(value, receiver, args));
-          return owner && result instanceof Promise ? result.catch((e) => owner.record(e)) : result;
+          const monitored = runWithPollFallback(result, check, key, negated, args);
+          return owner && monitored instanceof Promise ? monitored.catch((e) => owner.record(e)) : monitored;
         } catch (e) {
           if (!owner) {
             throw e;
@@ -149,12 +208,15 @@ function wrapped<T extends Function>(target: T, soft = false, timeout?: number):
     const ms = timeout ?? active.getStore()?.expectTimeout;
     const configured = ms ? call(target, 'configure', [{ timeout: ms }]) : target;
     const receiver = polling ? Reflect.get(configured, 'poll') : configured;
+    const check = polling ? probe(args) : undefined;
+    const invokeArgs = check ? [trackedPollCallback(check), ...args.slice(1)] : args;
     return matchers(
-      Reflect.apply(receiver, configured, args),
+      Reflect.apply(receiver, configured, invokeArgs),
       args[0],
       Object.hasOwn(configured, 'toPass'),
+      configured,
       owner,
-      polling ? probe(args) : undefined,
+      check,
       false,
       args[1],
       ms,
@@ -179,6 +241,22 @@ function wrapped<T extends Function>(target: T, soft = false, timeout?: number):
       return Reflect.get(obj, key);
     },
   });
+}
+function trackedPollCallback(check: Probe) {
+  const origin = active.getStore();
+  return async () => {
+    if (origin?.bodyEnded) throw Error('Test ended');
+    try {
+      const value: unknown = await Reflect.apply(check.fn, undefined, []);
+      check.state.hasValue = true;
+      check.state.lastValue = value;
+      check.state.lastError = undefined;
+      return value;
+    } catch (error) {
+      check.state.lastError = error;
+      throw error;
+    }
+  };
 }
 export const expect = wrapped(real);
 export function mergeExpects(...args: Parameters<typeof merge>) {

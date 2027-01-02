@@ -1,18 +1,17 @@
 import { flags } from './flags.ts';
-import ignore from 'ignore';
 import type { Server } from './server.ts';
 import { defaultTerminal, defaultMatch } from './defaults.ts';
 import { existsSync, lstatSync, statSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { glob } from 'node:fs/promises';
+import { readdir } from 'node:fs/promises';
 import { dirname, resolve, relative, basename, sep } from 'node:path';
 import { availableParallelism } from 'node:os';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { minimatch } from 'minimatch';
-import { errorOf, type Spec, type Suite, type Use, type Settings } from './dsl.ts';
+import { errorOf, validateTag, type Spec, type Suite, type Use, type Settings } from './dsl.ts';
 import { clearDirectories, packageRoot } from './output.ts';
 import { collect, source, affected, entryImportErrors, loadConfig, needsNativeCache } from './loader.ts';
 import { configurePaths } from './source-paths.ts';
@@ -89,6 +88,7 @@ type Project = Partial<Settings> & {
   outputDir?: string;
   metadata?: object;
   name?: string;
+  tag?: string | string[];
   testDir?: string;
   use?: Use;
   fullyParallel?: boolean;
@@ -104,9 +104,15 @@ type Project = Partial<Settings> & {
     toMatchAriaSnapshot?: AriaSnapshotConfig;
   };
 };
+type PluginInstance = {
+  setup?: (config: unknown, configDir: string, rootSuite?: unknown, reporter?: unknown) => unknown;
+  teardown?: () => unknown;
+};
+type PluginFactory = PluginInstance | (() => PluginInstance | Promise<PluginInstance>);
 type Config = Project &
   Pick<Plan, 'webServer' | 'preserveOutput'> & {
     tsconfig?: string;
+    quiet?: boolean;
     retryStrategy?: string;
     updateSnapshots?: string;
     updateSourceMethod?: string;
@@ -115,6 +121,7 @@ type Config = Project &
     projects?: Project[];
     globalSetup?: string | string[];
     globalTeardown?: string | string[];
+    '@playwright/test'?: { plugins?: PluginFactory[] };
     maxFailures?: number;
     globalTimeout?: number;
     failOnFlakyTests?: boolean;
@@ -218,16 +225,19 @@ function workers(value: string | number) {
   }
   return n;
 }
-function matches(file: string, patterns?: Pattern | Pattern[]) {
+const jsTsExtension = /\.(?:[cm]?[jt]s|[jt]sx)$/i;
+function matches(file: string, patterns?: Pattern | Pattern[], fullPath?: string) {
   return [patterns].flat().some((p) => {
     if (p instanceof RegExp) {
       p.lastIndex = 0;
-      return p.test(file);
+      return p.test(fullPath ?? file);
     }
-    return p && minimatch(file, p, { matchBase: true });
+    return p && minimatch(file, p, { matchBase: true, dot: true });
   });
 }
+const regexArgPattern = /^\/(.+)\/([dgimsuvy]*)$/;
 function position(p: string) {
+  if (regexArgPattern.test(p)) return { file: p, line: null, column: null };
   const [, file, line, column] = p.match(/^(.*?):(\d+)(?::(\d*))?$/) ?? ['', p];
   return { file, line: line ? Number(line) : null, column: column ? Number(column) : null };
 }
@@ -240,30 +250,62 @@ function paths(cwd: string) {
     column,
   }));
 }
+function filterRegex(pattern: string): RegExp {
+  const literal = pattern.match(regexArgPattern);
+  if (literal) return new RegExp(literal[1], literal[2] || 'i');
+  return new RegExp(pattern, 'i');
+}
 function includes(input: ReturnType<typeof paths>[number], file: string) {
-  if (existsSync(input.file)) {
+  if (!regexArgPattern.test(input.pattern) && existsSync(input.file)) {
     return input.file === file || file.startsWith(input.file + '/');
   }
-  return file.includes(input.pattern) || new RegExp(input.pattern, 'i').test(file);
+  const candidate = sourceMappedFile(file);
+  const re = filterRegex(input.pattern);
+  return file.includes(input.pattern) || re.test(file) || candidate.includes(input.pattern) || re.test(candidate);
+}
+type GitIgnoreRule = { negated: boolean; dirOnly: boolean; anchored: boolean; pattern: string };
+function parseGitIgnore(content: string): GitIgnoreRule[] {
+  const rules: GitIgnoreRule[] = [];
+  for (const raw of content.split(/\r?\n/)) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const negated = trimmed.startsWith('!');
+    let body = negated ? trimmed.slice(1) : trimmed;
+    const dirOnly = body.endsWith('/');
+    if (dirOnly) body = body.slice(0, -1);
+    const anchored = body.startsWith('/') || body.includes('/');
+    if (body.startsWith('/')) body = body.slice(1);
+    if (body) rules.push({ negated, dirOnly, anchored, pattern: body });
+  }
+  return rules;
+}
+function matchesGitIgnoreRule(relPath: string, rule: GitIgnoreRule): boolean {
+  const opts = { dot: true, matchBase: !rule.anchored };
+  const target = rule.anchored ? relPath : relPath;
+  if (minimatch(target, rule.pattern, opts)) return true;
+  if (minimatch(target, `${rule.pattern}/**`, opts)) return true;
+  if (!rule.anchored && minimatch(target, `**/${rule.pattern}/**`, { dot: true })) return true;
+  return false;
 }
 function ignored(cwd: string, project: Project) {
-  const cache = new Map<string, ReturnType<typeof ignore>>();
+  const cache = new Map<string, GitIgnoreRule[]>();
   return (path: string) => {
     if (!(project.respectGitIgnore ?? !project.testDir)) {
       return false;
     }
     let dir = cwd,
       skip = false;
-    for (const part of path.split('/')) {
+    const parts = path.split('/');
+    for (let i = 0; i < parts.length; i++) {
       const file = resolve(dir, '.gitignore');
       if (!cache.has(file)) {
-        cache.set(file, ignore().add(existsSync(file) ? readFileSync(file, 'utf8') : ''));
+        cache.set(file, existsSync(file) ? parseGitIgnore(readFileSync(file, 'utf8')) : []);
       }
-      const match = cache.get(file)?.test(relative(dir, resolve(cwd, path)));
-      if (match?.ignored || match?.unignored) {
-        skip = match.ignored;
+      const rel = relative(dir, resolve(cwd, path)).replaceAll(sep, '/');
+      for (const rule of cache.get(file)!) {
+        if (matchesGitIgnoreRule(rel, rule)) skip = !rule.negated;
       }
-      dir = resolve(dir, part);
+      dir = resolve(dir, parts[i]);
     }
     return skip;
   };
@@ -275,24 +317,40 @@ function directoryOrder(left: string, right: string) {
   }
   return a.length - b.length;
 }
+async function walkFiles(root: string, rel = '', out: string[] = []): Promise<string[]> {
+  const entries = await readdir(rel ? resolve(root, rel) : root, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (entry.name === 'node_modules' || entry.name === '.git') continue;
+    const next = rel ? `${rel}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      await walkFiles(root, next, out);
+    } else if (entry.isFile() || entry.isSymbolicLink()) {
+      out.push(next);
+    }
+  }
+  return out;
+}
 async function filesFor(project: Project, cwd: string) {
   const files = new Set<string>();
   const inputs = prerequisite(project) ? [] : paths(cwd);
   const selected = (file: string) => !inputs.length || inputs.some((p) => includes(p, file));
   const skip = ignored(cwd, project);
-  const accepted = (file: string) =>
-    !matches(file, project.testIgnore) && matches(file, project.testMatch ?? defaultMatch) && !skip(file);
-  const direct = inputs.filter((p) => statSync(p.file, { throwIfNoEntry: false })?.isFile());
+  const accepted = (relPath: string, fullPath: string) =>
+    jsTsExtension.test(relPath) &&
+    !matches(relPath, project.testIgnore, fullPath) &&
+    matches(relPath, project.testMatch ?? defaultMatch, fullPath) &&
+    !skip(relPath);
+  const direct = inputs.filter((p) => !regexArgPattern.test(p.pattern) && statSync(p.file, { throwIfNoEntry: false })?.isFile());
   if (inputs.length && direct.length === inputs.length) {
     return [...new Set(direct.map(p => p.file))].sort(directoryOrder)
       .filter((f) => {
         const path = relative(cwd, f);
-        return path.startsWith('../') ? !project.testDir && accepted(basename(f)) : accepted(path);
+        return path.startsWith('../') ? !project.testDir && accepted(basename(f), f) : accepted(path, f);
       });
   }
-  for await (const p of glob('**/*', { cwd, exclude: ['**/node_modules/**', '.git/**'] })) {
+  for (const p of await walkFiles(cwd)) {
     const file = resolve(cwd, p);
-    if (accepted(p) && selected(file) && statSync(file).isFile()) {
+    if (accepted(p, file) && selected(file) && statSync(file, { throwIfNoEntry: false })?.isFile()) {
       files.add(file);
     }
   }
@@ -320,23 +378,33 @@ function sourceMappedFile(file: string): string {
   sourceMappedFiles.set(file, mapped);
   return mapped;
 }
+function projectTags(project: Project): string[] {
+  const list = project.tag === undefined ? [] : [project.tag].flat();
+  for (const t of list) validateTag(t);
+  return list;
+}
 function metadata(spec: Spec, file: string, project: Project) {
-  const tags = [
+  const suiteFile = sourceMappedFile(spec.suites[0].location.file);
+  const mapped = suiteFile !== spec.suites[0].location.file;
+  const location = mapped ? { file: suiteFile, line: 1, column: 1 } : spec.location;
+  const ownTags = [
     ...spec.suites.flatMap((s) => s.title.match(/(?<!\S)@\S+/g) ?? []),
     ...(spec.title.match(/(?<!\S)@\S+/g) ?? []),
     ...spec.suites.flatMap((s) => s.tags),
   ];
+  const tags = [...projectTags(project), ...ownTags];
   const titlePath = [
     project.name ?? '',
-    relative(project.rootDir ?? process.cwd(), file),
+    relative(project.rootDir ?? process.cwd(), mapped ? suiteFile : file),
     ...spec.suites.map((s) => s.title).filter(Boolean),
     spec.title,
   ];
   return {
-    location: spec.location,
-    suiteFile: sourceMappedFile(spec.suites[0].location.file),
+    location,
+    suiteFile,
     parents: spec.suites.filter((s) => s.title).map((s) => ({ title: s.title, ...s.location })),
     tags,
+    ownTags,
     titlePath,
     title: spec.title,
     annotations: spec.suites.flatMap((s) => s.annotations),
@@ -661,7 +729,42 @@ async function hook(root: string, path: string) {
   if (typeof callback !== 'function') throw Error(`${relative(process.cwd(), file)}: file must export a single function.`);
   return callback;
 }
-async function setup(config: object & Pick<Config, 'globalSetup' | 'globalTeardown'>, root: string, signal: AbortSignal) {
+function abortSignalPromise(signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>(done => signal.addEventListener('abort', () => done(), { once: true }));
+}
+async function runWithAbort<T>(task: Promise<T>, signal: AbortSignal): Promise<T | undefined> {
+  if (signal.aborted) return undefined;
+  let aborted = false;
+  const result = await Promise.race([
+    task,
+    abortSignalPromise(signal).then(() => {
+      aborted = true;
+      return undefined;
+    }),
+  ]);
+  return aborted ? undefined : result;
+}
+async function setupPlugins(config: object & Pick<Config, '@playwright/test'>, root: string, signal: AbortSignal) {
+  const factories = config['@playwright/test']?.plugins ?? [];
+  for (const entry of factories) {
+    if (signal.aborted) return;
+    const plugin = typeof entry === 'function' ? await runWithAbort(Promise.resolve(entry()), signal) : entry;
+    if (!plugin || signal.aborted) return;
+    if (typeof plugin.teardown === 'function') {
+      const teardown = plugin.teardown;
+      cleanups.push({ phase: 'global setup', load: async () => () => teardown.call(plugin) });
+    }
+    if (typeof plugin.setup === 'function') {
+      await runWithAbort(Promise.resolve(plugin.setup(config, root)), signal);
+    }
+  }
+}
+async function setup(
+  config: object & Pick<Config, 'globalSetup' | 'globalTeardown' | '@playwright/test'>,
+  root: string,
+  signal: AbortSignal,
+) {
   process.env.PLAYWRIGHT_TEST = '1';
   if (v.list) {
     return;
@@ -672,11 +775,12 @@ async function setup(config: object & Pick<Config, 'globalSetup' | 'globalTeardo
       return () => callback(config);
     } });
   }
+  await setupPlugins(config, root, signal);
   for (const path of [config.globalSetup ?? []].flat()) {
     if (signal.aborted) return;
     const callback = await hook(root, path);
     if (signal.aborted) return;
-    const cleanup = await callback(config);
+    const cleanup = await runWithAbort(Promise.resolve(callback(config)), signal);
     if (signal.aborted) return;
     if (typeof cleanup === 'function') {
       cleanups.push({ phase: 'global setup', load: async () => () => cleanup() });
@@ -706,8 +810,14 @@ function configLocation() {
     .map(ext => resolve(path, `playwright.config.${ext}`)).find(file => existsSync(file));
   return { file, root: path };
 }
-async function configure() {
+function validateCliModes() {
+  if (v['only-changed'] && (flags.includes('--watch') || process.env.PWTEST_WATCH === '1')) {
+    throw Error('--only-changed is not supported in watch mode');
+  }
   if (v.tsconfig && !existsSync(v.tsconfig)) throw Error(`--tsconfig "${v.tsconfig}" does not exist`);
+}
+async function configure() {
+  validateCliModes();
   configurePaths(v.tsconfig);
   const { file, root } = configLocation();
   const loaded = file ? await loadConfig(file) : {};
@@ -813,16 +923,20 @@ async function jobsFor(config: Config, root: string, initial: Map<string, Spec[]
 function changes(cwd: string, ref: string) {
   const git = (...args: string[]) =>
     execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-  const root = git('rev-parse', '--show-toplevel').trim();
-  const hash = git('rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`).trim();
-  const tracked = git('diff', '--name-only', '-z', hash, '--');
-  const untracked = git('ls-files', '--others', '--exclude-standard', '--full-name', '-z');
-  return new Set(
-    (tracked + untracked)
-      .split('\0')
-      .filter(Boolean)
-      .map((path) => resolve(root, path)),
-  );
+  try {
+    const root = git('rev-parse', '--show-toplevel').trim();
+    const tracked = git('diff', ref, '--name-only', '-z');
+    const untracked = git('ls-files', '--others', '--exclude-standard', '--full-name', '-z');
+    return new Set(
+      (tracked + untracked)
+        .split('\0')
+        .filter(Boolean)
+        .map((path) => resolve(root, path)),
+    );
+  } catch (error) {
+    const detail = error && typeof error === 'object' && 'stderr' in error ? String(error.stderr) : String(error);
+    throw Error(`Cannot detect changed files for --only-changed mode:\ngit diff ${ref} --name-only\n\n${detail}`);
+  }
 }
 function shard(groups: Group[], projects: IdentifiedProject[], config: Config, failed?: Set<string>) {
   const direct = partition(groups.filter(g => g.direct), config);
@@ -1157,7 +1271,7 @@ function buildPlan(groups: Group[], root: string, config: Config): Plan {
     configDir: root,
     webServer: config.webServer,
     preserveOutput: config.preserveOutput,
-    quiet: !!v.quiet,
+    quiet: !!(v.quiet || config.quiet),
     projects,
     list: !!v.list,
     reporter: reporters(root, config),

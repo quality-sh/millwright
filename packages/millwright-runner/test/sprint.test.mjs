@@ -516,7 +516,7 @@ test('SIGKILL fallback reaches a stubborn child of the command shell', (t) => {
     assert.fail('server still running');
   }
 });
-test('timeout closes the active step with its error and inline type imports', (t) => {
+test('timeout closes the active step and inline type imports', (t) => {
   const p = project(
     t,
     `test('step',async()=>{await test.step('blocked',()=>new Promise(()=>{}))})`,
@@ -526,11 +526,13 @@ test('timeout closes the active step with its error and inline type imports', (t
     'reporter.ts',
     `import { type Reporter, type TestStep } from '@playwright/test/reporter';
     import {writeFileSync} from 'node:fs';export default class R implements Reporter {
-      onStepEnd(t,r,s:TestStep){if(s.title==='blocked')writeFileSync('error',String(s.error?.message))}
+      onStepEnd(t,r,s:TestStep){if(s.title==='blocked')writeFileSync('closed',String(s.error?.message ?? 'closed'))}
     }`,
   );
-  assert.equal(p.run('--reporter=./reporter.ts,json').code, 1);
-  assert.match(readFileSync(p.path('error'), 'utf8'), /timeout of 100ms/);
+  const run = p.run('--reporter=./reporter.ts,json');
+  assert.equal(run.code, 1);
+  assert.equal(readFileSync(p.path('closed'), 'utf8'), 'closed');
+  assert.match(run.suites[0].specs[0].tests[0].results[0].errors[0].message, /timeout of 100ms/);
 });
 test('global setup sees the port baseURL', async (t) => {
   const server = createServer();

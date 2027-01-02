@@ -279,6 +279,9 @@ export class ActiveTest {
   expectedStatus: Status = 'passed';
   noRetry = false;
   timedOut = false;
+  interrupted = false;
+  bodyEnded = false;
+  mustRestart = false;
   ariaUpdates: AriaInlineUpdate[] = [];
   errors: TestInfoError[] = [];
   attachments: Attachment[] = [];
@@ -291,6 +294,7 @@ export class ActiveTest {
   budgetStart = performance.now();
   testDuration = 0;
   finishBody() {
+    this.bodyEnded = true;
     this.clearTimer();
     this.testDuration = performance.now() - this.budgetStart;
   }
@@ -325,6 +329,7 @@ export class ActiveTest {
     if (!(this.separate ?? this.teardown)?.interrupt(error)) (this.beforeInterrupt ?? this.deadline).reject(error);
   }
   stop() {
+    this.interrupted = true;
     if (this.status === 'passed') this.status = 'interrupted';
     this.interrupt(new Interrupted('Test was interrupted.'));
   }
@@ -421,6 +426,7 @@ export class ActiveTest {
       this.expectedStatus = 'skipped';
       return;
     }
+    applyBoxedStack(e, stepContext.getStore());
     for (let frame = stepContext.getStore(); frame; frame = frame.parent) frame.error ??= e;
     if (e instanceof Deadline) this.timedOut = true;
     flattenErrors(e, this.errors);
@@ -486,11 +492,28 @@ function attachmentMime(filePath: string) {
   return mimeTypes[extname(filePath).toLowerCase()] ?? 'application/octet-stream';
 }
 export const active = new AsyncLocalStorage<ActiveTest>();
-type Frame = { id: number; titles: string[]; parent?: Frame; error?: unknown; attachment?: number; attachments?: number[] };
+type Frame = {
+  id: number;
+  titles: string[];
+  parent?: Frame;
+  error?: unknown;
+  attachment?: number;
+  attachments?: number[];
+  boxedStack?: string[];
+};
 export const stepContext = new AsyncLocalStorage<Frame>();
+export const suppressSteps = new AsyncLocalStorage<boolean>();
 export function tracking(owner = active.getStore()) { return !!(owner?.traceEvents || owner?.reportSteps); }
 export const fixtureLocations = new WeakMap<unknown[], ReturnType<typeof caller>[]>();
-export type FixtureFlags = { scope?: string; auto?: boolean | 'all-hooks-included'; option?: boolean; timeout?: number; title?: string; box?: boolean };
+export type FixtureBox = boolean | 'self';
+export type FixtureFlags = {
+  scope?: string;
+  auto?: boolean | 'all-hooks-included';
+  option?: boolean;
+  timeout?: number;
+  title?: string;
+  box?: FixtureBox;
+};
 export function tuple(value: unknown): value is [unknown, FixtureFlags] {
   if (!Array.isArray(value) || value.length !== 2) return false;
   const settings = value[1];
@@ -531,18 +554,35 @@ export function caller() {
   return { file: active.getStore()?.file ?? catalog().file, line: 1, column: 1 };
 }
 let sequence = 0;
-export function step<T>(title: string, category: string, fn: () => T, at?: ReturnType<typeof caller>): T;
-export function step(title: string, category: string, fn: () => unknown, at?: ReturnType<typeof caller>) {
+export function step<T>(title: string, category: string, fn: () => T, at?: ReturnType<typeof caller>, boxedStack?: string[]): T;
+export function step(
+  title: string,
+  category: string,
+  fn: () => unknown,
+  at?: ReturnType<typeof caller>,
+  boxedStack?: string[],
+) {
   const owner = active.getStore();
-  if (!owner || (!tracking(owner) && category !== 'test.step')) return fn();
-  return recordedStep(owner, title, category, fn, at);
+  if (!owner || suppressSteps.getStore() || (!tracking(owner) && category !== 'test.step')) return fn();
+  return recordedStep(owner, title, category, fn, at, boxedStack);
 }
-function recordedStep(owner: ActiveTest, title: string, category: string, fn: () => unknown, at?: ReturnType<typeof caller>) {
+function shouldEmitStep(owner: ActiveTest, category: string): boolean {
+  if (category === 'attach') return false;
+  return !!(owner.reportSteps || (category === 'test.step' && owner.reportTitles));
+}
+function recordedStep(
+  owner: ActiveTest,
+  title: string,
+  category: string,
+  fn: () => unknown,
+  at?: ReturnType<typeof caller>,
+  boxedStack?: string[],
+) {
   const id = ++sequence;
   const { attemptId, traceEvents } = owner;
   const outer = stepContext.getStore();
   const titles = [...(outer?.titles ?? []), title];
-  const emit = owner.reportSteps || (category === 'test.step' && owner.reportTitles);
+  const emit = shouldEmitStep(owner, category);
   const location = at ?? stepLocation(category);
   const data = { id, attemptId, title, category, parent: outer?.id, location };
   const callId = `step@${id}`;
@@ -559,13 +599,9 @@ function recordedStep(owner: ActiveTest, title: string, category: string, fn: ()
     startTime: Math.floor(performance.now() * 1e3) / 1e3,
   });
   if (emit) parentPort?.postMessage({ event: { ...data, kind: 'begin', time: Date.now() } });
-  const frame: Frame = { id, titles, parent: outer };
+  const frame: Frame = { id, titles, parent: outer, boxedStack };
   function end(e?: unknown) {
-    const failure = e ?? frame.error;
-    const error =
-      failure && !(failure instanceof Skip || failure instanceof StepSkip)
-        ? { message: String(failure), stack: errorOf(failure).stack }
-        : undefined;
+    const error = formatStepError(e ?? frame.error, frame);
     const annotations = e instanceof StepSkip ? [{ type: 'skip', description: e.message || undefined }] : [];
     traceEvents?.push({
       type: 'after',
@@ -674,13 +710,20 @@ export function overridesFor(spec: Spec, validate?: (layers: FixtureList) => voi
   }
   return spec.overrides = overrides;
 }
+export function validateTag(tag: string) {
+  if (!tag.startsWith('@')) {
+    throw Error("Tag must start with '@'");
+  }
+}
 function metadata(details: unknown) {
   if (!details || typeof details !== 'object') {
     return { tags: [], annotations: [] };
   }
   const { tag, annotation }: Values = Object.fromEntries(Object.entries(details));
+  const tags = [tag].flat().filter((x): x is string => typeof x === 'string');
+  for (const t of tags) validateTag(t);
   return {
-    tags: [tag].flat().filter((x): x is string => typeof x === 'string'),
+    tags,
     annotations: [annotation].flat().filter((x): x is Values => !!x && typeof x === 'object'),
   };
 }
@@ -694,7 +737,13 @@ function definitionsFor(layers: FixtureLayer[]) {
   }
   return { definitions, register };
 }
-export const collection = new AsyncLocalStorage<{ file: string; suites: Suite[]; specs: Spec[] }>();
+export const collection = new AsyncLocalStorage<{
+  file: string;
+  suites: Suite[];
+  specs: Spec[];
+  asyncDescribes: Promise<unknown>[];
+}>();
+const describeScope = new AsyncLocalStorage<{ finished: boolean }>();
 function catalog() {
   const state = collection.getStore();
   if (!state) {
@@ -715,8 +764,12 @@ function annotated(flags: Partial<Suite>, details: unknown, type?: string) {
   return { ...data, location };
 }
 function describeAs(flags: Partial<Suite>, type?: string) {
-  return (name: string | (() => void), details?: Values | (() => void), callback?: () => void) => {
-    const { suites } = catalog();
+  return (name: string | (() => unknown), details?: Values | (() => unknown), callback?: () => unknown) => {
+    const state = catalog();
+    const { suites } = state;
+    if (flags.settings?.mode === 'parallel' && suites.some(s => s.settings.mode === 'serial')) {
+      throw Error('describe.parallel cannot be nested inside describe.serial');
+    }
     const fn = typeof details === 'function' ? details : callback;
     suites.push(
       Object.assign(new Suite(), flags, {
@@ -725,13 +778,15 @@ function describeAs(flags: Partial<Suite>, type?: string) {
         title: typeof name === 'string' ? name : '',
       }),
     );
+    const scope = { finished: false };
     try {
-      if (typeof name === 'function') {
-        name();
-      } else {
-        fn?.();
+      const res = describeScope.run(scope, () => (typeof name === 'function' ? name() : fn?.()));
+      if (res instanceof Promise) {
+        res.catch(() => {});
+        state.asyncDescribes.push(res);
       }
     } finally {
+      scope.finished = true;
       suites.pop();
     }
   };
@@ -779,7 +834,17 @@ function define(layers: FixtureLayer[]) {
   const { definitions, register } = definitionsFor(layers);
   function declare(flags: Partial<Suite>, type?: string) {
     return (title: string, details: Values | Body, callback?: Body) => {
-      if (!collection.getStore()) throw Error('Playwright Test did not expect test() to be called here');
+      if (!collection.getStore() || describeScope.getStore()?.finished) {
+        throw Error([
+          'Playwright Test did not expect test() to be called here.',
+          'Most common reasons include:',
+          '- You are calling test() in a configuration file.',
+          '- You are calling test() in a file that is imported by the configuration file.',
+          '- You have two different versions of @playwright/test. This usually happens',
+          '  when one of the dependencies in your package.json depends on @playwright/test.',
+          '- You are calling test() from an async test.describe() block. Only sync ones are supported.',
+        ].join('\n'));
+      }
       const body = typeof details === 'function' ? details : callback;
       if (!body) {
         throw Error('Missing test body');
@@ -877,6 +942,8 @@ function define(layers: FixtureLayer[]) {
         options?: { box?: boolean; location?: ReturnType<typeof caller>; timeout?: number },
       ) => {
         const box = options?.box ? new Error().stack : undefined;
+        const boxedFrames = box ? boxedStackFrames(box) : undefined;
+        const callLocation = options?.location ?? (boxedFrames ? locationFromFrame(boxedFrames[0]) : undefined) ?? caller();
         try {
           return await step(
             title,
@@ -893,25 +960,28 @@ function define(layers: FixtureLayer[]) {
               });
               if (!options?.timeout) return work;
               const limit = Promise.withResolvers<never>();
-              const timer = setTimeout(
-                () => limit.reject(Error(`Step timeout of ${options.timeout}ms exceeded.`)),
-                options.timeout,
-              );
+              const timer = setTimeout(() => {
+                const err = Object.assign(Error(`Step timeout of ${options.timeout}ms exceeded.`), { name: 'TimeoutError' });
+                err.stack = `TimeoutError: Step timeout of ${options.timeout}ms exceeded.\n    at ${callLocation.file}:${callLocation.line}:${callLocation.column}`;
+                limit.reject(err);
+              }, options.timeout);
               try {
                 return await Promise.race([work, limit.promise]);
+              } catch (err) {
+                work.catch(interrupted => info().record(interrupted));
+                throw err;
               } finally {
                 clearTimeout(timer);
               }
             },
-            options?.location,
+            callLocation,
+            boxedFrames,
           );
         } catch (e) {
           if (e instanceof StepSkip) {
             return;
           }
-          if (box && e instanceof Error) {
-            e.stack = [`${e.name}: ${e.message}`, ...boxedStackFrames(box)].join('\n');
-          }
+          if (boxedFrames && e instanceof Error) rewriteBoxedStack(e, boxedFrames);
           throw e;
         }
       },
@@ -925,6 +995,32 @@ function define(layers: FixtureLayer[]) {
   });
   fixtureLayers.set(type, layers);
   return type;
+}
+function applyBoxedStack(error: unknown, frame: Frame | undefined) {
+  const boxed = boxedFrame(frame);
+  if (boxed && error instanceof Error) rewriteBoxedStack(error, boxed);
+}
+function formatStepError(failure: unknown, frame: Frame) {
+  applyBoxedStack(failure, frame);
+  if (!failure || failure instanceof Skip || failure instanceof StepSkip) return undefined;
+  return { message: String(failure), stack: errorOf(failure).stack };
+}
+function boxedFrame(frame: Frame | undefined): string[] | undefined {
+  for (let cur = frame; cur; cur = cur.parent) {
+    if (cur.boxedStack) return cur.boxedStack;
+  }
+  return undefined;
+}
+function rewriteBoxedStack(error: Error, frames: string[]) {
+  const header = `${error.name || 'Error'}: ${error.message}`;
+  error.stack = [header, ...frames].join('\n');
+}
+function locationFromFrame(frame: string | undefined): ReturnType<typeof caller> | undefined {
+  if (!frame) return undefined;
+  const match = frame.match(/\(?((?:file:\/\/\/|\/)[^():\s]+):(\d+):(\d+)\)?$/);
+  if (!match) return undefined;
+  const file = match[1].startsWith('file:///') ? fileURLToPath(match[1]) : match[1];
+  return { file, line: Number(match[2]), column: Number(match[3]) };
 }
 function boxedStackFrames(rawStack: string): string[] {
   const frames = rawStack.split('\n').slice(2);

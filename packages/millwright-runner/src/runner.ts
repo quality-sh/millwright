@@ -19,6 +19,7 @@ import { applyAriaInlineUpdates, type AriaInlineUpdate } from './aria-patch.ts';
 
 const supervisor = new Supervisor();
 let hostErrors = 0;
+let quietMode = false;
 let reporter: Awaited<ReturnType<typeof report>> | undefined;
 type PendingItem = Event | { kind: 'unowned'; error: Diagnostic; workerInfo?: WorkerErrorInfo };
 const pendingEvents: PendingItem[] = [];
@@ -48,6 +49,8 @@ function deliver(item: PendingItem) {
 function receive(event: PendingItem) {
   if (reporter) {
     deliver(event);
+  } else if (event.kind === 'output' && event.attemptId === undefined) {
+    if (!quietMode) process[event.stream].write(event.chunk);
   } else {
     pendingEvents.push(event);
   }
@@ -207,12 +210,30 @@ function start(resume = false) {
   });
   return ready;
 }
-async function execute(attempt: Attempt, begin: () => void, stopped: () => boolean): Promise<Outcome | { invalid: string } | undefined> {
+function executionFailure(e: unknown, started: boolean, begin: () => void): Outcome | { crashed: string } {
+  if (!started) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (msg.includes('worker process exited unexpectedly') || msg.includes('Worker exited unexpectedly')) {
+      return { crashed: msg.startsWith('Error: ') ? msg : `Error: ${msg}` };
+    }
+    begin();
+  }
+  return {
+    status: 'failed',
+    expectedStatus: 'passed',
+    errors: [{ message: String(e), stack: e instanceof Error ? e.stack : undefined }],
+    attachments: [],
+    peakOverlap: 0,
+  };
+}
+async function execute(
+  attempt: Attempt,
+  begin: () => void,
+  stopped: () => boolean,
+): Promise<Outcome | { invalid: string; missingTest?: boolean } | { crashed: string } | undefined> {
   let started = false;
   try {
-    if (host.exited && !stopping) {
-      start(true);
-    }
+    if (host.exited && !stopping) start(true);
     await ready;
     const target = await executionHost(attempt.id);
     if (stopped()) return;
@@ -221,21 +242,12 @@ async function execute(attempt: Attempt, begin: () => void, stopped: () => boole
       begin();
     });
     if (reply.kind === 'cancelled') return;
-    if (reply.kind === 'invalid') return { invalid: reply.message };
-    if (reply.kind !== 'result') {
-      throw Error('Expected outcome');
-    }
+    if (reply.kind === 'invalid') return { invalid: reply.message, missingTest: reply.missingTest };
+    if (reply.kind !== 'result') throw Error('Expected outcome');
     return reply.outcome;
   } catch (e) {
     if (!started && stopped()) return;
-    if (!started) begin();
-    return {
-      status: 'failed',
-      expectedStatus: 'passed',
-      errors: [{ message: String(e), stack: e instanceof Error ? e.stack : undefined }],
-      attachments: [],
-      peakOverlap: 0,
-    };
+    return executionFailure(e, started, begin);
   }
 }
 let worker = 0,
@@ -263,16 +275,30 @@ function retrySlot(job: Group, workers: number) {
   }
   return 0;
 }
+async function releaseSlot(slot: number) {
+  indices.delete(slot);
+  if (separate) {
+    const workerEntry = isolated.get(slot);
+    isolated.delete(slot);
+    await workerEntry?.host.close().catch(workerError);
+    return;
+  }
+  if (!host.exited) {
+    await host.call({ kind: 'closeSlot', parallelIndex: slot }).catch(workerError);
+  }
+}
 type RunGroup = Parameters<typeof schedule>[1];
 function phaseDispatcher(strategy: Plan['retryStrategy'], groups: Group[], run: RunGroup): RunGroup {
-  if (strategy !== 'isolated' || process.env.MILLWRIGHT_COORDINATOR_URL) return run;
+  if (process.env.MILLWRIGHT_COORDINATOR_URL) return run;
   const remaining = new Map<string, number>();
   function adjust(job: Group, delta: number) {
     const count = (remaining.get(job.workerKey) ?? 0) + delta;
     remaining.set(job.workerKey, count);
     return count;
   }
-  for (const job of groups) adjust(job, 1);
+  for (const job of groups) {
+    if (strategy === 'isolated' || !job.tests.every(t => t.skip)) adjust(job, 1);
+  }
   return async (job, slot, stop, defer) => {
     if (job.tests.every(t => t.skip)) return run(job, slot, stop, defer);
     const failures = await run(job, slot, stop, (retry, kind) => {
@@ -282,7 +308,10 @@ function phaseDispatcher(strategy: Plan['retryStrategy'], groups: Group[], run: 
     const pending = adjust(job, -1);
     if (indices.get(slot)?.key === job.workerKey) {
       const compatible = [...indices.values()].filter(w => w.key === job.workerKey);
-      if (compatible.length > pending) indices.delete(slot);
+      if (compatible.length > pending) {
+        if (strategy === 'isolated') indices.delete(slot);
+        else await releaseSlot(slot);
+      }
     }
     return failures;
   };
@@ -361,10 +390,17 @@ function retryOrder(job: Group, index: number, outcome: Outcome) {
 function redispatch(job: Group, dispatch: Case[], key: string): Group {
   return { ...job, tests: dispatch.toSorted((a,b) => a.index - b.index), dispatch, key };
 }
+async function stopBeforeRun(): Promise<number> {
+  if (signalExitCode === undefined) return new Promise<never>(() => {});
+  await host.close().catch(workerError);
+  flush();
+  return signalExitCode;
+}
 async function run() {
   host = new Host();
   const config = await host.call({ kind: 'configure' });
   if (config.kind !== 'configured') throw Error('Expected runner configuration');
+  quietMode = config.plan.quiet;
   history = config.history;
   const loaded = await loadReporters(config.plan.reporter);
   const started = performance.now();
@@ -375,7 +411,7 @@ async function run() {
   };
   const createReport = (plan: Plan) => report(plan, loaded, started, artifacts);
   const plan = await discover(checked, createReport);
-  if (stopping) return 1;
+  if (stopping) return stopBeforeRun();
   const active = new Set(plan.groups.map(group => group.project));
   for (const project of plan.projects) if (active.has(project.id)) config.outputs.add(project.outputDir);
   configureProjects(plan);
@@ -525,27 +561,66 @@ async function runPlan(plan: Plan, output: Awaited<ReturnType<typeof report>>) {
     }
     return count;
   }
+  function finishNormalOutcome(id: Identity, test: Case, outcome: Outcome, slot: number) {
+    attempts.set(test, id.retry + 1);
+    if (outcome.ariaUpdates) ariaUpdates.push(...outcome.ariaUpdates);
+    output.end(id, outcome);
+    if (outcome.mustRestart) indices.delete(slot);
+  }
+  function endCapped(id: Identity, outcome: Outcome | { invalid: string; missingTest?: boolean } | { crashed: string }) {
+    if (!('invalid' in outcome) && !('crashed' in outcome)) {
+      output.end(id, { ...outcome, status: 'interrupted', errors: [] });
+    }
+  }
+  function groupTask(job: Group, i: number, id: Identity): Attempt {
+    const test = job.tests[i];
+    const serialSpecs = !i && test.serial >= 0
+      ? job.tests.filter(t => t.serial === test.serial).map(t => ({ index: t.index, titlePath: t.titlePath }))
+      : undefined;
+    return {
+      id,
+      test,
+      entry: job.file,
+      next: job.tests[i + 1]?.index ?? -1,
+      selected: i ? undefined : job.tests.map(t => t.index),
+      serialSpecs,
+    };
+  }
   async function runGroup(job: Group, slot: number, stop: () => boolean, defer: Enqueue): Promise<number> {
     const capped = () => !job.cleanup && plan.maxFailures > 0 && failures >= plan.maxFailures;
+    let totalFailures = 0;
     for (const [i, test] of job.tests.entries()) {
-      if (halt(job, stop, plan.maxFailures, failures)) return 0;
+      if (halt(job, stop, plan.maxFailures, failures)) return totalFailures;
       const id = identity(job, i, slot, retryOf(test));
-      const selected = i ? undefined : job.tests.map(t => t.index);
-      const task = { id, test, entry: job.file, next: job.tests[i + 1]?.index ?? -1, selected };
-      const outcome = await execute(task, () => output.begin(id, test), capped);
-      if (!outcome) return 0;
+      const outcome = await execute(groupTask(job, i, id), () => output.begin(id, test), capped);
+      if (!outcome) return totalFailures;
       if (capped()) {
-        if (!('invalid' in outcome)) output.end(id, { ...outcome, status: 'interrupted', errors: [] });
-        return 0;
+        endCapped(id, outcome);
+        return totalFailures;
       }
-      if ('invalid' in outcome)
-        return failedLoad(job, i, outcome.invalid, id.retry, slot, stop, defer);
-      attempts.set(test, id.retry + 1);
-      if (outcome.ariaUpdates) ariaUpdates.push(...outcome.ariaUpdates);
-      output.end(id, outcome);
-      if (unexpected(outcome)) return failedAttempt(job, i, outcome, slot, stop, defer);
+      if ('crashed' in outcome) return totalFailures + await failedLoad(job, i, outcome.crashed, id.retry, slot, stop, defer);
+      if ('invalid' in outcome) {
+        if (!outcome.missingTest) return totalFailures + await failedLoad(job, i, outcome.invalid, id.retry, slot, stop, defer);
+        totalFailures += recordInvalidTest(job, i, id, test, outcome.invalid);
+        continue;
+      }
+      finishNormalOutcome(id, test, outcome, slot);
+      if (unexpected(outcome)) return totalFailures + failedAttempt(job, i, outcome, slot, stop, defer);
     }
-    return 0;
+    return totalFailures;
+  }
+  function recordInvalidTest(job: Group, _i: number, id: Identity, test: Case, message: string) {
+    attempts.set(test, id.retry + 1);
+    output.begin(id, test);
+    output.end(id, {
+      status: 'failed',
+      expectedStatus: 'passed',
+      errors: [{ message, stack: message }],
+      attachments: [],
+      peakOverlap: 0,
+    });
+    countFailure(job);
+    return 1;
   }
   function failedAttempt(job: Group, index: number, outcome: Outcome, slot: number,
     stop: () => boolean, defer: Enqueue) {
@@ -565,12 +640,17 @@ async function runPlan(plan: Plan, output: Awaited<ReturnType<typeof report>>) {
   }
   await phases(plan, group, output.tests);
   if (stopping) {
-    return 1;
+    await closeWorkers();
+    await host.close().catch(workerError);
+    finishing = true;
+    await output.finish(1, 'interrupted');
+    return signalExitCode ?? 1;
   }
   await host.close();
   applyAriaInlineUpdates(ariaUpdates, plan.configDir, plan.outputDir, plan.updateSourceMethod);
   const tests = output.suite.allTests();
   const failed = runFailed(plan, tests, failures);
+  finishing = true;
   return output.finish(Number(failed));
 }
 function runFailed(plan: Plan, tests: Test[], failures: number) {
@@ -631,36 +711,71 @@ async function phases(plan: Plan, group: RunGroup, tests: ReadonlyMap<Case, Test
 }
 async function shutdown() {
   stopScheduler();
-  if (stopping) {
-    return;
-  }
   try {
-    await closeWorkers();
-    await host?.close();
+    if (!stopping) {
+      await closeWorkers();
+      await host?.close();
+    }
   } finally {
     flush();
     await stopServices();
     await supervisor.close();
   }
 }
-function terminate(code: number, status: 'timedout' | 'interrupted' = 'interrupted') {
-  if (stopping) {
-    return;
+let sigintAt = 0;
+let signalExitCode: number | undefined;
+let finishing = false;
+function interruptHosts() {
+  const targets = separate ? [host, ...[...isolated.values()].map(w => w.host)] : [host];
+  for (const target of targets) {
+    if (target && !target.exited) {
+      void target.call({ kind: 'interrupt', through: attemptId }).catch(() => {});
+    }
   }
+}
+function forceTerminate(code: number, status: 'timedout' | 'interrupted' = 'interrupted', raiseSignal = false) {
   stopping = true;
   flush();
   stopScheduler();
-  void Promise.allSettled([
+  const tasks: Promise<unknown>[] = [
     stopServices(),
-    host?.thread.terminate(),
+    Promise.resolve(host?.thread.terminate()),
     ...[...isolated.values()].map(w => w.host.thread.terminate()),
     supervisor.close(),
-    reporter?.finish(1, status),
-  ]).then(() => process.exit(code));
+  ];
+  if (!raiseSignal && !finishing && reporter) {
+    finishing = true;
+    tasks.push(reporter.finish(1, status));
+  }
+  void Promise.allSettled(tasks).then(() => {
+    if (raiseSignal) {
+      process.removeListener('SIGINT', onSigint);
+      process.kill(process.pid, 'SIGINT');
+      return;
+    }
+    process.exit(code);
+  });
 }
-for (const signal of ['SIGINT', 'SIGTERM'] as const) {
-  process.once(signal, () => terminate(signal === 'SIGINT' ? 130 : 143));
+function terminate(code: number, status: 'timedout' | 'interrupted' = 'interrupted') {
+  if (status === 'timedout' || code === 143) {
+    if (stopping) return;
+    forceTerminate(code, status);
+    return;
+  }
+  if (stopping) {
+    if (code === 130 && performance.now() - sigintAt < 1000) return;
+    forceTerminate(code, status, finishing && code === 130);
+    return;
+  }
+  sigintAt = performance.now();
+  signalExitCode = code;
+  stopping = true;
+  stopScheduler();
+  interruptHosts();
 }
+const onSigint = () => terminate(130);
+process.on('SIGINT', onSigint);
+process.on('SIGTERM', () => terminate(143));
 const args = process.argv.slice(2);
 const command = ['merge-reports', 'show-report'].includes(args[0]);
 if (command || flags.some((a) => ['--watch', '--pause', '--debug', '--ui'].includes(a))) {

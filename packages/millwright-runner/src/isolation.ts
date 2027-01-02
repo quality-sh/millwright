@@ -93,6 +93,7 @@ function eventArgs(method: string, event: unknown, args: unknown[]) {
   return args;
 }
 const owners = new WeakMap<object, number>();
+const ownedPages = new WeakSet<object>();
 export function applyTimeouts(context: BrowserContext, owner: ActiveTest) {
   const limits = owner.contextTimeouts;
   if (!limits) return;
@@ -116,7 +117,10 @@ async function created(method: string, value: unknown, owned: boolean) {
     await observe.get(current)?.(wrap(value));
   }
   if (current && (method === 'newPage' || method === 'waitForEvent') && pageObject(value)) {
-    if (owned) applyTimeouts(value.context(), current);
+    if (owned) {
+      ownedPages.add(value);
+      applyTimeouts(value.context(), current);
+    }
     owners.set(value.context(), current.workerIndex);
     await observe.get(current)?.(wrap(value.context()), wrap(value), owned);
   }
@@ -166,14 +170,28 @@ function managedTracing(tracing: object) {
     },
   });
 }
+function formatGotoTarget(arg: unknown): string {
+  const url = String(arg);
+  if (url.startsWith('data:')) return 'data:';
+  const base = active.getStore()?.project.baseURL;
+  if (typeof base === 'string' && base) {
+    try {
+      const parsed = new URL(url);
+      if (parsed.origin === new URL(base).origin) return parsed.pathname + parsed.search + parsed.hash;
+    } catch {
+      return url;
+    }
+  }
+  return url;
+}
 function apiTitle(method: string, arg: unknown, obj: object) {
   if (method === 'newPage' && !contextObject(obj)) return 'Create page';
-  if (method === 'goto') return `Navigate to "${arg}"`;
+  if (method === 'goto') return `Navigate to "${formatGotoTarget(arg)}"`;
   if ('elementHandle' in obj && ['click', 'fill', 'press', 'check', 'uncheck'].includes(method)) return method[0].toUpperCase() + method.slice(1) + ' ' + obj;
   if (method === 'click') return `Click locator('${arg}')`;
   if (method === 'waitForEvent') return `Wait for event "${arg}"`;
   if (method === 'setContent') return 'Set content';
-  if (method === 'close' && pageObject(obj)) return 'Close page';
+  if (method === 'close' && pageObject(obj)) return ownedPages.has(obj) ? 'Close context' : 'Close page';
 }
 function wrap<T extends object>(target: T): T;
 function wrap(target: object): object {

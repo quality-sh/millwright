@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Module, registerHooks, createRequire, findPackageJSON, type ResolveHookSync } from 'node:module';
 import { compileFunction, constants } from 'node:vm';
 import { pathToFileURL, fileURLToPath } from 'node:url';
@@ -141,22 +142,35 @@ function syntax(text: string) {
     return;
   }
 }
+const activeModules = new AsyncLocalStorage<CommonJS>();
 export function projectRequire(url: string) {
-  const require = createRequire(url);
-  const native = require.resolve;
-  require.resolve = Object.assign((name: string, options?: { paths?: string[] }) => {
+  const local = createRequire(url);
+  const file = fileURLToPath(url);
+  const native = local.resolve;
+  const wrapped = new Proxy(local, {
+    apply: (_, __, [name]: [string]) => {
+      const modules = activeModules.getStore();
+      if (modules && relativeSpecifier(name)) {
+        const path = source(resolve(dirname(file), name)) ?? native(name);
+        track(file, path, name);
+        if (!path.includes('/node_modules/') && commonJS(path, true)) {
+          return modules.load(path);
+        }
+      }
+      return local(name);
+    },
+  });
+  wrapped.resolve = Object.assign((name: string, options?: { paths?: string[] }) => {
     const path = options ? undefined : project(name, url, true);
     return native(path ?? name, options);
   }, { paths: native.paths });
-  return require;
+  return wrapped;
 }
 function preamble(file: string, parsed: ReturnType<typeof syntax>) {
   if (!parsed || (!parsed.assignment && !commonPathBindings(file))) return '';
   let prelude = '';
-  if (parsed.resolves) {
+  if (parsed.resolves || parsed.require) {
     prelude = `import {projectRequire as mwCreateRequire} from ${JSON.stringify(import.meta.url)};const require=mwCreateRequire(import.meta.url);`;
-  } else if (parsed.require) {
-    prelude = `import {createRequire as mwCreateRequire} from 'node:module';const require=mwCreateRequire(import.meta.url);`;
   }
   if (parsed.dirname) prelude += 'const __dirname=import.meta.dirname;';
   if (parsed.filename) prelude += 'const __filename=import.meta.filename;';
@@ -705,11 +719,12 @@ function declarationColumns(file: string, specs: Spec[]) {
 export async function collect(file: string, worker: number, modules: CommonJS | null = discoveryModules) {
   validateSourceConfig(file);
   const specs: Spec[] = [];
+  const asyncDescribes: Promise<unknown>[] = [];
   const url = pathToFileURL(file);
   if (modules && worker !== -1) url.searchParams.set('mw_slot', String(worker));
   const root = new Suite();
   root.location.file = file;
-  await collection.run({ file, suites: [root], specs }, async () => {
+  const runCollect = async () => {
     if (nativeEntry(file)) {
       createRequire(file)(file);
     } else if (modules && commonJS(file, false)) {
@@ -717,7 +732,11 @@ export async function collect(file: string, worker: number, modules: CommonJS | 
     } else {
       await import(url.href);
     }
-  });
+  };
+  await collection.run({ file, suites: [root], specs, asyncDescribes }, () =>
+    modules ? activeModules.run(modules, runCollect) : runCollect(),
+  );
+  if (asyncDescribes.length) await Promise.all(asyncDescribes);
   if (worker === -1) {
     const sources = Map.groupBy(specs, spec => spec.location.file);
     for (const [source, declarations] of sources) {
